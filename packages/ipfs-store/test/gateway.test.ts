@@ -9,6 +9,7 @@ import {
   GatewayReadError,
   withGatewayHints,
 } from "../src/index.js";
+import { resolveGatewayAttemptTimeoutMs } from "../src/gateway.js";
 
 const bytes = Buffer.from("verified content, independent of source");
 const cid = CID.createV1(0x55, await sha256.digest(bytes)).toString();
@@ -290,6 +291,74 @@ test(
       assert.throws(() =>
         createIpfsGatewayClient("https://example.test", options),
       );
+  },
+);
+
+test(
+  "attempt timeout allocates remaining total to a sole source and reserves 5s failover slice for multi-source or hinted plans",
+  { tags: ["unit"] },
+  () => {
+    // Sole source with no explicit attemptTimeoutMs receives the full total budget.
+    const singleDefault = createIpfsGatewayClient("https://a.example");
+    assert.equal(resolveGatewayAttemptTimeoutMs(singleDefault), 30_000);
+
+    const singleCustomTotal = createIpfsGatewayClient("https://a.example", {
+      timeoutMs: 12_000,
+    });
+    assert.equal(resolveGatewayAttemptTimeoutMs(singleCustomTotal), 12_000);
+
+    // Explicit attemptTimeoutMs is always honored and clipped to total.
+    const singleExplicit = createIpfsGatewayClient("https://a.example", {
+      timeoutMs: 30_000,
+      attemptTimeoutMs: 5_000,
+    });
+    assert.equal(resolveGatewayAttemptTimeoutMs(singleExplicit), 5_000);
+
+    const singleClipped = createIpfsGatewayClient("https://a.example", {
+      timeoutMs: 2_000,
+      attemptTimeoutMs: 8_000,
+    });
+    assert.equal(resolveGatewayAttemptTimeoutMs(singleClipped), 2_000);
+
+    // Multi-source plans reserve the 5s default failover slice, clipped to total.
+    const multiDefault = createIpfsGatewayClient([
+      "https://a.example",
+      "https://b.example",
+    ]);
+    assert.equal(resolveGatewayAttemptTimeoutMs(multiDefault), 5_000);
+
+    const multiShortTotal = createIpfsGatewayClient(
+      ["https://a.example", "https://b.example"],
+      { timeoutMs: 3_000 },
+    );
+    assert.equal(resolveGatewayAttemptTimeoutMs(multiShortTotal), 3_000);
+
+    // Adding a distinct hint transitions a default singleton plan to multi-source failover.
+    const hinted = withGatewayHints(
+      singleDefault,
+      ["https://hint.example"],
+      () => true,
+    );
+    assert.equal(resolveGatewayAttemptTimeoutMs(hinted), 5_000);
+
+    // Duplicate hint keeps the plan as a single source.
+    const duplicateHinted = withGatewayHints(
+      singleDefault,
+      ["https://a.example/"],
+      () => true,
+    );
+    assert.equal(resolveGatewayAttemptTimeoutMs(duplicateHinted), 30_000);
+
+    // Explicit attemptTimeoutMs on primary is preserved through withGatewayHints and clipped.
+    const explicitHinted = withGatewayHints(
+      createIpfsGatewayClient("https://a.example", {
+        timeoutMs: 10_000,
+        attemptTimeoutMs: 2_500,
+      }),
+      ["https://hint.example"],
+      () => true,
+    );
+    assert.equal(resolveGatewayAttemptTimeoutMs(explicitHinted), 2_500);
   },
 );
 

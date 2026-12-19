@@ -162,17 +162,23 @@ export class DaemonService {
 
   readonly systemConsole: SystemConsoleHost;
 
+  private storeBase: IpfsStore | undefined;
+
   private sharedStore: IpfsStore | undefined;
 
   private storeInit: Promise<IpfsStore> | undefined;
 
   private builtinBaseStore: IpfsStore | undefined;
 
+  private readonly storeGatewayMutexKey = "daemon:store-gateway";
+
   private hubCacheStore: IpfsStore | undefined;
 
   private readonly ownsState: boolean;
 
   private readonly ownsStore: boolean;
+
+  private readonly allowStoreGatewayReconfiguration: boolean;
 
   private readonly customFetch: typeof fetch | undefined;
 
@@ -229,6 +235,7 @@ export class DaemonService {
         ownsState,
         options.store,
         ownsStore,
+        options.allowStoreGatewayReconfiguration ?? false,
         telemetry,
         options.inProcessMutex ?? new KeyedMutex(),
         builtins,
@@ -315,40 +322,130 @@ export class DaemonService {
 
   async getStore(): Promise<IpfsStore> {
     if (this.sharedStore) {
-      if (!this.builtinBaseStore && this.sharedStore.supportsRetention)
-        this.sharedStore = this.withBuiltinSource(this.sharedStore);
       return this.sharedStore;
     }
-    if (!this.storeInit) {
-      this.storeInit = (async () => {
-        const items = effectiveConfig(
-          this.state.config({ includeSecrets: false }),
-          { json: false, stateDir: this.stateDir },
-          this.env,
-        );
-        const gateway = items.find(
-          (item) => item.key === "store.gateway",
-        )?.value;
-        const baseConfig = await storeConfiguration(gateway ?? null, this.env);
-        const created = new IpfsStore({
-          ...baseConfig,
-          onCoordinationEvent: (event) => {
-            this.telemetry.recordCoordination(event);
-          },
-          onSqlEvent: (event) => {
-            this.telemetry.recordSql(event);
-          },
-        });
-        this.sharedStore = created.supportsRetention
-          ? this.withBuiltinSource(created)
-          : created;
+    const init = this.mutex.run(this.storeGatewayMutexKey, async () => {
+      if (this.sharedStore) {
         return this.sharedStore;
-      })().catch((cause: unknown) => {
-        this.storeInit = undefined;
-        throw cause;
+      }
+      if (this.storeBase) {
+        this.sharedStore = this.storeBase.supportsRetention
+          ? this.withBuiltinSource(this.storeBase)
+          : this.storeBase;
+        return this.sharedStore;
+      }
+      const items = effectiveConfig(
+        this.state.config({ includeSecrets: false }),
+        { json: false, stateDir: this.stateDir },
+        this.env,
+      );
+      const gateway = items.find((item) => item.key === "store.gateway")?.value;
+      const baseConfig = await storeConfiguration(gateway ?? null, this.env);
+      const created = new IpfsStore({
+        ...baseConfig,
+        onCoordinationEvent: (event) => {
+          this.telemetry.recordCoordination(event);
+        },
+        onSqlEvent: (event) => {
+          this.telemetry.recordSql(event);
+        },
       });
+      this.storeBase = created;
+      this.sharedStore = created.supportsRetention
+        ? this.withBuiltinSource(created)
+        : created;
+      return this.sharedStore;
+    });
+    this.storeInit = init;
+    try {
+      return await init;
+    } finally {
+      if (this.storeInit === init) {
+        this.storeInit = undefined;
+      }
     }
-    return this.storeInit;
+  }
+
+  async applyStoreGatewayConfig(
+    change:
+      | { readonly action: "set"; readonly value: ConfigValue }
+      | { readonly action: "reset" },
+  ): Promise<void> {
+    await this.mutex.run(this.storeGatewayMutexKey, async () => {
+      const saved = { ...this.state.config({ includeSecrets: false }) };
+      if (change.action === "set") {
+        saved["store.gateway"] = change.value;
+      } else {
+        delete saved["store.gateway"];
+      }
+      const prospectiveItems = effectiveConfig(
+        saved,
+        { json: false, stateDir: this.stateDir },
+        this.env,
+      );
+      const effectiveGateway =
+        prospectiveItems.find((item) => item.key === "store.gateway")?.value ??
+        null;
+      const candidateConfig = await storeConfiguration(
+        effectiveGateway,
+        this.env,
+      );
+      const nextGateway = candidateConfig.gateway;
+
+      const persist = () => {
+        if (change.action === "set") {
+          this.state.setConfig("store.gateway", change.value);
+        } else {
+          this.state.resetConfig("store.gateway");
+        }
+      };
+
+      const targetBase = this.storeBase;
+      if (!targetBase) {
+        persist();
+        return;
+      }
+
+      const normalizeEndpoints = (
+        gateway: typeof nextGateway,
+      ): readonly string[] => {
+        if (gateway === undefined) return [];
+        const list = typeof gateway === "string" ? [gateway] : gateway;
+        return list.map((entry) => new URL(entry).href);
+      };
+      const currentEndpoints = normalizeEndpoints(
+        targetBase.configuration.gateway,
+      );
+      const nextEndpoints = normalizeEndpoints(nextGateway);
+      const endpointsUnchanged =
+        currentEndpoints.length === nextEndpoints.length &&
+        currentEndpoints.every((url, index) => url === nextEndpoints[index]);
+      if (endpointsUnchanged) {
+        persist();
+        return;
+      }
+
+      if (!this.ownsStore && !this.allowStoreGatewayReconfiguration) {
+        throw new HostError(
+          "Injected content store does not permit live gateway reconfiguration.",
+          1,
+          "OPERATION_FAILED",
+          "config",
+        );
+      }
+
+      const prepared = targetBase.prepareGatewayChange(nextGateway);
+      let committed = false;
+      try {
+        persist();
+        prepared.commit();
+        committed = true;
+      } finally {
+        if (!committed) {
+          await prepared.discard();
+        }
+      }
+    });
   }
 
   private withBuiltinSource(base: IpfsStore): IpfsStore {
@@ -490,22 +587,30 @@ export class DaemonService {
       if (!this.ownsStore && this.builtinBaseStore)
         await this.sharedStore?.close();
       if (this.ownsStore) {
-        const store =
-          this.sharedStore ??
-          (this.storeInit
-            ? await this.storeInit.catch(() => undefined)
-            : undefined);
-        if (store) {
+        if (this.storeInit) {
+          await this.storeInit.catch(() => undefined);
+        }
+        const wrapper =
+          this.sharedStore && this.sharedStore !== this.storeBase
+            ? this.sharedStore
+            : undefined;
+        const base =
+          this.storeBase ?? this.builtinBaseStore ?? this.sharedStore;
+        if (wrapper || base) {
           let closeError: unknown;
-          try {
-            await store.close();
-          } catch (error) {
-            closeError = error;
+          if (wrapper) {
+            try {
+              await wrapper.close();
+            } catch (error) {
+              closeError = error;
+            }
           }
-          try {
-            await this.builtinBaseStore?.close();
-          } catch (error) {
-            closeError ??= error;
+          if (base) {
+            try {
+              await base.close();
+            } catch (error) {
+              closeError ??= error;
+            }
           }
           if (closeError !== undefined) {
             throw new HostError(
@@ -1053,6 +1158,7 @@ export class DaemonService {
     ownsState: boolean,
     store: IpfsStore | undefined,
     ownsStore: boolean,
+    allowStoreGatewayReconfiguration: boolean,
     telemetry: DaemonTelemetry,
     mutex: InProcessKeyedMutex,
     builtins: BuiltinContent,
@@ -1067,8 +1173,9 @@ export class DaemonService {
     this.env = env;
     this.state = state;
     this.ownsState = ownsState;
-    this.sharedStore = store;
+    this.storeBase = store;
     this.ownsStore = ownsStore;
+    this.allowStoreGatewayReconfiguration = allowStoreGatewayReconfiguration;
     this.telemetry = telemetry;
     this.mutex = mutex;
     this.builtins = builtins;
@@ -1298,6 +1405,7 @@ export class DaemonService {
         this.rememberRuntimeSecret(v);
       },
       getStore: () => this.getStore(),
+      applyStoreGatewayConfig: (change) => this.applyStoreGatewayConfig(change),
       requestShutdown: (opts) => this.requestShutdown(opts),
       effectiveItems: (opts) => this.effectiveItems(opts),
       createSwarmContext: (diag, opts) => this.createSwarmContext(diag, opts),

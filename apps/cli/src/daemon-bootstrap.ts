@@ -159,6 +159,7 @@ export async function swarmDaemon(
         env: context.env,
         state: daemonState,
         store: daemonStore,
+        allowStoreGatewayReconfiguration: true,
         telemetry,
         inProcessMutex,
         diagnostic: emitDiagnostic,

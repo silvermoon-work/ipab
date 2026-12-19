@@ -103,6 +103,19 @@ function createRouterHostMocks() {
   const requestGracefulShutdown = vi.fn();
   const callTool = vi.fn();
   const resolveSessionId = vi.fn();
+  const applyStoreGatewayConfig = vi.fn(() => Promise.resolve());
+  const setConfig = vi.fn();
+  const resetConfig = vi.fn();
+  const effectiveItems = vi.fn<
+    () => Array<{
+      key: string;
+      value: string | number | boolean | null;
+      source: string;
+    }>
+  >(() => [
+    { key: "store.gateway", value: null, source: "default" },
+    { key: "history.limit", value: 20, source: "default" },
+  ]);
 
   const host = {
     stateDir: "D:\\fake-state",
@@ -116,7 +129,8 @@ function createRouterHostMocks() {
     state: {
       allSwarms: () => [{ cid: LOCAL_SWARM_URL, alias: "local", local: true }],
       config: () => ({}),
-      resetConfig: vi.fn(),
+      setConfig,
+      resetConfig,
       removeSwarm: vi.fn(),
     },
     hubManager: {
@@ -132,6 +146,8 @@ function createRouterHostMocks() {
       callTool,
       resolveSessionId,
     },
+    applyStoreGatewayConfig,
+    effectiveItems,
     requestShutdown,
     onSwarmChange: vi.fn(),
   } as unknown as DaemonHttpRouterHost;
@@ -148,6 +164,10 @@ function createRouterHostMocks() {
     requestGracefulShutdown,
     callTool,
     resolveSessionId,
+    applyStoreGatewayConfig,
+    setConfig,
+    resetConfig,
+    effectiveItems,
   };
 }
 
@@ -320,6 +340,89 @@ describe(
         sessionId: "s-raw",
         tool: "ping",
       });
+    });
+
+    it("routes PUT and DELETE /v1/host/config/store.gateway through applyStoreGatewayConfig while leaving other keys on state", async () => {
+      const m = createRouterHostMocks();
+
+      // PUT store.gateway delegates to applyStoreGatewayConfig (not direct state.setConfig)
+      m.effectiveItems.mockReturnValueOnce([
+        {
+          key: "store.gateway",
+          value: "http://127.0.0.1:8080/",
+          source: "user",
+        },
+      ]);
+      const rPutGw = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("PUT", "/v1/host/config/store.gateway", {
+          value: "http://127.0.0.1:8080",
+          fromString: true,
+        }),
+        rPutGw.res,
+      );
+      expect(rPutGw.getStatus()).toBe(200);
+      expect(m.applyStoreGatewayConfig).toHaveBeenCalledWith({
+        action: "set",
+        value: "http://127.0.0.1:8080/",
+      });
+      expect(m.setConfig).not.toHaveBeenCalled();
+      expect(JSON.parse(rPutGw.getBody())).toMatchObject({
+        key: "store.gateway",
+        value: "http://127.0.0.1:8080/",
+        effectiveSource: "user",
+        effectiveValue: "http://127.0.0.1:8080/",
+      });
+
+      // DELETE store.gateway delegates to applyStoreGatewayConfig({ action: "reset" })
+      m.effectiveItems.mockReturnValueOnce([
+        { key: "store.gateway", value: null, source: "default" },
+      ]);
+      const rDelGw = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("DELETE", "/v1/host/config/store.gateway"),
+        rDelGw.res,
+      );
+      expect(rDelGw.getStatus()).toBe(200);
+      expect(m.applyStoreGatewayConfig).toHaveBeenLastCalledWith({
+        action: "reset",
+      });
+      expect(m.resetConfig).not.toHaveBeenCalled();
+      expect(JSON.parse(rDelGw.getBody())).toMatchObject({
+        key: "store.gateway",
+        value: null,
+        source: "default",
+      });
+
+      // Failed applyStoreGatewayConfig returns error status and never reports success
+      m.applyStoreGatewayConfig.mockRejectedValueOnce(
+        new Error("gateway prepare failed"),
+      );
+      const rPutFail = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("PUT", "/v1/host/config/store.gateway", {
+          value: "http://127.0.0.1:8081",
+          fromString: true,
+        }),
+        rPutFail.res,
+      );
+      expect(rPutFail.getStatus()).toBeGreaterThanOrEqual(400);
+      expect(rPutFail.getBody()).toContain("gateway prepare failed");
+
+      // Non-gateway keys continue using state.setConfig / state.resetConfig directly
+      m.effectiveItems.mockReturnValueOnce([
+        { key: "history.limit", value: 15, source: "user" },
+      ]);
+      const rPutOther = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("PUT", "/v1/host/config/history.limit", {
+          value: "15",
+          fromString: true,
+        }),
+        rPutOther.res,
+      );
+      expect(rPutOther.getStatus()).toBe(200);
+      expect(m.setConfig).toHaveBeenCalledWith("history.limit", 15);
     });
   },
 );

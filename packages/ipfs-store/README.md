@@ -41,11 +41,27 @@ fail. Successfully pinned complete DAGs remain available without the gateway.
 Unpinned cache can be collected and then needs an available source to reacquire.
 
 Local-only use does not load the Helia HTTP gateway transport. Its modules load
-on the first read that uses that transport, within the existing read and
-per-attempt timeout budgets. Later reads in the same process reuse the modules,
-not a running gateway node. Configuration-only imports from `./node` do not load
-the Store/UnixFS runtime; `createConfiguredContent` loads that implementation
-only when creating a Store.
+on the first read that uses that transport, within the existing monotonic total
+read budget (30 s default). When a finalized read plan has a single source and
+no explicit `attemptTimeoutMs`, that sole attempt receives the remaining total
+budget rather than a 5 s failover slice; plans with multiple sources (including
+explicit `withGatewayHints` alternatives) reserve the default 5 s per-attempt
+failover cap, and explicit `attemptTimeoutMs` values are always honored (clipped
+to the total budget). Later reads in the same process reuse the modules, not a
+running gateway node. Configuration-only imports from `./node` do not load the
+Store/UnixFS runtime; `createConfiguredContent` loads that implementation only
+when creating a Store.
+
+Owning coordinated root `IpfsStore` instances support live upstream gateway
+reconfiguration via `prepareGatewayChange(next)`, which validates and allocates
+any lazy candidate `GatewayClient` without network I/O and returns a one-use
+prepared handle (`commit()` swaps the active upstream generation synchronously
+for the next miss; `discard()` closes an unused candidate). Already-started
+reads finish with their captured source and retired clients drain and close
+exactly once on completion or root `close()`, while new misses (including
+through `scope()` and `withLocalSource()` overlays) never join a stale
+generation. Closed, scoped, custom-source, and uncoordinated `fromClient`
+readers reject reconfiguration.
 
 `read(cidOrCidPath, { signal? })` returns a discriminated `UnixfsNode`: files
 (`type: "file" | "raw"`) expose `content()` as an async byte stream; directories

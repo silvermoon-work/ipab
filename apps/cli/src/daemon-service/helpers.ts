@@ -69,6 +69,8 @@ export interface DaemonServiceOptions {
   env?: NodeJS.ProcessEnv;
   state?: State;
   store?: IpfsStore;
+  /** Explicit root-owner authority to reconfigure an injected Store's gateway live without transferring close ownership. */
+  allowStoreGatewayReconfiguration?: boolean;
   telemetry?: DaemonTelemetry;
   fetch?: typeof fetch;
   diagnostic?: (text: string) => void;
@@ -494,18 +496,25 @@ export function isCasConflictError(cause: unknown): boolean {
 
 export const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
 
+function canonicalizeGatewayForComparison(
+  gateway: StoreConfiguration["gateway"],
+): readonly string[] | undefined {
+  if (gateway === undefined) return undefined;
+  const list = typeof gateway === "string" ? [gateway] : gateway;
+  return list.map((entry) => new URL(entry).href);
+}
+
 export function normalizeStoreConfig(
   configuration: StoreConfiguration,
 ): string {
+  const gateway = canonicalizeGatewayForComparison(configuration.gateway);
   return JSON.stringify({
     backend: configuration.backend,
     dataDir: configuration.dataDir,
     ...(configuration.coordinationDir !== undefined
       ? { coordinationDir: configuration.coordinationDir }
       : {}),
-    ...(configuration.gateway !== undefined
-      ? { gateway: configuration.gateway }
-      : {}),
+    ...(gateway !== undefined ? { gateway } : {}),
     ...(configuration.limits !== undefined
       ? { limits: configuration.limits }
       : {}),
@@ -513,9 +522,11 @@ export function normalizeStoreConfig(
 }
 
 export function storeFactoryFor(shared: IpfsStore): StoreFactory {
-  const sharedConfig = normalizeStoreConfig(shared.configuration);
   return (configuration: StoreConfiguration) => {
-    if (normalizeStoreConfig(configuration) === sharedConfig) {
+    if (
+      normalizeStoreConfig(configuration) ===
+      normalizeStoreConfig(shared.configuration)
+    ) {
       return shared.scope();
     }
     return new IpfsStore(configuration);

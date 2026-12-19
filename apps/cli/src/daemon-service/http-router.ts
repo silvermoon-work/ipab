@@ -10,6 +10,7 @@ import {
   LOCAL_SWARM_URL,
   parseValue,
   visibleConfig,
+  type ConfigValue,
 } from "../config.js";
 import type { DaemonHubManager } from "../daemon-hub.js";
 import type { DaemonNdjsonFrame } from "../daemon-protocol.js";
@@ -87,6 +88,11 @@ export interface DaemonHttpRouterHost {
   readonly onSwarmChange: ((url?: string) => void) | undefined;
   rememberRuntimeSecret(value: string | undefined): void;
   getStore(): Promise<IpfsStore>;
+  applyStoreGatewayConfig(
+    change:
+      | { readonly action: "set"; readonly value: ConfigValue }
+      | { readonly action: "reset" },
+  ): Promise<void>;
   requestShutdown(options?: {
     readonly force?: boolean;
   }): Promise<DaemonShutdownResult>;
@@ -1266,9 +1272,16 @@ export class DaemonHttpRouter {
               optionalBoolean(body, "fromString") ??
               typeof normalized === "string";
             const parsed = parseValue(key, normalized, fromString);
-            this.ctx.state.setConfig(key, parsed);
-            if (key === "swarm.default") {
-              await this.ctx.hubManager.clearLegacyDefaultAlias();
+            if (key === "store.gateway") {
+              await this.ctx.applyStoreGatewayConfig({
+                action: "set",
+                value: parsed,
+              });
+            } else {
+              this.ctx.state.setConfig(key, parsed);
+              if (key === "swarm.default") {
+                await this.ctx.hubManager.clearLegacyDefaultAlias();
+              }
             }
             const updated = this.ctx
               .effectiveItems()
@@ -1290,9 +1303,13 @@ export class DaemonHttpRouter {
         return {
           pattern: "/v1/host/config/:key",
           params: { key: rawKey },
-          handler: () => {
+          handler: async () => {
             const key = configKey(rawKey);
-            this.ctx.state.resetConfig(key);
+            if (key === "store.gateway") {
+              await this.ctx.applyStoreGatewayConfig({ action: "reset" });
+            } else {
+              this.ctx.state.resetConfig(key);
+            }
             const updated = this.ctx
               .effectiveItems()
               .find((entry) => entry.key === key)!;

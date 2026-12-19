@@ -4,6 +4,11 @@ import { appInspect, bindingResolve } from "../kernel-content.js";
 import { L1Host } from "../l1-host.js";
 import { L1IpcClient } from "../l1-ipc.js";
 import { runL1McpStdio } from "../l1-mcp.js";
+import {
+  formatOsServiceSpecHuman,
+  generateOsServiceSpec,
+  parseOsServicePlatform,
+} from "../l1-os-service.js";
 import type { RestartPolicy } from "../l1-store.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
@@ -73,6 +78,34 @@ export async function runSessionCommand(
     const client = new L1IpcClient({ stateDir });
     const res = await client.hostShutdown();
     emit(res, "L1 host shutdown requested.");
+    return 0;
+  }
+
+  if (cmd === "host service-spec") {
+    const platformRaw =
+      typeof parsed.options.platform === "string"
+        ? parsed.options.platform
+        : undefined;
+    const platform = platformRaw
+      ? parseOsServicePlatform(platformRaw)
+      : undefined;
+    const execPath =
+      typeof parsed.options["exec-path"] === "string"
+        ? parsed.options["exec-path"]
+        : undefined;
+    const serviceAccount =
+      typeof parsed.options.account === "string"
+        ? parsed.options.account
+        : undefined;
+    const spec = generateOsServiceSpec({
+      stateDir,
+      env,
+      initTrust: Boolean(parsed.options["init-trust"]),
+      ...(platform !== undefined ? { platform } : {}),
+      ...(execPath !== undefined ? { execPath } : {}),
+      ...(serviceAccount !== undefined ? { serviceAccount } : {}),
+    });
+    emit(spec, formatOsServiceSpecHuman(spec));
     return 0;
   }
 

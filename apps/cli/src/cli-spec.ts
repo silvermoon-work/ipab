@@ -558,6 +558,30 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     examples: ["ipab host stop"],
   },
+  "host service-spec": {
+    path: "host service-spec",
+    usage:
+      "ipab host service-spec [--platform darwin|linux|win32] [--exec-path PATH] [--account USER] [--init-trust]",
+    summary:
+      "Render a deterministic, read-only OS supervisor spec (launchd, systemd --user, or Windows SCM)",
+    booleans: ["init-trust"],
+    values: ["platform", "exec-path", "account"],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    options: [
+      "--platform PLATFORM  Target OS platform: darwin | linux | win32 (defaults to current host)",
+      "--exec-path PATH     Executable path for ipab (default: ipab)",
+      "--account USER       Windows SCM workbench user account (LocalSystem prohibited)",
+      "--init-trust         Include --init-trust in host run arguments",
+    ],
+    examples: [
+      "ipab host service-spec",
+      "ipab host service-spec --platform darwin --json",
+      "ipab host service-spec --platform linux",
+      "ipab host service-spec --platform win32 --account .\\alice --json",
+    ],
+  },
 
   // ---- service ----
   "service register": {

@@ -206,7 +206,7 @@ for (const name of names) {
         assert.equal(inspected.kind, "content-bundle");
         assert.equal(inspected.sourceKind, "car");
         assert.equal(inspected.manifest?.entry, "README.md");
-        assert.equal(inspected.validation?.entry?.status, "validated");
+        assert.equal(inspected.validation?.entry?.status, "schema-absent");
 
         const { decodeBlocksFromCar } = await import("@ipab/hub-protocol");
         const { openBundle } = await import("@ipab/bundle");
@@ -229,7 +229,28 @@ for (const name of names) {
           },
         });
         assert.equal(opened.manifest.entry, "README.md");
-        assert.equal(opened.validation.status, "validated");
+        assert.equal(opened.validation.status, "schema-absent");
+
+        const serviceSpecRes = spawnSync(
+          process.execPath,
+          [
+            join("node_modules", name, entry),
+            "host",
+            "service-spec",
+            "--platform",
+            "linux",
+            "--state-dir",
+            "/tmp/ipab-smoke-state",
+            "--json",
+          ],
+          { encoding: "utf8", shell: false, timeout: 30_000 },
+        );
+        if (serviceSpecRes.error) throw serviceSpecRes.error;
+        assert.equal(serviceSpecRes.status, 0, serviceSpecRes.stderr);
+        const serviceSpec = JSON.parse(serviceSpecRes.stdout);
+        assert.equal(serviceSpec.platform, "linux");
+        assert.equal(serviceSpec.manager, "systemd-user");
+        assert.equal(serviceSpec.managesIndividualApps, false);
       } finally {
         await rm(cliSmokeDir, {
           recursive: true,

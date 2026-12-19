@@ -196,8 +196,9 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 管道或显式 `--raw`）。
 
 `fs get` 通用导出本地副本，支持普通 UnixFS 文件/目录（如 `runs/.../output`）、
-Bundle（默认导出并校验直接目标，`--raw` 跳过校验直接导出原始节点）、`ipfs://`
-CID 与
+Bundle（直接导出目标 UnixFS/Bundle 内容并执行完整的块校验、路径与深度安全检查；
+`--raw` 同样按直接目标导出，不跳过校验，仅在 `--json` 结果中标记 `raw: true`）、
+`ipfs://` CID 与
 `builtin://schema/<name>`。带 `--swarm work`
 获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
 不指定 `-o` / `--output`

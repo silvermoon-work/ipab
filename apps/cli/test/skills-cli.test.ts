@@ -1,7 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -10,7 +20,14 @@ import {
 } from "@ipab/bundle-builder";
 import { stringify } from "yaml";
 import { help, parse, runCli } from "../src/cli.js";
+import { daemonClientEndpoint } from "../src/daemon.js";
+import { readBundleFiles } from "../src/get.js";
+import { isProcessAlive } from "../src/process-kill.js";
 import { skillType } from "../src/skill-definition.js";
+import { expectedFilesFromEntries } from "../src/skills.js";
+import { privateDirectory, writePrivate } from "../src/swarm-files.js";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { importFiles } from "./helpers.js";
 
 const NOTE_TYPE: BundleType = {
   contentType: "application/json",
@@ -576,6 +593,266 @@ describe(
         );
         expect(remAgainCode).toBe(1);
         expect(remAgainRes.stderr).toContain("Skill target(s) not found:");
+      },
+    );
+
+    it("readBundleFiles streams validated Skill Bundle files in memory for expectedFilesFromEntries without disk writes", async () => {
+      const work = await tempWork();
+      const store = new IpfsStore({
+        backend: "local",
+        dataDir: join(work, "store"),
+      });
+      try {
+        const bundleCid = await importFiles(store, {
+          ".bundle.yaml": stringify({
+            title: "Demo Skill",
+            description: "Demo",
+            entry: "SKILL.md",
+            type: ".bundle-type.yaml",
+          }),
+          ".bundle-type.yaml": stringify(skillType),
+          "SKILL.md": "---\nname: demo-skill\ndescription: Demo\n---\nBody\n",
+          "references/USAGE.md": "# Usage\n",
+          "metadata.json": '{"excluded":true}\n',
+        });
+        const files = await readBundleFiles(store, bundleCid);
+        const fingerprint = await expectedFilesFromEntries(files);
+        expect(Object.keys(fingerprint).sort()).toEqual([
+          ".bundle-type.yaml",
+          ".bundle.yaml",
+          "SKILL.md",
+          "references/",
+          "references/USAGE.md",
+        ]);
+        expect(fingerprint["references/"]).toBe("directory");
+        expect(fingerprint["SKILL.md"]).toMatch(/^[a-f0-9]{64}$/);
+      } finally {
+        await store.close();
+      }
+    });
+  },
+);
+
+describe(
+  "BUG-006: real daemon skill sync --dry-run HOME immutability",
+  { tags: ["release-e2e"] },
+  () => {
+    const distMainPath = fileURLToPath(
+      new URL("../dist/main.js", import.meta.url),
+    );
+
+    function runBuiltCli(
+      args: string[],
+      env: NodeJS.ProcessEnv,
+      timeoutMs = 75_000,
+    ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+      return new Promise((accept, reject) => {
+        const child = spawn(process.execPath, [distMainPath, ...args], {
+          env,
+          shell: false,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          child.kill("SIGKILL");
+          reject(new Error(`Built CLI timed out: ${args.join(" ")}`));
+        }, timeoutMs);
+        child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+        child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+        child.once("error", (cause) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(cause);
+        });
+        child.once("close", (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          accept({
+            code,
+            stdout: Buffer.concat(out).toString("utf8"),
+            stderr: Buffer.concat(err).toString("utf8"),
+          });
+        });
+      });
+    }
+
+    async function snapshotHome(
+      base: string,
+    ): Promise<Array<{ rel: string; kind: "dir" | "file"; b64?: string }>> {
+      const entries: Array<{
+        rel: string;
+        kind: "dir" | "file";
+        b64?: string;
+      }> = [];
+      const walk = async (dir: string, prefix: string): Promise<void> => {
+        const list = (await readdir(dir, { withFileTypes: true })).sort(
+          (a, b) => a.name.localeCompare(b.name),
+        );
+        for (const entry of list) {
+          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            entries.push({ rel, kind: "dir" });
+            await walk(full, rel);
+          } else if (entry.isFile()) {
+            entries.push({
+              rel,
+              kind: "file",
+              b64: (await readFile(full)).toString("base64"),
+            });
+          }
+        }
+      };
+      await walk(base, "");
+      return entries;
+    }
+
+    it(
+      "keeps completely empty private HOME/USERPROFILE/APPDATA/LOCALAPPDATA untouched (zero entries including AppData) across cold seed, skill list, skill sync --dry-run, repeats, and preexisting ledger/lock",
+      { timeout: 120_000 },
+      async () => {
+        const work = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-bug006-e2e-"),
+        );
+        const home = join(work, "home");
+        const stateDir = join(work, "state");
+        const storeDir = join(work, "store");
+        await mkdir(home, { recursive: true, mode: 0o700 });
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          APPDATA: join(home, "AppData", "Roaming"),
+          LOCALAPPDATA: join(home, "AppData", "Local"),
+          IPAB_DAEMON_IDLE_TIMEOUT_MS: "60000",
+        };
+        delete env.VITEST;
+
+        const baseArgs = [
+          "--state-dir",
+          stateDir,
+          "--store-data-dir",
+          storeDir,
+        ];
+        try {
+          // Initialize local seeds first via swarm list (NOT skill list!).
+          const initRes = await runBuiltCli(
+            [...baseArgs, "swarm", "list", "--json"],
+            env,
+          );
+          expect(initRes.code, initRes.stderr).toBe(0);
+
+          // Strict empty-HOME check: zero entries (no AppData, no .ipab, no .agents).
+          expect(await snapshotHome(home)).toEqual([]);
+
+          // First skill command is skill sync --dry-run --json on completely empty HOME.
+          const dry1 = await runBuiltCli(
+            [...baseArgs, "skill", "sync", "--dry-run", "--json"],
+            env,
+          );
+          expect(dry1.code, dry1.stderr).toBe(0);
+          const dry1Json = JSON.parse(dry1.stdout) as {
+            dryRun: boolean;
+            results: unknown[];
+            ok: boolean;
+            items: Array<{ identity: string }>;
+          };
+          expect(dry1Json.dryRun).toBe(true);
+          expect(dry1Json.results).toEqual([]);
+          expect(dry1Json.ok).toBe(true);
+          expect(dry1Json.items.some((item) => item.identity === "ipab")).toBe(
+            true,
+          );
+          expect(dry1.stderr).toContain("Official installer:");
+          expect(await snapshotHome(home)).toEqual([]);
+
+          // skill list --json on completely empty HOME must also create zero entries.
+          const list1 = await runBuiltCli(
+            [...baseArgs, "skill", "list", "--json"],
+            env,
+          );
+          expect(list1.code, list1.stderr).toBe(0);
+          const list1Json = JSON.parse(list1.stdout) as {
+            items: Array<{ identity: string }>;
+          };
+          expect(list1Json.items.some((item) => item.identity === "ipab")).toBe(
+            true,
+          );
+          expect(await snapshotHome(home)).toEqual([]);
+
+          // Repeat both dry-run and list: HOME must remain strictly empty [].
+          const dry2 = await runBuiltCli(
+            [...baseArgs, "skill", "sync", "--dry-run", "--json"],
+            env,
+          );
+          expect(dry2.code, dry2.stderr).toBe(0);
+          expect(await snapshotHome(home)).toEqual([]);
+
+          const list2 = await runBuiltCli(
+            [...baseArgs, "skill", "list", "--json"],
+            env,
+          );
+          expect(list2.code, list2.stderr).toBe(0);
+          expect(await snapshotHome(home)).toEqual([]);
+
+          // With preexisting protected ledger & lock file bytes, dry-run and list must leave bytes identical.
+          const dotIpab = await privateDirectory(home, ".ipab");
+          const skillsDir = await privateDirectory(dotIpab, "skills");
+          await writePrivate(skillsDir, "installations.json", {
+            v: 1,
+            installations: {},
+          });
+          await writeFile(join(skillsDir, "operation.sqlite"), "sentinel-lock");
+          const beforeExisting = await snapshotHome(home);
+
+          const dry3 = await runBuiltCli(
+            [...baseArgs, "skill", "sync", "--dry-run", "--json"],
+            env,
+          );
+          expect(dry3.code, dry3.stderr).toBe(0);
+          expect(await snapshotHome(home)).toEqual(beforeExisting);
+
+          const list3 = await runBuiltCli(
+            [...baseArgs, "skill", "list", "--json"],
+            env,
+          );
+          expect(list3.code, list3.stderr).toBe(0);
+          expect(await snapshotHome(home)).toEqual(beforeExisting);
+
+          const stopRes = await runBuiltCli(
+            ["--state-dir", stateDir, "daemon", "stop", "--force", "--json"],
+            env,
+          );
+          expect(stopRes.code, stopRes.stderr).toBe(0);
+        } finally {
+          const live = await daemonClientEndpoint(stateDir).catch(() => null);
+          if (live) {
+            await runBuiltCli(
+              ["--state-dir", stateDir, "daemon", "stop", "--force", "--json"],
+              env,
+            ).catch(() => {});
+            if (isProcessAlive(live.pid)) {
+              try {
+                process.kill(live.pid, "SIGTERM");
+              } catch {
+                // Best effort.
+              }
+            }
+          }
+          await rm(work, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
       },
     );
   },

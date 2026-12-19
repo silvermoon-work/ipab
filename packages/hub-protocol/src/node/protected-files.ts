@@ -122,12 +122,35 @@ function workerCwd(): string {
   return runtime.process.env.SystemRoot || tmpdir();
 }
 
+// Redirect PowerShell profile roots to the Windows null device so libuv does
+// not re-inject the parent USERPROFILE and PowerShell never creates AppData
+// directories inside an isolated/empty HOME (even under elevated accounts).
+const WINDOWS_NULL_PROFILE = "\\\\.\\NUL";
+
+const ISOLATED_POWERSHELL_PROFILE_ENV = {
+  HOME: WINDOWS_NULL_PROFILE,
+  USERPROFILE: WINDOWS_NULL_PROFILE,
+  APPDATA: WINDOWS_NULL_PROFILE,
+  LOCALAPPDATA: WINDOWS_NULL_PROFILE,
+} as const;
+
+const STRIPPED_POWERSHELL_ENV_KEYS = new Set([
+  "psmodulepath",
+  "home",
+  "userprofile",
+  "appdata",
+  "localappdata",
+]);
+
 function sanitizedEnv(): NodeJS.ProcessEnv {
-  return Object.fromEntries(
-    Object.entries(runtime.process.env).filter(
-      ([key]) => key.toLowerCase() !== "psmodulepath",
+  return {
+    ...Object.fromEntries(
+      Object.entries(runtime.process.env).filter(
+        ([key]) => !STRIPPED_POWERSHELL_ENV_KEYS.has(key.toLowerCase()),
+      ),
     ),
-  );
+    ...ISOLATED_POWERSHELL_PROFILE_ENV,
+  };
 }
 
 function setHandleRef(target: unknown, ref: boolean): void {

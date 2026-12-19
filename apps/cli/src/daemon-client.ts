@@ -123,6 +123,8 @@ export interface DaemonClientOptions {
   onDiagnostic?: (text: string, progress?: boolean) => void;
   onAbortRequest?: (reason: Error) => void;
   fetch?: typeof fetch;
+  probeEndpoint?: typeof daemonClientEndpoint;
+  ensureDaemon?: typeof ensureDaemon;
 }
 
 export interface DaemonRequestOptions {
@@ -195,7 +197,11 @@ export class DaemonClient {
     ((text: string, progress?: boolean) => void) | undefined;
   private readonly onAbortRequest: ((reason: Error) => void) | undefined;
   private readonly customFetcher: typeof fetch | undefined;
+  private readonly probeEndpoint: typeof daemonClientEndpoint;
+  private readonly ensureDaemonFn: typeof ensureDaemon;
   private cachedEndpoint: DaemonClientEndpointInfo | undefined;
+  private endpointResolution: Promise<DaemonClientEndpointInfo> | undefined;
+  private endpointEpoch = 0;
 
   constructor(options: DaemonClientOptions) {
     this.stateDir = options.stateDir;
@@ -210,32 +216,50 @@ export class DaemonClient {
     this.onDiagnostic = options.onDiagnostic;
     this.onAbortRequest = options.onAbortRequest;
     this.customFetcher = options.fetch;
+    this.probeEndpoint = options.probeEndpoint ?? daemonClientEndpoint;
+    this.ensureDaemonFn = options.ensureDaemon ?? ensureDaemon;
     this.cachedEndpoint = options.endpoint;
   }
 
   async resolveEndpoint(): Promise<DaemonClientEndpointInfo> {
     if (this.cachedEndpoint) return this.cachedEndpoint;
-    let endpoint = await daemonClientEndpoint(this.stateDir);
-    if (!endpoint && this.autoStart) {
-      await ensureDaemon(this.stateDir, this.env, (text) => {
-        this.onDiagnostic?.(text);
-      });
-      endpoint = await daemonClientEndpoint(this.stateDir);
+    if (this.endpointResolution) return this.endpointResolution;
+    const epoch = this.endpointEpoch;
+    const resolution = (async (): Promise<DaemonClientEndpointInfo> => {
+      let endpoint = await this.probeEndpoint(this.stateDir);
+      if (!endpoint && this.autoStart) {
+        await this.ensureDaemonFn(this.stateDir, this.env, (text) => {
+          this.onDiagnostic?.(text);
+        });
+        endpoint = await this.probeEndpoint(this.stateDir);
+      }
+      if (!endpoint) {
+        throw new HostError(
+          "IPAB daemon is not running and could not be reached.",
+          1,
+          "DAEMON_UNAVAILABLE",
+          "daemon",
+        );
+      }
+      if (this.endpointEpoch === epoch) {
+        this.cachedEndpoint = endpoint;
+      }
+      return endpoint;
+    })();
+    this.endpointResolution = resolution;
+    try {
+      return await resolution;
+    } finally {
+      if (this.endpointResolution === resolution) {
+        this.endpointResolution = undefined;
+      }
     }
-    if (!endpoint) {
-      throw new HostError(
-        "IPAB daemon is not running and could not be reached.",
-        1,
-        "DAEMON_UNAVAILABLE",
-        "daemon",
-      );
-    }
-    this.cachedEndpoint = endpoint;
-    return endpoint;
   }
 
   invalidateEndpoint(): void {
+    this.endpointEpoch += 1;
     this.cachedEndpoint = undefined;
+    this.endpointResolution = undefined;
   }
 
   async request<T = unknown>(

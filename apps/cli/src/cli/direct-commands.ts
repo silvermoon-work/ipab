@@ -1,6 +1,7 @@
 import { existsSync, type WriteStream } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { isBuiltinReference } from "../builtin-uri.js";
 import { openCliClient, resolveLocalPathIfPresent } from "../cli-daemon.js";
@@ -202,18 +203,26 @@ export async function runDirectCommand(
   if (parsed.path === "daemon run") {
     let daemonStore: IpfsStore | undefined;
     const daemonLogPath = env.IPAB_DAEMON_LOG_FILE;
+    const bootStartMs = performance.now();
     let logAppendStream: WriteStream | undefined;
     if (daemonLogPath) {
       const { createWriteStream } = await import("node:fs");
       logAppendStream = createWriteStream(daemonLogPath, { flags: "a" });
       logAppendStream.on("error", () => {});
     }
+    const { redactText } = await import("../redaction.js");
     const writeDaemonLog = (text: string) => {
+      const safe = redactText(text, [], { maxLength: 1024 });
       if (logAppendStream) {
-        logAppendStream.write(`${text}\n`);
+        logAppendStream.write(`${safe}\n`);
       } else {
-        io.err(text);
+        io.err(safe);
       }
+    };
+    const logBootPhase = (phase: string) => {
+      writeDaemonLog(
+        `[daemon-boot] pid=${String(process.pid)} phase=${phase} elapsedMs=${String(Math.max(0, Math.round(performance.now() - bootStartMs)))}`,
+      );
     };
     const controller = new AbortController();
     let signalHandler: ((signalName: "SIGINT" | "SIGTERM") => void) | undefined;
@@ -241,6 +250,8 @@ export async function runDirectCommand(
         import("../daemon-bootstrap.js"),
         import("../skills.js"),
       ]);
+      logBootPhase("imports_ready");
+      logBootPhase("config_state_start");
       const bootState = new State(stateDir, env);
       let items;
       try {
@@ -253,6 +264,7 @@ export async function runDirectCommand(
       } finally {
         bootState.close();
       }
+      logBootPhase("config_state_done");
       const val = (key: ConfigKey) =>
         items.find((item) => item.key === key)!.value;
       const storeConfig = await storeConfiguration(val("store.gateway"), env);

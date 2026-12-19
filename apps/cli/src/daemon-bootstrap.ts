@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
@@ -84,6 +85,10 @@ export async function swarmDaemon(
     report?: (summary: DaemonSyncSummary) => void,
   ) => Promise<DaemonSyncSummary | void>,
 ): Promise<void> {
+  const bootStartMs = performance.now();
+  const formatBootPhase = (phase: string): string =>
+    `[daemon-boot] pid=${String(process.pid)} phase=${phase} elapsedMs=${String(Math.max(0, Math.round(performance.now() - bootStartMs)))}`;
+  context.diagnostic?.(formatBootPhase("lifetime_lock_wait"));
   const lock = await privateDirectory(context.stateDir, "swarm-daemon");
   await withPrivateLock(
     lock,
@@ -100,11 +105,18 @@ export async function swarmDaemon(
         daemonToken,
         ...collectRuntimeSecrets(),
       ];
+      const emitDiagnostic = (text: string) => {
+        const safe = redactDaemonText(text, collectSecrets());
+        logBuffer.push(safe, collectSecrets());
+        context.diagnostic?.(safe);
+      };
+      emitDiagnostic(formatBootPhase("lifetime_lock_acquired"));
       const telemetry = new DaemonTelemetry({
         env: context.env,
         logPath: join(context.stateDir, "swarm-daemon", telemetryLogFilename),
         secrets: () => collectSecrets(),
       });
+      emitDiagnostic(formatBootPhase("state_store_init_start"));
       const ownsDaemonState = !context.state;
       const daemonState =
         context.state ??
@@ -122,6 +134,7 @@ export async function swarmDaemon(
           telemetry.recordSql(event);
         },
       });
+      emitDiagnostic(formatBootPhase("state_store_init_done"));
       const inProcessMutex = context.inProcessMutex ?? new KeyedMutex();
       const daemonContext: SwarmContext = {
         ...context,
@@ -131,10 +144,6 @@ export async function swarmDaemon(
       };
       const redact = (error: string | null): string | null =>
         error === null ? null : redactDaemonText(error, collectSecrets());
-      const emitDiagnostic = (text: string) => {
-        logBuffer.push(text, collectSecrets());
-        context.diagnostic?.(text);
-      };
       const wakeState = { wakeRequested: false };
       let wakeSleep: (() => void) | undefined;
       const wakeDaemonLoop = () => {
@@ -144,6 +153,7 @@ export async function swarmDaemon(
         wakeSleep = undefined;
         resolveWake?.();
       };
+      emitDiagnostic(formatBootPhase("service_init_start"));
       const daemonService = await DaemonService.create({
         stateDir: context.stateDir,
         env: context.env,
@@ -159,6 +169,7 @@ export async function swarmDaemon(
         onSwarmChange: wakeDaemonLoop,
         ...(context.fetch ? { fetch: context.fetch } : {}),
       });
+      emitDiagnostic(formatBootPhase("service_init_done"));
       collectRuntimeSecrets = () => daemonService.collectRuntimeSecrets();
       const shutdownController = new AbortController();
       const shutdownRequested = () => shutdownController.signal.aborted;
@@ -246,6 +257,7 @@ export async function swarmDaemon(
           () => rawBrowserHostHandler(request, response),
         );
       };
+      emitDiagnostic(formatBootPhase("listen_publish_start"));
       const closeReadiness = await context.daemonReady?.(
         buildStatusSnapshot,
         ({ port, url }) => {
@@ -274,6 +286,7 @@ export async function swarmDaemon(
             daemonMcpServer.hasActiveViewports(),
         },
       );
+      emitDiagnostic(formatBootPhase("listen_publish_done"));
       context.onShutdownController?.({
         requestShutdown: (opts) => daemonService.requestShutdown(opts),
         stop: () => {

@@ -11,6 +11,7 @@ import {
   cp,
   mkdir,
   open,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -39,7 +40,9 @@ import {
   skillType,
 } from "../src/skill-definition.js";
 import {
+  expectedFilesFromEntries,
   manageSkills,
+  planSwarmSkillsReadOnly,
   syncDaemonSkills,
   syncDaemonSwarm,
   requireSkillsNode,
@@ -61,6 +64,7 @@ const mocks = vi.hoisted(() => ({
   inventory: null as string | null,
   discovered: [] as SharedSkill[],
   sources: new Map<string, string>(),
+  readBundleError: null as Error | null,
   discovery: vi.fn(),
   header: vi.fn<() => Promise<unknown>>(),
   syncTypeSkills: vi.fn<() => Promise<number>>(() => Promise.resolve(0)),
@@ -111,6 +115,30 @@ vi.mock("../src/get.js", () => ({
     await cp(mocks.sources.get(cid)!, output, { recursive: true });
     return output;
   },
+  readBundleFiles: async (_store: unknown, cid: string) => {
+    if (mocks.readBundleError) throw mocks.readBundleError;
+    const sourceDir = mocks.sources.get(cid)!;
+    const files = new Map<string, AsyncIterable<Uint8Array>>();
+    const walk = async (dir: string, prefix: string): Promise<void> => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full, rel);
+        } else if (entry.isFile()) {
+          const bytes = await readFile(full);
+          files.set(rel, {
+            async *[Symbol.asyncIterator]() {
+              await Promise.resolve();
+              yield bytes;
+            },
+          });
+        }
+      }
+    };
+    await walk(sourceDir, "");
+    return files;
+  },
 }));
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
@@ -158,6 +186,7 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
         description: "Hello",
       },
     ];
+    mocks.readBundleError = null;
     mocks.sources.clear();
     const source = join(root, "source");
     await mkdir(source);
@@ -1111,6 +1140,291 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     });
     it("refuses an oversized path inventory instead of returning a partial ownership fingerprint", async () => {
       await expect(skillFingerprint(path)).rejects.toThrow("file limit");
+    });
+  });
+
+  describe("BUG-006: read-only Skill list and dry-run preview isolation", () => {
+    async function snapshotTree(
+      base: string,
+    ): Promise<Array<{ rel: string; kind: "dir" | "file"; content?: string }>> {
+      const entries: Array<{
+        rel: string;
+        kind: "dir" | "file";
+        content?: string;
+      }> = [];
+      const walk = async (dir: string, prefix: string): Promise<void> => {
+        const list = (await readdir(dir, { withFileTypes: true })).sort(
+          (a, b) => a.name.localeCompare(b.name),
+        );
+        for (const entry of list) {
+          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            entries.push({ rel, kind: "dir" });
+            await walk(full, rel);
+          } else if (entry.isFile()) {
+            entries.push({
+              rel,
+              kind: "file",
+              content: (await readFile(full)).toString("base64"),
+            });
+          }
+        }
+      };
+      await walk(base, "");
+      return entries;
+    }
+
+    it("performs zero HOME writes (no .ipab dir, lock, staging, ledger, confirm, or install) on list and repeated dry-run, with full plan parity and installer exclusions", async () => {
+      // Populate nested files and installer-excluded files in source.
+      const source = mocks.sources.get(payload1)!;
+      await mkdir(join(source, "references"), { recursive: true });
+      await writeFile(join(source, "references", "USAGE.md"), "# Usage\n");
+      await writeFile(join(source, "metadata.json"), '{"ignored":true}\n');
+      await mkdir(join(source, ".git"), { recursive: true });
+      await writeFile(join(source, ".git", "HEAD"), "ref: refs/heads/main\n");
+      await mkdir(join(source, "__pycache__"), { recursive: true });
+      await writeFile(join(source, "__pycache__", "mod.pyc"), "bin");
+
+      // Missing HOME/.ipab before list & dry-run.
+      const beforeMissing = await snapshotTree(home);
+      expect(beforeMissing).toEqual([]);
+
+      const listed = await manageSkills(
+        context,
+        swarm,
+        { ...options, sync: false, dryRun: false },
+        port,
+      );
+      expect(listed.ok).toBe(true);
+      expect(listed.items[0]?.status).toBe("not installed");
+      expect(await snapshotTree(home)).toEqual(beforeMissing);
+
+      const previewSpy = vi.fn();
+      const confirmSpy = vi.fn().mockResolvedValue(true);
+      const dryRun1 = await manageSkills(
+        context,
+        swarm,
+        {
+          ...options,
+          sync: true,
+          dryRun: true,
+          yes: false,
+          preview: previewSpy,
+          confirm: confirmSpy,
+        },
+        port,
+      );
+      expect(dryRun1.ok).toBe(true);
+      expect(dryRun1.dryRun).toBe(true);
+      expect(dryRun1.results).toEqual([]);
+      expect(previewSpy).toHaveBeenCalledOnce();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(port.install).not.toHaveBeenCalled();
+      expect(await snapshotTree(home)).toEqual(beforeMissing);
+
+      // Expected additions include materialized parent dir marker and exclude metadata.json/.git/__pycache__.
+      const plannedAdded = dryRun1.items[0]!.agents[0]!.changes!.added.sort();
+      expect(plannedAdded).toEqual([
+        "SKILL.md",
+        "references/",
+        "references/USAGE.md",
+        "tool.js",
+      ]);
+
+      // Repeat dry-run keeps HOME byte-for-byte identical.
+      const dryRun2 = await manageSkills(
+        context,
+        swarm,
+        { ...options, sync: true, dryRun: true, yes: false },
+        port,
+      );
+      expect(dryRun2.items[0]!.agents[0]!.changes!.added.sort()).toEqual(
+        plannedAdded,
+      );
+      expect(await snapshotTree(home)).toEqual(beforeMissing);
+
+      // Real apply (filtering excluded files like the official skills@1.9.1 installer) produces identical expected additions and installs cleanly.
+      const baseInstall = port.install;
+      port.install = vi.fn<SkillsPort["install"]>(
+        async (src, identity, id, envArg) => {
+          const res = await baseInstall(src, identity, id, envArg);
+          const info = supported.find((agent) => agent.id === id)!;
+          const dest = join(
+            info.universal && id !== "antigravity"
+              ? join(home, ".agents", "skills")
+              : info.globalSkillsDir!,
+            identity,
+          );
+          await rm(join(dest, "metadata.json"), { force: true });
+          await rm(join(dest, ".git"), { recursive: true, force: true });
+          await rm(join(dest, "__pycache__"), { recursive: true, force: true });
+          return res;
+        },
+      );
+      const realApply = await manageSkills(
+        context,
+        swarm,
+        { ...options, sync: true, dryRun: false, yes: true },
+        port,
+      );
+      expect(realApply.ok).toBe(true);
+      expect(realApply.items[0]!.agents[0]!.changes!.added.sort()).toEqual(
+        plannedAdded,
+      );
+
+      // Update + removal preview on existing HOME preserves existing ledger, lock, and installed files byte-for-byte.
+      const sourceV2 = join(root, "source-v2");
+      await mkdir(join(sourceV2, "references"), { recursive: true });
+      await writeFile(
+        join(sourceV2, "SKILL.md"),
+        "---\nname: hello\ndescription: Hello v2\n---\nUpdated\n",
+      );
+      await writeFile(join(sourceV2, "references", "NEW.md"), "new\n");
+      mocks.sources.set(payload2, sourceV2);
+      mocks.discovered[0]!.cid = payload2;
+
+      const beforeUpdatePreview = await snapshotTree(home);
+      const updatePreview = await manageSkills(
+        context,
+        swarm,
+        { ...options, sync: true, dryRun: true, yes: false },
+        port,
+      );
+      expect(updatePreview.ok).toBe(true);
+      expect(updatePreview.results).toEqual([]);
+      const updateChanges = updatePreview.items[0]!.agents[0]!.changes!;
+      expect(updateChanges.added).toEqual(["references/NEW.md"]);
+      expect(updateChanges.updated).toEqual(["SKILL.md"]);
+      expect([...updateChanges.removed].sort()).toEqual([
+        "references/USAGE.md",
+        "tool.js",
+      ]);
+      expect(await snapshotTree(home)).toEqual(beforeUpdatePreview);
+
+      // Local edit conflict on dry-run reports ok:false and makes zero HOME mutations.
+      await writeFile(
+        join(home, ".agents", "skills", "hello", "SKILL.md"),
+        "local edit",
+      );
+      const beforeConflict = await snapshotTree(home);
+      const conflictPreview = await manageSkills(
+        context,
+        swarm,
+        { ...options, sync: true, dryRun: true, yes: false },
+        port,
+      );
+      expect(conflictPreview.ok).toBe(false);
+      expect(conflictPreview.items[0]?.problems.length).toBeGreaterThan(0);
+      expect(await snapshotTree(home)).toEqual(beforeConflict);
+    });
+
+    it("rejects corrupt ledger on dry-run instead of treating it as empty, and releases unique discovery owner on thrown read", async () => {
+      const skillsDir = join(home, ".ipab", "skills");
+      await mkdir(skillsDir, { recursive: true });
+      await writeFile(join(skillsDir, "installations.json"), "{not-json");
+      await expect(
+        manageSkills(
+          context,
+          swarm,
+          { ...options, sync: true, dryRun: true },
+          port,
+        ),
+      ).rejects.toThrow();
+
+      await rm(join(home, ".ipab"), { recursive: true, force: true });
+      mocks.readBundleError = new Error("simulated block read failure");
+      const recoverSpy = vi.spyOn(context.store, "recoverOwner");
+      const reconcileSpy = vi.spyOn(context.store, "reconcile");
+      await expect(
+        manageSkills(
+          context,
+          swarm,
+          { ...options, sync: true, dryRun: true },
+          port,
+        ),
+      ).rejects.toThrow("simulated block read failure");
+      expect(await snapshotTree(home)).toEqual([]);
+      expect(recoverSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/^skills-discovery:[a-f0-9]{64}:/),
+        [],
+      );
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/^skills-discovery:[a-f0-9]{64}:/),
+        [],
+      );
+    });
+
+    it("isolates concurrent preview and apply discovery owners so preview never clears apply holds, and exposes reusable read-only planner and entry bounds", async () => {
+      const seenOwners: string[] = [];
+      const recoverSpy = vi
+        .spyOn(context.store, "recoverOwner")
+        .mockImplementation((owner) => {
+          if (owner.startsWith("skills-discovery:")) seenOwners.push(owner);
+          return Promise.resolve();
+        });
+      mocks.discovery.mockImplementation((_ctx, _swarm, _names, owner) => {
+        if (typeof owner === "string") seenOwners.push(owner);
+      });
+
+      const [previewRes, applyRes] = await Promise.all([
+        manageSkills(
+          context,
+          swarm,
+          { ...options, sync: true, dryRun: true },
+          port,
+        ),
+        manageSkills(
+          context,
+          swarm,
+          { ...options, sync: true, dryRun: false, yes: true },
+          port,
+        ),
+      ]);
+      expect(previewRes.ok).toBe(true);
+      expect(applyRes.ok).toBe(true);
+      const uniqueDiscoveryOwners = new Set(seenOwners);
+      expect(uniqueDiscoveryOwners.size).toBe(2);
+      expect(recoverSpy).toHaveBeenCalled();
+
+      // Reusable read-only planner (for Hub catalog integration) works cleanly without HOME writes.
+      const freshHome = join(root, "planner-home");
+      await mkdir(freshHome, { recursive: true });
+      const planned = await planSwarmSkillsReadOnly({
+        swarm,
+        discovered: mocks.discovered,
+        options: {
+          sync: true,
+          names: [],
+          agents: ["universal"],
+          overrideExisting: false,
+          dryRun: true,
+        },
+        port: { ...port, home: freshHome },
+        expectedFilesFor: () =>
+          expectedFilesFromEntries(
+            new Map<string, string | Uint8Array>([
+              ["SKILL.md", "---\nname: hello\ndescription: Hello\n---\n"],
+              ["docs/guide.md", new TextEncoder().encode("# Guide\n")],
+              ["metadata.json", "{}"],
+            ]),
+          ),
+      });
+      expect(planned.result.ok).toBe(true);
+      expect(planned.result.items[0]!.agents[0]!.changes!.added.sort()).toEqual(
+        ["SKILL.md", "docs/", "docs/guide.md"],
+      );
+      expect(await snapshotTree(freshHome)).toEqual([]);
+
+      // Depth & reserved segment bounds on expectedFilesFromEntries.
+      await expect(
+        expectedFilesFromEntries(
+          new Map([[`${"a/".repeat(65)}file.txt`, "too deep"]]),
+        ),
+      ).rejects.toThrow("depth limit");
+      await expect(
+        expectedFilesFromEntries(new Map([["CON.txt", "reserved"]])),
+      ).rejects.toThrow("Windows reserved device names");
     });
   });
   describe("inspectSkillBundle & skillIdentity (TC-S1, TC-S2)", () => {

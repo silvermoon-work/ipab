@@ -392,12 +392,25 @@ const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
     const isWinPs =
       process.platform === "win32" && /powershell\.exe$/i.test(file);
     const systemRoot = isWinPs ? windowsSystemRoot(process.env) : undefined;
+    const strippedWinPsKeys = new Set([
+      "psmodulepath",
+      "home",
+      "userprofile",
+      "appdata",
+      "localappdata",
+    ]);
     const spawnEnv = isWinPs
-      ? Object.fromEntries(
-          Object.entries(process.env).filter(
-            ([key]) => key.toLowerCase() !== "psmodulepath",
+      ? {
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(
+              ([key]) => !strippedWinPsKeys.has(key.toLowerCase()),
+            ),
           ),
-        )
+          HOME: "\\\\.\\NUL",
+          USERPROFILE: "\\\\.\\NUL",
+          APPDATA: "\\\\.\\NUL",
+          LOCALAPPDATA: "\\\\.\\NUL",
+        }
       : undefined;
     const maxBuffer = options.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER;
     const child = nodeSpawn(file, [...args], {

@@ -15,7 +15,16 @@ vi.mock("../src/node/node-runtime.js", () => ({
   runtime: {
     process: {
       platform: "win32",
-      env: { SystemRoot: "C:\\Windows", PSModulePath: "C:\\bad" },
+      env: {
+        SystemRoot: "C:\\Windows",
+        PSModulePath: "C:\\bad",
+        HOME: "C:\\isolated-home",
+        USERPROFILE: "C:\\isolated-home",
+        APPDATA: "C:\\isolated-home\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\isolated-home\\AppData\\Local",
+        HOMEDRIVE: "C:",
+        HOMEPATH: "\\isolated-home",
+      },
       getuid: () => 1000,
     },
   },
@@ -226,6 +235,9 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
         (key) => key.toLowerCase() === "psmodulepath",
       ),
     ).toBe(false);
+    for (const isolated of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) {
+      expect(spawnEnv?.[isolated]).toBe("\\\\.\\NUL");
+    }
 
     const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
     expect(workerState.frames).toEqual([

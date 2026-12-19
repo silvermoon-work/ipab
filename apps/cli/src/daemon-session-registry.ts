@@ -50,6 +50,7 @@ import {
 import { SessionPersistenceService } from "./session-registry/persistence.js";
 import { SessionPressureService } from "./session-registry/pressure-lifecycle.js";
 import { SessionShutdownService } from "./session-registry/shutdown-lifecycle.js";
+import { parseFsReadTarget } from "./swarm-fs-path.js";
 import {
   DEFAULT_CLOSE_GRACE_MS,
   DEFAULT_DOWNSTREAM_TIMEOUT_MS,
@@ -903,18 +904,15 @@ export class SessionRegistry implements EmbedRegistryHost {
     target.confirmedCid = resolvedConfirmedCid;
     target.dirty = Boolean(report.dirty);
     if (report.checkpoint) {
-      const exists = target.checkpoints.some(
-        (cp) =>
-          cp.bundleCid === report.checkpoint!.bundleCid &&
-          cp.revision === report.checkpoint!.revision,
+      const canonicalCheckpointCid =
+        canonicalizeCid(report.checkpoint.bundleCid) ??
+        report.checkpoint.bundleCid;
+      this.recordCheckpointIfAbsent(
+        target,
+        canonicalCheckpointCid,
+        report.checkpoint.revision,
+        receivedAt,
       );
-      if (!exists) {
-        target.checkpoints.push({
-          bundleCid: report.checkpoint.bundleCid,
-          revision: report.checkpoint.revision,
-          createdAt: receivedAt,
-        });
-      }
     }
     if (
       (report.outcome?.status === "finished" ||
@@ -1387,6 +1385,39 @@ export class SessionRegistry implements EmbedRegistryHost {
     };
   }
 
+  private recordCheckpointIfAbsent(
+    session: InternalSession,
+    bundleCid: string,
+    revision: number,
+    createdAt: string,
+  ): boolean {
+    const exists = session.checkpoints.some(
+      (cp) => cp.bundleCid === bundleCid && cp.revision === revision,
+    );
+    if (exists) return false;
+    session.checkpoints.push({
+      bundleCid,
+      revision,
+      createdAt,
+    });
+    return true;
+  }
+
+  private isValidOpenSaveUri(value: unknown): value is string | null {
+    if (value === null) return true;
+    if (typeof value !== "string" || !value.startsWith("ipab://")) return false;
+    try {
+      const parsed = parseFsReadTarget(value, {
+        allowRoot: false,
+        allowTrailingSlash: false,
+        allowEmpty: false,
+      });
+      return parsed.mode === "swarm" && parsed.fromUri;
+    } catch {
+      return false;
+    }
+  }
+
   private syncObservationsFromResult(
     session: InternalSession,
     toolName: string,
@@ -1400,21 +1431,37 @@ export class SessionRegistry implements EmbedRegistryHost {
     if (typeof sc.revision === "number" && Number.isFinite(sc.revision)) {
       session.revision = sc.revision;
     }
+    const observedAt = new Date(this.nowMs()).toISOString();
     if (
       toolName === "checkpoint" &&
       typeof sc.bundleCid === "string" &&
       typeof sc.revision === "number"
     ) {
-      const exists = session.checkpoints.some(
-        (cp) => cp.bundleCid === sc.bundleCid && cp.revision === sc.revision,
+      this.recordCheckpointIfAbsent(
+        session,
+        sc.bundleCid,
+        sc.revision,
+        observedAt,
       );
-      if (!exists) {
-        session.checkpoints.push({
-          bundleCid: sc.bundleCid,
-          revision: sc.revision,
-          createdAt: new Date().toISOString(),
-        });
-      }
+      return;
+    }
+    if (
+      session.mode === "open" &&
+      toolName === "save" &&
+      sc.status === "saved" &&
+      typeof sc.bundleCid === "string" &&
+      canonicalizeCid(sc.bundleCid) === sc.bundleCid &&
+      typeof sc.revision === "number" &&
+      Number.isSafeInteger(sc.revision) &&
+      sc.revision >= 0 &&
+      this.isValidOpenSaveUri(sc.uri)
+    ) {
+      this.recordCheckpointIfAbsent(
+        session,
+        sc.bundleCid,
+        sc.revision,
+        observedAt,
+      );
     }
   }
 

@@ -7,14 +7,16 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CID } from "multiformats/cid";
 import { relativePath } from "./space.js";
+import { CaseCollisionTracker } from "./space-path.js";
 import { swarmUrl } from "./config.js";
 import type { AgentInfo } from "skills";
 import { HostError, message, object } from "./errors.js";
+import { protectedPath } from "./identity.js";
 import type { DaemonSyncSummary } from "./daemon-ui.js";
 import { nodeError, scaffoldFiles } from "./authoring.js";
 import { resolveNpxCommand } from "./path-tools.js";
 import type { bundledSkillSource } from "./skill-source.js";
-import { getBundle } from "./get.js";
+import { getBundle, readBundleFiles } from "./get.js";
 import {
   privateDirectory,
   readPrivate,
@@ -321,9 +323,9 @@ function equal(left: Fingerprint | null, right: Fingerprint | null): boolean {
 }
 // Version-specific prediction is only for interruption/conflict checks. The
 // official installer alone writes agent destinations.
-async function expectedFiles(source: string): Promise<Fingerprint> {
-  const files = (await skillFingerprint(source))!;
-  for (const path of Object.keys(files)) {
+function filterExpectedInstallerFiles(files: Fingerprint): Fingerprint {
+  const filtered: Fingerprint = { ...files };
+  for (const path of Object.keys(filtered)) {
     const parts = path.replace(/\/$/, "").split("/");
     if (
       parts.some(
@@ -333,9 +335,85 @@ async function expectedFiles(source: string): Promise<Fingerprint> {
             [".git", "__pycache__", "__pypackages__"].includes(part)),
       )
     )
-      delete files[path];
+      delete filtered[path];
   }
-  return files;
+  return filtered;
+}
+async function expectedFiles(source: string): Promise<Fingerprint> {
+  return filterExpectedInstallerFiles((await skillFingerprint(source))!);
+}
+export async function expectedFilesFromEntries(
+  entries: ReadonlyMap<string, string | Uint8Array | AsyncIterable<Uint8Array>>,
+): Promise<Fingerprint> {
+  const seenPaths = new CaseCollisionTracker("scaffold path");
+  const files = new Map<string, string>();
+  let total = 0;
+  for (const [rawPath, content] of entries) {
+    const validated = relativePath(rawPath);
+    const parts = validated.split("/");
+    if (parts.length - 1 > 64) {
+      throw new HostError("Installed Skill exceeds depth limit.");
+    }
+    for (let i = 1; i < parts.length; i++) {
+      const dirRel = parts.slice(0, i).join("/");
+      const dirKey = `${dirRel}/`;
+      if (!files.has(dirKey)) {
+        seenPaths.add(dirRel, "directory");
+        if (files.size >= 4096) {
+          throw new HostError("Installed Skill exceeds file limit.");
+        }
+        files.set(dirKey, "directory");
+      }
+    }
+    seenPaths.add(validated, "file");
+    if (files.size >= 4096) {
+      throw new HostError("Installed Skill exceeds file limit.");
+    }
+    const hasher = createHash("sha256");
+    if (typeof content === "string") {
+      const bytes = Buffer.from(content, "utf8");
+      total += bytes.length;
+      if (total > 64 * 1024 * 1024) {
+        throw new HostError("Installed Skill exceeds byte limit.");
+      }
+      hasher.update(bytes);
+    } else if (content instanceof Uint8Array) {
+      total += content.byteLength;
+      if (total > 64 * 1024 * 1024) {
+        throw new HostError("Installed Skill exceeds byte limit.");
+      }
+      hasher.update(content);
+    } else {
+      for await (const chunk of content) {
+        total += chunk.byteLength;
+        if (total > 64 * 1024 * 1024) {
+          throw new HostError("Installed Skill exceeds byte limit.");
+        }
+        hasher.update(chunk);
+      }
+    }
+    files.set(validated, hasher.digest("hex"));
+  }
+  return filterExpectedInstallerFiles(Object.fromEntries(files));
+}
+export async function readSkillsLedgerReadOnly(home: string): Promise<Ledger> {
+  const directory = join(home, ".ipab", "skills");
+  await safeAncestors(directory);
+  for (const candidate of [join(home, ".ipab"), directory]) {
+    try {
+      await protectedPath(candidate, true);
+    } catch (cause) {
+      if (!nodeError(cause, "ENOENT")) throw cause;
+    }
+  }
+  return parseSkillsLedger(
+    await readPrivate<unknown>(
+      directory,
+      "installations.json",
+      [],
+      ledgerBytes,
+    ),
+  );
 }
 function recoverable(
   files: Fingerprint | null,
@@ -773,6 +851,264 @@ export async function inspectBundledSkill(
         : "Run ipab doctor --fix to install/update the CLI-bundled Skill globally for these Agents (no Swarm required; hooks/scripts are not executed).",
   };
 }
+export interface PlanSkillsInput {
+  readonly swarm: string;
+  readonly discovered: readonly SharedSkill[];
+  readonly agents: readonly AgentInfo[];
+  readonly supported: readonly AgentInfo[];
+  readonly ids: readonly string[];
+  readonly home: string;
+  readonly ledger: Ledger;
+  readonly options: Pick<
+    SkillsOptions,
+    "sync" | "names" | "overrideExisting" | "dryRun"
+  >;
+  readonly expectedFilesFor?: (skill: SharedSkill) => Promise<Fingerprint>;
+}
+
+export interface PlannedSkillsState {
+  readonly result: SkillsResult;
+  readonly selected: readonly SkillStatus[];
+  readonly changes: readonly string[];
+  readonly snapshots: Map<string, Fingerprint | null>;
+  readonly previewText: string;
+}
+
+export async function planSkillsStatus(
+  input: PlanSkillsInput,
+): Promise<PlannedSkillsState> {
+  const { swarm, discovered, agents, supported, ids, home, ledger, options } =
+    input;
+  const items: SkillStatus[] = [];
+  const snapshots = new Map<string, Fingerprint | null>();
+  for (const skill of discovered) {
+    const problems: string[] = [];
+    const targets = new Set(
+      agents.map((agent) => pathKey(targetPath(agent, skill.identity, home))),
+    );
+    const canOverride = (path: string) =>
+      options.sync && options.overrideExisting && targets.has(pathKey(path));
+    for (const saved of Object.values(ledger.installations).filter(
+      (entry) => entry.identity === skill.identity,
+    ))
+      if (saved.swarm !== swarm || saved.name !== skill.name)
+        problems.push(
+          `Cross-source collision with ${saved.swarm} / ${saved.name} at ${saved.path}`,
+        );
+    const paths = [
+      ...new Set([
+        ...locations(supported, home, skill.identity),
+        ...Object.values(ledger.installations)
+          .filter((entry) => entry.identity === skill.identity)
+          .map((entry) => entry.path),
+      ]),
+    ];
+    const current = new Map<string, Fingerprint | null>();
+    for (const path of paths) {
+      try {
+        const files = await skillFingerprint(path);
+        current.set(pathKey(path), files);
+        snapshots.set(pathKey(path), files);
+        const saved = ledger.installations[pathKey(path)];
+        if (files && !saved && !canOverride(path))
+          problems.push(`Non-IPAB-managed installation: ${path}`);
+        if (
+          saved &&
+          files &&
+          !canOverride(path) &&
+          !equal(files, saved.files) &&
+          !recoverable(files, saved)
+        )
+          problems.push(`Local edits or removed managed installation: ${path}`);
+      } catch (cause) {
+        problems.push(message(cause));
+      }
+    }
+    const statuses = agents.map((agent) => {
+      const path = targetPath(agent, skill.identity, home);
+      const saved = ledger.installations[pathKey(path)];
+      const files = current.get(pathKey(path)) ?? null;
+      return {
+        id: agent.id,
+        path,
+        ...(saved ? { previousCid: saved.cid } : {}),
+        status: !files
+          ? "not installed"
+          : canOverride(path) &&
+              (!saved ||
+                (!equal(files, saved.files) && !recoverable(files, saved)))
+            ? "overwrite"
+            : saved?.pending
+              ? "pending"
+              : saved?.cid === skill.cid && saved.agents.includes(agent.id)
+                ? "current"
+                : "update",
+      };
+    });
+    const own = Object.values(ledger.installations).filter(
+      (entry) =>
+        entry.swarm === swarm &&
+        entry.name === skill.name &&
+        current.get(pathKey(entry.path)) !== null,
+    );
+    items.push({
+      ...skill,
+      agents: statuses,
+      problems,
+      status: problems.length
+        ? "conflict / local edits"
+        : statuses.length
+          ? statuses.every((agent) => agent.status === "current")
+            ? "current"
+            : statuses.some(
+                  (agent) =>
+                    agent.status === "update" ||
+                    agent.status === "pending" ||
+                    agent.status === "overwrite",
+                )
+              ? "update"
+              : "not installed"
+          : own.length
+            ? own.every((entry) => entry.cid === skill.cid && !entry.pending)
+              ? "current"
+              : "update"
+            : "not installed",
+    });
+  }
+  const result: SkillsResult = {
+    swarm,
+    installer: skillsInstaller,
+    agents: [...ids],
+    dryRun: options.dryRun,
+    items,
+    orphaned: Object.values(ledger.installations)
+      .filter(
+        (entry) =>
+          entry.swarm === swarm &&
+          !discovered.some(
+            (skill) =>
+              skill.name === entry.name && skill.identity === entry.identity,
+          ),
+      )
+      .map((installation) => ({
+        ...installation,
+        status: "source removed",
+      })),
+    results: [],
+    ok: true,
+  };
+  if (!options.sync) {
+    return {
+      result,
+      selected: [],
+      changes: [],
+      snapshots,
+      previewText: "",
+    };
+  }
+  const selected = items.filter(
+    (skill) =>
+      !options.names.length ||
+      options.names.includes(skill.name) ||
+      options.names.includes(skill.identity),
+  );
+  for (const skill of selected) {
+    let cachedAfter: Fingerprint | undefined;
+    for (const agent of skill.agents) {
+      if (agent.status === "current" || skill.problems.length) continue;
+      const before = (await skillFingerprint(agent.path)) ?? {};
+      if (!cachedAfter && input.expectedFilesFor) {
+        cachedAfter = await input.expectedFilesFor(skill);
+      }
+      const after = cachedAfter ?? {};
+      agent.changes = {
+        added: Object.keys(after).filter(
+          (path) => !Object.hasOwn(before, path),
+        ),
+        updated: Object.keys(after).filter(
+          (path) => Object.hasOwn(before, path) && before[path] !== after[path],
+        ),
+        removed: Object.keys(before).filter(
+          (path) => !Object.hasOwn(after, path),
+        ),
+      };
+    }
+  }
+  const changes = selected.flatMap((skill) =>
+    skill.agents
+      .filter((agent) => agent.status !== "current")
+      .map(
+        (agent) =>
+          `${skill.name} ${agent.previousCid ?? "(none)"} → ${skill.cid}: ${agent.status} → ${agent.id} (${agent.path})${agent.changes ? `\n  add: ${agent.changes.added.join(", ") || "(none)"}; change: ${agent.changes.updated.join(", ") || "(none)"}; remove: ${agent.changes.removed.join(", ") || "(none)"}` : ""}`,
+      ),
+  );
+  const previewText = [
+    `Source ${swarm === bundledSkillOrigin ? "CLI" : "Swarm"}: ${swarm}`,
+    `Official installer: npx --yes --package ${skillsInstaller} skills add LOCAL --global --copy --yes --json`,
+    `Agents: ${ids.join(", ")}`,
+    ...changes,
+    ...selected.flatMap((skill) =>
+      skill.problems.map((problem) => `CONFLICT ${skill.name}: ${problem}`),
+    ),
+    "Downloaded Skill hooks/scripts are not executed. The authorized third-party installer runs with your permissions; IPAB is not a sandbox.",
+  ].join("\n");
+  if (selected.some((skill) => skill.problems.length)) {
+    result.ok = false;
+  }
+  return {
+    result,
+    selected,
+    changes,
+    snapshots,
+    previewText,
+  };
+}
+
+export async function planSwarmSkillsReadOnly(params: {
+  readonly swarm: string;
+  readonly discovered: readonly SharedSkill[];
+  readonly options: Pick<
+    SkillsOptions,
+    "sync" | "names" | "agents" | "overrideExisting" | "dryRun"
+  >;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly port?: SkillsPort;
+  readonly expectedFilesFor?: (skill: SharedSkill) => Promise<Fingerprint>;
+}): Promise<PlannedSkillsState> {
+  const port = params.port ?? officialSkillsPortFor(params.env);
+  const catalog = await port.catalog();
+  const supported = catalog.supported.filter(
+    (agent) => agent.globalSkillsDir !== null,
+  );
+  const ids = [
+    ...new Set(
+      params.options.agents.length ? params.options.agents : ["universal"],
+    ),
+  ];
+  const agents = ids.map((id) => {
+    const agent = supported.find((entry) => entry.id === id);
+    if (!agent)
+      throw new HostError(
+        `Agent "${id}" is not globally supported by ${skillsInstaller}.`,
+      );
+    return agent;
+  });
+  const ledger = await readSkillsLedgerReadOnly(port.home);
+  return planSkillsStatus({
+    swarm: params.swarm,
+    discovered: params.discovered,
+    agents,
+    supported,
+    ids,
+    home: port.home,
+    ledger,
+    options: params.options,
+    ...(params.expectedFilesFor
+      ? { expectedFilesFor: params.expectedFilesFor }
+      : {}),
+  });
+}
+
 export async function manageSkills(
   context:
     | SwarmContext
@@ -799,6 +1135,56 @@ export async function manageSkills(
       );
     return agent;
   });
+
+  // Read-only listing and dry-run previews must never create HOME directories,
+  // acquire mutating lock files, stage files on disk, or invoke the installer.
+  if (!options.sync || options.dryRun) {
+    const ledger = await readSkillsLedgerReadOnly(port.home);
+    const owner = `skills-discovery:${hash(Buffer.from(swarm))}:${randomUUID()}`;
+    try {
+      const discovered =
+        "bundledSkill" in context
+          ? [
+              {
+                name: "ipab",
+                identity: "ipab",
+                cid: context.bundledSkill.cid,
+                description: context.bundledSkill.description,
+              },
+            ]
+          : await swarmSkills(context, swarm, options.names, owner);
+      const planned = await planSkillsStatus({
+        swarm,
+        discovered,
+        agents,
+        supported,
+        ids,
+        home: port.home,
+        ledger,
+        options,
+        ...(options.sync
+          ? {
+              expectedFilesFor: async (skill) =>
+                "bundledSkill" in context
+                  ? expectedFilesFromEntries(context.bundledSkill.files)
+                  : expectedFilesFromEntries(
+                      await readBundleFiles(context.store, skill.cid),
+                    ),
+            }
+          : {}),
+      });
+      if (options.sync) {
+        options.preview(planned.previewText);
+      }
+      return planned.result;
+    } finally {
+      if (!("bundledSkill" in context)) {
+        await context.store.recoverOwner(owner, []);
+        await context.store.reconcile(owner, []);
+      }
+    }
+  }
+
   const parent = await privateDirectory(port.home, ".ipab");
   const directory = await privateDirectory(parent, "skills");
   await safeAncestors(directory);
@@ -834,11 +1220,9 @@ export async function manageSkills(
       await context.store.recoverOwner(owner, [installation.cid]);
       await context.store.reconcile(owner, [installation.cid]);
     };
-    const owner = `skills-discovery:${hash(Buffer.from(swarm))}`;
+    const owner = `skills-discovery:${hash(Buffer.from(swarm))}:${randomUUID()}`;
     let staging: string | undefined;
     try {
-      if (!("bundledSkill" in context))
-        await context.store.recoverOwner(owner, []);
       const discovered =
         "bundledSkill" in context
           ? [
@@ -850,201 +1234,48 @@ export async function manageSkills(
               },
             ]
           : await swarmSkills(context, swarm, options.names, owner);
-      const items: SkillStatus[] = [];
-      const snapshots = new Map<string, Fingerprint | null>();
-      for (const skill of discovered) {
-        const problems: string[] = [];
-        const targets = new Set(
-          agents.map((agent) =>
-            pathKey(targetPath(agent, skill.identity, port.home)),
-          ),
-        );
-        const canOverride = (path: string) =>
-          options.sync &&
-          options.overrideExisting &&
-          targets.has(pathKey(path));
-        for (const saved of Object.values(ledger.installations).filter(
-          (entry) => entry.identity === skill.identity,
-        ))
-          if (saved.swarm !== swarm || saved.name !== skill.name)
-            problems.push(
-              `Cross-source collision with ${saved.swarm} / ${saved.name} at ${saved.path}`,
-            );
-        const paths = [
-          ...new Set([
-            ...locations(supported, port.home, skill.identity),
-            ...Object.values(ledger.installations)
-              .filter((entry) => entry.identity === skill.identity)
-              .map((entry) => entry.path),
-          ]),
-        ];
-        const current = new Map<string, Fingerprint | null>();
-        for (const path of paths) {
-          try {
-            const files = await skillFingerprint(path);
-            current.set(pathKey(path), files);
-            snapshots.set(pathKey(path), files);
-            const saved = ledger.installations[pathKey(path)];
-            if (files && !saved && !canOverride(path))
-              problems.push(`Non-IPAB-managed installation: ${path}`);
-            if (
-              saved &&
-              files &&
-              !canOverride(path) &&
-              !equal(files, saved.files) &&
-              !recoverable(files, saved)
-            )
-              problems.push(
-                `Local edits or removed managed installation: ${path}`,
-              );
-          } catch (cause) {
-            problems.push(message(cause));
-          }
-        }
-        const statuses = agents.map((agent) => {
-          const path = targetPath(agent, skill.identity, port.home);
-          const saved = ledger.installations[pathKey(path)];
-          const files = current.get(pathKey(path)) ?? null;
-          return {
-            id: agent.id,
-            path,
-            ...(saved ? { previousCid: saved.cid } : {}),
-            status: !files
-              ? "not installed"
-              : canOverride(path) &&
-                  (!saved ||
-                    (!equal(files, saved.files) && !recoverable(files, saved)))
-                ? "overwrite"
-                : saved?.pending
-                  ? "pending"
-                  : saved?.cid === skill.cid && saved.agents.includes(agent.id)
-                    ? "current"
-                    : "update",
-          };
-        });
-        const own = Object.values(ledger.installations).filter(
-          (entry) =>
-            entry.swarm === swarm &&
-            entry.name === skill.name &&
-            current.get(pathKey(entry.path)) !== null,
-        );
-        items.push({
-          ...skill,
-          agents: statuses,
-          problems,
-          status: problems.length
-            ? "conflict / local edits"
-            : statuses.length
-              ? statuses.every((agent) => agent.status === "current")
-                ? "current"
-                : statuses.some(
-                      (agent) =>
-                        agent.status === "update" ||
-                        agent.status === "pending" ||
-                        agent.status === "overwrite",
-                    )
-                  ? "update"
-                  : "not installed"
-              : own.length
-                ? own.every(
-                    (entry) => entry.cid === skill.cid && !entry.pending,
-                  )
-                  ? "current"
-                  : "update"
-                : "not installed",
-        });
-      }
-      const result: SkillsResult = {
-        swarm,
-        installer: skillsInstaller,
-        agents: ids,
-        dryRun: options.dryRun,
-        items,
-        orphaned: Object.values(ledger.installations)
-          .filter(
-            (entry) =>
-              entry.swarm === swarm &&
-              !discovered.some(
-                (skill) =>
-                  skill.name === entry.name &&
-                  skill.identity === entry.identity,
-              ),
-          )
-          .map((installation) => ({
-            ...installation,
-            status: "source removed",
-          })),
-        results: [],
-        ok: true,
-      };
-      if (!options.sync) return result;
-      const selected = items.filter(
-        (skill) =>
-          !options.names.length ||
-          options.names.includes(skill.name) ||
-          options.names.includes(skill.identity),
-      );
       staging = join(directory, `source-${randomUUID()}`);
       await mkdir(staging, { mode: 0o700 });
       const sources = new Map<string, string>();
-      for (const skill of selected) {
+      const stageSkill = async (skill: SharedSkill): Promise<string> => {
+        const existingSource = sources.get(skill.identity);
+        if (existingSource) return existingSource;
         const source =
           "bundledSkill" in context
             ? await scaffoldFiles(
-                join(staging, skill.identity),
+                join(staging!, skill.identity),
                 context.bundledSkill.files,
               )
             : await getBundle(
                 context.store,
                 skill.cid,
-                join(staging, skill.identity),
+                join(staging!, skill.identity),
               );
         sources.set(skill.identity, source);
-        for (const agent of skill.agents) {
-          if (agent.status === "current" || skill.problems.length) continue;
-          const before = (await skillFingerprint(agent.path)) ?? {};
-          const after = await expectedFiles(source);
-          agent.changes = {
-            added: Object.keys(after).filter(
-              (path) => !Object.hasOwn(before, path),
-            ),
-            updated: Object.keys(after).filter(
-              (path) =>
-                Object.hasOwn(before, path) && before[path] !== after[path],
-            ),
-            removed: Object.keys(before).filter(
-              (path) => !Object.hasOwn(after, path),
-            ),
-          };
+        return source;
+      };
+      const planned = await planSkillsStatus({
+        swarm,
+        discovered,
+        agents,
+        supported,
+        ids,
+        home: port.home,
+        ledger,
+        options,
+        expectedFilesFor: async (skill) =>
+          expectedFiles(await stageSkill(skill)),
+      });
+      const { result, selected, changes, snapshots, previewText } = planned;
+      for (const skill of selected) {
+        if (!sources.has(skill.identity)) {
+          await stageSkill(skill);
         }
       }
-      const changes = selected.flatMap((skill) =>
-        skill.agents
-          .filter((agent) => agent.status !== "current")
-          .map(
-            (agent) =>
-              `${skill.name} ${agent.previousCid ?? "(none)"} → ${skill.cid}: ${agent.status} → ${agent.id} (${agent.path})${agent.changes ? `\n  add: ${agent.changes.added.join(", ") || "(none)"}; change: ${agent.changes.updated.join(", ") || "(none)"}; remove: ${agent.changes.removed.join(", ") || "(none)"}` : ""}`,
-          ),
-      );
-      options.preview(
-        [
-          `Source ${swarm === bundledSkillOrigin ? "CLI" : "Swarm"}: ${swarm}`,
-          `Official installer: npx --yes --package ${skillsInstaller} skills add LOCAL --global --copy --yes --json`,
-          `Agents: ${ids.join(", ")}`,
-          ...changes,
-          ...selected.flatMap((skill) =>
-            skill.problems.map(
-              (problem) => `CONFLICT ${skill.name}: ${problem}`,
-            ),
-          ),
-          "Downloaded Skill hooks/scripts are not executed. The authorized third-party installer runs with your permissions; IPAB is not a sandbox.",
-        ].join("\n"),
-      );
-      if (selected.some((skill) => skill.problems.length)) {
-        result.ok = false;
+      options.preview(previewText);
+      if (!result.ok) {
         return result;
       }
-      if (options.dryRun) return result;
       if (
         changes.length &&
         !options.yes &&

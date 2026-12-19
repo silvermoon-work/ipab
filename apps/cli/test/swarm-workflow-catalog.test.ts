@@ -184,19 +184,24 @@ describe(
       "requires exact template removal targets and leaves existing publications untouched on lookup or CAS failure",
       { tags: ["release-e2e"], timeout: 60_000 },
       async () => {
-        const first = (await swarmTemplates(wf.context, LOCAL_SWARM_URL))[0]!;
+        const templates = await swarmTemplates(wf.context, LOCAL_SWARM_URL);
+        const first = templates[0]!;
+        const mismatched = templates.find(
+          (item) => item.templateCid !== first.templateCid,
+        )!;
         const created = await setSwarmTemplate(
           wf.context,
           LOCAL_SWARM_URL,
           "guarded-copy",
           first.templateCid,
         );
+        expect(created.targetCid).toBe(first.templateCid);
         await expect(
           removeSwarmTemplate(
             wf.context,
             LOCAL_SWARM_URL,
             "guarded-copy",
-            first.templateCid,
+            mismatched.templateCid,
           ),
         ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
         expect(

@@ -98,10 +98,9 @@ Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skil
 要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
 `local`；同时支持本地 `local` Swarm 与远端 Hub Swarm）；`--all-swarms`
 检索所有已登记 Swarm，不能与 `--swarm` 或 `--current`
-同用。检索匹配路径及直接挂载
-Bundle 的 `title`/`description`，非正文全文搜索——注意经 `fs publish`
-包装的 Artifact 路径索引的是路径与外层 Artifact 包装元数据（包括
-`--schema`），不索引内层 Content Bundle 的 `title`/`description`。支持
+同用。检索匹配路径及直接挂载 Bundle 的 `title`/`description`（与
+`--schema`），非正文全文搜索；历史遗留包装 JSON 仅作为普通 Bundle
+按其自身元数据索引，不做隐式解包。支持
 `--prefix PATH`、`--kind all|bundle|dir|file`、`--schema CID`（支持
 `builtin://schema/<name>`）、`--limit N`（1..100）、`--offset N` 及
 `--refresh` / `--no-refresh`。
@@ -183,11 +182,12 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 
 `fs ls` / `fs stat` / `fs cat` 支持 Swarm 路径、`ipab://<swarm>/<path>` URI 以及
 不可变内容直读 `ipfs://<CID>[/<subpath>]`（直接按 CID 读取时须带 `ipfs://`
-前缀）。对于经 `fs publish` 发布的 Artifact 或直接绑定的 Content Bundle，
-`ipab fs cat <bundle-path>`（或显式 `--entry`）会**自动解包并流式输出
-`manifest.entry` 正文到 stdout**，免去临时目录落盘；传入 `--raw`（且不带
-`--entry`）时保留原始目录/块视图语义。`fs stat --json` 与 `fs get --json`
-对 Bundle 目标均附带 `entryFile` 与 `title` 字段，便于直接定位入口文件与标题。
+前缀）。对于直接绑定的 Content Bundle，
+`ipab fs cat <bundle-path>`（或显式 `--entry`）会**读取并流式输出
+`manifest.entry` 正文到 stdout**（仅读取 Bundle 入口文件，不做版本链解包），
+免去临时目录落盘；传入 `--raw`（且不带 `--entry`）时保留原始目录/块视图语义。
+`fs stat --json` 与 `fs get --json` 对 Bundle 目标均附带 `entryFile` 与
+`title` 字段，便于直接定位入口文件与标题。
 `fs cat` 将文件内容或原始 IPLD 块字节流式输出到 stdout：支持 `--entry`、
 `--offset N`、`--bytes N`（1..67108864）、`--raw`（保留原始视图，允许在 TTY
 输出二进制内容及读取 `dag-cbor` 等非 UnixFS 原始块；与 `--entry`
@@ -196,7 +196,7 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 管道或显式 `--raw`）。
 
 `fs get` 通用导出本地副本，支持普通 UnixFS 文件/目录（如 `runs/.../output`）、
-Bundle/Artifact（默认验证并解包，`--raw` 导出原始 Artifact 节点）、`ipfs://`
+Bundle（默认导出并校验直接目标，`--raw` 跳过校验直接导出原始节点）、`ipfs://`
 CID 与
 `builtin://schema/<name>`。带 `--swarm work`
 获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
@@ -204,8 +204,8 @@ CID 与
 时创建独立临时目录，默认文本输出为
 `Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时直接输出目标路径）；
 指定 `-o` 目录时须为新目录或空目录。脚本解析导出路径应使用 `--json` 的
-`destination` 字段；JSON 结果的 `cid` 是实际内容，`targetCid` 是原始目标
-（指向 Artifact 时两者不同，迭代时保留 `targetCid` 作为 `--expect` 基线）。
+`destination` 字段；JSON 结果的 `cid` 与 `targetCid` 均表示路径绑定的直接目标
+CID（更新路径时直接作为 `--expect OLD_CID` 的基线）。
 
 `bundle inspect` 接受目录、CAR、CID 或 `ipab://` URI；其返回的
 `schemaCid`（文本输出中的
@@ -249,36 +249,27 @@ schema:
 
 ```sh
 ipab bundle build ./note --json
-ipab fs publish notes/hello CONTENT_CID --swarm work
-ipab fs publish notes/hello ./note --swarm work
-ipab fs publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID --swarm work
+ipab fs set notes/hello CONTENT_CID --swarm work
+ipab fs set notes/hello --source ./note --swarm work
+ipab fs set notes/hello NEXT_CONTENT_CID --expect OLD_CID --swarm work
+ipab fs set notes/hello --source ./next-note --replace --swarm work
+ipab fs rm notes/hello --expect NEXT_CONTENT_CID --swarm work
 ```
 
-`fs publish NAME SOURCE` 在 `local` 与 Remote
-Hub 上语义完全一致：均为有效 Content
-Bundle（含 App 与 Meta）建立 Artifact 版本；`SOURCE`
-支持已导入的内容 CID、本地 Bundle 目录、`.car` 文件或 `ipab://` URI；
-名称须未占用，迭代须显式提供准确旧目标 CID（`--expect OLD_TARGET_CID`，同名或 CAS 冲突统一返回
-`PATH_CONFLICT` 与退出码
-`3`，冲突后须重新获取
-当前版本处理差异，不直接覆盖）。注意 JSON 字段区分：`ipab fs get --json` 返回
-`{ cid, targetCid }`（`targetCid` 是目标/Artifact CID），而
-`ipab fs publish --json`
-返回 `{ cid, contentCid }`（这里的 `cid` 即新目标/Artifact CID，可直接作为下次
-`--expect` 的值）。
-
-需要原始直接路径绑定（不包装/解包 Artifact）时使用 `fs set` / `fs rm`：
-
-```sh
-ipab fs set apps/reader --source ./app.car
-ipab fs set apps/reader --source ./next.car --expect OLD_RAW_TARGET_CID
-ipab fs set notes/raw RAW_CID --replace
-ipab fs rm notes/raw --expect RAW_CID
-```
+`fs set` 在 `local` 与 Remote Hub 上语义完全一致，统一执行直接路径绑定（不自动
+包装 Artifact 版本链）：已有 CID 使用 `ipab fs set NAME CID`，本地路径、`.car`
+文件或来源 URI 使用 `ipab fs set NAME --source SOURCE`；名称已占用时须显式提供
+路径当前精确 CID 的 `--expect OLD_CID` 或明确的 `--replace`（二者互斥；重名或
+CAS 冲突统一返回 `PATH_CONFLICT` 与退出码
+`3`，冲突后须重新获取当前版本处理差异，
+不静默覆盖）。`ipab fs set --json` 与 `ipab fs get --json` 中的 `cid` /
+`targetCid` 均标识直接目标 CID，可直接用于下一次 `--expect`。
 
 内容保留由 UnixFS 树与 GC Roots（`local`
-树、Session 输出挂载、Artifact 版本历史、Swarm
-同步缓存）统一保障，无需手动 pin/unpin；清理未引用块使用 `ipab store gc`。
+树、Session 输出挂载、App `source.cid` 依赖、Swarm
+同步缓存）统一保障，无需手动 pin/unpin；内核不自动保留旧版本链或未引用的历史块，
+清理未引用块使用 `ipab store gc`（注意：旧版遗留包装 JSON 中仅靠 `value` /
+`previous` 字符串引用的块不再受 GC 保护，执行 GC 前须先显式重绑或备份）。
 
 `bundle build` 直接打包单目录内容 Bundle；`bundle assemble [SOURCE]`
 读取已准备好的
@@ -575,7 +566,7 @@ ipab daemon run
   `session_exec({ app: "console", openBrowser: false })` 打开。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），
-  `2` 参数/语法/用法错误，`3` CAS、命名或版本冲突（含 `fs publish` 路径/CAS
+  `2` 参数/语法/用法错误，`3` CAS、命名或版本冲突（含 `fs set` 路径/CAS
   冲突、`session note` `NOTE_VERSION_CONFLICT` 与
   `SESSION_ID_CONFLICT`），`130`/`143` 信号中断。
   按需查看 `ipab --help` 及各命令 `--help`。

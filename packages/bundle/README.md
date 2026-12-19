@@ -153,10 +153,11 @@ fields or execute schema-provided code. Unknown extension keywords and `format`
 are annotations, not resource readers or execution hooks; `x-content-ref` has no
 special behavior.
 
-The built-in Artifact timestamp pattern additionally checks Gregorian calendar
-dates at runtime, including leap-year rules. Its encoded schema CID is
-unchanged; lowercase separators, explicit offsets and fractional seconds remain
-supported.
+Schemas that use the exact RFC 3339 timestamp `pattern` additionally check
+Gregorian calendar dates at runtime, including leap-year rules. Their encoded
+schema CID is unchanged; lowercase separators, explicit offsets and fractional
+seconds remain supported, while `format: "date-time"` alone remains an
+annotation.
 
 References must resolve to schema nodes within the entry schema document. Local
 JSON Pointers and anchors are supported; external loading is disabled. All

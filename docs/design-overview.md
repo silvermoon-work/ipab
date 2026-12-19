@@ -115,7 +115,10 @@ CLI 默认在生成 CAR 后将其导入当前 Store；--no-import 可关闭，�
 
 ## 内容 pin 与 Swarm Names
 
-Swarm Names 是唯一可变用户命名权威，`publish NAME SOURCE` 是唯一共享命名动作。
+Swarm Names 是唯一可变用户命名权威；在当前直接绑定内核中通过
+`fs set NAME CID` / `fs set NAME --source SOURCE` 配合 `--expect` / `--replace`
+更新路径（早期设计中的 `publish NAME SOURCE` 与 Artifact 版本链自动包装已在
+0.2.0 内核中移除）。
 新建 v7 Swarm 的 HEAD 直接指向 UnixFS 根目录 CID（`dag-pb`，`0x70`，无外层
 DAG-CBOR publication 块），Names 直接作为该目录树下的真实 UnixFS 路径挂载，
 路径读写与删除（自动裁剪空父目录）均为 $O(\text{depth})$ 浅操作；既有 v2–v6
@@ -919,11 +922,9 @@ HTTP listening、App 启动、实际展示或任务完成是不同状态。
 
 ## CLI 路径绑定与版本发布
 
-独立对象入口 `fs/publish/search/register/templates/skills` 不嵌套到
-Swarm／Host／Runs。`fs set PATH CID` 保持原始 target，互斥的 `--source SOURCE`
-只增加有效 Bundle 来源准备便利，不包装 Artifact。`publish NAME SOURCE`
-总生成一个 Artifact，包括 App／Meta；准确 `--expect E` 是原 target，直接
-Bundle E 原样作 previous。旧 snapshot flag 早期退出 2并指引 source FS。
-一次 Daemon Ownership/session 保护来源、Artifact、新路径块，持久归属确认后
-才释放。当前 payload 普通 pin 与 previous 历史 owner 分离；local 同样显式
-保留字符串历史，旧 v2–v6 FS 只读、普通版本发布保留原格式。
+当前内核采用统一直接路径绑定：`fs set PATH CID` 绑定已有 CID，互斥的
+`fs set PATH --source SOURCE` 准备有效内容并直接绑定目标 CID，覆盖已有路径使用
+`--expect OLD_CID` 或 `--replace`（二者互斥，CAS 冲突退出 3）。一次 Daemon
+Ownership/session 保护来源与新路径块（含 App `source.cid`
+依赖），持久归属确认后才释放；历史阶段曾存在的 `fs publish` 与内核级 Artifact
+自动包装／`previous` 版本链保留已从 0.2.0 内核移除。

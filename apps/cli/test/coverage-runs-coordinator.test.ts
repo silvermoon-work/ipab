@@ -196,9 +196,9 @@ describe(
           path: "doc",
           swarmUrl: "https://hub.example",
           writable: true,
+          initialCid: bundleCid,
           baseCid: bundleCid,
-          isArtifact: true,
-        } as unknown as ActiveRunSession["openTarget"],
+        },
         resolveBundleReference: vi.fn(() =>
           Promise.resolve({ cid: bundleCid, swarm: "https://hub.example" }),
         ),
@@ -288,7 +288,7 @@ describe(
         ),
       ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
 
-      // 7. Full happy path with writable artifact openTarget on hub
+      // 7. Full happy path with writable direct openTarget on hub
       m.hubResolveBinding.mockResolvedValueOnce({
         appCid,
         argv: ["%"],
@@ -302,11 +302,47 @@ describe(
         ac.signal,
       );
       expect(resolved.kind).toBe("uri");
-      expect(resolved.openTarget).toMatchObject({
+      expect(resolved.openTarget).toEqual({
+        uri: "ipab://hub/doc",
+        path: "doc",
+        swarmUrl: "https://hub.example",
         writable: true,
-        isArtifact: true,
+        initialCid: bundleCid,
       });
       expect(m.hubBridgeCid).toHaveBeenCalled();
+
+      // 7b. Same input CID but different parent baseCid -> openTarget is null (no write inheritance)
+      const staleBaseCid = await makeCid("stale-base");
+      const staleRun = makeActiveRun({
+        selectedSwarm: "hub",
+        inputCid: bundleCid,
+        openTarget: {
+          uri: "ipab://hub/doc",
+          path: "doc",
+          swarmUrl: "https://hub.example",
+          writable: true,
+          initialCid: staleBaseCid,
+          baseCid: staleBaseCid,
+        },
+        resolveBundleReference: vi.fn(() =>
+          Promise.resolve({ cid: bundleCid, swarm: "https://hub.example" }),
+        ),
+      });
+      m.activeRuns.set("run-stale-base", staleRun);
+      m.hubResolveBinding.mockResolvedValueOnce({
+        appCid,
+        argv: ["%"],
+      });
+      m.loadApp.mockResolvedValueOnce({
+        supportedSchemas: new Set([schemaCid]),
+      });
+      const staleResolved = await m.coordinator.resolveScopedTarget(
+        "run-stale-base",
+        embedSpec("ipab://hub/doc", false),
+        ac.signal,
+      );
+      expect(staleResolved.kind).toBe("uri");
+      expect(staleResolved.openTarget).toBeNull();
 
       // 8. Run ends during resolution -> EMBED_REVOKED
       const dyingRun = makeActiveRun({

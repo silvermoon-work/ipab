@@ -67,7 +67,7 @@ export interface DaemonSwarmFsStatRequestDto {
 }
 
 export interface DaemonSwarmFsSetRequestDto {
-  readonly kind?: "fs" | "publish" | "template" | "register" | "skill";
+  readonly kind?: "fs" | "template" | "register" | "skill";
   readonly swarm: string;
   readonly path?: string;
   readonly name?: string;

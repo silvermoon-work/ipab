@@ -1002,9 +1002,9 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
 
     if (!recursive) {
       const links = await listUnixfsDirectoryLinks(context.store, targetCid);
-      const sortedNames = [...links.keys()].sort((a, b) =>
-        a < b ? -1 : a > b ? 1 : 0,
-      );
+      const sortedNames = [...links.keys()]
+        .filter((name) => all || !name.startsWith("."))
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       const entries: SwarmFsListEntry[] = sortedNames.map((name) => {
         const link = links.get(name)!;
         return {
@@ -1035,6 +1035,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     }
 
     const walked = await walkUnixfsTree(context.store, targetCid, {
+      skipDotEntries: !all,
       ...(normalized.isRoot ? {} : { prefix: normalized.path }),
       ...(options?.maxDepth !== undefined
         ? { maxDepth: options.maxDepth }
@@ -1141,7 +1142,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         const entries: SwarmFsListEntry[] = [];
         for (const name of sortedNames) {
           const isProtected = normalized.isRoot && protectedNames.has(name);
-          if (isProtected && !all) continue;
+          if (!all && (name.startsWith(".") || isProtected)) continue;
           const link = links.get(name)!;
           entries.push({
             name,
@@ -1174,6 +1175,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       const walked = await walkUnixfsTree(context.store, canonical, {
         skipRootFiles:
           normalized.isRoot && !all ? protectedNames : new Set<string>(),
+        skipDotEntries: !all,
         ...(normalized.isRoot ? {} : { prefix: normalized.path }),
         ...(options?.maxDepth !== undefined
           ? { maxDepth: options.maxDepth }

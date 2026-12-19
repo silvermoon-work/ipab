@@ -26,7 +26,18 @@ import {
   queryLocalSearchIndex,
   validateSearchParams,
 } from "../search-index.js";
-import { manageSkills } from "../skills.js";
+import { manageSkills, planSwarmSkillsReadOnly } from "../skills.js";
+import {
+  listHubGlobalSkills,
+  listHubTemplates,
+  listHubTypeSkills,
+  removeHubSkill,
+  removeHubTemplate,
+  resolveHubTypeSkill,
+  setHubSkill,
+  setHubTemplate,
+  showHubTemplate,
+} from "./hub-catalog.js";
 import { createAssociation, exactCid, type State } from "../state.js";
 import {
   bindPublicationSource,
@@ -624,11 +635,58 @@ export class DaemonSwarmFsHandlers {
         const swarm = requireSwarmParam(body);
         const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);
         if (resolvedSwarmTarget.kind === "hub") {
+          const hubAlias = resolvedSwarmTarget.entry.alias;
           if (kind === "register") {
-            return await this.ctx.hubManager.listBindings(
-              resolvedSwarmTarget.entry.alias,
+            return await this.ctx.hubManager.listBindings(hubAlias, {
+              ...(refresh !== undefined ? { refresh } : {}),
+            });
+          }
+          if (kind === "templates") {
+            const items = await this.ctx.hubManager.withVerifiedCatalogSession(
+              hubAlias,
               { ...(refresh !== undefined ? { refresh } : {}) },
+              (session) => listHubTemplates(session),
             );
+            return { items, alias: hubAlias };
+          }
+          if (kind === "skills") {
+            const names = optionalStringArray(body, "names") ?? [];
+            const agents = optionalStringArray(body, "agents") ?? [];
+            const { discovered, typeSkills } =
+              await this.ctx.hubManager.withVerifiedCatalogSession(
+                hubAlias,
+                { ...(refresh !== undefined ? { refresh } : {}) },
+                async (session) => {
+                  const [globalSkills, typedSkills] = await Promise.all([
+                    listHubGlobalSkills(session, names),
+                    listHubTypeSkills(session),
+                  ]);
+                  return { discovered: globalSkills, typeSkills: typedSkills };
+                },
+              );
+            const planned = await planSwarmSkillsReadOnly({
+              swarm: resolvedSwarmTarget.entry.url,
+              discovered,
+              options: {
+                sync: false,
+                names,
+                agents,
+                overrideExisting: false,
+                dryRun: false,
+              },
+              env: ctx.env,
+            });
+            return {
+              swarm: planned.result.swarm,
+              installer: planned.result.installer,
+              agents: planned.result.agents,
+              dryRun: planned.result.dryRun,
+              items: planned.result.items,
+              typeSkills,
+              orphaned: planned.result.orphaned,
+              results: planned.result.results,
+              ok: planned.result.ok,
+            };
           }
           throw new HostError(
             `Operation "${kind}" listing is not supported on Remote Hub Swarms yet.`,
@@ -736,10 +794,18 @@ export class DaemonSwarmFsHandlers {
     try {
       if (kind !== "fs") {
         const swarm = requireSwarmParam(body);
-        const url = this.ctx.state.resolveSwarm(swarm);
+        const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);
         if (kind === "template") {
           const name = requireString(body, "name");
           const includeTree = optionalBoolean(body, "includeTree") ?? true;
+          if (resolvedSwarmTarget.kind === "hub") {
+            return await this.ctx.hubManager.withVerifiedCatalogSession(
+              resolvedSwarmTarget.entry.alias,
+              { ...(refresh !== undefined ? { refresh } : {}) },
+              (session) => showHubTemplate(session, name, includeTree),
+            );
+          }
+          const url = resolvedSwarmTarget.url;
           const item = (await swarmTemplates(ctx, url, name))[0]!;
           const tree = includeTree
             ? await templateOutputTree(ctx.store, item.templateCid)
@@ -753,7 +819,7 @@ export class DaemonSwarmFsHandlers {
           const ref = requireString(body, "ref");
           const refreshOption = defined({ forceRefresh: refresh });
           const named = parseNameReference(ref);
-          let targetSwarm = url;
+          let targetSwarmResult = resolvedSwarmTarget;
           let schemaCid: string;
           let resolvedFrom: "uri" | "local" | "schema" | "content";
           let contentCid: string | undefined;
@@ -761,29 +827,74 @@ export class DaemonSwarmFsHandlers {
           let association:
             Awaited<ReturnType<typeof swarmTypeSkill>> | undefined;
 
-          if (named) {
-            targetSwarm = named.swarm
-              ? this.ctx.state.resolveSwarm(named.swarm)
-              : url;
-            const resolved = await resolveReference(
-              ctx,
-              ref,
-              targetSwarm,
-              (localRef) => this.ctx.state.resolve(localRef),
-              false,
-              "local-first",
-            );
-            contentCid = resolved.cid;
-            reference = ref;
-            const bundle = await openBundle(CID.parse(contentCid), {
-              resolveCid: (key) => ctx.store.block.get(key.toString()),
-            });
-            schemaCid = bundle.schemaKey;
-            resolvedFrom = "uri";
-            association = await swarmTypeSkill(ctx, targetSwarm, schemaCid, {
+          const lookupTypeSkillOnTarget = async (
+            target: typeof resolvedSwarmTarget,
+            resolvedSchemaCid: string,
+          ) => {
+            if (target.kind === "hub") {
+              return await this.ctx.hubManager.withVerifiedCatalogSession(
+                target.entry.alias,
+                { ...(refresh !== undefined ? { refresh } : {}) },
+                (session) => resolveHubTypeSkill(session, resolvedSchemaCid),
+              );
+            }
+            return await swarmTypeSkill(ctx, target.url, resolvedSchemaCid, {
               mode: "local-first",
               ...refreshOption,
             });
+          };
+
+          if (named) {
+            targetSwarmResult = named.swarm
+              ? await this.resolveTargetSwarm(named.swarm)
+              : resolvedSwarmTarget;
+            reference = ref;
+            resolvedFrom = "uri";
+            if (targetSwarmResult.kind === "hub") {
+              const hubAlias = targetSwarmResult.entry.alias;
+              const resolved = await this.ctx.hubManager.resolvePath(
+                hubAlias,
+                named.name,
+                { ...(refresh !== undefined ? { refresh } : {}) },
+              );
+              contentCid = resolved.cid;
+              const inspected =
+                await this.ctx.hubManager.withVerifiedCatalogSession(
+                  hubAlias,
+                  { ...(refresh !== undefined ? { refresh } : {}) },
+                  async (session) => {
+                    const bundle = await openBundle(CID.parse(contentCid!), {
+                      resolveCid: (key) =>
+                        session.store.block.get(key.toString()),
+                    });
+                    const found = await resolveHubTypeSkill(
+                      session,
+                      bundle.schemaKey,
+                    );
+                    return { schemaCid: bundle.schemaKey, association: found };
+                  },
+                );
+              schemaCid = inspected.schemaCid;
+              association = inspected.association;
+            } else {
+              const resolved = await resolveReference(
+                ctx,
+                ref,
+                targetSwarmResult.url,
+                (localRef) => this.ctx.state.resolve(localRef),
+                false,
+                "local-first",
+              );
+              contentCid = resolved.cid;
+              const bundle = await openBundle(CID.parse(contentCid), {
+                resolveCid: (key) => ctx.store.block.get(key.toString()),
+              });
+              schemaCid = bundle.schemaKey;
+              association = await lookupTypeSkillOnTarget(
+                targetSwarmResult,
+                schemaCid,
+              );
+            }
           } else {
             const localInput = await resolveLocalBundleInput(ref);
             if (localInput) {
@@ -812,14 +923,9 @@ export class DaemonSwarmFsHandlers {
                 });
                 schemaCid = bundle.schemaKey;
                 resolvedFrom = "local";
-                association = await swarmTypeSkill(
-                  ctx,
-                  targetSwarm,
+                association = await lookupTypeSkillOnTarget(
+                  targetSwarmResult,
                   schemaCid,
-                  {
-                    mode: "local-first",
-                    ...refreshOption,
-                  },
                 );
               } finally {
                 await owner.release();
@@ -832,15 +938,45 @@ export class DaemonSwarmFsHandlers {
               schemaCid = resolved;
               resolvedFrom = "schema";
               if (isSchemaCid) {
-                association = await swarmTypeSkill(ctx, targetSwarm, resolved, {
-                  mode: "local-first",
-                  ...refreshOption,
-                });
+                association = await lookupTypeSkillOnTarget(
+                  targetSwarmResult,
+                  resolved,
+                );
+              } else if (targetSwarmResult.kind === "hub") {
+                contentCid = resolved;
+                resolvedFrom = "content";
+                const inspected =
+                  await this.ctx.hubManager.withVerifiedCatalogSession(
+                    targetSwarmResult.entry.alias,
+                    { ...(refresh !== undefined ? { refresh } : {}) },
+                    async (session) => {
+                      const resolveCid = async (key: CID) => {
+                        try {
+                          return await ctx.store.block.get(key.toString());
+                        } catch {
+                          return await session.store.block.get(key.toString());
+                        }
+                      };
+                      const bundle = await openBundle(CID.parse(resolved), {
+                        resolveCid,
+                      });
+                      const found = await resolveHubTypeSkill(
+                        session,
+                        bundle.schemaKey,
+                      );
+                      return {
+                        schemaCid: bundle.schemaKey,
+                        association: found,
+                      };
+                    },
+                  );
+                schemaCid = inspected.schemaCid;
+                association = inspected.association;
               } else {
                 const refResolved = await resolveReference(
                   ctx,
                   resolved,
-                  targetSwarm,
+                  targetSwarmResult.url,
                   (localRef) => this.ctx.state.resolve(localRef),
                   false,
                   "local-first",
@@ -851,28 +987,24 @@ export class DaemonSwarmFsHandlers {
                 schemaCid = bundle.schemaKey;
                 contentCid = refResolved.cid;
                 resolvedFrom = "content";
-                association = await swarmTypeSkill(
-                  ctx,
-                  targetSwarm,
+                association = await lookupTypeSkillOnTarget(
+                  targetSwarmResult,
                   schemaCid,
-                  {
-                    mode: "local-first",
-                    ...refreshOption,
-                  },
                 );
               }
             }
           }
+          const targetSwarmUrl = targetSwarmResult.url;
           if (!association) {
             throw new HostError(
-              `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarm}. Associate one with: ipab skill set SKILL --schema ${schemaCid}`,
+              `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarmUrl}. Associate one with: ipab skill set SKILL --schema ${schemaCid}`,
               1,
               "SKILL_NOT_FOUND",
               "state",
             );
           }
           return {
-            swarm: targetSwarm,
+            swarm: targetSwarmUrl,
             schemaCid,
             resolvedFrom,
             ...(contentCid ? { contentCid } : {}),
@@ -939,54 +1071,96 @@ export class DaemonSwarmFsHandlers {
     }
   }
 
-  async resolvePublishSourceUri(
+  async resolvePublishSourceUriWithRetention(
     source: string,
     defaultSwarm: string,
     diagnostic: (text: string, progress?: boolean) => void,
     signal: AbortSignal,
-  ): Promise<string> {
+    options?: { readonly retain?: boolean },
+  ): Promise<{
+    readonly source: string;
+    readonly release?: () => Promise<void>;
+  }> {
     const named = parseNameReference(source);
-    if (!named) return source;
+    if (!named) return { source };
+    signal.throwIfAborted();
     const sourceSwarmRef = named.swarm ?? defaultSwarm;
     const sourceSwarm = await this.resolveTargetSwarm(sourceSwarmRef);
+    signal.throwIfAborted();
     if (sourceSwarm.kind === "hub") {
       const resolved = await this.ctx.hubManager.resolvePath(
         sourceSwarm.entry.alias,
         named.name,
         { signal },
       );
+      signal.throwIfAborted();
       const store = await this.ctx.getStore();
+      const canRetain =
+        Boolean(options?.retain) &&
+        typeof store.registerOwnerAsync === "function" &&
+        typeof this.ctx.state.saveHold === "function";
+      if (canRetain) {
+        const session = `bridge:${randomUUID()}`;
+        const owner = await Ownership.create(
+          this.ctx.state,
+          store,
+          session,
+          session,
+        );
+        try {
+          await this.ctx.hubManager.bridgeCidToStore(
+            sourceSwarm.entry,
+            resolved.cid,
+            store,
+            { signal, stageSession: session, owner },
+          );
+          signal.throwIfAborted();
+          return {
+            source: resolved.cid,
+            release: () => owner.release(),
+          };
+        } catch (cause) {
+          await owner.release().catch(() => {});
+          throw cause;
+        }
+      }
       await this.ctx.hubManager.bridgeCidToStore(
         sourceSwarm.entry,
         resolved.cid,
         store,
         { signal },
       );
-      return resolved.cid;
+      signal.throwIfAborted();
+      return { source: resolved.cid };
     }
-    return await this.ctx.withSwarmContext(async (ctx) => {
-      try {
-        const resolved = await resolveReference(
-          ctx,
-          source,
-          sourceSwarm.url,
-          (localRef) => this.ctx.state.resolve(localRef),
-          false,
-          "local-first",
-        );
-        return resolved.cid;
-      } catch {
-        const rawResolved = await resolveReference(
-          ctx,
-          source,
-          sourceSwarm.url,
-          (localRef) => this.ctx.state.resolve(localRef),
-          true,
-          "local-first",
-        );
-        return rawResolved.cid;
-      }
+    const resolvedCid = await this.ctx.withSwarmContext(async (ctx) => {
+      const resolved = await resolveReference(
+        ctx,
+        source,
+        sourceSwarm.url,
+        (localRef) => this.ctx.state.resolve(localRef),
+        true,
+        "local-first",
+      );
+      return resolved.cid;
     }, diagnostic);
+    signal.throwIfAborted();
+    return { source: resolvedCid };
+  }
+
+  async resolvePublishSourceUri(
+    source: string,
+    defaultSwarm: string,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const resolved = await this.resolvePublishSourceUriWithRetention(
+      source,
+      defaultSwarm,
+      diagnostic,
+      signal,
+    );
+    return resolved.source;
   }
 
   async resolveBindingAppCid(
@@ -995,10 +1169,8 @@ export class DaemonSwarmFsHandlers {
     diagnostic: (text: string, progress?: boolean) => void,
     signal: AbortSignal,
     options: {
-      readonly appLocalFallbackPath?: string;
       readonly owner?: Ownership;
       readonly snapshotSession?: string;
-      readonly getFallbackSnapshotCid?: () => Promise<string>;
       readonly explicitLocalCid?: string;
     } = {},
   ): Promise<string> {
@@ -1062,31 +1234,6 @@ export class DaemonSwarmFsHandlers {
           },
         );
         if (found) return found.cid;
-        if (options.getFallbackSnapshotCid) {
-          return await options.getFallbackSnapshotCid();
-        }
-        if (
-          options.appLocalFallbackPath &&
-          options.owner &&
-          options.snapshotSession
-        ) {
-          const localApp = await resolveLocalBundleInput(
-            options.appLocalFallbackPath,
-          );
-          if (localApp) {
-            return await snapshotLocalBundle(
-              localApp,
-              options.owner,
-              options.snapshotSession,
-              {
-                signal,
-                diagnostic: (text) => {
-                  diagnostic(text);
-                },
-              },
-            );
-          }
-        }
         throw this.ctx.bareAppNotFoundError(classified.name, [
           this.ctx.formatSwarmDisplayLabel(target),
         ]);
@@ -1109,61 +1256,130 @@ export class DaemonSwarmFsHandlers {
     if (kind === "fs") {
       if (Object.hasOwn(body, "cid") === Object.hasOwn(body, "source"))
         syntax("fs set requires exactly one cid or source.");
-      normalizeSwarmFsPath(requireString(body, "path"));
-      if (Object.hasOwn(body, "source")) requireString(body, "source");
-      else exactCid(requireString(body, "cid"));
+      const path = requireString(body, "path");
+      normalizeSwarmFsPath(path);
+      const hasSource = Object.hasOwn(body, "source");
+      const rawSource = hasSource ? requireString(body, "source") : undefined;
+      const cidInput = hasSource
+        ? undefined
+        : exactCid(requireString(body, "cid"));
       const expect = optionalString(body, "expect");
       if (expect !== undefined) exactCid(expect);
-      if (expect !== undefined && optionalBoolean(body, "replace"))
+      const replace = optionalBoolean(body, "replace");
+      if (expect !== undefined && replace)
         syntax("Options expect and replace are mutually exclusive.");
+      const validator = optionalString(body, "validator");
+      if (hasSource && validator !== undefined)
+        syntax(
+          "Source bindings validate a Content Bundle; validator is only supported with cid.",
+        );
+      const swarm = requireSwarmParam(body);
+      const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);
+
+      if (hasSource) {
+        const prepared = await this.resolvePublishSourceUriWithRetention(
+          rawSource!,
+          swarm,
+          diagnostic,
+          signal,
+          { retain: true },
+        );
+        try {
+          signal.throwIfAborted();
+          if (resolvedSwarmTarget.kind === "hub") {
+            const sourceStore = await this.ctx.getStore();
+            return await this.ctx.hubManager.fsSet(
+              resolvedSwarmTarget.entry.alias,
+              {
+                path,
+                source: prepared.source,
+                ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
+                ...(replace !== undefined ? { replace } : {}),
+                sourceStore,
+                signal,
+              },
+            );
+          }
+          const url = resolvedSwarmTarget.url;
+          return await this.ctx.mutex.run(swarmFsMutexKey(url), () =>
+            this.ctx.withSwarmContext(
+              (ctx) =>
+                bindPublicationSource(ctx, prepared.source, {
+                  kind: "fs",
+                  swarm: url,
+                  name: path,
+                  ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
+                  ...(replace !== undefined ? { replace } : {}),
+                  signal,
+                }),
+              diagnostic,
+            ),
+          );
+        } finally {
+          await prepared.release?.();
+        }
+      }
+
+      if (resolvedSwarmTarget.kind === "hub") {
+        const sourceStore = await this.ctx.getStore();
+        return await this.ctx.hubManager.fsSet(
+          resolvedSwarmTarget.entry.alias,
+          {
+            path,
+            cid: cidInput!,
+            ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
+            ...(replace !== undefined ? { replace } : {}),
+            sourceStore,
+            signal,
+          },
+        );
+      }
+
+      if (validator === "template") {
+        const store = await this.ctx.getStore();
+        await inspectTemplate(store, cidInput!);
+      } else if (validator === "app") {
+        const store = await this.ctx.getStore();
+        const bundle = await openBundle(CID.parse(cidInput!), {
+          resolveCid: (key) => store.block.get(key.toString()),
+        });
+        if (bundle.schemaKey !== appSchemaCid.toString()) {
+          throw new HostError(
+            `Expected an App Bundle (${appSchemaCid.toString()}), got ${bundle.schemaKey}.`,
+            2,
+            "INVALID_APP_BUNDLE",
+            "validation",
+          );
+        }
+      } else if (validator === "bundle") {
+        const store = await this.ctx.getStore();
+        await openBundle(CID.parse(cidInput!), {
+          resolveCid: (key) => store.block.get(key.toString()),
+        });
+      } else if (validator !== undefined) {
+        syntax(`Unknown validator "${validator}".`);
+      }
+
+      const url = resolvedSwarmTarget.url;
+      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
+        this.ctx.withSwarmContext(
+          (ctx) =>
+            setSwarmFsPath(ctx, url, path, cidInput!, {
+              ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
+              ...(replace !== undefined ? { replace } : {}),
+            }),
+          diagnostic,
+        ),
+      );
     }
     const swarm = requireSwarmParam(body);
     const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);
 
     if (resolvedSwarmTarget.kind === "hub") {
       const hubAlias = resolvedSwarmTarget.entry.alias;
-      if (kind === "fs") {
-        const path = requireString(body, "path");
-        const expect = optionalString(body, "expect");
-        const replace = optionalBoolean(body, "replace");
-        if (expect !== undefined && replace) {
-          syntax("Options expect and replace are mutually exclusive.");
-        }
-        const sourceStore = await this.ctx.getStore();
-        if (Object.hasOwn(body, "source")) {
-          const rawSource = requireString(body, "source");
-          const source = await this.resolvePublishSourceUri(
-            rawSource,
-            swarm,
-            diagnostic,
-            signal,
-          );
-          return await this.ctx.hubManager.fsSet(hubAlias, {
-            path,
-            source,
-            ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
-            ...(replace !== undefined ? { replace } : {}),
-            sourceStore,
-            signal,
-          });
-        }
-        const cid = exactCid(requireString(body, "cid"));
-        return await this.ctx.hubManager.fsSet(hubAlias, {
-          path,
-          cid,
-          ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
-          ...(replace !== undefined ? { replace } : {}),
-          sourceStore,
-          signal,
-        });
-      }
       if (kind === "register") {
         const schemaRaw = requireString(body, "schema");
         const appRaw = requireString(body, "app");
-        const appLocalFallbackPath = optionalString(
-          body,
-          "appLocalFallbackPath",
-        );
         const argv = optionalStringArray(body, "argv") ?? ["%"];
         const replace = optionalBoolean(body, "replace") ?? false;
         const batchSwarms = optionalStringArray(body, "swarms");
@@ -1206,13 +1422,6 @@ export class DaemonSwarmFsHandlers {
             classifiedApp.kind === "explicit-local-path"
               ? await snapshotPath(classifiedApp.raw)
               : undefined;
-          let cachedFallbackCid: string | undefined;
-          const getFallbackSnapshotCid = appLocalFallbackPath
-            ? async () => {
-                cachedFallbackCid ??= await snapshotPath(appLocalFallbackPath);
-                return cachedFallbackCid;
-              }
-            : undefined;
           if (batchSwarms && batchSwarms.length > 0) {
             const associations: unknown[] = [];
             const completed: string[] = [];
@@ -1229,9 +1438,6 @@ export class DaemonSwarmFsHandlers {
                   {
                     ...(explicitLocalCid !== undefined
                       ? { explicitLocalCid }
-                      : {}),
-                    ...(getFallbackSnapshotCid
-                      ? { getFallbackSnapshotCid }
                       : {}),
                   },
                 );
@@ -1287,7 +1493,6 @@ export class DaemonSwarmFsHandlers {
             signal,
             {
               ...(explicitLocalCid !== undefined ? { explicitLocalCid } : {}),
-              ...(getFallbackSnapshotCid ? { getFallbackSnapshotCid } : {}),
             },
           );
           const association = await this.ctx.hubManager.setBinding(hubAlias, {
@@ -1301,6 +1506,89 @@ export class DaemonSwarmFsHandlers {
           this.ctx.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
           return association;
         } finally {
+          await owner?.release();
+        }
+      }
+      if (kind === "template") {
+        const name = requireString(body, "name");
+        const source = requireString(body, "source");
+        const expect = optionalString(body, "expect");
+        const sourceStore = await this.ctx.getStore();
+        const result = await setHubTemplate(this.ctx.hubManager, {
+          ref: hubAlias,
+          selector: name,
+          source,
+          ...(expect !== undefined ? { expect } : {}),
+          sourceStore,
+          state: this.ctx.state,
+          signal,
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
+        this.ctx.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
+        return result;
+      }
+      if (kind === "skill") {
+        const skillRaw = requireString(body, "skill");
+        const globalFlag = optionalBoolean(body, "global") ?? false;
+        const typesRaw = optionalStringArray(body, "types") ?? [];
+        const replace = optionalBoolean(body, "replace") ?? false;
+        const types = typesRaw.map((schema) =>
+          this.ctx.state.resolve(schemaAlias(schema), true),
+        );
+        const sourceStore = await this.ctx.getStore();
+        let owner: Ownership | undefined;
+        let releaseBridge: (() => Promise<void>) | undefined;
+        try {
+          let skillCid: string;
+          if (parseNameReference(skillRaw)) {
+            const prepared = await this.resolvePublishSourceUriWithRetention(
+              skillRaw,
+              swarm,
+              diagnostic,
+              signal,
+              { retain: true },
+            );
+            skillCid = prepared.source;
+            releaseBridge = prepared.release;
+          } else {
+            const localSkill = await resolveLocalBundleInput(skillRaw);
+            if (localSkill) {
+              const session = `hub-skills-set:${randomUUID()}`;
+              owner = await Ownership.create(
+                this.ctx.state,
+                sourceStore,
+                `hub-skills-set:${randomUUID()}`,
+                session,
+              );
+              skillCid = await snapshotLocalBundle(localSkill, owner, session, {
+                signal,
+                diagnostic: (text) => {
+                  diagnostic(text);
+                },
+              });
+            } else {
+              skillCid = this.ctx.state.resolve(skillRaw);
+            }
+          }
+          signal.throwIfAborted();
+          const result = await setHubSkill(this.ctx.hubManager, {
+            ref: hubAlias,
+            skillCid,
+            global: globalFlag,
+            types,
+            replace,
+            sourceStore,
+            signal,
+            diagnostic: (text) => {
+              diagnostic(text);
+            },
+          });
+          this.ctx.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
+          return result;
+        } finally {
+          await releaseBridge?.();
           await owner?.release();
         }
       }
@@ -1329,7 +1617,6 @@ export class DaemonSwarmFsHandlers {
     if (kind === "register") {
       const schemaRaw = requireString(body, "schema");
       const appRaw = requireString(body, "app");
-      const appLocalFallbackPath = optionalString(body, "appLocalFallbackPath");
       const argv = optionalStringArray(body, "argv") ?? ["%"];
       const replace = optionalBoolean(body, "replace") ?? false;
       const batchSwarms = optionalStringArray(body, "swarms");
@@ -1372,13 +1659,6 @@ export class DaemonSwarmFsHandlers {
           classifiedApp.kind === "explicit-local-path"
             ? await snapshotPath(classifiedApp.raw)
             : undefined;
-        let cachedFallbackCid: string | undefined;
-        const getFallbackSnapshotCid = appLocalFallbackPath
-          ? async () => {
-              cachedFallbackCid ??= await snapshotPath(appLocalFallbackPath);
-              return cachedFallbackCid;
-            }
-          : undefined;
         if (batchSwarms && batchSwarms.length > 0) {
           const associations: unknown[] = [];
           const completed: string[] = [];
@@ -1396,7 +1676,6 @@ export class DaemonSwarmFsHandlers {
                   ...(explicitLocalCid !== undefined
                     ? { explicitLocalCid }
                     : {}),
-                  ...(getFallbackSnapshotCid ? { getFallbackSnapshotCid } : {}),
                 },
               );
               if (target.kind === "hub") {
@@ -1451,7 +1730,6 @@ export class DaemonSwarmFsHandlers {
           signal,
           {
             ...(explicitLocalCid !== undefined ? { explicitLocalCid } : {}),
-            ...(getFallbackSnapshotCid ? { getFallbackSnapshotCid } : {}),
           },
         );
         const association = await this.ctx.mutex.run(swarmFsMutexKey(url), () =>
@@ -1531,72 +1809,7 @@ export class DaemonSwarmFsHandlers {
       );
     }
 
-    const path = requireString(body, "path");
-    const expect = optionalString(body, "expect");
-    const replace = optionalBoolean(body, "replace");
-    const validator = optionalString(body, "validator");
-
-    if (expect !== undefined && replace) {
-      syntax("Options expect and replace are mutually exclusive.");
-    }
-    if (Object.hasOwn(body, "source")) {
-      const source = requireString(body, "source");
-      if (validator !== undefined)
-        syntax(
-          "Source bindings validate a Content Bundle; validator is only supported with cid.",
-        );
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(
-          (ctx) =>
-            bindPublicationSource(ctx, source, {
-              kind: "fs",
-              swarm: url,
-              name: path,
-              ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
-              ...(replace !== undefined ? { replace } : {}),
-              signal,
-            }),
-          diagnostic,
-        ),
-      );
-    }
-    const cid = exactCid(requireString(body, "cid"));
-
-    if (validator === "template") {
-      const store = await this.ctx.getStore();
-      await inspectTemplate(store, cid);
-    } else if (validator === "app") {
-      const store = await this.ctx.getStore();
-      const bundle = await openBundle(CID.parse(cid), {
-        resolveCid: (key) => store.block.get(key.toString()),
-      });
-      if (bundle.schemaKey !== appSchemaCid.toString()) {
-        throw new HostError(
-          `Expected an App Bundle (${appSchemaCid.toString()}), got ${bundle.schemaKey}.`,
-          2,
-          "INVALID_APP_BUNDLE",
-          "validation",
-        );
-      }
-    } else if (validator === "bundle") {
-      const store = await this.ctx.getStore();
-      await openBundle(CID.parse(cid), {
-        resolveCid: (key) => store.block.get(key.toString()),
-      });
-    } else if (validator !== undefined) {
-      syntax(`Unknown validator "${validator}".`);
-    }
-
-    return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-      this.ctx.withSwarmContext(
-        (ctx) =>
-          setSwarmFsPath(ctx, url, path, cid, {
-            ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
-            ...(replace !== undefined ? { replace } : {}),
-          }),
-        diagnostic,
-      ),
-    );
+    return syntax(`Unknown binding kind "${kind}".`);
   }
 
   async handleSwarmFsRm(
@@ -1623,6 +1836,37 @@ export class DaemonSwarmFsHandlers {
           resolvedSwarmTarget.entry.alias,
           { schemaCid: schema },
         );
+        this.ctx.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
+        return res;
+      }
+      if (kind === "template") {
+        const name = requireString(body, "name");
+        const expect = requireString(body, "expect");
+        const res = await removeHubTemplate(this.ctx.hubManager, {
+          ref: resolvedSwarmTarget.entry.alias,
+          selector: name,
+          expect,
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
+        this.ctx.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
+        return res;
+      }
+      if (kind === "skill") {
+        const globalName = optionalString(body, "globalName");
+        const typesRaw = optionalStringArray(body, "types") ?? [];
+        const types = typesRaw.map((schema) =>
+          this.ctx.state.resolve(schemaAlias(schema), true),
+        );
+        const res = await removeHubSkill(this.ctx.hubManager, {
+          ref: resolvedSwarmTarget.entry.alias,
+          ...(globalName !== undefined ? { globalName } : {}),
+          types,
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
         this.ctx.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
         return res;
       }

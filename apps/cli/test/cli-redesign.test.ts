@@ -517,7 +517,7 @@ describe(
       }
     });
 
-    it("I41: bundled skill.ipab.car seed is valid and free of removed legacy CLI entries", async () => {
+    it("I41: bundled skill.ipab.car seed is valid, accurate, and free of removed legacy CLI entries (BUG-002)", async () => {
       const seed = await seedSkillSource();
       expect(seed.cid).toBeTruthy();
       expect(seed.blocks.size).toBeGreaterThan(0);
@@ -540,16 +540,76 @@ describe(
         "builtin:app.",
         "builtin:node-app.v1",
         "builtin:project-template.v1",
-        "ipab skill list --swarm work",
+        "暂不支持远端 Hub Swarm",
       ]) {
         expect(combined).not.toContain(forbidden);
       }
-      expect(combined).toContain("ipab exec console");
-      expect(combined).toContain("ipab fs get");
-      expect(combined).toContain("ipab session list");
+
+      // 1. FS command inventory matches supported verbs only (no retired fs publish; keep valid template publish & session close --publish)
+      const fsLayerMatch = usageMd.match(
+        /Layer\s+1（共享文件系统）[^`]*`fs`（([^）]+)）/u,
+      );
+      expect(fsLayerMatch).not.toBeNull();
+      const fsVerbs = [...fsLayerMatch![1]!.matchAll(/`([^`]+)`/g)].map(
+        (m) => m[1],
+      );
+      expect(fsVerbs).toEqual([
+        "ls",
+        "stat",
+        "cat",
+        "get",
+        "search",
+        "set",
+        "rm",
+      ]);
+      expect(usageMd).not.toMatch(/\bipab\s+fs\s+publish\b/u);
+      expect(usageMd).toContain("ipab template publish");
+      expect(usageMd).toContain("--publish TARGET");
+
+      // 2. Distinct fs set --json (.cid) vs fs get --json (.cid === .targetCid); never attribute targetCid to fs set
+      expect(usageMd).not.toMatch(
+        /ipab fs set --json[^。\n]*ipab fs get --json[^。\n]*targetCid/su,
+      );
+      expect(usageMd).toMatch(/`ipab fs set --json`\s*返回的\s*`cid`/u);
+      expect(usageMd).toMatch(
+        /`ipab fs get --json`\s*返回的\s*`cid`\s*与\s*`targetCid`\s*相等/u,
+      );
+
+      // 3. bundle_inspect never unwraps Artifacts; --raw still validates; MCP fs_set/fs_rm signatures distinguished
+      expect(usageMd).not.toMatch(/(?<!永不|绝不|不会|不)自动解包\s*Artifact/u);
+      expect(usageMd).toMatch(
+        /`bundle_inspect`[^。]*永不自动解包\s*Artifact/su,
+      );
+      expect(usageMd).toMatch(/`--raw`[^。]*不\s*跳过校验|不\s*跳过验证/su);
+      expect(usageMd).toContain("fs_set(target, cid, expectedCid?)");
+      expect(usageMd).toContain("fs_rm(target, expectedCid?)");
+
+      // 4. All four template renders work without mandatory SDK overrides; SDK params are optional overrides
+      expect(usageMd).not.toMatch(
+        /必填\s*`--param\s+(?:webAppDependency|mcpAppsSdkDependency|openSdkDependency)=/u,
+      );
+      expect(usageMd).toContain("ipab template render node hello");
+      expect(usageMd).toContain(
+        "ipab template render web-app dashboard -o ./my-dashboard",
+      );
+      expect(usageMd).toContain(
+        "ipab template render mcp-app tool-ui -o ./my-mcp-app",
+      );
+      expect(usageMd).toContain(
+        "ipab template render open-app doc-editor -o ./my-open-app",
+      );
       expect(usageMd).toContain("webAppDependency");
       expect(usageMd).toContain("mcpAppsSdkDependency");
       expect(usageMd).toContain("openSdkDependency");
+
+      // 5. Remote Hub catalog support + no implicit installation on discovery/swarm sync
+      expect(usageMd).toContain("ipab skill list --swarm work --refresh");
+      expect(usageMd).toContain("ipab template list --swarm work --refresh");
+      expect(usageMd).toMatch(/绝不[^。]*隐式安装/u);
+
+      expect(combined).toContain("ipab exec console");
+      expect(combined).toContain("ipab fs get");
+      expect(combined).toContain("ipab session list");
       expect(usageMd).toContain("ipab.build.yaml");
     });
 

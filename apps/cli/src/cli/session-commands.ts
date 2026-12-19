@@ -710,6 +710,7 @@ export async function runSessionCommand(
           typeof parsed.options.app === "string"
             ? await prepareCliAppReference(parsed.options.app, {
                 verifyExplicitPathExists: true,
+                allowLocalCwdFallback: !swarmExplicit,
               })
             : undefined;
         const opened = await client.sessions.open({
@@ -798,6 +799,7 @@ export async function runSessionCommand(
       // exec
       const preparedApp = await prepareCliAppReference(first!, {
         verifyExplicitPathExists: true,
+        allowLocalCwdFallback: !swarmExplicit,
       });
       const appArgv = parsed.positional.slice(1);
       const execNoBrowser = Boolean(parsed.options["no-browser"]);

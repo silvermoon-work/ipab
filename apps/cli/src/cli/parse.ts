@@ -7,9 +7,17 @@ import {
   TOP_LEVEL_GROUPS,
   TOP_LEVEL_LEAVES,
 } from "../cli-spec.js";
-import { configKey, parseValue, type GlobalOptions } from "../config.js";
+import {
+  LOCAL_SWARM_ALIAS,
+  configKey,
+  parseValue,
+  rejectLegacySwarmCid,
+  swarmDefaultValue,
+  type GlobalOptions,
+} from "../config.js";
 import type { SessionStatus } from "../daemon-session-registry.js";
 import { HostError, syntax } from "../host-error.js";
+import { isValidHubSwarmAlias } from "../hub-store.js";
 import { templateName } from "../name-reference.js";
 import { exactCid } from "../state.js";
 import { normalizeSwarmFsPath, parseFsReadTarget } from "../swarm-fs-path.js";
@@ -21,6 +29,21 @@ const ROOT_USAGE = "Usage: ipab [--state-dir PATH] COMMAND [ARGS...]";
 const PUBKEY_43_RE = /^[A-Za-z0-9_-]{43}$/;
 const PUBKEY_DASH_PREFIX_RE = /^-[A-Za-z0-9_-]{42}$/;
 const KEBAB_SKILL_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+export function validateSwarmDefaultSelector(value: string): void {
+  if (value === "default" || value === LOCAL_SWARM_ALIAS) {
+    return;
+  }
+  rejectLegacySwarmCid(value);
+  if (
+    value.includes("://") ||
+    URI_SCHEME_RE.test(value) ||
+    !isValidHubSwarmAlias(value)
+  ) {
+    swarmDefaultValue(value);
+  }
+}
 
 export interface Parsed {
   flags: GlobalOptions;
@@ -792,11 +815,12 @@ export function parse(argv: readonly string[]): Parsed {
         }
       }
       if (path === "config set") {
-        parseValue(
-          configKey(result.positional[0]!),
-          result.positional[1],
-          true,
-        );
+        const key = configKey(result.positional[0]!);
+        if (key === "swarm.default") {
+          validateSwarmDefaultSelector(result.positional[1]!);
+        } else {
+          parseValue(key, result.positional[1], true);
+        }
       }
       break;
     }

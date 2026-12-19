@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,10 +10,14 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { runCli, type IO } from "../src/cli.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
+import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
+import { serveDaemon } from "../src/daemon.js";
 import { HostError } from "../src/errors.js";
 import { State } from "../src/state.js";
 import type * as SwarmModule from "../src/swarm.js";
+import { content, importFiles } from "./helpers.js";
 import {
   assertWritableSwarmFsPath,
   commitSwarmPaths,
@@ -527,7 +531,17 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         { recursive: true },
       );
       expect(recSub.entries.map((e) => e.path)).toContain("items/raw");
-      expect(recSub.entries.map((e) => e.path)).toContain(
+      expect(recSub.entries.map((e) => e.path)).not.toContain(
+        "items/bundle/.bundle.yaml",
+      );
+
+      const recSubAll = await listSwarmFsPath(
+        env.context,
+        LOCAL_SWARM_URL,
+        "items",
+        { recursive: true, all: true },
+      );
+      expect(recSubAll.entries.map((e) => e.path)).toContain(
         "items/bundle/.bundle.yaml",
       );
 
@@ -1513,3 +1527,399 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
     }
   });
 });
+
+describe(
+  "local fs set --source ipab:// immutable snapshot end-to-end (BUG-001)",
+  { tags: ["release-e2e"] },
+  () => {
+    it(
+      "binds fresh and CAS-replaced snapshots, preserves HEAD/siblings on conflicts, and survives source mutation + GC",
+      { timeout: 30_000 },
+      async () => {
+        const root = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-bug001-local-"),
+        );
+        const home = join(root, "home");
+        const stateDir = join(root, "state");
+        const storeDir = join(root, "store");
+        const env: NodeJS.ProcessEnv = {
+          HOME: home,
+          USERPROFILE: home,
+          IPAB_STORE_DIR: storeDir,
+        };
+        const service = await DaemonService.create({
+          stateDir,
+          env,
+        });
+        const closeServer = await serveDaemon(stateDir, {
+          port: 0,
+          env,
+          publishEndpoint: true,
+          apiHandler: createDaemonApiHandler(service),
+        });
+        const cli = async (args: string[]) => {
+          const out: string[] = [];
+          const err: string[] = [];
+          const io: IO = {
+            out: (t) => out.push(t),
+            outBytes: () => {},
+            err: (t) => err.push(t),
+            tty: false,
+            stdoutIsTty: false,
+            columns: () => 100,
+            confirm: () => Promise.resolve(true),
+            readSecret: () => Promise.resolve(""),
+          };
+          const code = await runCli(
+            ["--state-dir", stateDir, "--store-data-dir", storeDir, ...args],
+            io,
+            env,
+          );
+          return { code, out: out.join("\n"), err: err.join("\n") };
+        };
+        try {
+          const store = await service.getStore();
+          const cidA = (await content(store, { payload: "A" })).root;
+          const cidB = (await content(store, { payload: "B" })).root;
+          const cidC = (await content(store, { payload: "C" })).root;
+          const cidSib = await importFiles(store, { "sib.txt": "sibling" });
+
+          expect(
+            (await cli(["fs", "set", "notes/a", cidA, "--json"])).code,
+          ).toBe(0);
+          expect(
+            (await cli(["fs", "set", "notes/target", cidB, "--json"])).code,
+          ).toBe(0);
+          expect(
+            (await cli(["fs", "set", "notes/sibling", cidSib, "--json"])).code,
+          ).toBe(0);
+
+          // 1. Fresh copy from ipab://local/notes/a
+          const fresh = await cli([
+            "fs",
+            "set",
+            "notes/copy",
+            "--source",
+            "ipab://local/notes/a",
+            "--json",
+          ]);
+          expect(fresh.code, fresh.err).toBe(0);
+          expect((JSON.parse(fresh.out) as { cid: string }).cid).toBe(cidA);
+
+          // 2. Authorized CAS replacement B -> A with --expect B
+          const casReplace = await cli([
+            "fs",
+            "set",
+            "notes/target",
+            "--source",
+            "ipab://local/notes/a",
+            "--expect",
+            cidB,
+            "--json",
+          ]);
+          expect(casReplace.code, casReplace.err).toBe(0);
+          expect((JSON.parse(casReplace.out) as { cid: string }).cid).toBe(
+            cidA,
+          );
+
+          const headBeforeNeg = (
+            JSON.parse(
+              (await cli(["swarm", "status", "--swarm", "local", "--json"]))
+                .out,
+            ) as { valueCid: string }
+          ).valueCid;
+          expect(headBeforeNeg).toBeTruthy();
+
+          // 3. Stale --expect B exits 3 PATH_CONFLICT
+          const stale = await cli([
+            "fs",
+            "set",
+            "notes/target",
+            "--source",
+            "ipab://local/notes/a",
+            "--expect",
+            cidB,
+            "--json",
+          ]);
+          expect(stale.code).toBe(3);
+          expect(JSON.parse(stale.out)).toMatchObject({
+            code: "PATH_CONFLICT",
+          });
+
+          // 4. Occupied-different without authorization exits 3 PATH_CONFLICT
+          expect(
+            (await cli(["fs", "set", "notes/other", cidB, "--json"])).code,
+          ).toBe(0);
+          const headBeforeConflict = (
+            JSON.parse(
+              (await cli(["swarm", "status", "--swarm", "local", "--json"]))
+                .out,
+            ) as { valueCid: string }
+          ).valueCid;
+          const occupiedDiff = await cli([
+            "fs",
+            "set",
+            "notes/other",
+            "--source",
+            "ipab://local/notes/a",
+            "--json",
+          ]);
+          expect(occupiedDiff.code).toBe(3);
+          expect(JSON.parse(occupiedDiff.out)).toMatchObject({
+            code: "PATH_CONFLICT",
+          });
+
+          // 5. Conflicting --expect and --replace exits 2
+          const conflictingFlags = await cli([
+            "fs",
+            "set",
+            "notes/other",
+            "--source",
+            "ipab://local/notes/a",
+            "--expect",
+            cidB,
+            "--replace",
+            "--json",
+          ]);
+          expect(conflictingFlags.code).toBe(2);
+
+          // HEAD and sibling remain untouched after failures
+          const headAfterNeg = (
+            JSON.parse(
+              (await cli(["swarm", "status", "--swarm", "local", "--json"]))
+                .out,
+            ) as { valueCid: string }
+          ).valueCid;
+          expect(headAfterNeg).toBe(headBeforeConflict);
+          expect(
+            (
+              JSON.parse(
+                (await cli(["fs", "stat", "notes/sibling", "--json"])).out,
+              ) as { cid: string }
+            ).cid,
+          ).toBe(cidSib);
+
+          // 6. Matching --replace is idempotent no-op
+          const noop = await cli([
+            "fs",
+            "set",
+            "notes/copy",
+            "--source",
+            "ipab://local/notes/a",
+            "--replace",
+            "--json",
+          ]);
+          expect(noop.code, noop.err).toBe(0);
+          expect(JSON.parse(noop.out)).toMatchObject({
+            cid: cidA,
+            changed: false,
+          });
+
+          // 7. Mutate source notes/a -> C, run GC, export copy: exact A bytes, not C
+          expect(
+            (await cli(["fs", "set", "notes/a", cidC, "--replace", "--json"]))
+              .code,
+          ).toBe(0);
+          expect((await cli(["store", "gc", "--json"])).code).toBe(0);
+
+          const outDir = join(root, "exported-copy");
+          const exp = await cli([
+            "fs",
+            "get",
+            "notes/copy",
+            "-o",
+            outDir,
+            "--json",
+          ]);
+          expect(exp.code, exp.err).toBe(0);
+          expect(
+            JSON.parse(await readFile(join(outDir, "data.json"), "utf8")),
+          ).toEqual({ payload: "A" });
+        } finally {
+          await closeServer();
+          await service.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "hides dot entries unless --all across named local, direct ipfs://, recursive, hidden subtree, and MCP fs_ls (BUG-011)",
+      { timeout: 30_000 },
+      async () => {
+        const root = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-bug011-local-"),
+        );
+        const home = join(root, "home");
+        const stateDir = join(root, "state");
+        const storeDir = join(root, "store");
+        const env: NodeJS.ProcessEnv = {
+          HOME: home,
+          USERPROFILE: home,
+          IPAB_STORE_DIR: storeDir,
+        };
+        const service = await DaemonService.create({
+          stateDir,
+          env,
+        });
+        const closeServer = await serveDaemon(stateDir, {
+          port: 0,
+          env,
+          publishEndpoint: true,
+          apiHandler: createDaemonApiHandler(service),
+        });
+        const cli = async (args: string[]) => {
+          const out: string[] = [];
+          const err: string[] = [];
+          const chunks: Buffer[] = [];
+          const io: IO = {
+            out: (t) => out.push(t),
+            outBytes: (bytes) => {
+              chunks.push(Buffer.from(bytes));
+            },
+            err: (t) => err.push(t),
+            tty: false,
+            stdoutIsTty: false,
+            columns: () => 100,
+            confirm: () => Promise.resolve(true),
+            readSecret: () => Promise.resolve(""),
+          };
+          const code = await runCli(
+            ["--state-dir", stateDir, "--store-data-dir", storeDir, ...args],
+            io,
+            env,
+          );
+          return {
+            code,
+            out: out.join("\n"),
+            rawOut: Buffer.concat(chunks).toString("utf8"),
+            err: err.join("\n"),
+          };
+        };
+        try {
+          const store = await service.getStore();
+          const bundleCid = (await content(store, { hello: "dot-test" })).root;
+          const hiddenChildCid = await importFiles(store, {
+            "visible-in-hidden.txt": "inside-dot-dir",
+            ".nested-dot.txt": "deep-dot",
+          });
+          expect(
+            (await cli(["fs", "set", "notes/a", bundleCid, "--json"])).code,
+          ).toBe(0);
+          expect(
+            (
+              await cli([
+                "fs",
+                "set",
+                "notes/.secret",
+                hiddenChildCid,
+                "--json",
+              ])
+            ).code,
+          ).toBe(0);
+
+          const lsNames = async (args: string[]) => {
+            const res = await cli(["fs", "ls", ...args, "--json"]);
+            expect(res.code, res.err).toBe(0);
+            const parsed = JSON.parse(res.out) as {
+              entries: Array<{ name: string; path: string }>;
+            };
+            return {
+              names: parsed.entries.map((e) => e.name),
+              paths: parsed.entries.map((e) => e.path),
+            };
+          };
+
+          // 1. Named Bundle: default hides .bundle.yaml & .bundle-type.yaml; --all reveals them
+          expect((await lsNames(["notes/a"])).names).toEqual(["data.json"]);
+          expect((await lsNames(["notes/a", "--all"])).names).toEqual([
+            ".bundle-type.yaml",
+            ".bundle.yaml",
+            "data.json",
+          ]);
+
+          // 2. Named directory with hidden subtree: all 4 (all × recursive) combinations
+          expect((await lsNames(["notes"])).names).toEqual(["a"]);
+          expect((await lsNames(["notes", "--all"])).names).toEqual([
+            ".secret",
+            "a",
+          ]);
+          expect((await lsNames(["notes", "--recursive"])).paths).toEqual([
+            "notes/a",
+            "notes/a/data.json",
+          ]);
+          expect(
+            (await lsNames(["notes", "--recursive", "--all"])).paths,
+          ).toEqual([
+            "notes/.secret",
+            "notes/.secret/.nested-dot.txt",
+            "notes/.secret/visible-in-hidden.txt",
+            "notes/a",
+            "notes/a/.bundle-type.yaml",
+            "notes/a/.bundle.yaml",
+            "notes/a/data.json",
+          ]);
+
+          // 3. Explicitly named hidden directory lists visible children by default
+          expect((await lsNames(["notes/.secret"])).names).toEqual([
+            "visible-in-hidden.txt",
+          ]);
+          expect((await lsNames(["notes/.secret", "--all"])).names).toEqual([
+            ".nested-dot.txt",
+            "visible-in-hidden.txt",
+          ]);
+
+          // 4. Direct ipfs:// CID: all 4 (all × recursive) combinations
+          expect((await lsNames([`ipfs://${bundleCid}`])).names).toEqual([
+            "data.json",
+          ]);
+          expect(
+            (await lsNames([`ipfs://${bundleCid}`, "--all"])).names,
+          ).toEqual([".bundle-type.yaml", ".bundle.yaml", "data.json"]);
+          expect(
+            (await lsNames([`ipfs://${bundleCid}`, "--recursive"])).paths,
+          ).toEqual(["data.json"]);
+          expect(
+            (await lsNames([`ipfs://${bundleCid}`, "--recursive", "--all"]))
+              .paths,
+          ).toEqual([".bundle-type.yaml", ".bundle.yaml", "data.json"]);
+
+          // 5. MCP backend fsLs parity
+          const mcpBackend = service.createMcpBackend();
+          const mcpDefault = (await mcpBackend.fsLs({
+            target: "notes/a",
+            all: false,
+            recursive: false,
+          })) as { entries: Array<{ name: string }> };
+          expect(mcpDefault.entries.map((e) => e.name)).toEqual(["data.json"]);
+          const mcpAll = (await mcpBackend.fsLs({
+            target: "notes/a",
+            all: true,
+            recursive: false,
+          })) as { entries: Array<{ name: string }> };
+          expect(mcpAll.entries.map((e) => e.name)).toEqual([
+            ".bundle-type.yaml",
+            ".bundle.yaml",
+            "data.json",
+          ]);
+
+          // 6. Hidden control files remain explicitly addressable via stat and cat
+          const statDot = await cli([
+            "fs",
+            "stat",
+            "notes/a/.bundle.yaml",
+            "--json",
+          ]);
+          expect(statDot.code, statDot.err).toBe(0);
+          const catDot = await cli(["fs", "cat", "notes/a/.bundle.yaml"]);
+          expect(catDot.code, catDot.err).toBe(0);
+          expect(catDot.rawOut).toContain("Fixture");
+        } finally {
+          await closeServer();
+          await service.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);

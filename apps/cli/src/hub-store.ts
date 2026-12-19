@@ -211,9 +211,13 @@ function normalizeStoreHubUrl(raw: string): string {
   return `${url.origin}${trimmedPath}`;
 }
 
+export function isValidHubSwarmAlias(value: string): boolean {
+  return value.length > 0 && value.length <= 64 && !/[\s/\\]/.test(value);
+}
+
 function normalizeEntry(raw: HubSwarmEntry): HubSwarmEntry {
   const alias = raw.alias.trim();
-  if (!alias || alias.length > 64 || /[\s/\\]/.test(alias)) {
+  if (!isValidHubSwarmAlias(alias)) {
     throw new HostError(
       `Invalid Hub Swarm alias "${raw.alias}".`,
       2,

@@ -1351,3 +1351,139 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     }
   });
 });
+
+describe(
+  "walkUnixfsTree skipDotEntries option (BUG-011)",
+  { tags: ["unit"] },
+  () => {
+    it("hides dot entries and hidden subtrees at every depth while preserving non-dot root skips, a.b files, and default unfiltered behavior", async () => {
+      const blocks = new Map<string, Uint8Array>();
+      const put = (cid: CID, bytes: Uint8Array) => {
+        blocks.set(cid.toV1().toString(), bytes);
+        return Promise.resolve(cid.toV1());
+      };
+      const putRawMem = async (text: string) => {
+        const bytes = new TextEncoder().encode(text);
+        const cid = CID.createV1(rawCodec.code, await sha256.digest(bytes));
+        return put(cid, bytes);
+      };
+      const memStore = {
+        block: {
+          get: (key: string) => {
+            const bytes = blocks.get(key);
+            if (!bytes) return Promise.reject(new Error(`missing ${key}`));
+            return Promise.resolve(bytes);
+          },
+        },
+      } as unknown as IpfsStore;
+
+      const visLeaf = await putRawMem("visible");
+      const dotLeaf = await putRawMem("hidden");
+      const metaLeaf = await putRawMem("meta");
+
+      const hiddenDir = await encodeUnixfsDirectory([
+        { Name: "inside-hidden.txt", Hash: visLeaf, Tsize: 7 },
+      ]);
+      await put(hiddenDir.cid, hiddenDir.bytes);
+
+      const bundleDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: dotLeaf, Tsize: 6 },
+        { Name: ".bundle-type.yaml", Hash: dotLeaf, Tsize: 6 },
+        { Name: ".other", Hash: dotLeaf, Tsize: 6 },
+        { Name: ".secret-dir", Hash: hiddenDir.cid, Tsize: hiddenDir.tsize },
+        { Name: "a.b", Hash: visLeaf, Tsize: 7 },
+        { Name: "data.json", Hash: visLeaf, Tsize: 7 },
+      ]);
+      await put(bundleDir.cid, bundleDir.bytes);
+
+      const root = await encodeUnixfsDirectory([
+        { Name: "entry.json", Hash: metaLeaf, Tsize: 4 },
+        { Name: ".root-hidden", Hash: hiddenDir.cid, Tsize: hiddenDir.tsize },
+        { Name: "notes", Hash: bundleDir.cid, Tsize: bundleDir.tsize },
+      ]);
+      await put(root.cid, root.bytes);
+
+      // Default (skipDotEntries omitted -> false): includes all dot entries and hidden subtrees
+      const defaultWalk = await walkUnixfsTree(memStore, root.cid);
+      expect(defaultWalk.entries.map((e) => e.path)).toEqual([
+        ".root-hidden",
+        ".root-hidden/inside-hidden.txt",
+        "entry.json",
+        "notes",
+        "notes/.bundle-type.yaml",
+        "notes/.bundle.yaml",
+        "notes/.other",
+        "notes/.secret-dir",
+        "notes/.secret-dir/inside-hidden.txt",
+        "notes/a.b",
+        "notes/data.json",
+      ]);
+
+      // skipDotEntries: true + skipRootFiles: non-dot root protection works alongside dot skipping
+      const filtered = await walkUnixfsTree(memStore, root.cid, {
+        skipRootFiles: new Set(["entry.json"]),
+        skipDotEntries: true,
+      });
+      expect(filtered.truncated).toBe(false);
+      expect(filtered.skippedSubtrees).toBe(0);
+      expect(filtered.entries.map((e) => e.path)).toEqual([
+        "notes",
+        "notes/a.b",
+        "notes/data.json",
+      ]);
+
+      // Explicitly walking a hidden directory lists its visible children
+      const explicitHidden = await walkUnixfsTree(memStore, hiddenDir.cid, {
+        skipDotEntries: true,
+        prefix: ".root-hidden",
+      });
+      expect(explicitHidden.entries.map((e) => e.path)).toEqual([
+        ".root-hidden/inside-hidden.txt",
+      ]);
+    });
+  },
+);
+
+describe(
+  "walkUnixfsTree skipDotEntries avoids reading hidden children (BUG-011)",
+  { tags: ["mock"] },
+  () => {
+    it("never reads hidden child blocks or charges node budget/skippedSubtrees even when hidden blocks are missing", async () => {
+      const missingHiddenDirCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(new TextEncoder().encode("missing-hidden-dir")),
+      );
+      const visibleFileBytes = new TextEncoder().encode("ok");
+      const visibleFileCid = CID.createV1(
+        rawCodec.code,
+        await sha256.digest(visibleFileBytes),
+      );
+      const root = await encodeUnixfsDirectory([
+        { Name: ".missing-dir", Hash: missingHiddenDirCid, Tsize: 10 },
+        { Name: "visible.txt", Hash: visibleFileCid, Tsize: 2 },
+      ]);
+      const readCids: string[] = [];
+      const mockStore = {
+        block: {
+          get: (key: string) => {
+            readCids.push(key);
+            if (key === root.cid.toV1().toString()) {
+              return Promise.resolve(root.bytes);
+            }
+            return Promise.reject(new Error(`unexpected read: ${key}`));
+          },
+        },
+      } as unknown as IpfsStore;
+
+      const res = await walkUnixfsTree(mockStore, root.cid, {
+        skipDotEntries: true,
+        maxNodes: 1,
+      });
+      expect(res.truncated).toBe(false);
+      expect(res.skippedSubtrees).toBe(0);
+      expect(res.entries.map((e) => e.path)).toEqual(["visible.txt"]);
+      expect(readCids).toEqual([root.cid.toV1().toString()]);
+      expect(readCids).not.toContain(missingHiddenDirCid.toV1().toString());
+    });
+  },
+);

@@ -17,7 +17,10 @@ export interface PreparedCliAppReference {
 
 export async function prepareCliAppReference(
   input: string,
-  options: { readonly verifyExplicitPathExists?: boolean } = {},
+  options: {
+    readonly verifyExplicitPathExists?: boolean;
+    readonly allowLocalCwdFallback?: boolean;
+  } = {},
 ): Promise<PreparedCliAppReference> {
   const classified = classifyAppReference(input);
   switch (classified.kind) {
@@ -43,14 +46,16 @@ export async function prepareCliAppReference(
       return { app: candidate };
     }
     case "bare-app-name": {
-      const candidate = resolve(classified.name);
-      try {
-        const stat = await lstat(candidate);
-        if (stat.isDirectory() && !stat.isSymbolicLink()) {
-          return { app: classified.name, appLocalFallbackPath: candidate };
+      if (options.allowLocalCwdFallback) {
+        const candidate = resolve(classified.name);
+        try {
+          const stat = await lstat(candidate);
+          if (stat.isDirectory() && !stat.isSymbolicLink()) {
+            return { app: classified.name, appLocalFallbackPath: candidate };
+          }
+        } catch {
+          /* No local fallback directory. */
         }
-      } catch {
-        /* No local fallback directory. */
       }
       return { app: classified.name };
     }

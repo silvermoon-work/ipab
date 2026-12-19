@@ -596,6 +596,23 @@ export class DaemonService {
     return this.runsCoordinator.resolveMcpSwarmRef(explicit);
   }
 
+  private async resolveMcpCatalogSwarmUrl(explicit?: string): Promise<string> {
+    const trimmedExplicit = explicit?.trim();
+    if (trimmedExplicit) {
+      return (await this.swarmFsHandlers.resolveTargetSwarm(trimmedExplicit))
+        .url;
+    }
+    const defaultItem = this.effectiveItems({ includeSecrets: false }).find(
+      (entry) => entry.key === "swarm.default",
+    );
+    const effectiveRef =
+      typeof defaultItem?.value === "string" &&
+      defaultItem.value.trim().length > 0
+        ? defaultItem.value.trim()
+        : LOCAL_SWARM_ALIAS;
+    return (await this.swarmFsHandlers.resolveTargetSwarm(effectiveRef)).url;
+  }
+
   private isPathNotFoundError(cause: unknown): boolean {
     return (
       cause instanceof HostError &&
@@ -830,10 +847,10 @@ export class DaemonService {
           await this.swarmFsHandlers.resolveTargetSwarm(effectiveSwarmRef);
         const primaryLabel = this.formatSwarmDisplayLabel(primaryTarget);
         const searchedSwarms = [primaryLabel];
+        const allowImplicitFallback =
+          params.allowLocalSwarmFallback && !params.swarmExplicit;
         const shouldFallbackToLocal =
-          params.allowLocalSwarmFallback &&
-          !params.swarmExplicit &&
-          !isLocalSwarm(primaryTarget.url);
+          allowImplicitFallback && !isLocalSwarm(primaryTarget.url);
 
         let found: { readonly cid: string; readonly appPath: string } | null;
         try {
@@ -910,7 +927,7 @@ export class DaemonService {
           }
         }
 
-        if (params.appLocalFallbackPath) {
+        if (allowImplicitFallback && params.appLocalFallbackPath) {
           if (!params.owner || !params.snapshotSession) {
             return {
               cid: null,
@@ -1419,6 +1436,8 @@ export class DaemonService {
       resolveMcpSwarmRef: (explicit) => this.resolveMcpSwarmRef(explicit),
       resolveMcpSwarmUrl: (explicit) =>
         this.runsCoordinator.resolveMcpSwarmUrl(explicit),
+      resolveMcpCatalogSwarmUrl: (explicit) =>
+        this.resolveMcpCatalogSwarmUrl(explicit),
       defaultSwarmForMcpTarget: (target, swarm, allowTrailingSlash) =>
         this.runsCoordinator.defaultSwarmForMcpTarget(
           target,

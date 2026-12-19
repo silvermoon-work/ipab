@@ -73,7 +73,6 @@ export interface DaemonSwarmFsSetRequestDto {
   readonly name?: string;
   readonly cid?: string;
   readonly source?: string;
-  readonly appLocalFallbackPath?: string;
   readonly expect?: string;
   readonly replace?: boolean;
   readonly validator?: "template" | "app" | "bundle";

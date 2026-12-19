@@ -1673,12 +1673,12 @@ export class HubClient {
       const walk = async (dirCid: CID, prefix: string): Promise<void> => {
         const links = await listUnixfsDirectoryLinks(store, dirCid);
         const childEntries = [...links.entries()]
-          .filter(
-            ([name]) =>
-              prefix !== "" ||
-              Boolean(options?.all) ||
-              !ROOT_METADATA_FILES.has(name),
-          )
+          .filter(([name]) => {
+            if (options?.all) return true;
+            if (name.startsWith(".")) return false;
+            if (prefix === "" && ROOT_METADATA_FILES.has(name)) return false;
+            return true;
+          })
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
         // Batch-prefetch child blocks so listing doesn't do N serial RTTs.

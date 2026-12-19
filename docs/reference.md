@@ -120,8 +120,12 @@ ipab fs rm PATH [--expect OLD_CID]
 ```
 
 - **`fs ls` / `fs stat` / `fs cat`**：支持 Swarm 路径、`ipab://<swarm>/<path>`
-  URI 及不可变内容直读 `ipfs://<CID>[/<subpath>]`。对 Content Bundle
-  路径执行 `fs cat`（或显式 `--entry`）时，默认自动解包并流式输出
+  URI 及不可变内容直读 `ipfs://<CID>[/<subpath>]`。`fs ls` 默认在所有层级隐藏
+  `.` 开头条目（如 `.bundle.yaml`、`.bundle-type.yaml`、`.hidden`）及 Swarm
+  根目录受保护元数据（覆盖本地、直读 `ipfs://`、Remote Hub 在线／离线与
+  `--recursive`），传入 `--all` 全部显示；显式指定隐藏目录路径时列举其可见子项。
+  对 Content Bundle 路径执行 `fs cat`（或显式
+  `--entry`）时，默认自动解包并流式输出
   `manifest.entry` 正文（传入 `--raw` 且不带 `--entry` 时保留原始视图）；同时
   支持 `--offset N`、`--bytes N`（1..67108864）与 `--raw`（允许向 TTY
   输出二进制及读取原始 IPLD 块），不支持 `--json`（退出码
@@ -139,8 +143,11 @@ ipab fs rm PATH [--expect OLD_CID]
   `--prefix`、`--kind`、`--schema`（含
   `builtin://schema/<name>`）、`--limit`（1..100）、`--offset` 及 `--refresh` /
   `--no-refresh`。
-- **`fs set`**：直接绑定原始 CID 或本地 `--source`
-  到路径；覆盖已有不同路径须 `--expect OLD_CID` 或
+- **`fs set`**：直接绑定原始 CID 或 `--source`（本地文件／目录／CAR，或
+  `ipab://<swarm>/<path>` 命名目标，如
+  `ipab fs set notes/copy --source ipab://local/notes/a`；命名来源按解析当下
+  CID 复制为不可变快照，源路径后续变更不影响副本，不接受 `ipfs://` 作为
+  `--source`）；覆盖已有不同路径须 `--expect OLD_CID` 或
   `--replace`（否则退出码 `3`）。
 - **`fs rm`**：移除路径并自动裁剪空父目录（永不删除 `/`
   或受保护的根元数据文件）；传 `--expect OLD_CID` 时校验当前 CID 匹配。
@@ -183,10 +190,14 @@ ipab exec --no-browser --wait ./dist/app.car --help
   2. 合法裸 App 短名 `<name>`：**优先解析
      `ipab/apps/<name>`**（即使 CLI 当前工作目录存在同名文件夹也绝不提前 `lstat`
      劫持）；
-  3. 未命中时的回退边界：目录／绑定管理入口（`ipab app inspect`、`app_inspect`、`ipab binding set`、`binding_set`）严格限定在指定或当前默认 Swarm，不跨 Swarm 回退；启动入口（`ipab exec`、`session_exec`、`ipab open --app`、`session_open(app)`）在**未显式传入
-     `--swarm` / `swarm`** 且默认 Swarm 非 `local` 且该 Swarm 不含
-     `ipab/apps/<name>` 时，回退查询 `local` Swarm 的
-     `ipab/apps/<name>`，仍未命中再回退 CLI 当前工作目录中存在的同名本地目录。
+  3. 未命中时的回退边界：目录／绑定管理入口（`ipab app inspect`、`app_inspect`、`ipab binding set`、`binding_set`）严格限定在指定或当前默认 Swarm，绝不跨 Swarm 也绝不回退 CLI
+     cwd 本地目录（如需本地目录或 `.car` 请显式传 `./name`、绝对路径或
+     `*.car`；MCP `app_*`/`binding_*` 工具省略 `swarm` 时遵循当前有效
+     `swarm.default`）；启动入口（`ipab exec`、`session_exec`、`ipab open --app`、`session_open(app)`）仅在**未显式传入
+     `--swarm` / `swarm`** 时允许回退：若主目标 Swarm 非 `local` 且不含
+     `ipab/apps/<name>`，先回退查询 `local` Swarm 的
+     `ipab/apps/<name>`，CLI 仍未命中再回退当前工作目录中存在的同名本地目录（MCP 永不回退 cwd；显式
+     `--swarm` / `swarm` 时直接失败返回 `1/NOT_FOUND`）。
 - `binding` 管理 Swarm 中的 Schema → App 默认绑定（省略 `--swarm`
   使用默认 Swarm，`set`/`rm` 可重复 `--swarm`）。`binding list`
   默认仅列已绑定类型，传 `--all` 展示候选 App 声明的全部未绑定类型，支持
@@ -230,11 +241,14 @@ ipab template rm team/node --expect OLD_TARGET_CID --swarm work
 ipab template render node hello [-o|--output DIR] [--description TEXT] [--param KEY=VALUE]...
 ```
 
-`template` 通过所选 Swarm 根配置的 `templatePath`
-解析与维护模板。`template render TEMPLATE NAME [-o|--output DIR]` 省略
-`-o`/`--output` 时输出到
-`./NAME`（须为新目录或空目录），校验参数与默认值并仅渲染
-`project/`，不执行 hooks 或安装依赖。
+`template` 通过所选 Swarm（含本地 `local` 与 Remote Hub Swarm）根配置的
+`templatePath` 解析与维护模板。Remote Hub 上支持原子 `publish` / `rm`（单次
+`/v1/fs/mutate` 路径 CAS）以及在线／已验证离线缓存读取（`--refresh` 强制联机
+校验，`--no-refresh` 复用已预热快照不推进 HEAD，默认联机并在断网时只读回退已
+验证缓存，离线禁止写入）。`template render TEMPLATE NAME [-o|--output DIR]`
+支持本地与 Remote Hub 模板选择器及 `ipab://` URI，省略 `-o`/`--output` 时输出
+到 `./NAME`（须为新目录或空目录），校验参数与默认值并仅渲染 `project/`，不执
+行 hooks 或安装依赖。
 
 ### 本地 Store 空间、GC 与上游 Gateway
 
@@ -834,16 +848,21 @@ Swarm 在 `skillPath`（默认 `ipab/skills`）下分为
   URI 或本地
   `.car`/目录查询关联的 Type Skill；未关联退出码 `1`（`SKILL_NOT_FOUND`）。
 - `skill set SKILL [--global] [--schema SCHEMA]... [--replace]` 与
-  `skill rm [NAME] [--schema SCHEMA]...` 在单次 HEAD
-  CAS 中原子写入/移除全局与类型 Skill 关联（不触发 `skills@1.9.1` 门禁）。
-- `skill sync [NAMES...]` 仅扫描 `<skillPath>/global/*`：无 Name 同步所有发现的
-  Global Skills；指定 `ipab code-review` 等 frontmatter 安装名或完整共享 Name
-  （`ipab/skills/global/ipab`）时，从同一已验证快照选择子集；重复身份错误，缺失选择器按普通名称缓存规则刷新一次。
-  重复 `--agent AGENT`
+  `skill rm [NAME] [--schema SCHEMA]...` 在本地 Swarm 与 Remote Hub Swarm 均
+  通过单次原子 HEAD / `/v1/fs/mutate` 路径 CAS 写入或移除全局与类型 Skill 关
+  联（绝不触发 `skills@1.9.1` 门禁或隐式安装；Remote Hub 上混合更新同样对已
+  匹配链接加 CAS 预期保护，任一缺失目标在 `skill rm` 中整批拒绝）。
+- `skill sync [NAMES...]` 仅扫描 `<skillPath>/global/*`（支持本地与 Remote Hub
+  Swarm；`swarm sync` 仅同步远端已验证缓存，绝不隐式安装全局 Skills）：无 Name
+  同步所有发现的 Global Skills；指定 `ipab code-review` 等 frontmatter 安装名
+  或完整共享 Name（`ipab/skills/global/ipab`）时，从同一已验证快照选择子集；
+  重复身份错误，缺失选择器按普通名称缓存规则刷新一次。重复 `--agent AGENT`
   选择目标；省略时仅安装到 universal（`~/.agents/skills`），
   不自动按检测结果扩展。doctor 的随包引导安装则显式选择检测到的全局 Agents，
   不启用覆盖。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
-  无 `--all`。`--refresh`／`--no-refresh` 沿用名称缓存规则。
+  无 `--all`。Remote Hub 上 `--refresh` 强制联机验证，`--no-refresh` 复用已预
+  热已验证快照不推进 HEAD，默认联机并在断网时只读回退已验证缓存（不覆盖上次
+  成功同步时间戳）。
 
 ```sh
 ipab skill list --swarm work
@@ -962,7 +981,7 @@ ipab daemon run      # 前台运行（不支持 --json）
 | `session.retentionDefaultTtlSeconds`  | `1800`    | 后台保留租约默认 TTL 秒数（`1..86400`）；`IPAB_SESSION_RETENTION_DEFAULT_TTL_SECONDS`                                                                                                         |
 | `session.retentionMaxTtlSeconds`      | `86400`   | 后台保留租约上限 TTL 秒数（`60..604800`）；`IPAB_SESSION_RETENTION_MAX_TTL_SECONDS`                                                                                                           |
 | `session.reclaimRetainedOnCritical`   | `false`   | 极端内存压力且无普通可回收候选时是否允许回收 `background_retained` 会话；`IPAB_SESSION_RECLAIM_RETAINED_ON_CRITICAL`                                                                          |
-| `swarm.default`                       | `local`   | 默认 Swarm 别名或 URL                                                                                                                                                                         |
+| `swarm.default`                       | `local`   | 默认 Swarm 选择器（`local`、已注册别名、规范 URL 或 `default`，持久化为规范 URL；如 `ipab config set swarm.default local` 保存用户覆盖，`ipab config reset swarm.default` 移除覆盖）          |
 | `swarm.syncInterval`                  | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                                                                             |
 | `store.gateway`                       | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                                                                                   |
 | `history.enabled`                     | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                                                                          |

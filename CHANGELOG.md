@@ -8,6 +8,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Align all seven core package versions and four template CLI dependency
+  defaults on `main` at `0.2.0-rc.0`. npm publication remains exclusive to
+  dedicated `release/*` branches.
+- Remove `fs publish`, `POST /v1/publish`, Artifact wrapper exports, implicit
+  Artifact unwrapping, and version-chain traversal/retention in favor of direct
+  `fs set` CID binding and CAS (`--expect` / `--replace`). Legacy wrapper
+  Bundles are treated as ordinary Bundles with no automatic migration; blocks
+  referenced only via JSON `value`/`previous` strings are no longer protected by
+  GC, so back up or explicitly re-bind needed payloads before running
+  `ipab store gc`.
+
+### Fixed
+
+- Ensure composed `AbortSignal` listeners in `@ipab/ipfs-store` are cleaned up
+  without leaking and allow queued `observeRetention` calls to cancel promptly.
+
 ## [0.2.0-rc.0] - 2026-12-18
 
 ### Breaking Changes

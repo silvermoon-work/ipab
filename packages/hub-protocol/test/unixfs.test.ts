@@ -540,10 +540,10 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         listUnixfsDirectory(store, rawSubShardCid),
       ).rejects.toMatchObject({ code: "INVALID_REQUEST", status: 400 });
 
-      // extractBundleReferencedCids supports HAMT-sharded artifact bundle roots.
+      // extractBundleReferencedCids treats ordinary JSON bundles (including legacy Artifact wrappers) as opaque.
       const manifestBytes = new TextEncoder().encode(
         `${JSON.stringify({
-          title: "HAMT Artifact",
+          title: "HAMT Generic Bundle",
           entry: "entry.json",
           type: ".bundle-type.yaml",
         })}\n`,
@@ -553,10 +553,20 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         await sha256.digest(manifestBytes),
       );
       await store.put(manifestCid, manifestBytes);
-      const { artifactType } =
-        await import("@ipab/bundle/swarm-state/contract");
       const typeBytes = new TextEncoder().encode(
-        `${JSON.stringify(artifactType)}\n`,
+        `${JSON.stringify({
+          contentType: "application/json",
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["value", "timestamp"],
+            properties: {
+              value: { type: "string", minLength: 1, maxLength: 128 },
+              previous: { type: "string", minLength: 1, maxLength: 128 },
+              timestamp: { type: "string", format: "date-time" },
+            },
+          },
+        })}\n`,
       );
       const typeCid = CID.createV1(
         rawCodec.code,
@@ -607,10 +617,7 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         hamtBundleCid,
         dagPb.decode(hamtBundleBytes),
       );
-      expect(refs.map((cid) => cid.toString())).toEqual([
-        aCid.toString(),
-        bCid.toString(),
-      ]);
+      expect(refs).toEqual([]);
     } finally {
       await store.close();
     }
@@ -967,7 +974,7 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     }
   });
 
-  it("extracts App and Artifact bundle CID refs and handles malformed/non-matching bundles gracefully", async () => {
+  it("extracts App source.cid refs only and handles malformed/non-matching bundles gracefully", async () => {
     const store = await createTempStore();
     try {
       const targetCid = await putRaw(store, "app-source");
@@ -1144,26 +1151,58 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
       );
       expect(appRefs.map((c) => c.toString())).toEqual([targetCid.toString()]);
 
-      // Artifact bundle with duplicate CIDs deduplicates; non-object entry returns []; invalid CID throws
-      const { artifactType } =
-        await import("@ipab/bundle/swarm-state/contract");
-      const dupArtCidStr = await createJsonBundle(store, artifactType, {
-        value: targetCid.toString(),
-        previous: targetCid.toString(),
-        timestamp: "2026-12-17T00:00:00.000Z",
-      });
-      const dupArtCid = CID.parse(dupArtCidStr);
+      // Ordinary / legacy wrapper JSON bundles are opaque (value/previous ignored even if duplicate or invalid)
+      const legacyWrapperType: BundleType = {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["value", "timestamp"],
+          properties: {
+            value: { type: "string", minLength: 1, maxLength: 128 },
+            previous: { type: "string", minLength: 1, maxLength: 128 },
+            timestamp: { type: "string", format: "date-time" },
+          },
+        },
+      };
+      const dupWrapperCidStr = await createJsonBundle(
+        store,
+        legacyWrapperType,
+        {
+          value: targetCid.toString(),
+          previous: targetCid.toString(),
+          timestamp: "2026-12-17T00:00:00.000Z",
+        },
+      );
+      const dupWrapperCid = CID.parse(dupWrapperCidStr);
       expect(
-        (
-          await extractBundleReferencedCids(
-            store,
-            dupArtCid,
-            dagPb.decode(await store.block.get(dupArtCidStr)),
-          )
-        ).map((c) => c.toString()),
-      ).toEqual([targetCid.toString()]);
+        await extractBundleReferencedCids(
+          store,
+          dupWrapperCid,
+          dagPb.decode(await store.block.get(dupWrapperCidStr)),
+        ),
+      ).toEqual([]);
 
-      const arrayEntryCidStr = await createJsonBundle(store, artifactType, [
+      const badCidWrapperStr = await createJsonBundle(
+        store,
+        legacyWrapperType,
+        {
+          value: "not-a-valid-cid",
+          previous: "also-not-a-cid",
+          timestamp: "2026-12-17T00:00:00.000Z",
+        },
+      );
+      const badCidWrapper = CID.parse(badCidWrapperStr);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          badCidWrapper,
+          dagPb.decode(await store.block.get(badCidWrapperStr)),
+        ),
+      ).toEqual([]);
+
+      // App bundle edge cases: non-object entry, missing/non-object source, missing/non-string cid -> []
+      const arrayEntryCidStr = await createJsonBundle(store, appBundleType, [
         "not-an-object",
       ]);
       const arrayEntryCid = CID.parse(arrayEntryCidStr);
@@ -1175,24 +1214,59 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         ),
       ).toEqual([]);
 
-      const badCidArtStr = await createJsonBundle(store, artifactType, {
-        value: "not-a-valid-cid",
-        timestamp: "2026-12-17T00:00:00.000Z",
+      for (const entryPayload of [
+        { name: "demo", version: "1.0.0", entry: "index.js" },
+        { name: "demo", version: "1.0.0", entry: "index.js", source: null },
+        {
+          name: "demo",
+          version: "1.0.0",
+          entry: "index.js",
+          source: ["not-an-object"],
+        },
+        { name: "demo", version: "1.0.0", entry: "index.js", source: {} },
+        {
+          name: "demo",
+          version: "1.0.0",
+          entry: "index.js",
+          source: { cid: 123 },
+        },
+      ]) {
+        const edgeAppStr = await createJsonBundle(
+          store,
+          appBundleType,
+          entryPayload,
+        );
+        const edgeAppCid = CID.parse(edgeAppStr);
+        expect(
+          await extractBundleReferencedCids(
+            store,
+            edgeAppCid,
+            dagPb.decode(await store.block.get(edgeAppStr)),
+          ),
+        ).toEqual([]);
+      }
+
+      // App bundle with invalid source.cid throws 400 INVALID_REQUEST
+      const badSourceAppStr = await createJsonBundle(store, appBundleType, {
+        name: "demo",
+        version: "1.0.0",
+        entry: "index.js",
+        source: { cid: "not-a-valid-cid" },
       });
-      const badCidArt = CID.parse(badCidArtStr);
+      const badSourceAppCid = CID.parse(badSourceAppStr);
       await expect(
         extractBundleReferencedCids(
           store,
-          badCidArt,
-          dagPb.decode(await store.block.get(badCidArtStr)),
+          badSourceAppCid,
+          dagPb.decode(await store.block.get(badSourceAppStr)),
         ),
       ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
 
-      // Missing entry.json returns []
-      const artTypeCid = await putRaw(store, JSON.stringify(artifactType));
+      // Missing entry.json on exact App type returns []
+      const appTypeCid = await putRaw(store, JSON.stringify(appBundleType));
       const missingEntryDir = await encodeUnixfsDirectory([
         { Name: ".bundle.yaml", Hash: validManifestCid, Tsize: 80 },
-        { Name: ".bundle-type.yaml", Hash: artTypeCid, Tsize: 200 },
+        { Name: ".bundle-type.yaml", Hash: appTypeCid, Tsize: 200 },
       ]);
       await store.put(missingEntryDir.cid, missingEntryDir.bytes);
       expect(

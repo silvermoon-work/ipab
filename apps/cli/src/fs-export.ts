@@ -19,7 +19,6 @@ import {
   isWindowsReservedDeviceName,
   relativePath,
 } from "./space-path.js";
-import { artifactValue } from "./swarm.js";
 
 export type FsExportKind = "directory" | "bundle" | "file" | "raw" | "cbor";
 
@@ -34,7 +33,6 @@ export interface FsExportResult {
   readonly targetCid: string;
   readonly cid: string;
   readonly kind: FsExportKind;
-  readonly unwrapped: boolean;
   readonly raw: boolean;
   readonly destination: string;
   readonly filesWritten: number;
@@ -111,21 +109,7 @@ export async function exportFsTarget(
   const targetCid = CID.parse(targetCidInput).toV1();
   const raw = Boolean(options.raw);
   const readOptions = options.signal ? { signal: options.signal } : {};
-
-  let exportCid = targetCid;
-  let unwrapped = false;
-  if (!raw) {
-    try {
-      const resolved = await artifactValue(store, targetCid.toString());
-      const resolvedCid = CID.parse(resolved).toV1();
-      if (!resolvedCid.equals(targetCid)) {
-        exportCid = resolvedCid;
-        unwrapped = true;
-      }
-    } catch {
-      // Not an IPAB Artifact bundle; export targetCid directly.
-    }
-  }
+  const exportCid = targetCid;
 
   let singleFileContent: Uint8Array | AsyncIterable<Uint8Array> | undefined;
   let kind: FsExportKind;
@@ -221,7 +205,6 @@ export async function exportFsTarget(
         targetCid: targetCid.toString(),
         cid: exportCid.toString(),
         kind: fileKind,
-        unwrapped,
         raw,
         destination,
         filesWritten: 1,
@@ -280,7 +263,6 @@ export async function exportFsTarget(
       targetCid: targetCid.toString(),
       cid: exportCid.toString(),
       kind: fileKind,
-      unwrapped,
       raw,
       destination,
       filesWritten: 1,
@@ -323,7 +305,6 @@ export async function exportFsTarget(
       targetCid: targetCid.toString(),
       cid: exportCid.toString(),
       kind,
-      unwrapped,
       raw,
       destination: written,
       filesWritten: files.size,

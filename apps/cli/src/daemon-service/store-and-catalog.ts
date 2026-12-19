@@ -908,7 +908,6 @@ export class DaemonStoreAndCatalog {
         const bundleMeta =
           exported.kind === "bundle"
             ? await inspectBundleEntry(source, exported.cid, {
-                unwrapArtifact: false,
                 signal,
               })
             : null;

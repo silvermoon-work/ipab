@@ -5,13 +5,15 @@ import { assertJson, record, normalizeBundleType } from "./parsing.js";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { RFC3339_TIMESTAMP_PATTERN } from "./swarm-state-contract.js";
 import type {
   BundleType,
   JsonSchema,
   SchemaDefinitions,
   SchemaBlock,
 } from "./types.js";
+
+const RFC3339_TIMESTAMP_PATTERN =
+  "^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$";
 
 export const schemaBlockBytes = 1024 * 1024;
 export const schemaDialect = "https://json-schema.org/draft/2020-12/schema";

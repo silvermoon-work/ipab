@@ -121,7 +121,8 @@ Apps，保留 Web 回退）：
 4. **Swarm Explorer 适配自托管 Hub**（Idea `202612061518bf1a` /
    `swarm-explorer-hub`，**已获用户部署接受**）：适配自托管 Hub 发现与块层只读浏览（后续可按需接入 Post-GA 的
    `hub-fs-api`），区分“当前查看的不可变快照”与“最近观测的远端
-   HEAD”，明确区分 FS binding 与 Artifact 版本链、本机保留状态。
+   HEAD”，明确区分 FS binding 与本机保留状态（0.1.0 历史阶段曾展示 Artifact
+   版本链；0.2.0 起内核统一为直接路径绑定）。
    [部署台账](../.silvermoon/i/202612061518bf1a/deployment/Ledger.md)记录真实回环 Hub、
    Daemon 与内置 CAR 验证；后续焦点上下文
    `202612080842b80a`（`explorer-focus-context`）也已获用户部署接受，
@@ -152,7 +153,8 @@ GA 正式版定型边界：
   **`close`**（未确认草稿不泄漏为最终 `outputCid`，支持 Detached 空闲回收与 Hot
   Exit 草稿保护）；本地运行产出仍挂载至
   `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，支持直接
-  `fs publish <name> <local-cid-or-ipab-uri>` 发布至远端 Hub；
+  `fs set <path> <local-cid>` / `fs set <path> --source ipab://local/...`（0.1.0
+  时期曾为 `fs publish`）共享至远端 Hub；
 - **并发冲突体验**：保持路径级自动合并 + `PATH_CONFLICT`（退出码
   `3`），提供面向 AI 的 Three-Way Merge 三方 CID（`baseCid` / `oursCid` /
   `theirsCid`）及 `--json` / MCP 结构化透传；
@@ -193,7 +195,8 @@ GA 正式版定型边界：
   **零 Kubo 设备接入独立自托管 Hub（`@ipab/hub@0.1.0-rc.1`）
   → 发现 Hub 并按名称定位版本 → 按需拉取并本地校验 CID → 远端 Swarm `binding`
   自动解析打开 + MCP Apps / Web 协作编辑显式 `save`（CAS 写回或本地 Checkpoint +
-  `fs publish`）与优雅 `close` → 路径级乐观锁并发发布（含无冲突自动合并与同路径
+  `fs set`；0.1.0 验收基线曾使用 `fs publish`）与优雅 `close`
+  → 路径级乐观锁并发写入（含无冲突自动合并与同路径
   `PATH_CONFLICT --json` 含
   `baseCid`/`oursCid`/`theirsCid`）→ 另一零 Kubo 冷缓存设备取回并校验 CID／字节／格式。**
 - 同步覆盖 6 项异常路径：Hub 离线/不可达（已验证缓存只读回退与写拒绝）、CID

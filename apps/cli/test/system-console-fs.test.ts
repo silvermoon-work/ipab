@@ -11,7 +11,6 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
 import { BundleCardPreviewCache } from "../src/daemon-preview-assets.js";
 import { State } from "../src/state.js";
-import { artifactType, jsonBundle } from "../src/swarm.js";
 import {
   inspectConsoleFsEntry,
   listV7ConsoleFs,
@@ -21,7 +20,6 @@ import {
 import type { ConsoleFsSource } from "../src/system-console.js";
 
 const SOURCE: ConsoleFsSource = "cache";
-const VERIFIED_AT = "2026-12-14T00:00:00.000Z";
 
 const cleanupDirs: string[] = [];
 
@@ -94,14 +92,9 @@ async function createValidBundle(
 }
 
 describe("system-console-fs", { tags: ["unit"] }, () => {
-  it("shows current Artifact content across list, stat and search without changing identity", async () => {
+  it("shows direct Bundle metadata across list, stat and search without changing identity", async () => {
     const { store, state } = await createEnv();
     try {
-      const oldContent = await createValidBundle(store, "Old report");
-      const previous = await jsonBundle(store, artifactType, {
-        value: oldContent.toString(),
-        timestamp: VERIFIED_AT,
-      });
       const previewContext = { previewCache: new BundleCardPreviewCache() };
       for (const title of ["Current report", "Updated report", "   "]) {
         const content = await createValidBundle(
@@ -115,13 +108,8 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
           });
           previewContext.previewCache.set({ ...preview, title });
         }
-        const artifact = await jsonBundle(store, artifactType, {
-          value: content.toString(),
-          previous,
-          timestamp: VERIFIED_AT,
-        });
         const root = await putDir(store, {
-          report: { cid: CID.parse(artifact), size: 200 },
+          report: { cid: content, size: 200 },
         });
         const params = {
           store,
@@ -139,7 +127,7 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
         const search = await searchV7ConsoleFs({
           ...params,
           state,
-          indexKey: "artifact-titles",
+          indexKey: "bundle-titles",
           q: "report",
           kind: "bundle",
           limit: 10,
@@ -153,8 +141,8 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
           expect(entry).toMatchObject({
             name: "report",
             path: "report",
-            cid: artifact,
-            contentLink: `ipfs://${artifact}`,
+            cid: content.toString(),
+            contentLink: `ipfs://${content.toString()}`,
             title: title.trim() || "report",
             description: "Sample description",
             available: true,
@@ -168,24 +156,18 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
     }
   });
 
-  it("marks unreadable current Artifact content unavailable instead of using previous metadata", async () => {
+  it("degrades safely when Bundle manifest block is unreadable across list, stat and search", async () => {
     const { store, state } = await createEnv();
     try {
-      const previous = await jsonBundle(store, artifactType, {
-        value: (await createValidBundle(store, "Old report")).toString(),
-        timestamp: VERIFIED_AT,
-      });
-      const missing = CID.createV1(
-        dagPb.code,
-        await sha256.digest(new TextEncoder().encode("unavailable content")),
+      const missingManifest = CID.createV1(
+        raw.code,
+        await sha256.digest(new TextEncoder().encode("unavailable manifest")),
       );
-      const artifact = await jsonBundle(store, artifactType, {
-        value: missing.toString(),
-        previous,
-        timestamp: VERIFIED_AT,
+      const brokenBundle = await putDir(store, {
+        ".bundle.yaml": { cid: missingManifest, size: 20 },
       });
       const root = await putDir(store, {
-        report: { cid: CID.parse(artifact), size: 200 },
+        report: { cid: brokenBundle, size: 200 },
       });
       const params = {
         store,
@@ -198,9 +180,9 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
       const search = await searchV7ConsoleFs({
         ...params,
         state,
-        indexKey: "unavailable-artifact",
+        indexKey: "unavailable-bundle",
         q: "report",
-        kind: "bundle",
+        kind: "dir",
         limit: 10,
         offset: 0,
       });
@@ -210,12 +192,10 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
         search.matches.find((match) => match.path === "report"),
       ]) {
         expect(entry).toMatchObject({
-          cid: artifact,
-          available: false,
+          cid: brokenBundle.toString(),
           title: null,
           cardPreview: null,
         });
-        expect(entry?.unavailableReason).toBeTruthy();
       }
     } finally {
       state.close();

@@ -280,16 +280,10 @@ describe(
       ).toBeNull();
 
       // inspectBundleEntry with invalid CID -> null
-      expect(
-        await inspectBundleEntry(store, "not-a-cid", { unwrapArtifact: false }),
-      ).toBeNull();
+      expect(await inspectBundleEntry(store, "not-a-cid")).toBeNull();
 
-      // inspectBundleEntry with raw block (no .bundle.yaml, not unwrapped) -> null
-      expect(
-        await inspectBundleEntry(store, bigCid.toString(), {
-          unwrapArtifact: false,
-        }),
-      ).toBeNull();
+      // inspectBundleEntry with raw block (no .bundle.yaml) -> null
+      expect(await inspectBundleEntry(store, bigCid.toString())).toBeNull();
 
       // Oversized .bundle.yaml in readExportedBundleManifest -> null
       await writeFile(

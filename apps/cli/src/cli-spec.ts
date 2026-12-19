@@ -50,7 +50,7 @@ export const TOP_LEVEL_LEAVES = new Set(["open", "exec", "mcp", "doctor"]);
 export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   fs: {
     path: "fs",
-    summary: "Read, search, write, publish, and export Swarm filesystem paths",
+    summary: "Read, search, write, and export Swarm filesystem paths",
   },
   session: {
     path: "session",
@@ -127,8 +127,7 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
     entries: [
       {
         command: "fs",
-        summary:
-          "Browse, read, export, search, write, publish, and remove Swarm paths",
+        summary: "Browse, read, export, search, write, and remove Swarm paths",
       },
     ],
   },
@@ -270,7 +269,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     usage:
       "ipab fs cat TARGET [--entry] [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]",
     summary:
-      "Stream file or Artifact/Content Bundle entry content from a Swarm path or ipfs:// CID to stdout",
+      "Stream file or Content Bundle entry content from a Swarm path or ipfs:// CID to stdout",
     booleans: ["entry", "raw", "refresh", "no-refresh"],
     values: ["offset", "bytes"],
     repeatableValues: [],
@@ -281,7 +280,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "TARGET  Swarm path, Bundle path, ipab://<swarm>/<path>, or ipfs://<cid>[/<subpath>]",
     ],
     options: [
-      "--entry        Explicitly unwrap Artifact/Content Bundle and stream manifest.entry (also works with --raw)",
+      "--entry        Explicitly unwrap Content Bundle and stream manifest.entry (also works with --raw)",
       "--offset N     Start reading at byte offset N (non-negative integer)",
       "--bytes N      Maximum number of bytes to output (1..67108864)",
       "--raw          Preserve raw view (do not unwrap Bundle directories; allow binary/block bytes to TTY)",
@@ -295,7 +294,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     notes: [
       "--json is not supported for fs cat because stdout is reserved for raw file content.",
-      "On an Artifact or Content Bundle path, fs cat automatically streams manifest.entry unless --raw is specified without --entry.",
+      "On a Content Bundle path, fs cat automatically streams manifest.entry unless --raw is specified without --entry.",
     ],
   },
   "fs get": {
@@ -315,7 +314,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     options: [
       "-o, --output PATH  Destination file or directory (default: temporary directory)",
-      "--raw              Export Artifact wrapper without unwrapping payload",
+      "--raw              Export target directly as raw UnixFS/Bundle content",
       "--refresh          Force refresh from remote Swarm before exporting",
       "--no-refresh       Use cached Swarm state without remote refresh",
     ],
@@ -379,29 +378,6 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "ipab fs set apps/demo bafy... --swarm team",
     ],
   },
-  "fs publish": {
-    path: "fs publish",
-    usage: "ipab fs publish NAME SOURCE [--expect OLD_TARGET_CID]",
-    summary:
-      "Publish a Content Bundle as a versioned Artifact at a formal Name",
-    booleans: [],
-    values: ["expect"],
-    repeatableValues: [],
-    positionalRange: [2, 2],
-    acceptsSwarm: "single",
-    acceptsJson: true,
-    arguments: [
-      "NAME    Formal Swarm path name (not a URI or builtin://)",
-      "SOURCE  Local directory, CAR file, CID, or ipab:// URI",
-    ],
-    options: [
-      "--expect OLD_TARGET_CID  Compare-and-swap precondition on existing target CID",
-    ],
-    examples: [
-      "ipab fs publish reports/q4 ./dist/report.car",
-      "ipab fs publish apps/viewer ./viewer.car --swarm team --expect bafy...",
-    ],
-  },
   "fs rm": {
     path: "fs rm",
     usage: "ipab fs rm PATH [--expect OLD_CID]",
@@ -453,7 +429,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",
       "--no-browser   Do not launch a browser window",
       "--log          Record stdout/stderr execution logs",
-      "--raw          Pass raw Artifact instead of unwrapping payload",
+      "--raw          Pass target CID directly without any wrapper unwrapping",
       "--refresh      Force refresh from remote Swarm",
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],

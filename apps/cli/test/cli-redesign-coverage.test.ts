@@ -764,23 +764,17 @@ describe(
       ]);
       expect(missingRes.code).toBe(1);
 
-      // Set binding and publish Artifact
+      // Set binding and bind Content Bundle directly
       expect(
         (await cli(work.stateDir, ["binding", "set", note.schema, appCid]))
           .code,
       ).toBe(0);
       expect(
-        (
-          await cli(work.stateDir, [
-            "fs",
-            "publish",
-            "docs/bound-note",
-            note.root,
-          ])
-        ).code,
+        (await cli(work.stateDir, ["fs", "set", "docs/bound-note", note.root]))
+          .code,
       ).toBe(0);
 
-      // Resolve by human output, by Swarm URI (unwraps Artifact), by ipfs://
+      // Resolve by human output, by Swarm URI, by ipfs://
       const bySchemaHuman = await cli(work.stateDir, [
         "binding",
         "resolve",
@@ -2983,29 +2977,45 @@ describe(
             });
             expect([200, 400, 404, 500]).toContain(expBuiltin.status);
 
-            // POST /v1/publish with expect + replace conflict -> 400, plus replace: true & expect
-            const pubConflict = await fetch(`${swpBase}/v1/publish`, {
-              method: "POST",
-              headers: swpHeaders,
-              body: JSON.stringify({
-                name: "ipab://local/docs/pub-x",
-                cid: note.root,
-                expect: note.root,
-                replace: true,
-              }),
-            });
-            expect(pubConflict.status).toBe(400);
-            const pubOk = await fetch(`${swpBase}/v1/publish`, {
+            // Removed POST /v1/publish returns 404 NOT_FOUND with valid auth
+            const removedPublish = await fetch(`${swpBase}/v1/publish`, {
               method: "POST",
               headers: swpHeaders,
               body: JSON.stringify({
                 swarm: "local",
                 name: "docs/pub-x",
                 target: note.root,
+              }),
+            });
+            expect(removedPublish.status).toBe(404);
+            expect(await removedPublish.json()).toMatchObject({
+              code: "NOT_FOUND",
+            });
+
+            // POST /v1/swarms/fs/set with expect + replace conflict -> 400, plus valid set -> 200
+            const fsSetConflict = await fetch(`${swpBase}/v1/swarms/fs/set`, {
+              method: "POST",
+              headers: swpHeaders,
+              body: JSON.stringify({
+                swarm: "local",
+                path: "docs/pub-x",
+                cid: note.root,
+                expect: note.root,
                 replace: true,
               }),
             });
-            expect([200, 400]).toContain(pubOk.status);
+            expect(fsSetConflict.status).toBe(400);
+            const fsSetOk = await fetch(`${swpBase}/v1/swarms/fs/set`, {
+              method: "POST",
+              headers: swpHeaders,
+              body: JSON.stringify({
+                swarm: "local",
+                path: "docs/pub-x",
+                cid: note.root,
+                replace: true,
+              }),
+            });
+            expect(fsSetOk.status).toBe(200);
 
             // POST /v1/swarms/fs/set with replace: true and expect
             const fsSetRep = await fetch(`${swpBase}/v1/swarms/fs/set`, {

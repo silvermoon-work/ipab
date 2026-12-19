@@ -113,7 +113,7 @@ function createHostMocks() {
 }
 
 describe(
-  "DaemonSwarmFsHandlers cat unwrap, ls, binding resolution, and set error branches",
+  "DaemonSwarmFsHandlers cat manifest.entry reads, ls, binding resolution, and set error branches",
   { tags: ["mock"] },
   () => {
     beforeEach(() => {
@@ -149,13 +149,13 @@ describe(
       });
     });
 
-    it("unwraps Hub bundle entry on IS_DIRECTORY and handles local directory/cbor/missing-cid cat errors", async () => {
+    it("reads Hub bundle manifest.entry on IS_DIRECTORY and handles local directory/cbor/missing-cid cat errors", async () => {
       const m = createHostMocks();
       const bundleCid = await makeCid("hub-bundle");
       const entryCid = await makeCid("hub-entry");
       const ac = new AbortController();
 
-      // 1. Hub IS_DIRECTORY -> unwraps bundle entry to local file stream
+      // 1. Hub IS_DIRECTORY -> reads bundle manifest.entry as local file stream
       m.hubResolve.mockResolvedValueOnce({
         alias: "hub",
         url: "https://hub.example",
@@ -175,7 +175,6 @@ describe(
         entryFile: "index.md",
         contentCid: bundleCid,
         entryCid,
-        unwrapped: false,
       });
       vi.mocked(swarmFsCoreModule.inspectBlockMetadata).mockReturnValueOnce({
         kind: "raw",
@@ -211,7 +210,6 @@ describe(
         entryFile: "sub",
         contentCid: bundleCid,
         entryCid,
-        unwrapped: false,
       });
       vi.mocked(swarmFsCoreModule.inspectBlockMetadata).mockReturnValueOnce({
         kind: "directory",
@@ -236,10 +234,11 @@ describe(
         rootCid: bundleCid,
       } as never);
       vi.mocked(helpersModule.inspectBundleEntry).mockResolvedValueOnce({
-        kind: "direct-file",
+        kind: "bundle",
+        title: "Doc",
+        entryFile: "entry.cbor",
         contentCid: bundleCid,
         entryCid,
-        unwrapped: true,
       });
       vi.mocked(swarmFsCoreModule.inspectBlockMetadata).mockReturnValueOnce({
         kind: "cbor",

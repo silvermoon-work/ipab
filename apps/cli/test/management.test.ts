@@ -115,48 +115,35 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
     expect(entries.sort()).toEqual(roots.sort());
     for (const root of roots) expect(help(root)).toContain("Usage:");
     expect(help("fs set")).toContain("--source SOURCE");
-    expect(help("fs publish")).toContain("Content Bundle");
   });
-  it("I03: rejects snapshot at every fs publish position before execution", async () => {
-    for (const args of [
-      ["--snapshot", "note", "missing.car"],
-      ["note", "--snapshot", "missing.car"],
-      ["note", "missing.car", "--snapshot", "--expect", cid],
-    ]) {
-      const out: string[] = [],
-        err: string[] = [];
-      const result = await runCli(
-        ["fs", "publish", "--swarm", "unknown", ...args],
-        {
-          out: (text) => {
-            out.push(text);
-          },
-          err: (text) => {
-            err.push(text);
-          },
-          tty: false,
-          confirm: () => Promise.resolve(false),
+  it("I03: rejects removed fs publish and legacy flags before execution", async () => {
+    const out: string[] = [],
+      err: string[] = [];
+    const result = await runCli(
+      ["fs", "publish", "--swarm", "unknown", "note", "missing.car"],
+      {
+        out: (text) => {
+          out.push(text);
         },
-      );
-      expect(result).toBe(2);
-      expect(out).toEqual([]);
-    }
-    for (const flag of [
-      "--versioned",
-      "--artifact",
-      "--adopt",
-      "--replace",
-      "--yes",
-    ])
-      expect(() => parse(["fs", "publish", "version", cid, flag])).toThrow();
+        err: (text) => {
+          err.push(text);
+        },
+        tty: false,
+        confirm: () => Promise.resolve(false),
+      },
+    );
+    expect(result).toBe(2);
+    expect(out).toEqual([]);
+    for (const flag of ["--snapshot", "--versioned", "--artifact", "--adopt"])
+      expect(() => parse(["fs", "set", "version", cid, flag])).toThrow();
     expect(
-      parse(["fs", "publish", "version", cid, "--expect", cid]).positional,
+      parse(["fs", "set", "version", cid, "--expect", cid]).positional,
     ).toEqual(["version", cid]);
   });
   it("I04/I06: rejects repeated single-domain selection but preserves binding batches and opaque App tails", () => {
     for (const args of [
       ["fs", "ls"],
-      ["fs", "publish", "x", cid],
+      ["fs", "set", "x", cid],
       ["fs", "search", "x"],
       ["template", "list"],
       ["skill", "sync"],

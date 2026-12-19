@@ -431,10 +431,18 @@ describe(
           identity: "doc-helper",
         });
 
-        // Publish content Bundle (Artifact-wrapped) to local Swarm and resolve by Swarm URI and by content CID
+        // Bind content Bundle directly to local Swarm and resolve by Swarm URI and by content CID
         const pubRes = captureIo();
         const pubCode = await runCli(
-          ["--state-dir", stateDir, "fs", "publish", "docs/note", noteCar],
+          [
+            "--state-dir",
+            stateDir,
+            "fs",
+            "set",
+            "docs/note",
+            "--source",
+            noteCar,
+          ],
           pubRes.io,
           env,
         );

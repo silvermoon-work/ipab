@@ -258,22 +258,15 @@ describe(
       };
       expect(synced.headCid).toBeTruthy();
 
-      // 6. Publish, fs ls/stat/cat, get, and 409 PATH_CONFLICT (exitCode 3 + details).
+      // 6. fs set, fs ls/stat/cat, get, and 409 PATH_CONFLICT (exitCode 3 + details).
       const srcFile = join(root, "hello.txt");
       await writeFile(srcFile, "Hello Daemon Hub!", "utf8");
-      const published = await client.request<{
-        path: string;
-        cid: string;
-        contentCid: string;
-        seq: number;
-        headCid: string;
-      }>("POST", "/v1/publish", {
+      const published = await client.swarms.fsSet({
         swarm: "work",
-        name: "docs/hello",
+        path: "docs/hello",
         source: srcFile,
       });
       expect(published.path).toBe("docs/hello");
-      expect(published.cid).not.toBe(published.contentCid);
 
       const lsRes = await client.swarms.fsLs({ swarm: "work", path: "docs" });
       expect(lsRes.entries.map((e) => e.name)).toEqual(["hello"]);
@@ -301,7 +294,7 @@ describe(
         destination: exportDir,
       });
       expect(getRes.targetCid).toBe(published.cid);
-      expect(getRes.cid).toBe(published.contentCid);
+      expect(getRes.cid).toBe(published.cid);
       expect(await readFile(join(exportDir, "hello.txt"), "utf8")).toBe(
         "Hello Daemon Hub!",
       );
@@ -1634,10 +1627,10 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       };
 
-      // 1. Publish a local CID stored only in Daemon's local IpfsStore (not yet on Hub).
+      // 1. Bind a local CID stored only in Daemon's local IpfsStore (not yet on Hub).
       const pubCid = await cli([
         "fs",
-        "publish",
+        "set",
         "notes/from-cid",
         localNote.root,
         "--swarm",
@@ -1647,16 +1640,14 @@ describe(
       expect(pubCid.code).toBe(0);
       const pubCidJson = JSON.parse(pubCid.out) as {
         cid: string;
-        contentCid: string;
         path: string;
       };
-      expect(pubCidJson.contentCid).toBe(localNote.root);
-      expect(pubCidJson.cid).not.toBe(localNote.root);
+      expect(pubCidJson.cid).toBe(localNote.root);
       expect(pubCidJson.path).toBe("notes/from-cid");
 
       const catCid = await client.swarms.fsCat({
         swarm: "team",
-        target: `ipfs://${pubCidJson.contentCid}/data.json`,
+        target: `ipfs://${pubCidJson.cid}/data.json`,
       });
       const cidChunks: Uint8Array[] = [];
       for await (const chunk of catCid.stream) cidChunks.push(chunk);
@@ -1664,11 +1655,12 @@ describe(
         title: "from-local-cid",
       });
 
-      // 2. Publish an ipab://local/... URI to the Remote Hub Swarm.
+      // 2. Bind an ipab://local/... URI to the Remote Hub Swarm.
       const pubUri = await cli([
         "fs",
-        "publish",
+        "set",
         "notes/from-uri",
+        "--source",
         "ipab://local/runs/2026-12-12/r-test/output",
         "--swarm",
         "team",
@@ -1677,16 +1669,14 @@ describe(
       expect(pubUri.code).toBe(0);
       const pubUriJson = JSON.parse(pubUri.out) as {
         cid: string;
-        contentCid: string;
         path: string;
       };
-      expect(pubUriJson.contentCid).toBe(localRunOutput.root);
-      expect(pubUriJson.cid).not.toBe(localRunOutput.root);
+      expect(pubUriJson.cid).toBe(localRunOutput.root);
       expect(pubUriJson.path).toBe("notes/from-uri");
 
       const catUri = await client.swarms.fsCat({
         swarm: "team",
-        target: `ipfs://${pubUriJson.contentCid}/data.json`,
+        target: `ipfs://${pubUriJson.cid}/data.json`,
       });
       const uriChunks: Uint8Array[] = [];
       for await (const chunk of catUri.stream) uriChunks.push(chunk);
@@ -1750,7 +1740,7 @@ describe(
           "--state-dir",
           memberState,
           "fs",
-          "publish",
+          "set",
           "notes/welcome",
           ours.root,
           "--expect",

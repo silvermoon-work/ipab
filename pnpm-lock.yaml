@@ -201,6 +201,12 @@ catalogs:
     '@ipab/app-sdk':
       specifier: 0.1.0-rc.1
       version: 0.1.0-rc.1
+    '@ipab/kernel':
+      specifier: 0.1.0
+      version: 0.1.0
+    '@ipab/kernel-client':
+      specifier: 0.1.0
+      version: 0.1.0
     '@ipab/mcp-apps-sdk':
       specifier: 0.1.0-rc.3
       version: 0.1.0-rc.3
@@ -389,6 +395,12 @@ importers:
       '@ipab/ipfs-store':
         specifier: workspace:*
         version: link:../../packages/ipfs-store
+      '@ipab/kernel':
+        specifier: 'catalog:'
+        version: 0.1.0
+      '@ipab/kernel-client':
+        specifier: 'catalog:'
+        version: 0.1.0
       '@ipld/car':
         specifier: 'catalog:'
         version: 5.4.6
@@ -988,6 +1000,47 @@ packages:
   '@ipab/ipfs-store@0.1.0-rc.9':
     resolution: {integrity: sha512-I1w6yTQUarNebgvpLn6hNDYDtrwQ0IAk+O6E/AwvuNOllRfv19LP7Pq8pOXRSESPO/Nzq4+Mlb0jiREUP9DpZA==}
     engines: {node: '>=22.20.0'}
+
+  '@ipab/kernel-client@0.1.0':
+    resolution: {integrity: sha512-KLPcxfhN/NutTj5Ac4eGwhauNlH/o0xC60qdO15OcRUNd6zp7VWVtmVMUxHZTeWF0FSt5WMX+2YHyKzQjHruEA==}
+    engines: {node: '>=22.0.0'}
+
+  '@ipab/kernel-darwin-arm64@0.1.0':
+    resolution: {integrity: sha512-d2u5/TIoAgz0YOIn4GmU8QKzCSl299E6vh/u0MoWvT3E4E5rhnpW1hadqMVHhBQtKpqDm+Sq/cFh7YgTEwnegw==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@ipab/kernel-darwin-x64@0.1.0':
+    resolution: {integrity: sha512-EnSiObS5cSQUCsjnAXCvVNmd4iV5tM/4GuGCisMmxC1xzIQL5zYTLHHYQvh/DqWneV9kGD71zX2drf56VWb2BA==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@ipab/kernel-linux-arm64-gnu@0.1.0':
+    resolution: {integrity: sha512-vjJ8UoWJ9tf1qtm2oWVf5+DyTHZKdP9tz6Ytd/BClzcxd7Io3I1OyItCKKmTHA09BIsktP4LIP7uWhbmzf9coA==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@ipab/kernel-linux-x64-gnu@0.1.0':
+    resolution: {integrity: sha512-lwRsyTcXpW1jQNdSXAU8sGTEnlar3cKPerCT3QJ1m2GSaTBh4Vs6rXjN+iHYLLNUTFhqkJdYA3jz2eGRfeNpjQ==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@ipab/kernel-win32-arm64-msvc@0.1.0':
+    resolution: {integrity: sha512-cVhBxo2282VDY7cs4m4CslT/R0TaZ2hdS94pe3IlkBde3NmZ9h5fAlYL3XnoYQJ2eUTg5bNnOO8Ae2KUB6nbGw==}
+    cpu: [arm64]
+    os: [win32]
+
+  '@ipab/kernel-win32-x64-msvc@0.1.0':
+    resolution: {integrity: sha512-TvkEFMC6Kk30/j5aYiqAi2/fIMFeYHD8KvjF1Zopdan+0MQySFLg4SU3AsnRSOe1Q0J4LcBIGkjLGWwJbJEmMw==}
+    cpu: [x64]
+    os: [win32]
+
+  '@ipab/kernel@0.1.0':
+    resolution: {integrity: sha512-/Zp0wDQxJO4zlH4KsWNYPhubCin9f1vTr+MrmAaDbhVCVpcUsLkYA2oTDJE/yCjXE4hmitHKpbUOL2AYHMridQ==}
+    engines: {node: '>=22.0.0'}
+    hasBin: true
 
   '@ipab/mcp-apps-sdk@0.1.0-rc.3':
     resolution: {integrity: sha512-cOSQ9RRdx0HObdvQua0SN9WQCZXwVHhmcu8/9bt6vZFFU+JmhVCZjM2wpgS/OLRVcvgoo3rNapsbLep/DJUbUg==}
@@ -3242,6 +3295,35 @@ snapshots:
     transitivePeerDependencies:
       - encoding
       - supports-color
+
+  '@ipab/kernel-client@0.1.0': {}
+
+  '@ipab/kernel-darwin-arm64@0.1.0':
+    optional: true
+
+  '@ipab/kernel-darwin-x64@0.1.0':
+    optional: true
+
+  '@ipab/kernel-linux-arm64-gnu@0.1.0':
+    optional: true
+
+  '@ipab/kernel-linux-x64-gnu@0.1.0':
+    optional: true
+
+  '@ipab/kernel-win32-arm64-msvc@0.1.0':
+    optional: true
+
+  '@ipab/kernel-win32-x64-msvc@0.1.0':
+    optional: true
+
+  '@ipab/kernel@0.1.0':
+    optionalDependencies:
+      '@ipab/kernel-darwin-arm64': 0.1.0
+      '@ipab/kernel-darwin-x64': 0.1.0
+      '@ipab/kernel-linux-arm64-gnu': 0.1.0
+      '@ipab/kernel-linux-x64-gnu': 0.1.0
+      '@ipab/kernel-win32-arm64-msvc': 0.1.0
+      '@ipab/kernel-win32-x64-msvc': 0.1.0
 
   '@ipab/mcp-apps-sdk@0.1.0-rc.3(supports-color@10.2.2)':
     dependencies:

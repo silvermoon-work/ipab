@@ -2811,17 +2811,6 @@ describe(
             swarm: "local",
           });
 
-          // templateList & skillList & skillSync (local)
-          const tList = await mcp.templateList({ swarm: "local" });
-          expect(tList).toBeDefined();
-          const sList = await mcp.skillList({ swarm: "local" });
-          expect(sList).toBeDefined();
-          try {
-            await mcp.skillSync({ swarm: "local" });
-          } catch {
-            // Covers !managed.ok error branch when home has no agent dirs
-          }
-
           // fs-export edge cases: dag-cbor default .cbor export, dir->file conflict, parent-is-file error
           const cborExp = await exportFsTarget(
             work.store,

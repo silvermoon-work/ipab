@@ -48,10 +48,6 @@ const IDEMPOTENT_READONLY_TOOLS = new Set<string>([
   "binding_list",
   "binding_inspect",
   "binding_resolve",
-  "template_list",
-  "template_inspect",
-  "skill_list",
-  "skill_get",
 ]);
 
 const NON_IDEMPOTENT_WRITE_TOOLS = new Set<string>([
@@ -63,9 +59,6 @@ const NON_IDEMPOTENT_WRITE_TOOLS = new Set<string>([
   "app_rm",
   "binding_set",
   "binding_rm",
-  "template_set",
-  "skill_set",
-  "skill_sync",
   "session_open",
   "session_exec",
   "session_call",

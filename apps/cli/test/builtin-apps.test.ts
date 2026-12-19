@@ -6,8 +6,6 @@ import * as builtinUriModule from "../src/builtin-uri.js";
 import {
   BUILTIN_NODE_APP_SCHEMA_CID,
   BUILTIN_NODE_APP_SCHEMA_URI,
-  BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID,
-  BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI,
   BUILTIN_SCHEMA_CIDS,
   isBuiltinReference,
   isBuiltinUri,
@@ -29,7 +27,6 @@ describe(
       try {
         for (const uri of [
           BUILTIN_NODE_APP_SCHEMA_URI,
-          BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI,
           "BUILTIN://SCHEMA/Node-App.v1",
         ]) {
           expect(isBuiltinReference(uri)).toBe(true);
@@ -41,23 +38,12 @@ describe(
           name: "node-app.v1",
           uri: BUILTIN_NODE_APP_SCHEMA_URI,
         });
-        expect(parseBuiltinUri(BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI)).toEqual({
-          kind: "schema",
-          name: "project-template.v1",
-          uri: BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI,
-        });
 
         expect(BUILTIN_SCHEMA_CIDS.get(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
           BUILTIN_NODE_APP_SCHEMA_CID,
         );
-        expect(
-          BUILTIN_SCHEMA_CIDS.get(BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI),
-        ).toBe(BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID);
         expect(state.resolve(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
           BUILTIN_NODE_APP_SCHEMA_CID,
-        );
-        expect(state.resolve(BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI)).toBe(
-          BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID,
         );
       } finally {
         state.close();
@@ -125,18 +111,12 @@ describe(
 
       const snapshot = await builtinContent();
       expect(Object.keys(snapshot)).toEqual(["blocks"]);
-      expect(snapshot.blocks.size).toBe(2);
+      expect(snapshot.blocks.size).toBe(1);
       expect(snapshot.blocks.get(BUILTIN_NODE_APP_SCHEMA_CID)).toBeInstanceOf(
         Uint8Array,
       );
       expect(
         snapshot.blocks.get(BUILTIN_NODE_APP_SCHEMA_CID)!.byteLength,
-      ).toBeGreaterThan(0);
-      expect(
-        snapshot.blocks.get(BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID),
-      ).toBeInstanceOf(Uint8Array);
-      expect(
-        snapshot.blocks.get(BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID)!.byteLength,
       ).toBeGreaterThan(0);
       // Cached snapshot is reused across calls.
       expect(await builtinContent()).toBe(snapshot);

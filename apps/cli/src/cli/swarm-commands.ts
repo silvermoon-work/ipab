@@ -458,7 +458,7 @@ export async function runSwarmCommand(
             `    ${status.head.root}`,
             "  Content CID (HEAD value):",
             `    ${status.head.cid}`,
-            `  Names: ${status.local.names} (Apps: ${status.local.apps}, Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Bindings: ${status.local.registrations})`,
+            `  Names: ${status.local.names} (Apps: ${status.local.apps}, Bindings: ${status.local.registrations})`,
             ...(meta
               ? [
                   "",
@@ -471,12 +471,6 @@ export async function runSwarmCommand(
                     ? [
                         `  Binding Path: ${meta.bindingPath ?? meta.registryPath}`,
                       ]
-                    : []),
-                  ...(meta.templatePath
-                    ? [`  Template Path: ${meta.templatePath}`]
-                    : []),
-                  ...(meta.skillPath
-                    ? [`  Skill Path: ${meta.skillPath}`]
                     : []),
                 ]
               : []),

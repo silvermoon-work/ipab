@@ -35,7 +35,6 @@ import {
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
 import {
@@ -282,7 +281,6 @@ export class ContextHandler {
   readonly grantedCapabilities: ReadonlySet<string>;
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
-  private readonly shallowRoots = new Set<string>();
   private readonly retainedRoots = new Set<string>();
   private readonly retainedCids = new Set<string>();
   private readonly verifiedDirectoryRoots = new Set<string>();
@@ -345,26 +343,6 @@ export class ContextHandler {
     signal: AbortSignal,
     retainCids: readonly string[],
   ): Promise<void> {
-    if (this.shallowRoots.has(root)) return;
-    if (!this.retainedRoots.has(root)) {
-      let isV7Root: boolean;
-      try {
-        const probe = await openBundle(CID.parse(root), {
-          signal,
-          shallow: true,
-          resolveCid: (cid, options) =>
-            this.store.block.get(cid.toString(), options),
-        });
-        isV7Root = isSwarmRootSchema(probe.schemaKey);
-      } catch {
-        isV7Root = false;
-      }
-      signal.throwIfAborted();
-      if (isV7Root) {
-        this.shallowRoots.add(root);
-        return;
-      }
-    }
     const missing = retainCids.filter((cid) => !this.retainedCids.has(cid));
     if (missing.length > 0) {
       await this.owner.retain(missing, signal);
@@ -839,23 +817,12 @@ export class ContextHandler {
         signal,
         request.swarm,
       );
-      const shallow = await openBundle(CID.parse(resolved.cid), {
+      await this.owner.retain([resolved.targetCid, resolved.cid], signal);
+      const bundle = await openBundle(CID.parse(resolved.cid), {
         signal,
-        shallow: true,
         resolveCid: (cid, options) =>
           this.store.block.get(cid.toString(), options),
       });
-      let bundle: Awaited<ReturnType<typeof openBundle>> = shallow;
-      if (isSwarmRootSchema(shallow.schemaKey)) {
-        this.shallowRoots.add(resolved.cid);
-      } else {
-        await this.owner.retain([resolved.targetCid, resolved.cid], signal);
-        bundle = await openBundle(CID.parse(resolved.cid), {
-          signal,
-          resolveCid: (cid, options) =>
-            this.store.block.get(cid.toString(), options),
-        });
-      }
       const result: BundleInspection = {
         ...resolved,
         title: bundle.manifest.title,
@@ -863,7 +830,7 @@ export class ContextHandler {
         entry: bundle.manifest.entry,
         contentType: bundle.schema.type.contentType,
         schemaCid: bundle.schemaKey,
-        files: bundle.shallow ? [...bundle.loadedFiles] : [...bundle.files],
+        files: [...bundle.files],
       };
       if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024)
         throw new HostError("Bundle inspection exceeds 1 MiB.");

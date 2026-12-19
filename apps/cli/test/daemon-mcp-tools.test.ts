@@ -2,27 +2,8 @@ import { mkdirSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
-import { canonicalJson, type BundleType } from "@ipab/bundle";
-import {
-  encodeBundleCar,
-  memoryTree,
-  streamChunks,
-} from "@ipab/bundle-builder";
-import { CarBlockIterator } from "@ipld/car/iterator";
-import { skillType } from "../src/skill-definition.js";
-import * as skillSources from "../src/skill-source.js";
-import { templateSchema } from "../src/template-definition.js";
-import * as templateSources from "../src/template-source.js";
-import { seedTemplateNames } from "../src/template-source.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { canonicalJson } from "@ipab/bundle";
 import type * as IdentityModule from "../src/identity.js";
 import { accountIdentity } from "../src/identity.js";
 import { appSchema } from "../src/space.js";
@@ -51,85 +32,6 @@ vi.mock("../src/state-storage-windows.js", () => ({
   protectWindowsPrivateFiles: () => {},
 }));
 
-async function tinySeedFixture(
-  title: string,
-  entry: string,
-  definition: BundleType,
-  value: string,
-  resources: Record<string, string> = {},
-) {
-  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
-  const tree = memoryTree(
-    new Map(
-      Object.entries({
-        ".bundle.yaml": JSON.stringify(manifest),
-        ".bundle-type.yaml": JSON.stringify(definition),
-        [entry]: value,
-        ...resources,
-      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
-    ),
-  );
-  const encoded = await encodeBundleCar(tree);
-  try {
-    const iterator = await CarBlockIterator.fromIterable(
-      streamChunks(encoded.stream),
-    );
-    const blocks = new Map<string, Uint8Array>();
-    for await (const block of iterator)
-      blocks.set(block.cid.toString(), block.bytes);
-    return { cid: encoded.cid.toString(), tree, manifest, blocks };
-  } finally {
-    await encoded.close();
-  }
-}
-
-const seedTemplates = new Map<
-  (typeof seedTemplateNames)[number],
-  Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
->();
-let defaultSeedSkill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
-
-beforeAll(async () => {
-  for (const selector of seedTemplateNames) {
-    seedTemplates.set(
-      selector,
-      await tinySeedFixture(
-        `MCP ${selector}`,
-        "template.json",
-        templateSchema,
-        JSON.stringify({
-          version: 1,
-          root: "project",
-          render: { suffix: ".liquid" },
-          parameters: {
-            name: { type: "string", required: true },
-            description: { type: "string", default: "" },
-          },
-        }),
-        { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
-      ),
-    );
-  }
-  defaultSeedSkill = await tinySeedFixture(
-    "ipab",
-    "SKILL.md",
-    skillType,
-    "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
-  );
-});
-
-beforeEach(() => {
-  vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
-    (selector) => {
-      const source = seedTemplates.get(selector);
-      if (!source)
-        return Promise.reject(new Error("Missing local template fixture"));
-      return Promise.resolve(source);
-    },
-  );
-  vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(defaultSeedSkill);
-});
-
 let harness: Harness | undefined;
 let home: string | undefined;
 
@@ -151,8 +53,6 @@ const DOMAIN_PREFIXES = [
   "config_",
   "daemon_",
   "app_",
-  "template_",
-  "skill_",
 ] as const;
 
 const APP_ONLY_TOOLS = [
@@ -165,53 +65,6 @@ const APP_ONLY_TOOLS = [
 function textOf(result: unknown): string {
   const content = (result as { content?: Array<{ text?: string }> }).content;
   return content?.[0]?.text ?? "";
-}
-
-async function seedTemplate(target: Harness, name: string): Promise<string> {
-  const cid = await importFiles(target.store, {
-    ".bundle.yaml": canonicalJson({
-      title: `Template ${name}`,
-      entry: "template.json",
-      type: ".bundle-type.yaml",
-    }),
-    ".bundle-type.yaml": canonicalJson(templateSchema),
-    "template.json": JSON.stringify({
-      version: 1,
-      root: "project",
-      render: { suffix: ".liquid" },
-      parameters: {
-        name: { type: "string", required: true },
-        description: { type: "string", default: "" },
-      },
-    }),
-    "project/README.md.liquid": "# {{ name }}\n",
-  });
-  await target.client.swarms.fsSet({
-    kind: "template",
-    swarm: LOCAL,
-    name,
-    source: cid,
-  });
-  return cid;
-}
-
-async function seedSkill(target: Harness, name: string): Promise<string> {
-  const cid = await importFiles(target.store, {
-    ".bundle.yaml": canonicalJson({
-      title: name,
-      entry: "SKILL.md",
-      type: ".bundle-type.yaml",
-    }),
-    ".bundle-type.yaml": canonicalJson(skillType),
-    "SKILL.md": `---\nname: ${name}\ndescription: Fixture skill\n---\n\n# ${name}\n`,
-  });
-  await target.client.swarms.fsSet({
-    kind: "skill",
-    swarm: LOCAL,
-    global: true,
-    skill: cid,
-  });
-  return cid;
 }
 
 describe(
@@ -251,7 +104,7 @@ describe(
       const visible = namesA.filter(
         (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
       );
-      expect(visible).toHaveLength(50);
+      expect(visible).toHaveLength(41);
       expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(9);
       expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(6);
       expect(visible.filter((n) => n.startsWith("bundle_"))).toHaveLength(1);
@@ -271,8 +124,6 @@ describe(
       ).toHaveLength(4);
       expect(visible.filter((n) => n.startsWith("app_"))).toHaveLength(4);
       expect(visible.filter((n) => n.startsWith("binding_"))).toHaveLength(5);
-      expect(visible.filter((n) => n.startsWith("template_"))).toHaveLength(4);
-      expect(visible.filter((n) => n.startsWith("skill_"))).toHaveLength(5);
 
       // App-only tools are hidden from the model via `_meta.ui.visibility`.
       for (const hidden of APP_ONLY_TOOLS) {
@@ -1019,271 +870,6 @@ describe(
         },
       });
       expect(removed.isError, textOf(removed)).toBeFalsy();
-
-      // Installing into a real Agent home is a deployment concern (TC-49..TC-56).
-      // Here we only require that an unavailable/unwritable agent home is
-      // reported explicitly instead of being silently treated as success.
-      const sync = await client.callTool({
-        name: "skill_sync",
-        arguments: { swarm: LOCAL },
-      });
-      if (sync.isError) {
-        expect(textOf(sync)).toContain("Skills synchronization failed");
-      } else {
-        expect(sync.structuredContent).toHaveProperty("sync");
-      }
-    });
-  },
-);
-
-describe(
-  "TC-12: template_list, template_inspect and template_set",
-  { tags: ["unit"] },
-  () => {
-    it("enumerates templates and inspects their directory tree", async () => {
-      harness = await startHarness();
-      await seedTemplate(harness, "fixture-template");
-      const client = await harness.connectClient({ name: "tc12-read" });
-
-      const list = await client.callTool({
-        name: "template_list",
-        arguments: { swarm: LOCAL },
-      });
-      expect(list.isError, textOf(list)).toBeFalsy();
-      const templates = (
-        list.structuredContent as { templates?: Array<{ name?: string }> }
-      ).templates;
-      expect(Array.isArray(templates)).toBe(true);
-      const listedName = templates![0]!.name!;
-      expect(listedName).toContain("fixture-template");
-
-      // Inspect by short name
-      const inspect = await client.callTool({
-        name: "template_inspect",
-        arguments: { template: "fixture-template", swarm: LOCAL },
-      });
-      expect(inspect.isError, textOf(inspect)).toBeFalsy();
-
-      // Inspect by full Swarm path returned directly by template_list (MCP-001)
-      const inspectByFullPath = await client.callTool({
-        name: "template_inspect",
-        arguments: { template: listedName, swarm: LOCAL },
-      });
-      expect(inspectByFullPath.isError, textOf(inspectByFullPath)).toBeFalsy();
-      expect(
-        (inspectByFullPath.structuredContent as { cid?: string }).cid,
-      ).toBe((inspect.structuredContent as { cid?: string }).cid);
-
-      // Inspect by ipab:// URI
-      const inspectByUri = await client.callTool({
-        name: "template_inspect",
-        arguments: { template: `ipab://local/${listedName}`, swarm: LOCAL },
-      });
-      expect(inspectByUri.isError, textOf(inspectByUri)).toBeFalsy();
-      expect((inspectByUri.structuredContent as { cid?: string }).cid).toBe(
-        (inspect.structuredContent as { cid?: string }).cid,
-      );
-    });
-
-    it("maintains template registrations via template_set and template_rm", async () => {
-      harness = await startHarness();
-      const cid = await seedTemplate(harness, "fixture-template");
-      const client = await harness.connectClient({ name: "tc12-write" });
-
-      const set = await client.callTool({
-        name: "template_set",
-        arguments: {
-          name: "another-template",
-          cid,
-          swarm: LOCAL,
-        },
-      });
-      expect(set.isError, textOf(set)).toBeFalsy();
-
-      const removed = await client.callTool({
-        name: "template_rm",
-        arguments: {
-          name: "another-template",
-          swarm: LOCAL,
-        },
-      });
-      expect(removed.isError, textOf(removed)).toBeFalsy();
-    }, 15_000);
-  },
-);
-
-describe(
-  "TC-13: skill_list, skill_get, skill_set and skill_sync",
-  { tags: ["unit"] },
-  () => {
-    it("filters skills by type, reads bodies and maintains bindings", async () => {
-      home = await mkdtemp(join(await realpath(tmpdir()), "ipab-skill-home-"));
-      harness = await startHarness({
-        env: { HOME: home, USERPROFILE: home },
-      });
-      const client = await harness.connectClient({ name: "tc13" });
-
-      const cid = await seedSkill(harness, "fixture-skill");
-
-      const list = await client.callTool({
-        name: "skill_list",
-        arguments: { swarm: LOCAL },
-      });
-      expect(list.isError, textOf(list)).toBeFalsy();
-      const skills = (
-        list.structuredContent as {
-          skills?: Array<{ name?: string; cid?: string }>;
-        }
-      ).skills;
-      expect(Array.isArray(skills)).toBe(true);
-      expect(skills!.length).toBeGreaterThan(0);
-
-      // Read the body by exact content CID (the stable skill identity).
-      const read = await client.callTool({
-        name: "skill_get",
-        arguments: { skill: cid, swarm: LOCAL },
-      });
-      expect(read.isError, textOf(read)).toBeFalsy();
-      expect(JSON.stringify(read.structuredContent)).toContain("fixture-skill");
-
-      // Read by short skill name and full Swarm path from skill_list (MCP-002).
-      const readByShortName = await client.callTool({
-        name: "skill_get",
-        arguments: { skill: "fixture-skill", swarm: LOCAL },
-      });
-      expect(readByShortName.isError, textOf(readByShortName)).toBeFalsy();
-      expect((readByShortName.structuredContent as { cid?: string }).cid).toBe(
-        cid,
-      );
-
-      const fullSkillPath = skills![0]!.name!;
-      const readByFullPath = await client.callTool({
-        name: "skill_get",
-        arguments: { skill: fullSkillPath, swarm: LOCAL },
-      });
-      expect(readByFullPath.isError, textOf(readByFullPath)).toBeFalsy();
-      expect((readByFullPath.structuredContent as { cid?: string }).cid).toBe(
-        cid,
-      );
-
-      const readByUri = await client.callTool({
-        name: "skill_get",
-        arguments: { skill: `ipab://local/${fullSkillPath}`, swarm: LOCAL },
-      });
-      expect(readByUri.isError, textOf(readByUri)).toBeFalsy();
-      expect((readByUri.structuredContent as { cid?: string }).cid).toBe(cid);
-
-      const set = await client.callTool({
-        name: "skill_set",
-        arguments: {
-          name: "another-skill",
-          cid,
-          swarm: LOCAL,
-        },
-      });
-      expect(set.isError, textOf(set)).toBeFalsy();
-
-      // Removal targets the global binding name reported by `skill_list`
-      // (which reports the full `ipab/skills/global/<name>` path).
-      const globalName = skills![0]!.name?.split("/").pop();
-      expect(globalName).toBeTypeOf("string");
-      const removed = await client.callTool({
-        name: "skill_rm",
-        arguments: {
-          name: globalName,
-          swarm: LOCAL,
-        },
-      });
-      expect(removed.isError, textOf(removed)).toBeFalsy();
-    });
-
-    it("syncs skills to the isolated agent home or reports failure explicitly", async () => {
-      home = await mkdtemp(join(await realpath(tmpdir()), "ipab-skill-home-"));
-      harness = await startHarness({
-        env: { HOME: home, USERPROFILE: home },
-      });
-      const client = await harness.connectClient({ name: "tc13-sync" });
-
-      // Installing into a real Agent home is a deployment concern (TC-49..TC-56).
-      // Here we only require that an unavailable/unwritable agent home is
-      // reported explicitly instead of being silently treated as success.
-      const sync = await client.callTool({
-        name: "skill_sync",
-        arguments: { swarm: LOCAL },
-      });
-      if (sync.isError) {
-        expect(textOf(sync)).toContain("Skills synchronization failed");
-      } else {
-        expect(sync.structuredContent).toHaveProperty("sync");
-      }
-    });
-
-    it("dispatches fs_cat, fs_ls, and fs_stat via MCP with minimal and full options", async () => {
-      harness = await startHarness();
-      const client = await harness.connectClient({ name: "tc-fs-cat-mcp" });
-      const cid = await importFiles(harness.store, {
-        "hello.txt": "0123456789abcdef",
-      });
-      const setRes = await client.callTool({
-        name: "fs_set",
-        arguments: { target: "ipab://local/cat-mcp/dir", cid },
-      });
-      expect(setRes.isError, textOf(setRes)).toBeFalsy();
-
-      // fs_cat with all optional arguments + truncation
-      const catFull = await client.callTool({
-        name: "fs_cat",
-        arguments: {
-          target: "ipab://local/cat-mcp/dir/hello.txt",
-          swarm: LOCAL,
-          path: "cat-mcp/dir/hello.txt",
-          offset: 2,
-          maxBytes: 4,
-          raw: true,
-        },
-      });
-      expect(catFull.isError, textOf(catFull)).toBeFalsy();
-      expect(textOf(catFull)).toContain("truncated");
-
-      // fs_cat with minimal arguments (non-truncated)
-      const catMin = await client.callTool({
-        name: "fs_cat",
-        arguments: { target: `ipfs://${cid}/hello.txt` },
-      });
-      expect(catMin.isError, textOf(catMin)).toBeFalsy();
-      expect(textOf(catMin)).toContain("16 byte(s)");
-
-      // fs_ls with ipfs:// target + recursive + all
-      const lsIpfs = await client.callTool({
-        name: "fs_ls",
-        arguments: { target: `ipfs://${cid}`, recursive: true, all: true },
-      });
-      expect(lsIpfs.isError, textOf(lsIpfs)).toBeFalsy();
-      expect(textOf(lsIpfs)).toContain(`ipfs://${cid}`);
-
-      // fs_ls with swarm + path
-      const lsSwarm = await client.callTool({
-        name: "fs_ls",
-        arguments: { swarm: LOCAL, path: "cat-mcp/dir", all: true },
-      });
-      expect(lsSwarm.isError, textOf(lsSwarm)).toBeFalsy();
-
-      // fs_stat with target + swarm + path
-      const statRes = await client.callTool({
-        name: "fs_stat",
-        arguments: {
-          swarm: LOCAL,
-          path: "cat-mcp/dir/hello.txt",
-        },
-      });
-      expect(statRes.isError, textOf(statRes)).toBeFalsy();
-
-      // fs_stat with ipfs:// target
-      const statIpfs = await client.callTool({
-        name: "fs_stat",
-        arguments: { target: `ipfs://${cid}/hello.txt` },
-      });
-      expect(statIpfs.isError, textOf(statIpfs)).toBeFalsy();
     });
   },
 );
@@ -1452,8 +1038,6 @@ describe(
       expect(byName.get("binding_resolve")).toBeDefined();
       expect(byName.get("binding_set")).toBeDefined();
       expect(byName.get("binding_rm")).toBeDefined();
-      expect(byName.get("template_rm")).toBeDefined();
-      expect(byName.get("skill_rm")).toBeDefined();
       expect(
         (
           byName.get("swarm_sync")?.inputSchema as

@@ -508,15 +508,6 @@ function createStubBackend(overrides?: {
     }),
     bindingSet: record("bindingSet", { ok: true }),
     bindingRm: record("bindingRm", { ok: true }),
-    templateList: record("templateList", { templates: [{ name: "t1" }] }),
-    templateInspect: record("templateInspect", { name: "t1", cid: "bafyt1" }),
-    templateSet: record("templateSet", { ok: true }),
-    templateRm: record("templateRm", { ok: true }),
-    skillList: record("skillList", { skills: [{ name: "sk1" }] }),
-    skillGet: record("skillGet", { name: "sk1", cid: "bafysk1" }),
-    skillSet: record("skillSet", { ok: true }),
-    skillRm: record("skillRm", { ok: true }),
-    skillSync: record("skillSync", { synced: ["sk1"] }),
     ...overrides?.backend,
   };
 
@@ -1555,85 +1546,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
         })
       ).isError,
     ).toBeFalsy();
-
-    // 6. Templates
-    expect(
-      (await server.dispatchTool("template_list", {})).isError,
-    ).toBeFalsy();
-    expect(
-      (await server.dispatchTool("template_list", { swarm: "local" })).isError,
-    ).toBeFalsy();
-    expect(
-      (await server.dispatchTool("template_inspect", { template: "t1" }))
-        .isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("template_inspect", {
-          template: "t1",
-          swarm: "local",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("template_set", {
-          name: "t1",
-          cid: "bafyt1",
-          swarm: "local",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("template_rm", {
-          name: "t1",
-        })
-      ).isError,
-    ).toBeFalsy();
-
-    // 7. Skills
-    expect((await server.dispatchTool("skill_list", {})).isError).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("skill_list", {
-          swarm: "local",
-          schemaCid: "bafys",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect(
-      (await server.dispatchTool("skill_get", { skill: "sk1" })).isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("skill_get", {
-          skill: "sk1",
-          swarm: "local",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("skill_set", {
-          name: "sk1",
-          cid: "bafysk1",
-          schemaCid: "bafys",
-          swarm: "local",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("skill_rm", {
-          name: "sk1",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect((await server.dispatchTool("skill_sync", {})).isError).toBeFalsy();
-    expect(
-      (await server.dispatchTool("skill_sync", { swarm: "local" })).isError,
-    ).toBeFalsy();
   });
 
   it("covers fallback summary branches when arrays/fields are missing or downstream returns errors", async () => {
@@ -1726,9 +1638,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
         historyList: () => Promise.resolve({ runs: null }),
         configGet: () => Promise.resolve({ items: null }),
         appList: () => Promise.resolve({ apps: null }),
-        templateList: () => Promise.resolve({ templates: null }),
-        skillList: () => Promise.resolve({ skills: null }),
-        skillSync: () => Promise.resolve({ synced: null }),
       },
     });
 
@@ -1854,9 +1763,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     await server.dispatchTool("history_list", {});
     await server.dispatchTool("config_get", {});
     await server.dispatchTool("app_list", {});
-    await server.dispatchTool("template_list", {});
-    await server.dispatchTool("skill_list", {});
-    await server.dispatchTool("skill_sync", {});
   });
 
   it.each([
@@ -1952,12 +1858,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     ).rejects.toMatchObject({ code: "TOOL_NOT_FOUND" });
     await expect(
       server.dispatchTool("binding_set", { schemaCid: "s" }),
-    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-    await expect(
-      server.dispatchTool("template_set", { name: "t" }),
-    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-    await expect(
-      server.dispatchTool("skill_set", { name: "k" }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
       server.dispatchTool("session_retention_set", { sessionId: "s1" }),

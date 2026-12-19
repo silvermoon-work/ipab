@@ -6,13 +6,10 @@ import { bundleLimits, ContentBundleError, openBundle } from "@ipab/bundle";
 import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
 import { IpfsStore } from "@ipab/ipfs-store";
 import * as authoring from "../src/authoring.js";
-import * as skillDefinition from "../src/skill-definition.js";
 import { HostError, message } from "../src/errors.js";
 import { getBundle } from "../src/get.js";
 import { publicationSource } from "../src/publish-source.js";
-import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import { captureSource } from "../src/source-bundle.js";
-import { seedTemplateSource, templateSource } from "../src/template-source.js";
 import { jsonBundle } from "../src/swarm.js";
 
 describe("getBundle edge cases", { tags: ["mock"] }, () => {
@@ -122,29 +119,6 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
     const destination = await getBundle(store, cid, join(work, "huge"));
     expect((await stat(join(destination, "huge.bin"))).size).toBe(
       chunksNeeded * chunk.length,
-    );
-  });
-});
-
-describe("skill-source builtin loader", { tags: ["unit"] }, () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("loads both seedSkillSource and bundledSkillSource from the builtin CAR", async () => {
-    const seed = await seedSkillSource();
-    expect(seed.cid).toMatch(/^bafy/u);
-    expect(seed.blocks.size).toBeGreaterThan(0);
-
-    const bundled = await bundledSkillSource();
-    expect(bundled.cid).toBe(seed.cid);
-    expect(bundled.files.has("SKILL.md")).toBe(true);
-  });
-
-  it("rejects when the builtin skill identity is not ipab", async () => {
-    vi.spyOn(skillDefinition, "skillIdentity").mockResolvedValueOnce("other");
-    await expect(seedSkillSource()).rejects.toThrow(
-      "IPAB Skill seed identity must be ipab.",
     );
   });
 });
@@ -444,96 +418,6 @@ describe("publicationSource edge cases", { tags: ["mock"] }, () => {
     });
     await expect(publicationSource(dir, store)).rejects.toThrow(
       "Publication source changed while capturing its Bundle",
-    );
-  });
-});
-
-describe("templateSource edge cases", { tags: ["unit"] }, () => {
-  let work: string;
-
-  beforeEach(async () => {
-    await mkdir(resolve(".test-work"), { recursive: true });
-    work = await mkdtemp(join(resolve(".test-work"), "template-source-"));
-  });
-
-  afterEach(async () => {
-    vi.restoreAllMocks();
-    await rm(work, { recursive: true, force: true });
-  });
-
-  it("rejects non-CAR files, CID without resolver, non-template directories, and listing a file path", async () => {
-    const plain = join(work, "plain.txt");
-    await writeFile(plain, "hello");
-    await expect(templateSource(plain, {})).rejects.toThrow(
-      "Bundle directory, single-root .car or exact CID",
-    );
-
-    const seed = await seedTemplateSource("node");
-    await expect(templateSource(seed.cid, {})).rejects.toThrow(
-      "requires a configured Store",
-    );
-
-    // Listing a file path inside a template CID throws "must be a directory"
-    await expect(seed.tree.list(".bundle.yaml")).rejects.toThrow(
-      "must be a directory",
-    );
-    const rootEntries = await seed.tree.list("");
-    expect(rootEntries.some((entry) => entry.kind === "file")).toBe(true);
-
-    // Non-template .car file is rejected
-    const carPath = join(work, "wrong.car");
-    const wrongEncoded = await encodeBundleCar(
-      memoryTree(
-        new Map<string, Uint8Array>([
-          [
-            ".bundle.yaml",
-            new TextEncoder().encode(
-              JSON.stringify({
-                title: "Wrong",
-                entry: "data.json",
-                type: ".bundle-type.yaml",
-              }),
-            ),
-          ],
-          [
-            ".bundle-type.yaml",
-            new TextEncoder().encode(
-              JSON.stringify({ contentType: "application/json" }),
-            ),
-          ],
-          ["data.json", new TextEncoder().encode("{}")],
-        ]),
-      ),
-    );
-    try {
-      const chunks: Uint8Array[] = [];
-      for await (const chunk of wrongEncoded.stream) chunks.push(chunk);
-      await writeFile(carPath, Buffer.concat(chunks));
-    } finally {
-      await wrongEncoded.close();
-    }
-    await expect(templateSource(carPath, {})).rejects.toThrow(
-      "exact builtin project-template type CID",
-    );
-
-    // Directory with a non-template schema
-    const wrongDir = join(work, "wrong-schema");
-    await mkdir(wrongDir);
-    await writeFile(
-      join(wrongDir, ".bundle.yaml"),
-      JSON.stringify({
-        title: "Not a template",
-        entry: "data.json",
-        type: ".bundle-type.yaml",
-      }),
-    );
-    await writeFile(
-      join(wrongDir, ".bundle-type.yaml"),
-      JSON.stringify({ contentType: "application/json" }),
-    );
-    await writeFile(join(wrongDir, "data.json"), "{}");
-    await expect(templateSource(wrongDir, {})).rejects.toThrow(
-      "exact builtin project-template type CID",
     );
   });
 });

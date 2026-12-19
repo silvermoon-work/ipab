@@ -1,28 +1,13 @@
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as dagPb from "@ipld/dag-pb";
-import { encodeSchema, type BundleType } from "@ipab/bundle";
-import {
-  encodeBundleCar,
-  memoryTree,
-  streamChunks,
-} from "@ipab/bundle-builder";
-import { CarBlockIterator } from "@ipld/car/iterator";
+import { encodeSchema } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
 import type * as StateStorageModule from "../src/state-storage.js";
 import type * as IdentityModule from "../src/identity.js";
-import type * as BundledSkillsModule from "../src/bundled-skills.js";
 import {
   LOCAL_SWARM_ALIAS,
   LOCAL_SWARM_URL,
@@ -42,17 +27,10 @@ import {
   inspectSwarmStatus,
   localSwarmHoldOwner,
   searchNames,
-  swarmHeader,
-  syncSwarmTemplates,
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
 import { removeSwarmFsPath, setSwarmFsPath } from "../src/swarm-fs.js";
-import * as templateSources from "../src/template-source.js";
-import * as skillSources from "../src/skill-source.js";
-import { seedTemplateNames } from "../src/template-source.js";
-import { skillType } from "../src/skill-definition.js";
-import { templateSchema } from "../src/template-definition.js";
 import { app, cli, content, fixture, schemaCar } from "./helpers.js";
 
 const mockPorts = vi.hoisted(() => ({ enabled: false }));
@@ -98,106 +76,12 @@ vi.mock("../src/identity.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/bundled-skills.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof BundledSkillsModule>();
-  return {
-    ...actual,
-    inspectBundledSkills(
-      port?: Parameters<typeof BundledSkillsModule.inspectBundledSkills>[0],
-    ) {
-      if (!mockPorts.enabled) return actual.inspectBundledSkills(port);
-      return Promise.resolve({
-        status: "not-checked" as const,
-        repairable: false,
-        message: "No fixture Agents.",
-        agents: [],
-        targets: [],
-      });
-    },
-  };
-});
-
-async function tinySeedFixture(
-  title: string,
-  entry: string,
-  definition: BundleType,
-  value: string,
-  resources: Record<string, string> = {},
-) {
-  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
-  const tree = memoryTree(
-    new Map(
-      Object.entries({
-        ".bundle.yaml": JSON.stringify(manifest),
-        ".bundle-type.yaml": JSON.stringify(definition),
-        [entry]: value,
-        ...resources,
-      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
-    ),
-  );
-  const encoded = await encodeBundleCar(tree);
-  try {
-    const iterator = await CarBlockIterator.fromIterable(
-      streamChunks(encoded.stream),
-    );
-    const blocks = new Map<string, Uint8Array>();
-    for await (const block of iterator)
-      blocks.set(block.cid.toString(), block.bytes);
-    return { cid: encoded.cid.toString(), tree, manifest, blocks };
-  } finally {
-    await encoded.close();
-  }
-}
-
 describe("built-in local Swarm", { tags: ["mock"] }, () => {
-  const templates = new Map<
-    (typeof seedTemplateNames)[number],
-    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
-  >();
-  let skill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
   let work: Awaited<ReturnType<typeof fixture>>;
   let env: NodeJS.ProcessEnv;
 
-  beforeAll(async () => {
-    for (const selector of seedTemplateNames) {
-      templates.set(
-        selector,
-        await tinySeedFixture(
-          `Local ${selector}`,
-          "template.json",
-          templateSchema,
-          JSON.stringify({
-            version: 1,
-            root: "project",
-            render: { suffix: ".liquid" },
-            parameters: {
-              name: { type: "string", required: true },
-              description: { type: "string", default: "" },
-            },
-          }),
-          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
-        ),
-      );
-    }
-    skill = await tinySeedFixture(
-      "ipab",
-      "SKILL.md",
-      skillType,
-      "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
-    );
-  });
-
   beforeEach(async () => {
     mockPorts.enabled = true;
-    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
-      (selector) => {
-        const source = templates.get(selector);
-        if (!source)
-          return Promise.reject(new Error("Missing local template fixture"));
-        return Promise.resolve(source);
-      },
-    );
-    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(skill);
     work = await fixture();
     const contentConfig = join(work.root, "content-config.json");
     await writeFile(
@@ -270,39 +154,18 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       expect(stateBeforeInit.swarms()).toEqual([]);
       stateBeforeInit.close();
 
-      // 2. template list triggers lazy seed and lists all 4 bundled templates
-      const templatesRes = await cli(
-        work.stateDir,
-        ["template", "list", "--json"],
-        { env },
-      );
-      expect(templatesRes.code, templatesRes.err).toBe(0);
-      const templateItems = (
-        JSON.parse(templatesRes.out) as { items: { selector: string }[] }
-      ).items;
-      expect(templateItems.map((item) => item.selector).sort()).toEqual(
-        [...seedTemplateNames].sort(),
-      );
+      // 2. fs ls triggers lazy local Swarm initialization with empty UnixFS root
+      const lsRes = await cli(work.stateDir, ["fs", "ls", "--json"], { env });
+      expect(lsRes.code, lsRes.err).toBe(0);
+      const lsEntries = (
+        JSON.parse(lsRes.out) as { entries: { name: string }[] }
+      ).entries;
+      expect(lsEntries).toEqual([]);
 
       const stateAfterInit = new State(work.stateDir);
       const seededHead = stateAfterInit.localSwarmHead();
       expect(seededHead).toBeDefined();
       stateAfterInit.close();
-
-      // 3. skill list lists the bundled ipab skill
-      const skills = await cli(work.stateDir, ["skill", "list", "--json"], {
-        env,
-      });
-      expect(skills.code, skills.err).toBe(0);
-      const skillPayload = JSON.parse(skills.out) as {
-        items: { name: string; identity: string }[];
-      };
-      expect(skillPayload.items.map((item) => item.name)).toContain(
-        "ipab/skills/global/ipab",
-      );
-      expect(skillPayload.items.map((item) => item.name)).not.toContain(
-        "ipab/skills/ipab",
-      );
 
       // 4. fs set / fs get / update cycle (and pin is removed with exit 2)
       const note = await content(work.store, "local-note-v1", {
@@ -427,10 +290,6 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
           description: "Built-in single-machine Swarm",
         },
         local: {
-          templates: seedTemplateNames.length,
-          skills: 1,
-          globalSkills: 1,
-          typeSkills: 0,
           registrations: 1,
         },
       });
@@ -800,29 +659,12 @@ describe(
             throw new Error("Network must not be called for local Swarm");
           });
 
-        const templates = await cli(
-          work.stateDir,
-          ["template", "list", "--json"],
-          { env },
-        );
-        expect(templates.code, templates.err).toBe(0);
-        const templateItems = (
-          JSON.parse(templates.out) as { items: { selector: string }[] }
-        ).items;
-        expect(templateItems.map((item) => item.selector).sort()).toEqual(
-          [...seedTemplateNames].sort(),
-        );
-
-        const skills = await cli(work.stateDir, ["skill", "list", "--json"], {
-          env,
-        });
-        expect(skills.code, skills.err).toBe(0);
-        const skillPayload = JSON.parse(skills.out) as {
-          items: { name: string; identity: string }[];
-        };
-        expect(skillPayload.items.map((item) => item.name)).toContain(
-          "ipab/skills/global/ipab",
-        );
+        const lsRes = await cli(work.stateDir, ["fs", "ls", "--json"], { env });
+        expect(lsRes.code, lsRes.err).toBe(0);
+        const lsEntries = (
+          JSON.parse(lsRes.out) as { entries: { name: string }[] }
+        ).entries;
+        expect(lsEntries).toEqual([]);
 
         const note = await content(work.store, "local-note-e2e", {
           title: "Local E2E Hello",
@@ -867,63 +709,6 @@ describe(
         expect(existsSync(join(env.HOME!, ".ipab", "identity"))).toBe(false);
       },
     );
-
-    it("TC-M2: counts globalSkills and typeSkills separately in swarm status and ignores legacy flat entries", async () => {
-      const note = await content(work.store, "status-count-note", {
-        title: "Count Note",
-        description: "For status counting",
-      });
-      const seededSkills = await cli(
-        work.stateDir,
-        ["skill", "list", "--json"],
-        { env },
-      );
-      expect(seededSkills.code, seededSkills.err).toBe(0);
-      const seedCid = (
-        JSON.parse(seededSkills.out) as {
-          items: { name: string; cid: string }[];
-        }
-      ).items.find((item) => item.name === "ipab/skills/global/ipab")!.cid;
-
-      // Add a second global entry, one type entry, and one legacy flat entry under ipab/skills/
-      const setSecondGlobal = await cli(
-        work.stateDir,
-        ["fs", "set", "ipab/skills/global/second", seedCid, "--json"],
-        { env },
-      );
-      expect(setSecondGlobal.code, setSecondGlobal.err).toBe(0);
-      const setType = await cli(
-        work.stateDir,
-        ["skill", "set", seedCid, "--schema", note.schema, "--json"],
-        { env },
-      );
-      expect(setType.code, setType.err).toBe(0);
-      const setLegacy = await cli(
-        work.stateDir,
-        ["fs", "set", "ipab/skills/legacy-flat", seedCid, "--json"],
-        { env },
-      );
-      expect(setLegacy.code, setLegacy.err).toBe(0);
-
-      const textStatus = await cli(work.stateDir, ["swarm", "status"], { env });
-      expect(textStatus.code, textStatus.err).toBe(0);
-      expect(textStatus.out).toContain("Skills: 3 [global: 2, types: 1]");
-
-      const jsonStatus = await cli(
-        work.stateDir,
-        ["swarm", "status", "--json"],
-        { env },
-      );
-      expect(jsonStatus.code, jsonStatus.err).toBe(0);
-      expect(JSON.parse(jsonStatus.out)).toMatchObject({
-        mode: "local",
-        local: {
-          skills: 3,
-          globalSkills: 2,
-          typeSkills: 1,
-        },
-      });
-    });
 
     it("isolates local-swarm retention owners across distinct stateDirs sharing one IpfsStore", async () => {
       const stateDirA = join(work.root, "shared-store-state-a");
@@ -1446,115 +1231,6 @@ describe(
         } finally {
           await freshStore.close();
         }
-      } finally {
-        state.close();
-      }
-    }, 30000);
-
-    it("ARCH-022: retainDaemonRoots avoids GC vacuum, reconciles direct_owners across HEAD updates, and skips unchanged HEAD", async () => {
-      const stateDir = join(work.root, "arch022-state");
-      const state = new State(stateDir, env);
-      try {
-        const ctx: SwarmContext = {
-          store: work.store,
-          env,
-          stateDir,
-          state,
-          fetch: () => Promise.reject(new Error("offline")),
-        };
-
-        const header1 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
-        const head1 = header1.head.root;
-
-        const callOrder: string[] = [];
-        const recoverSpy = vi
-          .spyOn(work.store, "recoverOwner")
-          .mockImplementation(async function (
-            this: IpfsStore,
-            owner,
-            roots,
-            opts,
-          ) {
-            const list = typeof roots === "function" ? roots() : roots;
-            callOrder.push(`recover:${list.length}`);
-            return IpfsStore.prototype.recoverOwner.call(
-              work.store,
-              owner,
-              roots,
-              opts,
-            );
-          });
-        const retainSpy = vi
-          .spyOn(work.store, "retain")
-          .mockImplementation(async function (
-            this: IpfsStore,
-            owner,
-            roots,
-            opts,
-          ) {
-            callOrder.push(`retain:${roots.length}`);
-            return IpfsStore.prototype.retain.call(
-              work.store,
-              owner,
-              roots,
-              opts,
-            );
-          });
-
-        const count1 = await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header1);
-        expect(count1).toBeGreaterThan(0);
-        // Must retain BEFORE recoverOwner, and recoverOwner must never receive [] when templates exist!
-        expect(callOrder[0]).toMatch(/^retain:[1-9]/);
-        expect(callOrder[1]).toMatch(/^recover:[1-9]/);
-
-        // Idempotent repeat sync on the exact same unchanged HEAD skips redundant retain/recover
-        callOrder.length = 0;
-        const count1Repeat = await syncSwarmTemplates(
-          ctx,
-          LOCAL_SWARM_URL,
-          header1,
-        );
-        expect(count1Repeat).toBe(count1);
-        expect(callOrder).toEqual([]);
-
-        recoverSpy.mockRestore();
-        retainSpy.mockRestore();
-
-        // Advance Local Swarm HEAD and re-sync templates: direct_owners must replace head1 with head2
-        const note = await content(work.store, "arch022-bump", {
-          title: "Bump",
-          description: "advance HEAD",
-        });
-        await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "notes/bump", note.root);
-        const header2 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
-        const head2 = header2.head.root;
-        expect(head2).not.toBe(head1);
-
-        await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header2);
-
-        const retentionDb = new DatabaseSync(
-          join(
-            work.store.configuration.dataDir,
-            "retention",
-            "retention.sqlite",
-          ),
-          { readOnly: true },
-        );
-        try {
-          const directRows = retentionDb
-            .prepare(
-              "SELECT id, roots FROM direct_owners WHERE id LIKE 'daemon-templates:%'",
-            )
-            .all() as Array<{ id: string; roots: string }>;
-          expect(directRows).toHaveLength(1);
-          const directRoots = JSON.parse(directRows[0]!.roots) as string[];
-          expect(directRoots).toEqual([head2]);
-          expect(directRoots).not.toContain(head1);
-        } finally {
-          retentionDb.close();
-        }
-        expect(work.store.directPins()).toContain(head2);
-        expect(work.store.directPins()).not.toContain(head1);
       } finally {
         state.close();
       }

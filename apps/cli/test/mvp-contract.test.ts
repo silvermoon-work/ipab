@@ -378,26 +378,12 @@ describe(
         parse(["binding", "list", "--swarm", "a", "--swarm", "b"]),
       ).toThrow("Duplicate option --swarm");
 
-      // Skill set/rm validation
-      expect(() => parse(["skill", "set", "src"])).toThrow(
-        "--global and/or at least one --schema",
-      );
-      expect(() =>
-        parse(["skill", "set", "src", "--schema", "not-a-cid"]),
-      ).toThrow();
-      expect(() => parse(["skill", "rm"])).toThrow();
-      expect(() => parse(["skill", "rm", "Bad_Name"])).toThrow(
-        "Invalid global Skill name",
-      );
-      expect(() => parse(["skill", "rm", "--schema", "not-a-cid"])).toThrow();
-
-      // Session rm and template rm guards
+      // Session rm guards
       expect(() => parse(["swarm", "status", "work"])).toThrow();
       expect(() =>
         parse(["session", "rm", "id-1", "--status", "crashed"]),
       ).toThrow("not both");
       expect(() => parse(["session", "rm"])).toThrow();
-      expect(() => parse(["template", "rm", "my-tpl"])).toThrow("--expect");
 
       // fs cat --offset and --bytes bounds
       expect(() => parse(["fs", "cat", "docs/a", "--offset", "abc"])).toThrow(

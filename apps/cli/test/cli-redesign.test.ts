@@ -29,7 +29,6 @@ import { serveDaemon, stopDaemon } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
 import { isProcessAlive, killProcessTree } from "../src/process-kill.js";
 import { State } from "../src/state.js";
-import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import { startHarness } from "./daemon-mcp-harness.js";
 import {
   cli,
@@ -73,10 +72,8 @@ describe(
         "open",
         "profile",
         "session",
-        "skill",
         "store",
         "swarm",
-        "template",
       ]);
 
       for (const group of [
@@ -85,8 +82,6 @@ describe(
         "swarm",
         "app",
         "binding",
-        "template",
-        "skill",
         "bundle",
         "store",
         "profile",
@@ -146,9 +141,6 @@ describe(
 
       // Root & leaf help reflect CLI contracts accurately
       expect(rootHelp).toMatch(/^\s+session\s+.*\bnote\b/m);
-      expect(rootHelp).toMatch(
-        /^\s+skill\s+List, resolve, set, rm, and sync Skills$/m,
-      );
       expect(help("fs set")).toContain("--source SOURCE");
       expect(help("bundle assemble")).toContain("ipab.build.yaml");
     });
@@ -471,7 +463,6 @@ describe(
       expect(isBuiltinUri("builtin://console")).toBe(false);
       expect(isBuiltinUri("builtin://swarm-explorer")).toBe(false);
       expect(isBuiltinUri("builtin://schema/node-app.v1")).toBe(true);
-      expect(isBuiltinUri("builtin://schema/project-template.v1")).toBe(true);
       for (const disallowed of [
         "builtin://console",
         "builtin://swarm-explorer",
@@ -493,13 +484,10 @@ describe(
       });
 
       expect(BUILTIN_SCHEMA_CIDS.get("builtin://schema/node-app.v1")).toBe(cid);
-      expect(
-        BUILTIN_SCHEMA_CIDS.get("builtin://schema/project-template.v1"),
-      ).toBeTruthy();
 
       const builtins = await builtinContent();
       expect(Object.keys(builtins)).toEqual(["blocks"]);
-      expect(builtins.blocks.size).toBe(2);
+      expect(builtins.blocks.size).toBe(1);
 
       // Legacy builtin: prefixes are recognized as builtin references and rejected with INVALID_BUILTIN_URI
       for (const legacy of [
@@ -515,42 +503,6 @@ describe(
           expect.objectContaining({ exitCode: 2, code: "INVALID_BUILTIN_URI" }),
         );
       }
-    });
-
-    it("I41: bundled skill.ipab.car seed is valid and free of removed legacy CLI entries", async () => {
-      const seed = await seedSkillSource();
-      expect(seed.cid).toBeTruthy();
-      expect(seed.blocks.size).toBeGreaterThan(0);
-
-      const bundled = await bundledSkillSource();
-      expect(bundled.cid).toBe(seed.cid);
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      const skillMd = decoder.decode(bundled.files.get("SKILL.md"));
-      const usageMd = decoder.decode(bundled.files.get("references/USAGE.md"));
-      const combined = `${skillMd}\n${usageMd}`;
-      for (const forbidden of [
-        "ipab history ",
-        "ipab pin ",
-        "ipab unpin",
-        "ipab register ",
-        "ipab templates ",
-        "ipab skills ",
-        "ipab hub ",
-        "ipab daemon ui",
-        "builtin:app.",
-        "builtin:node-app.v1",
-        "builtin:project-template.v1",
-        "ipab skill list --swarm work",
-      ]) {
-        expect(combined).not.toContain(forbidden);
-      }
-      expect(combined).toContain("ipab exec console");
-      expect(combined).toContain("ipab fs get");
-      expect(combined).toContain("ipab session list");
-      expect(usageMd).toContain("webAppDependency");
-      expect(usageMd).toContain("mcpAppsSdkDependency");
-      expect(usageMd).toContain("openSdkDependency");
-      expect(usageMd).toContain("ipab.build.yaml");
     });
 
     it("DR-07: CLI root and subcommand help omit builtin://<app> while preserving builtin://schema/*", () => {
@@ -575,7 +527,6 @@ describe(
 
       const rootHelp = help("");
       expect(rootHelp).toContain("builtin://schema/node-app.v1");
-      expect(rootHelp).toContain("builtin://schema/project-template.v1");
 
       expect(help("exec")).toContain("ipab exec console");
       expect(help("exec")).toContain("ipab/apps/<name>");

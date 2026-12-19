@@ -40,7 +40,6 @@ import type {
   SessionNoteResponse,
   SetSessionNoteResult,
 } from "../session-note.js";
-import { manageSkills, syncDaemonSkills } from "../skills.js";
 import type { RunRecord, State } from "../state.js";
 import {
   accountProfile,
@@ -57,7 +56,6 @@ import {
   optionalBoolean,
   optionalNumber,
   optionalString,
-  optionalStringArray,
   readJsonBody,
   requireString,
   requireSwarmParam,
@@ -1294,47 +1292,6 @@ export class DaemonHttpRouter {
           },
         };
       }
-    }
-    if (method === "POST" && pathname === "/v1/host/skills/sync") {
-      return {
-        pattern: "/v1/host/skills/sync",
-        params: {},
-        handler: async ({ body, diagnostic }) => {
-          const swarm = requireSwarmParam(body);
-          const url = this.ctx.state.resolveSwarm(swarm);
-          const refresh = optionalBoolean(body, "refresh");
-          const ctx = await this.ctx.createSwarmContext(diagnostic, {
-            forceRefresh: refresh,
-          });
-          try {
-            if (body.daemonSync === true) {
-              return await syncDaemonSkills(ctx, url);
-            }
-            const names = optionalStringArray(body, "names") ?? [];
-            const agents = optionalStringArray(body, "agents") ?? [];
-            const overrideExisting =
-              optionalBoolean(body, "overrideExisting") ?? false;
-            const dryRun = optionalBoolean(body, "dryRun") ?? false;
-            const yes = optionalBoolean(body, "yes") ?? false;
-            const quietPreview = optionalBoolean(body, "quietPreview") ?? false;
-            return await manageSkills(ctx, url, {
-              sync: true,
-              names,
-              agents,
-              overrideExisting,
-              dryRun,
-              yes,
-              tty: false,
-              confirm: () => Promise.resolve(false),
-              preview: (text) => {
-                if (!quietPreview) diagnostic(text);
-              },
-            });
-          } finally {
-            await this.ctx.finishSwarmContext(ctx);
-          }
-        },
-      };
     }
 
     // 5. /v1/sessions/*

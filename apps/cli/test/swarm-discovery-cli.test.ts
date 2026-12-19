@@ -22,7 +22,6 @@ import { help } from "../src/cli.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
 import { serveDaemon } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
-import { skillType } from "../src/skill-definition.js";
 import {
   buildSupportedSchemas,
   supportedSchemasPath,
@@ -279,24 +278,6 @@ describe(
       });
       await importCarIntoStore(store, dataCar.carBytes, dataCar.cid);
 
-      const skillCar = await createCarBytes({
-        ".bundle.yaml": JSON.stringify({
-          title: "note-guide",
-          description: "Note authoring guide",
-          entry: "SKILL.md",
-          type: ".bundle-type.yaml",
-        }),
-        ".bundle-type.yaml": JSON.stringify(skillType),
-        "SKILL.md":
-          "---\nname: note-guide\ndescription: Note authoring guide\n---\n# Guide\n",
-      });
-      await importCarIntoStore(store, skillCar.carBytes, skillCar.cid);
-      await service.createMcpBackend().skillSet({
-        name: "note-guide",
-        cid: skillCar.cid,
-        schemaCid: docSchemaCid,
-      });
-
       // UT-CLI-03: validation errors (exit 2) & CAS conflicts (exit 3) on app set / app rm
       const badAppSet = await cli(
         stateDir,
@@ -481,7 +462,6 @@ describe(
       expect(blHuman.out).toContain("TYPE / SCHEMA");
       expect(blHuman.out).toContain("DEFAULT APP");
       expect(blHuman.out).toContain("CANDIDATES");
-      expect(blHuman.out).toContain("SKILL");
 
       const blQuery = await cli(
         stateDir,
@@ -510,7 +490,6 @@ describe(
       expect(brJson.appCid).toBe(editorCar.cid);
       expect(brJson.appName).toBe("Note Editor");
       expect((brJson.candidateApps as unknown[]).length).toBe(2);
-      expect((brJson.skill as { name: string }).name).toBe("note-guide");
 
       const brUnbound = await cli(
         stateDir,
@@ -528,7 +507,6 @@ describe(
       expect(biHuman.code, biHuman.err).toBe(0);
       expect(biHuman.out).toContain("Markdown Note");
       expect(biHuman.out).toContain("JSON Schema:");
-      expect(biHuman.out).toContain("note-guide");
 
       const biBuiltin = await cli(
         stateDir,

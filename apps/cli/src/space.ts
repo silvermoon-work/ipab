@@ -12,7 +12,6 @@ import {
   type ShallowContentBundle,
 } from "@ipab/bundle";
 import { stringify as stringifyYaml } from "yaml";
-import { isSwarmRootSchema } from "./swarm-meta.js";
 import { HostError, message, object } from "./errors.js";
 import { Ownership } from "./history.js";
 import { randomUUID } from "node:crypto";
@@ -72,12 +71,6 @@ export async function validatedBundle(
   signal?: AbortSignal,
 ): Promise<ContentBundle | ShallowContentBundle> {
   const cid = CID.parse(root);
-  const shallow = await openBundle(cid, {
-    ...(signal ? { signal } : {}),
-    shallow: true,
-    resolveCid: (key, options) => store.block.get(key.toString(), options),
-  });
-  if (isSwarmRootSchema(shallow.schemaKey)) return shallow;
   await owner.retain([root], signal);
   return openBundle(cid, {
     ...(signal ? { signal } : {}),

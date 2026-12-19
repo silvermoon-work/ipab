@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { encodeSchema } from "@ipab/bundle";
-import { swarmRootType } from "@ipab/bundle/swarm-state";
 import { CID } from "multiformats/cid";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,15 +13,8 @@ import {
 import { appSchema } from "../src/app-definition.js";
 import { BUILTIN_NODE_APP_SCHEMA_URI } from "../src/builtin-uri.js";
 import { prepareCliAppReference } from "../src/cli-daemon.js";
-import { valueCid } from "../src/local-head.js";
 import { startHarness } from "./daemon-mcp-harness.js";
-import {
-  app as makeStoreApp,
-  cli,
-  content,
-  importFiles,
-  schemaCar,
-} from "./helpers.js";
+import { app as makeStoreApp, cli, content, schemaCar } from "./helpers.js";
 
 const VALID_CID_V1 =
   "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
@@ -565,67 +557,6 @@ describe(
             expect(payload.error).toContain("ipab app list");
             expect(payload.error).toContain("./missing-app");
           }
-
-          // AR-05: Custom meta.appPath ("custom/apps") is respected for bare <name>
-          const customRootCid = await importFiles(harness.store, {
-            ".bundle.yaml": JSON.stringify({
-              title: "Custom Local Swarm",
-              entry: "entry.json",
-              type: ".bundle-type.yaml",
-            }),
-            ".bundle-type.yaml": JSON.stringify(swarmRootType),
-            "entry.json": JSON.stringify({
-              appPath: "custom/apps",
-              bindingPath: "ipab/bindings",
-              templatePath: "templates",
-              skillPath: "skills",
-            }),
-          });
-          const existingHead = harness.service.state.localSwarmHead()!;
-          const nextValueCid = await valueCid({ root: customRootCid });
-          harness.service.state.compareAndSwapLocalSwarmHead(
-            existingHead.valueCid,
-            {
-              headCid: customRootCid,
-              valueCid: nextValueCid,
-              updatedAt: new Date().toISOString(),
-            },
-          );
-          const customAppCid = await makeStoreApp(
-            harness.store,
-            "/* custom-path-app */ process.exit(0);\n",
-            supported,
-          );
-          const installCustom = await cli(harness.stateDir, [
-            "fs",
-            "set",
-            "custom/apps/custom-tool",
-            customAppCid,
-            "--swarm",
-            "local",
-          ]);
-          expect(installCustom.code, installCustom.err).toBe(0);
-          const inspectCustom = await cli(harness.stateDir, [
-            "app",
-            "inspect",
-            "custom-tool",
-            "--json",
-          ]);
-          expect(inspectCustom.code, inspectCustom.err).toBe(0);
-          expect(JSON.parse(inspectCustom.out)).toMatchObject({
-            app: { cid: customAppCid, path: "custom/apps/custom-tool" },
-          });
-          const execCustom = await cli(harness.stateDir, [
-            "exec",
-            "--wait",
-            "--no-browser",
-            "--json",
-            "custom-tool",
-          ]);
-          expect(execCustom.code, execCustom.err).toBe(0);
-          expect(JSON.parse(execCustom.out)).toMatchObject({
-            appCid: customAppCid,
-          });
         } finally {
           cwdSpy.mockRestore();
         }

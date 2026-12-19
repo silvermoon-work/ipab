@@ -28,13 +28,7 @@ import {
 import { Ownership } from "./history.js";
 import { publicationSource } from "./publish-source.js";
 import { uniqueId, valueCid, type Variable } from "./local-head.js";
-import {
-  HostError,
-  object,
-  message,
-  pathConflictError,
-  syntax,
-} from "./errors.js";
+import { HostError, object, message, pathConflictError } from "./errors.js";
 import {
   accountIdentity,
   protectedPath,
@@ -51,9 +45,9 @@ import {
 import { bundleJson } from "./content-provider.js";
 import { bytes } from "./space.js";
 import {
-  applyUnixfsMutations,
+  decodeUnixfsDirectory,
+  encodeUnixfsDirectory,
   walkUnixfsNames,
-  type UnixfsMutation,
 } from "./unixfs-tree.js";
 import {
   assertWritableSwarmFsPath,
@@ -79,13 +73,11 @@ import {
   formalName,
   parseNameReference,
   formatNameReference,
-  templateName,
 } from "./name-reference.js";
 export {
   formalName,
   parseNameReference,
   formatNameReference,
-  templateName,
 } from "./name-reference.js";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import {
@@ -119,25 +111,7 @@ import {
   type DaemonStatusSnapshot,
   type DaemonSwarmStatus,
 } from "./daemon-ui.js";
-import { seedTemplateNames, seedTemplateSource } from "./template-source.js";
-import { inspectTemplate, templatePublicationSource } from "./templates.js";
-import { seedSkillSource } from "./skill-source.js";
-import { inspectSkillBundle, skillSchema } from "./skill-definition.js";
-import {
-  DEFAULT_SWARM_APP_PATH,
-  DEFAULT_SWARM_BINDING_PATH,
-  DEFAULT_SWARM_SKILL_PATH,
-  DEFAULT_SWARM_TEMPLATE_PATH,
-  parseSwarmMeta,
-  resolveSwarmRootPaths,
-  swarmMetaType,
-  swarmRootType,
-  parseSwarmRootState,
-  isSwarmRootSchema,
-  type SwarmMeta,
-  legacySwarmMetaType,
-  legacySwarmMetaSchema,
-} from "./swarm-meta.js";
+import { defaultSwarmMeta, type SwarmMeta } from "./swarm-meta.js";
 
 export interface Member {
   publicKey: string;
@@ -173,8 +147,8 @@ export interface Snapshot {
     meta: SwarmMeta;
     cid: string;
     unixfsRoot?: {
-      entryFile: string;
-      typeFile: string;
+      entryFile?: string;
+      typeFile?: string;
     };
   };
 }
@@ -340,79 +314,20 @@ async function ensureLocalSwarm(
   const existing = withState(context, (state) => state.localSwarmHead());
   if (existing) return existing;
 
-  const templatePromises = seedTemplateNames.map(async (selector) => ({
-    selector,
-    template: await seedTemplateSource(selector),
-  }));
-  const [templates, skill] = await Promise.all([
-    Promise.all(templatePromises),
-    seedSkillSource(),
-  ]);
-  const names: Record<string, CID> = {};
-  const seedBlocks: Array<readonly [CID, Uint8Array]> = [];
-  for (const { selector, template } of templates) {
-    for (const [cid, data] of template.blocks)
-      seedBlocks.push([CID.parse(cid), data]);
-    names[`ipab/templates/${selector}`] = CID.parse(template.cid);
-  }
-  for (const [cid, data] of skill.blocks)
-    seedBlocks.push([CID.parse(cid), data]);
-  names["ipab/skills/global/ipab"] = CID.parse(skill.cid);
+  const emptyRoot = await encodeUnixfsDirectory([]);
   const stageSession = context.store.supportsRetention
     ? `local-swarm-init:${randomUUID()}`
     : undefined;
   let stageFinished = false;
   try {
     if (stageSession) {
-      const uniqueSeed = new Map<string, StagedBlock>();
-      for (const [cid, bytes] of seedBlocks) {
-        const canonical = cid.toV1();
-        const key = canonical.toString();
-        if (!uniqueSeed.has(key))
-          uniqueSeed.set(key, { cid: canonical, bytes });
-      }
-      if (uniqueSeed.size > 0) {
-        await context.store.stageBlocks(stageSession, [...uniqueSeed.values()]);
-      }
+      await context.store.stageBlocks(stageSession, [
+        { cid: emptyRoot.cid.toV1(), bytes: emptyRoot.bytes },
+      ]);
     } else {
-      await putBlocksConcurrent(context.store, seedBlocks);
+      await context.store.put(emptyRoot.cid.toV1(), emptyRoot.bytes);
     }
-
-    const emptyRoot = CID.parse(
-      await writeSwarmRootBundle(
-        context.store,
-        {
-          appPath: DEFAULT_SWARM_APP_PATH,
-          bindingPath: DEFAULT_SWARM_BINDING_PATH,
-          registryPath: DEFAULT_SWARM_BINDING_PATH,
-          templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
-          skillPath: DEFAULT_SWARM_SKILL_PATH,
-        },
-        stageSession,
-      ),
-    );
-    const dirBlocks: StagedBlock[] = [];
-    const currentRoot = (
-      await applyUnixfsMutations(
-        context.store,
-        emptyRoot,
-        Object.entries(names).map(([path, targetCid]) => ({
-          op: "set" as const,
-          path,
-          targetCid,
-        })),
-        stageSession
-          ? (cid, bytes) => {
-              dirBlocks.push({ cid, bytes });
-              return Promise.resolve();
-            }
-          : undefined,
-      )
-    ).newRootCid;
-    if (stageSession && dirBlocks.length > 0) {
-      await context.store.stageBlocks(stageSession, dirBlocks);
-    }
-    const root = currentRoot.toString();
+    const root = emptyRoot.cid.toV1().toString();
     const valCid = await valueCid({ root });
     const now = new Date().toISOString();
 
@@ -737,29 +652,13 @@ export async function inspectSwarmStatus(
     },
   );
   const appPrefix = `${meta.appPath}/`;
-  const templatePrefix = `${meta.templatePath}/`;
-  const globalSkillPrefix = meta.skillPath
-    ? `${meta.skillPath}/global/`
-    : undefined;
-  const typeSkillPrefix = meta.skillPath
-    ? `${meta.skillPath}/types/`
-    : undefined;
   const registryPrefix = `${meta.registryPath}/`;
   let apps = 0;
-  let templates = 0;
-  let globalSkills = 0;
-  let typeSkills = 0;
   let registrations = 0;
   for (const entry of walked.entries) {
     if (entry.name.startsWith(appPrefix)) apps++;
-    else if (entry.name.startsWith(templatePrefix)) templates++;
-    else if (globalSkillPrefix && entry.name.startsWith(globalSkillPrefix))
-      globalSkills++;
-    else if (typeSkillPrefix && entry.name.startsWith(typeSkillPrefix))
-      typeSkills++;
     else if (entry.name.startsWith(registryPrefix)) registrations++;
   }
-  const skills = globalSkills + typeSkills;
   return {
     mode: "local" as const,
     configUrl: LOCAL_SWARM_URL,
@@ -778,10 +677,6 @@ export async function inspectSwarmStatus(
     local: {
       names: walked.entries.length,
       apps,
-      templates,
-      skills,
-      globalSkills,
-      typeSkills,
       registrations,
     },
     networking: {
@@ -1140,57 +1035,19 @@ export async function jsonBundle(
     await encoded.close();
   }
 }
-async function writeSwarmRootBundle(
-  store: IpfsStore,
-  configuration: SwarmMeta,
-  stageSession?: string,
-): Promise<string> {
-  const meta = parseSwarmMeta(configuration);
-  if (!meta.skillPath) throw new HostError("Swarm root requires skillPath.");
-  const value = parseSwarmRootState({
-    appPath: meta.appPath,
-    bindingPath: meta.bindingPath,
-    skillPath: meta.skillPath,
-    templatePath: meta.templatePath,
-  });
-  return jsonBundle(store, swarmRootType, value, undefined, stageSession);
-}
 async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
   const canonical = cid.toV1();
   const rootKey = canonical.toString();
   // Read the root block directly first so non-missing block errors propagate unwrapped.
   const rootBytes = await store.block.get(rootKey);
-  const bundle = await openBundle(canonical, {
-    shallow: true,
-    resolveCid: (key) => {
-      const k = key.toV1().toString();
-      return k === rootKey
-        ? Promise.resolve(rootBytes)
-        : store.block.get(key.toString());
-    },
-  });
-  if (!isSwarmRootSchema(bundle.schemaKey))
-    throw new HostError(
-      "Swarm UnixFS root does not match the exact Swarm root schema.",
-    );
-  const raw: unknown = JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(
-      await bytes(await bundle.readFile(bundle.manifest.entry), 1024 * 1024),
-    ),
-  );
-  const value = parseSwarmRootState(raw);
-  const paths = resolveSwarmRootPaths(value);
-  const meta = parseSwarmMeta(paths);
+  decodeUnixfsDirectory(rootBytes);
   return {
     v: 1,
     names: {},
     stateBundle: {
-      meta,
+      meta: defaultSwarmMeta(),
       cid: rootKey,
-      unixfsRoot: {
-        entryFile: bundle.manifest.entry,
-        typeFile: bundle.manifest.type,
-      },
+      unixfsRoot: {},
     },
   };
 }
@@ -1381,15 +1238,9 @@ export async function resolveReference(
   if (!raw) {
     try {
       const parsed = CID.parse(targetCid);
-      const shallow = await openBundle(parsed, {
-        shallow: true,
+      await openBundle(parsed, {
         resolveCid: (key) => context.store.block.get(key.toString()),
       });
-      if (!isSwarmRootSchema(shallow.schemaKey)) {
-        await openBundle(parsed, {
-          resolveCid: (key) => context.store.block.get(key.toString()),
-        });
-      }
     } catch (cause) {
       if (!source) throw cause;
       return headContentFailure(source.header.head, cause);
@@ -1423,10 +1274,9 @@ async function currentDependencies(
   if (parsed.code !== dagPb.code) {
     if (allowNonBundle) return found;
   }
-  let shallow: Awaited<ReturnType<typeof openBundle>>;
+  let bundle: Awaited<ReturnType<typeof openBundle>>;
   try {
-    shallow = await openBundle(parsed, {
-      shallow: true,
+    bundle = await openBundle(parsed, {
       resolveCid: (cid) => store.block.get(cid.toString()),
     });
   } catch (cause) {
@@ -1438,18 +1288,6 @@ async function currentDependencies(
       return found;
     throw cause;
   }
-  if (isSwarmRootSchema(shallow.schemaKey)) {
-    const snapshot = await readSwarmRoot(store, parsed);
-    const walked = await walkUnixfsNames(store, parsed, {
-      skipRootFiles: swarmRootSkipFiles(snapshot),
-    });
-    for (const entry of walked.entries)
-      await currentDependencies(store, entry.targetCid, found, true);
-    return found;
-  }
-  const bundle = await openBundle(parsed, {
-    resolveCid: (cid) => store.block.get(cid.toString()),
-  });
   if (bundle.schemaKey === appSchemaCid.toString()) {
     const app = object((await bundleJson(store, root)).value, "App");
     if (app.source) {
@@ -1587,30 +1425,13 @@ function assertNamesRegistry(snapshot: Snapshot): void {
       "Legacy shared registrations are inactive; per-association argv is unsupported and has not been dropped or migrated. Create a new seeded Swarm and explicitly register intended Apps there. Old Swarm content and history remain readable.",
     );
 }
-export async function swarmMeta(
-  context: SwarmContext,
+export function swarmMeta(
+  _context: SwarmContext,
   header: Pick<SwarmHeader, "snapshot">,
-) {
-  if (header.snapshot.stateBundle) return header.snapshot.stateBundle.meta;
-  const cid = header.snapshot.names.ipab;
-  if (!cid)
-    throw new HostError(
-      'Swarm Meta Name "ipab" is missing. Create a new seeded Swarm and explicitly transfer reviewed paths; legacy Swarms are never automatically upgraded.',
-    );
-  try {
-    const bundle = await openBundle(cid, {
-      resolveCid: (key) => context.store.block.get(key.toString()),
-    });
-    const type =
-      bundle.schemaKey === legacySwarmMetaSchema.cid.toString()
-        ? legacySwarmMetaType
-        : swarmMetaType;
-    return parseSwarmMeta(await typedJson(context.store, cid.toString(), type));
-  } catch (cause) {
-    throw new HostError(
-      `Invalid Swarm Meta at Name "ipab": ${message(cause)}. Legacy consumers require a direct typed Meta, not a versioned Artifact. Create a new seeded Swarm and explicitly transfer reviewed paths; no builtin or legacy fallback is used.`,
-    );
-  }
+): Promise<SwarmMeta> {
+  return Promise.resolve(
+    header.snapshot.stateBundle?.meta ?? defaultSwarmMeta(),
+  );
 }
 function metaCid(snapshot: Snapshot): string {
   return snapshot.stateBundle?.cid ?? snapshot.names.ipab!.toString();
@@ -1632,687 +1453,6 @@ export const swarmFsTransport: SwarmFsTransport = {
 };
 const swarmFs = createSwarmFs(swarmFsTransport);
 
-export interface SharedSkill {
-  name: string;
-  cid: string;
-  identity: string;
-  description: string;
-}
-
-export interface TypeSkillAssociation {
-  name: string;
-  schemaCid: string;
-  cid: string;
-  identity: string;
-  description: string;
-}
-
-export interface SwarmSkillsCatalog {
-  skillPath: string;
-  global: SharedSkill[];
-  types: TypeSkillAssociation[];
-}
-
-export interface SetSwarmSkillInput {
-  skillCid: string;
-  global: boolean;
-  types: readonly string[];
-  replace: boolean;
-}
-
-export interface SetSwarmSkillTargetResult {
-  scope: "global" | "type";
-  name: string;
-  schemaCid?: string;
-  cid: string;
-  previousCid: string | null;
-  changed: boolean;
-}
-
-export interface SetSwarmSkillResult {
-  swarm: string;
-  skillPath: string;
-  cid: string;
-  identity: string;
-  description: string;
-  headCid: string;
-  previousHeadCid: string;
-  rootCid: string;
-  previousRootCid: string;
-  changed: boolean;
-  targets: SetSwarmSkillTargetResult[];
-}
-
-export interface RemoveSwarmSkillInput {
-  globalName?: string;
-  types: readonly string[];
-}
-
-export interface RemoveSwarmSkillTargetResult {
-  scope: "global" | "type";
-  name: string;
-  schemaCid?: string;
-  removedCid: string;
-}
-
-export interface RemoveSwarmSkillResult {
-  swarm: string;
-  skillPath: string;
-  headCid: string;
-  previousHeadCid: string;
-  rootCid: string;
-  previousRootCid: string;
-  changed: boolean;
-  removed: RemoveSwarmSkillTargetResult[];
-}
-
-function missingSkillPathError(snapshot: Snapshot): HostError {
-  return new HostError(
-    snapshot.stateBundle
-      ? "This Swarm uses the earlier exact State Bundle type without skillPath. There is no in-place root-configuration migration command. Create a new seeded Swarm and explicitly republish reviewed Names. Publishing a user Name ipab never overrides root configuration; upgrades never rewrite it."
-      : "This Swarm uses the legacy exact Meta type without skillPath. Create a new seeded Swarm and explicitly transfer reviewed paths; existing Meta is never overwritten automatically.",
-  );
-}
-
-function canonicalTypeSkillLeaf(name: string, leaf: string): string {
-  try {
-    if (exactCid(leaf, true) === leaf) return leaf;
-  } catch {
-    // Fall through to typed error below.
-  }
-  throw new HostError(
-    `Type Skill Name "${name}" must use a canonical schema CID.`,
-  );
-}
-
-async function inspectDirectTypeSkill(
-  store: IpfsStore,
-  name: string,
-  targetCid: string,
-) {
-  let bundle: Awaited<ReturnType<typeof openBundle>>;
-  try {
-    bundle = await openBundle(CID.parse(targetCid), {
-      resolveCid: (key) => store.block.get(key.toString()),
-    });
-  } catch (cause) {
-    if (cause instanceof HostError) throw cause;
-    throw new HostError(
-      `Type Skill Name "${name}" must directly reference an exact Skill type Bundle, not an Artifact or another content type.`,
-    );
-  }
-  if (bundle.schemaKey !== skillSchema.cid.toString())
-    throw new HostError(
-      `Type Skill Name "${name}" must directly reference an exact Skill type Bundle, not an Artifact or another content type.`,
-    );
-  return inspectSkillBundle(bundle);
-}
-
-export async function swarmSkills(
-  context: SwarmContext,
-  configUrl: string,
-  requested: readonly string[],
-  owner: string,
-): Promise<SharedSkill[]> {
-  let ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
-    mode: "active",
-    preferLocalCache: true,
-    shouldRefresh: (current) => !hasMeta(current.snapshot),
-  });
-  const roots = new Set<string>();
-  const protect = async (cid: string) => {
-    roots.add(cid);
-    const values = [...roots];
-    await context.store.retain(owner, values);
-    await context.store.confirmRetained(owner, values);
-  };
-  for (let attempt = 0; ; attempt++) {
-    if (hasMeta(ctx.snapshot)) {
-      if (ctx.isUnixfs) {
-        if (context.store.supportsRetention) {
-          const rootId = metaCid(ctx.snapshot);
-          await context.store.retainDirect(owner, [rootId]);
-          await context.store.confirmDirectRetained(owner, [rootId]);
-        }
-      } else {
-        await protect(metaCid(ctx.snapshot));
-      }
-    }
-    const meta = await swarmMeta(context, ctx.header);
-    if (!meta.skillPath) throw missingSkillPathError(ctx.snapshot);
-    const globalDir = `${meta.skillPath}/global`;
-    const prefix = `${globalDir}/`;
-    const entries = await listSubtreeNames(
-      context.store,
-      ctx.snapshot,
-      globalDir,
-      false,
-    );
-    for (const { cid: target } of entries) roots.add(target.toString());
-    await context.store.registerOwnerAsync(owner, [...roots]);
-    const result: SharedSkill[] = [];
-    const identities = new Set<string>();
-    for (const { name, cid: target } of entries) {
-      if (name.slice(prefix.length).includes("/"))
-        throw new HostError(
-          `Skill Name "${name}" must be flat under ${globalDir}.`,
-        );
-      const cid = target.toString();
-      await protect(cid);
-      const bundle = await openBundle(CID.parse(cid), {
-        resolveCid: (key) => context.store.block.get(key.toString()),
-      });
-      if (bundle.schemaKey !== skillSchema.cid.toString())
-        throw new HostError(
-          `Name "${name}" is not an exact Skill type Bundle.`,
-        );
-      const metadata = await inspectSkillBundle(bundle);
-      if (identities.has(metadata.name))
-        throw new HostError(
-          `Duplicate Skill installation name "${metadata.name}" in this Swarm.`,
-        );
-      identities.add(metadata.name);
-      result.push({
-        name,
-        cid,
-        identity: metadata.name,
-        description: metadata.description,
-      });
-    }
-    const missing = requested.filter(
-      (reference) =>
-        !result.some(
-          (skill) => skill.name === reference || skill.identity === reference,
-        ),
-    );
-    if (missing.length && !attempt && ctx.source === "cache" && !ctx.isLocal) {
-      ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
-        mode: "active",
-        forceRefresh: true,
-      });
-      continue;
-    }
-    if (missing.length)
-      throw new HostError(
-        `Skill identities or shared Names not found under ${globalDir}: ${missing.join(", ")}.`,
-      );
-    return result;
-  }
-}
-
-export async function swarmTypeSkills(
-  context: SwarmContext,
-  configUrl: string,
-  options: {
-    owner?: string;
-    mode?: SwarmReadMode;
-    forceRefresh?: boolean;
-  } = {},
-): Promise<TypeSkillAssociation[]> {
-  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
-    mode: options.mode ?? "local-first",
-    ...(options.forceRefresh !== undefined
-      ? { forceRefresh: options.forceRefresh }
-      : {}),
-    shouldRefresh: (current) => !hasMeta(current.snapshot),
-  });
-  const roots = new Set<string>();
-  if (options.owner && hasMeta(ctx.snapshot)) {
-    const rootId = metaCid(ctx.snapshot);
-    if (ctx.isUnixfs) {
-      if (context.store.supportsRetention) {
-        await context.store.retainDirect(options.owner, [rootId]);
-        await context.store.confirmDirectRetained(options.owner, [rootId]);
-      }
-    } else {
-      roots.add(rootId);
-      await context.store.retain(options.owner, [...roots]);
-      await context.store.confirmRetained(options.owner, [...roots]);
-    }
-  }
-  const meta = await swarmMeta(context, ctx.header);
-  if (!meta.skillPath) throw missingSkillPathError(ctx.snapshot);
-  const typesDir = `${meta.skillPath}/types`;
-  const prefix = `${typesDir}/`;
-  const entries = await listSubtreeNames(
-    context.store,
-    ctx.snapshot,
-    typesDir,
-    false,
-  );
-  if (options.owner) {
-    for (const { cid: target } of entries) roots.add(target.toString());
-    await context.store.registerOwnerAsync(options.owner, [...roots]);
-  }
-  const result: TypeSkillAssociation[] = [];
-  for (const { name, cid: target } of entries) {
-    if (name.slice(prefix.length).includes("/"))
-      throw new HostError(
-        `Type Skill Name "${name}" must be flat under ${typesDir}.`,
-      );
-    const leaf = name.slice(prefix.length);
-    const schemaCid = canonicalTypeSkillLeaf(name, leaf);
-    const targetCid = target.toString();
-    const metadata = await inspectDirectTypeSkill(
-      context.store,
-      name,
-      targetCid,
-    );
-    result.push({
-      name,
-      schemaCid,
-      cid: targetCid,
-      identity: metadata.name,
-      description: metadata.description,
-    });
-  }
-  return result.sort((left, right) =>
-    left.schemaCid.localeCompare(right.schemaCid),
-  );
-}
-
-export async function swarmTypeSkill(
-  context: SwarmContext,
-  configUrl: string,
-  schemaCid: string,
-  options: {
-    mode?: SwarmReadMode;
-    forceRefresh?: boolean;
-  } = {},
-): Promise<TypeSkillAssociation | undefined> {
-  const canonicalSchema = exactCid(schemaCid, true);
-  let cachedHeader: SwarmHeader | undefined;
-  let cachedName: string | undefined;
-  let cachedTarget: CID | undefined;
-  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
-    mode: options.mode ?? "local-first",
-    ...(options.forceRefresh !== undefined
-      ? { forceRefresh: options.forceRefresh }
-      : {}),
-    shouldRefresh: async (current) => {
-      if (!hasMeta(current.snapshot)) return true;
-      await current.ensureLocalSource();
-      const meta = await swarmMeta(context, current.header);
-      if (!meta.skillPath) return false;
-      const name = formalName(`${meta.skillPath}/types/${canonicalSchema}`);
-      const target = await resolveSnapshotName(
-        context.store,
-        current.snapshot,
-        name,
-      );
-      cachedHeader = current.header;
-      cachedName = name;
-      cachedTarget = target;
-      return !target;
-    },
-  });
-  let name: string;
-  let target: CID | undefined;
-  if (ctx.header === cachedHeader && cachedName !== undefined) {
-    name = cachedName;
-    target = cachedTarget;
-  } else {
-    const meta = await swarmMeta(context, ctx.header);
-    if (!meta.skillPath) throw missingSkillPathError(ctx.snapshot);
-    name = formalName(`${meta.skillPath}/types/${canonicalSchema}`);
-    try {
-      target = await resolveSnapshotName(context.store, ctx.snapshot, name);
-    } catch (cause) {
-      if (!missingContent(cause)) throw cause;
-      await ctx.ensureLocalSource();
-      target = await resolveSnapshotName(context.store, ctx.snapshot, name);
-    }
-  }
-  if (!target) return undefined;
-  const targetCid = target.toString();
-  const metadata = await inspectDirectTypeSkill(context.store, name, targetCid);
-  return {
-    name,
-    schemaCid: canonicalSchema,
-    cid: targetCid,
-    identity: metadata.name,
-    description: metadata.description,
-  };
-}
-
-export async function setSwarmSkill(
-  context: SwarmContext,
-  configUrl: string,
-  input: SetSwarmSkillInput,
-): Promise<SetSwarmSkillResult> {
-  if (!input.global && input.types.length === 0)
-    syntax("skills set requires --global and/or at least one --type SCHEMA.");
-  const skillCid = exactCid(input.skillCid);
-  const canonicalTypes = [
-    ...new Set(input.types.map((schema) => exactCid(schema, true))),
-  ].sort((left, right) => left.localeCompare(right));
-  let bundle: Awaited<ReturnType<typeof openBundle>>;
-  try {
-    bundle = await openBundle(CID.parse(skillCid), {
-      resolveCid: (key) => context.store.block.get(key.toString()),
-    });
-  } catch (cause) {
-    if (cause instanceof HostError) throw cause;
-    throw new HostError(
-      `Skill target ${skillCid} must directly reference an exact Skill type Bundle, not an Artifact or another content type.`,
-    );
-  }
-  if (bundle.schemaKey !== skillSchema.cid.toString())
-    throw new HostError(
-      `Skill target ${skillCid} must directly reference an exact Skill type Bundle, not an Artifact or another content type.`,
-    );
-  const metadata = await inspectSkillBundle(bundle);
-  let expectedSkillPath: string | undefined;
-  const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
-    refreshAfterCommit: true,
-    maxAttempts: 8,
-    plan: async (planCtx) => {
-      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
-      if (!meta.skillPath) throw missingSkillPathError(planCtx.snapshot);
-      if (
-        expectedSkillPath !== undefined &&
-        meta.skillPath !== expectedSkillPath
-      )
-        throw pathConflictError(
-          "Swarm skillPath changed concurrently; retry ipab skills set.",
-          {
-            path: meta.skillPath,
-            expectedCid: null,
-            actualCid: null,
-            oursCid: skillCid,
-            headCid: planCtx.head.cid,
-          },
-        );
-      expectedSkillPath = meta.skillPath;
-      const plannedTargets: Array<{
-        scope: "global" | "type";
-        name: string;
-        schemaCid?: string;
-      }> = [];
-      if (input.global) {
-        const path = formalName(`${meta.skillPath}/global/${metadata.name}`);
-        assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(path));
-        plannedTargets.push({ scope: "global", name: path });
-      }
-      for (const schemaCid of canonicalTypes) {
-        const path = formalName(`${meta.skillPath}/types/${schemaCid}`);
-        assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(path));
-        plannedTargets.push({ scope: "type", schemaCid, name: path });
-      }
-      const resolvedTargets = await Promise.all(
-        plannedTargets.map(async (target) => ({
-          ...target,
-          existing: (await planCtx.resolve(target.name))?.toString() ?? null,
-        })),
-      );
-      const conflicts = resolvedTargets.filter(
-        (target) => target.existing !== null && target.existing !== skillCid,
-      );
-      if (conflicts.length > 0 && !input.replace) {
-        const first = conflicts[0]!;
-        throw pathConflictError(
-          `Skill target(s) already point to a different CID (${conflicts.map((target) => target.name).join(", ")}); use --replace to overwrite.`,
-          {
-            path: first.name,
-            expectedCid: null,
-            actualCid: first.existing,
-            oursCid: skillCid,
-            headCid: planCtx.head.cid,
-            conflicts: conflicts.map((target) => ({
-              path: target.name,
-              expectedCid: null,
-              actualCid: target.existing,
-              baseCid: null,
-              oursCid: skillCid,
-              theirsCid: target.existing,
-            })),
-          },
-        );
-      }
-      const pending = resolvedTargets.filter(
-        (target) => target.existing !== skillCid,
-      );
-      const targets: SetSwarmSkillTargetResult[] = resolvedTargets.map(
-        (target) => ({
-          scope: target.scope,
-          name: target.name,
-          ...(target.schemaCid ? { schemaCid: target.schemaCid } : {}),
-          cid: skillCid,
-          previousCid: target.existing,
-          changed: target.existing !== skillCid,
-        }),
-      );
-      if (pending.length === 0)
-        return {
-          kind: "noop" as const,
-          result: { skillPath: meta.skillPath, targets },
-        };
-      const operations: UnixfsMutation[] = pending.map((target) => ({
-        op: "set" as const,
-        path: target.name,
-        targetCid: CID.parse(skillCid),
-      }));
-      return {
-        kind: "commit" as const,
-        operations,
-        recursiveRoots: [skillCid],
-        retainedRecursive: [skillCid],
-        result: { skillPath: meta.skillPath, targets },
-      };
-    },
-    messages: {
-      unconfirmed: (cause) =>
-        `Skill association unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
-      pinStale: (cause) =>
-        `Skill association committed, but HEAD/subscription refresh failed: ${message(cause)}.`,
-      headBusy: () => "HEAD is busy; retry ipab skills set.",
-    },
-  });
-  return {
-    swarm: committed.swarm,
-    skillPath: committed.result.skillPath,
-    cid: skillCid,
-    identity: metadata.name,
-    description: metadata.description,
-    headCid: committed.headCid,
-    previousHeadCid: committed.previousHeadCid,
-    rootCid: committed.rootCid,
-    previousRootCid: committed.previousRootCid,
-    changed: committed.changed,
-    targets: committed.result.targets,
-  };
-}
-
-export async function removeSwarmSkill(
-  context: SwarmContext,
-  configUrl: string,
-  input: RemoveSwarmSkillInput,
-): Promise<RemoveSwarmSkillResult> {
-  if (input.globalName === undefined && input.types.length === 0)
-    syntax(
-      "skills remove requires --global NAME and/or at least one --type SCHEMA.",
-    );
-  if (
-    input.globalName !== undefined &&
-    (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(input.globalName) ||
-      input.globalName.length > 64)
-  )
-    syntax(
-      `Invalid global Skill name "${input.globalName}". Expected lowercase kebab-case (1..64 characters).`,
-    );
-  const canonicalTypes = [
-    ...new Set(input.types.map((schema) => exactCid(schema, true))),
-  ].sort((left, right) => left.localeCompare(right));
-  let expectedSkillPath: string | undefined;
-  const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
-    refreshAfterCommit: true,
-    maxAttempts: 8,
-    plan: async (planCtx) => {
-      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
-      if (!meta.skillPath) throw missingSkillPathError(planCtx.snapshot);
-      if (
-        expectedSkillPath !== undefined &&
-        meta.skillPath !== expectedSkillPath
-      )
-        throw pathConflictError(
-          "Swarm skillPath changed concurrently; retry ipab skills remove.",
-          {
-            path: meta.skillPath,
-            expectedCid: null,
-            actualCid: null,
-            oursCid: null,
-            headCid: planCtx.head.cid,
-          },
-        );
-      expectedSkillPath = meta.skillPath;
-      const plannedTargets: Array<{
-        scope: "global" | "type";
-        name: string;
-        schemaCid?: string;
-      }> = [];
-      if (input.globalName !== undefined) {
-        const path = formalName(`${meta.skillPath}/global/${input.globalName}`);
-        assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(path));
-        plannedTargets.push({ scope: "global", name: path });
-      }
-      for (const schemaCid of canonicalTypes) {
-        const path = formalName(`${meta.skillPath}/types/${schemaCid}`);
-        assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(path));
-        plannedTargets.push({ scope: "type", schemaCid, name: path });
-      }
-      const resolvedTargets = await Promise.all(
-        plannedTargets.map(async (target) => ({
-          ...target,
-          existing: (await planCtx.resolve(target.name))?.toString() ?? null,
-        })),
-      );
-      const missing = resolvedTargets.filter(
-        (target) => target.existing === null,
-      );
-      if (missing.length > 0)
-        throw new HostError(
-          `Skill target(s) not found: ${missing.map((target) => target.name).join(", ")}.`,
-          1,
-          "SKILL_NOT_FOUND",
-          "state",
-        );
-      const operations: UnixfsMutation[] = resolvedTargets.map((target) => ({
-        op: "delete" as const,
-        path: target.name,
-      }));
-      const removed: RemoveSwarmSkillTargetResult[] = resolvedTargets.map(
-        (target) => ({
-          scope: target.scope,
-          name: target.name,
-          ...(target.schemaCid ? { schemaCid: target.schemaCid } : {}),
-          removedCid: target.existing!,
-        }),
-      );
-      return {
-        kind: "commit" as const,
-        operations,
-        recursiveRoots: [],
-        retainedRecursive: [],
-        result: { skillPath: meta.skillPath, removed },
-      };
-    },
-    messages: {
-      unconfirmed: (cause) =>
-        `Skill removal unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
-      pinStale: (cause) =>
-        `Skill removal committed, but HEAD/subscription refresh failed: ${message(cause)}. No content was deleted.`,
-      headBusy: () => "HEAD is busy; retry ipab skills remove.",
-    },
-  });
-  return {
-    swarm: committed.swarm,
-    skillPath: committed.result.skillPath,
-    headCid: committed.headCid,
-    previousHeadCid: committed.previousHeadCid,
-    rootCid: committed.rootCid,
-    previousRootCid: committed.previousRootCid,
-    changed: committed.changed,
-    removed: committed.result.removed,
-  };
-}
-export async function resolveTemplateSelector(
-  context: SwarmContext,
-  selector: string,
-  configUrl: string,
-): Promise<string> {
-  const normalizedSelector = formalName(selector);
-  const resolveTemplateName = (templatePath: string) => {
-    const prefix = `${templatePath}/`;
-    return normalizedSelector.startsWith(prefix)
-      ? normalizedSelector
-      : formalName(`${prefix}${normalizedSelector}`);
-  };
-  let cachedHeader: SwarmHeader | undefined;
-  let cachedName: string | undefined;
-  let cachedTarget: CID | undefined;
-  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
-    mode: "active",
-    preferLocalCache: true,
-    shouldRefresh: async (current) => {
-      if (!hasMeta(current.snapshot)) return true;
-      await current.ensureLocalSource();
-      const meta = await swarmMeta(context, current.header);
-      const name = resolveTemplateName(meta.templatePath);
-      const target = await resolveSnapshotName(
-        context.store,
-        current.snapshot,
-        name,
-      );
-      cachedHeader = current.header;
-      cachedName = name;
-      cachedTarget = target;
-      return !target;
-    },
-  });
-  let name: string;
-  let target: CID | undefined;
-  if (ctx.header === cachedHeader) {
-    name = cachedName!;
-    target = cachedTarget;
-  } else {
-    const meta = await swarmMeta(context, ctx.header);
-    name = resolveTemplateName(meta.templatePath);
-    target = await resolveSnapshotName(context.store, ctx.snapshot, name);
-  }
-  if (target) return target.toString();
-  throw new HostError(
-    `Template Name "${name}" was not found after refreshing HEAD.`,
-  );
-}
-async function templateEntry(
-  context: SwarmContext,
-  configUrl: string,
-  header: Pick<SwarmHeader, "snapshot">,
-  selector: string,
-) {
-  const meta = await swarmMeta(context, header);
-  const name = formalName(`${meta.templatePath}/${templateName(selector)}`);
-  const target = await resolveSnapshotName(
-    context.store,
-    header.snapshot,
-    name,
-  );
-  if (!target)
-    throw new HostError(
-      `Template Name "${name}" was not found after refreshing HEAD.`,
-    );
-  const targetCid = target.toString();
-  return {
-    swarm: configUrl,
-    templatePath: meta.templatePath,
-    metaCid: metaCid(header.snapshot),
-    name,
-    selector,
-    reference: formatNameReference(configUrl, name),
-    targetCid,
-    ...(await inspectTemplate(context.store, targetCid)),
-  };
-}
 interface DaemonSyncCacheEntry {
   headCid: string;
   rootsKey: string;
@@ -2383,89 +1523,6 @@ async function retainDaemonRoots(
     storeCache.set(owner, { headCid, rootsKey, directRootsKey });
   }
 }
-export async function syncSwarmTypeSkills(
-  context: SwarmContext,
-  configUrl: string,
-  header: SwarmHeader,
-): Promise<number> {
-  if (!hasMeta(header.snapshot)) return 0;
-  const meta = await swarmMeta(context, header);
-  if (!meta.skillPath) return 0;
-  const typesDir = `${meta.skillPath}/types`;
-  const prefix = `${typesDir}/`;
-  const entries = await listSubtreeNames(
-    context.store,
-    header.snapshot,
-    typesDir,
-    false,
-  );
-  const roots: string[] = [];
-  for (const { name, cid: target } of entries) {
-    if (name.slice(prefix.length).includes("/"))
-      throw new HostError(
-        `Type Skill Name "${name}" must be flat under ${typesDir}.`,
-      );
-    const leaf = name.slice(prefix.length);
-    canonicalTypeSkillLeaf(name, leaf);
-    const targetCid = target.toString();
-    await inspectDirectTypeSkill(context.store, name, targetCid);
-    roots.push(targetCid);
-  }
-  const owner = `daemon-type-skills:${createHash("sha256").update(configUrl).digest("hex")}`;
-  const directRoots: string[] = [];
-  if (roots.length) {
-    if (isUnixfsSnapshot(header.snapshot)) {
-      directRoots.push(metaCid(header.snapshot));
-    } else {
-      roots.unshift(metaCid(header.snapshot));
-    }
-  }
-  await retainDaemonRoots(
-    context.store,
-    owner,
-    roots,
-    directRoots,
-    header.head.root,
-  );
-  return entries.length;
-}
-export async function syncSwarmTemplates(
-  context: SwarmContext,
-  configUrl: string,
-  header: SwarmHeader,
-): Promise<number> {
-  if (!hasMeta(header.snapshot)) return 0;
-  const meta = await swarmMeta(context, header);
-  const entries = await listSubtreeNames(
-    context.store,
-    header.snapshot,
-    meta.templatePath,
-    false,
-  );
-  const roots: string[] = [];
-  for (const { cid: target } of entries) {
-    const templateCid = target.toString();
-    await inspectTemplate(context.store, templateCid);
-    roots.push(templateCid);
-  }
-  const owner = `daemon-templates:${createHash("sha256").update(configUrl).digest("hex")}`;
-  const directRoots: string[] = [];
-  if (roots.length) {
-    if (isUnixfsSnapshot(header.snapshot)) {
-      directRoots.push(metaCid(header.snapshot));
-    } else {
-      roots.unshift(metaCid(header.snapshot));
-    }
-  }
-  await retainDaemonRoots(
-    context.store,
-    owner,
-    roots,
-    directRoots,
-    header.head.root,
-  );
-  return entries.length;
-}
 export async function syncSwarmRegistry(
   context: SwarmContext,
   configUrl: string,
@@ -2501,206 +1558,6 @@ export async function syncSwarmRegistry(
     header.head.root,
   );
   return associations.length;
-}
-export async function swarmTemplates(
-  context: SwarmContext,
-  configUrl: string,
-  selector?: string,
-) {
-  if (selector !== undefined) templateName(selector);
-  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
-    mode: "local-first",
-    preferLocalCache: true,
-    shouldRefresh: async (current) => {
-      if (!hasMeta(current.snapshot)) return true;
-      if (selector === undefined) return false;
-      await current.ensureLocalSource();
-      const meta = await swarmMeta(context, current.header);
-      const name = formalName(`${meta.templatePath}/${selector}`);
-      return !(await resolveSnapshotName(
-        context.store,
-        current.snapshot,
-        name,
-      ));
-    },
-  });
-  const meta = await swarmMeta(context, ctx.header);
-  const selectors =
-    selector === undefined
-      ? (
-          await listSubtreeNames(
-            context.store,
-            ctx.snapshot,
-            meta.templatePath,
-            false,
-          )
-        ).map((entry) => entry.name.slice(meta.templatePath.length + 1))
-      : [selector];
-  const items = [];
-  for (const item of selectors)
-    items.push(await templateEntry(context, configUrl, ctx.header, item));
-  return items;
-}
-export async function setSwarmTemplate(
-  context: SwarmContext,
-  configUrl: string,
-  selector: string,
-  source: string,
-  expect?: string,
-) {
-  templateName(selector);
-  await swarmFsTransport.pointer(context, configUrl);
-  return withPublicationOperation(context, async (operation) => {
-    const content = await templatePublicationSource(
-      source,
-      context.store,
-      operation,
-    );
-    const details = await inspectTemplate(context.store, content);
-    const roots = await dependencies(context.store, content);
-    await retainPublicationRoots(operation, [...roots]);
-    const expected = expect ? CID.parse(expect).toV1().toString() : undefined;
-    let location:
-      { name: string; templatePath: string; metaCid: string } | undefined;
-    let resolvedName: string | undefined;
-    const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
-      refreshAfterCommit: true,
-      ...(operation.signal ? { signal: operation.signal } : {}),
-      writeBlocks: (blocks) =>
-        context.store.stageBlocks(
-          operation.session,
-          blocks,
-          operation.signal ? { signal: operation.signal } : {},
-        ),
-      plan: async (planCtx) => {
-        const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
-        const name = formalName(`${meta.templatePath}/${selector}`);
-        if (resolvedName !== undefined && resolvedName !== name)
-          throw pathConflictError(
-            "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
-            {
-              path: name,
-              expectedCid: expected ?? null,
-              actualCid: null,
-              oursCid: content,
-              headCid: planCtx.head.cid,
-            },
-          );
-        resolvedName = name;
-        location = {
-          name,
-          templatePath: meta.templatePath,
-          metaCid: metaCid(planCtx.snapshot),
-        };
-        assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
-        const existing = (await planCtx.resolve(name))?.toString();
-        if (existing !== expected)
-          throw pathConflictError(
-            `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID; inspect the current Name before retrying.`,
-            {
-              path: name,
-              expectedCid: expected ?? null,
-              actualCid: existing ?? null,
-              oursCid: content,
-              headCid: planCtx.head.cid,
-            },
-          );
-        return {
-          kind: "commit",
-          operations: [
-            { op: "set", path: name, targetCid: CID.parse(content) },
-          ],
-          recursiveRoots: roots,
-          retainedRecursive: [...roots],
-          result: content,
-        };
-      },
-      messages: {
-        unconfirmed: (cause) =>
-          `HEAD publication unconfirmed: ${message(cause)}. Content ${content} remains retained; inspect HEAD before retry.`,
-        pinStale: (cause) =>
-          `Publication committed as ${content}, but its HEAD/subscription refresh failed: ${message(cause)}. Published content remains pinned; inspect HEAD and retry the affected Name pin.`,
-        headBusy: () => `HEAD is busy; content ${content} remains retained.`,
-      },
-    });
-    operation.completedCid = committed.result;
-    return {
-      swarm: configUrl,
-      ...location!,
-      selector,
-      reference: formatNameReference(configUrl, location!.name),
-      targetCid: committed.result,
-      ...details,
-    };
-  });
-}
-export async function removeSwarmTemplate(
-  context: SwarmContext,
-  configUrl: string,
-  selector: string,
-  expect: string,
-) {
-  templateName(selector);
-  const expected = exactCid(expect);
-  let basis: string | undefined;
-  const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
-    refreshAfterCommit: true,
-    plan: async (planCtx) => {
-      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
-      const name = formalName(`${meta.templatePath}/${selector}`);
-      if (basis !== undefined && basis !== name)
-        throw pathConflictError(
-          "Template Meta path changed during removal; inspect and retry.",
-          {
-            path: name,
-            expectedCid: expected,
-            actualCid: null,
-            oursCid: null,
-            headCid: planCtx.head.cid,
-          },
-        );
-      basis = name;
-      const old = (await planCtx.resolve(name))?.toString();
-      if (!old)
-        throw new HostError(
-          `Template Name "${name}" is missing; nothing was removed.`,
-        );
-      if (old !== expected)
-        throw pathConflictError(
-          `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-          {
-            path: name,
-            expectedCid: expected,
-            actualCid: old,
-            oursCid: null,
-            headCid: planCtx.head.cid,
-          },
-        );
-      return {
-        kind: "commit",
-        operations: [{ op: "delete", path: name }],
-        recursiveRoots: [],
-        retainedRecursive: [],
-        result: {
-          swarm: configUrl,
-          templatePath: meta.templatePath,
-          metaCid: metaCid(planCtx.snapshot),
-          selector,
-          name,
-          reference: formatNameReference(configUrl, name),
-          targetCid: old,
-        },
-      };
-    },
-    messages: {
-      unconfirmed: (cause) =>
-        `Template removal unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
-      pinStale: (cause) =>
-        `Template removal committed, but HEAD/subscription refresh failed: ${message(cause)}. No content was deleted.`,
-      headBusy: () => "HEAD is busy; retry the template removal.",
-    },
-  });
-  return committed.result;
 }
 async function registryAssociations(
   context: SwarmContext,
@@ -3227,10 +2084,9 @@ async function dependencies(
   if (parsed.code !== dagPb.code) {
     if (allowNonBundle) return found;
   }
-  let shallow: Awaited<ReturnType<typeof openBundle>>;
+  let bundle: Awaited<ReturnType<typeof openBundle>>;
   try {
-    shallow = await openBundle(parsed, {
-      shallow: true,
+    bundle = await openBundle(parsed, {
       resolveCid: (cid) => store.block.get(cid.toString()),
     });
   } catch (cause) {
@@ -3242,18 +2098,6 @@ async function dependencies(
       return found;
     throw cause;
   }
-  if (isSwarmRootSchema(shallow.schemaKey)) {
-    const snapshot = await readSwarmRoot(store, parsed);
-    const walked = await walkUnixfsNames(store, parsed, {
-      skipRootFiles: swarmRootSkipFiles(snapshot),
-    });
-    for (const entry of walked.entries)
-      await dependencies(store, entry.targetCid, found, true);
-    return found;
-  }
-  const bundle = await openBundle(parsed, {
-    resolveCid: (cid) => store.block.get(cid.toString()),
-  });
   if (bundle.schemaKey === appSchemaCid.toString()) {
     const app = object(
       JSON.parse(

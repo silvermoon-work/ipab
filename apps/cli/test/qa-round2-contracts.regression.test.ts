@@ -1,12 +1,7 @@
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { stringify as stringifyYaml } from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { initApp } from "../src/app-authoring.js";
 import { runCli } from "../src/cli.js";
-import { templateSchema } from "../src/template-definition.js";
 import {
   FAKE_BUNDLE_CID,
   FakeDownstreamApp,
@@ -59,72 +54,6 @@ describe("Round 2 QA Bug Regressions", () => {
     } finally {
       await harness.close();
     }
-  });
-
-  it("BUG-R2-02: initApp should reject path traversal in project NAME when destination directory is omitted", async () => {
-    const root = await mkdtemp(join(tmpdir(), "ipab-qa-r2-traversal-"));
-    tempDirs.push(root);
-    const workCwd = join(root, "workspace");
-    const templateDir = join(root, "tpl");
-    await mkdir(workCwd, { recursive: true });
-    await mkdir(join(templateDir, "project"), { recursive: true });
-    await writeFile(
-      join(templateDir, ".bundle.yaml"),
-      stringifyYaml({
-        title: "Traversal Check",
-        entry: "template.yaml",
-        type: ".bundle-type.yaml",
-      }),
-    );
-    await writeFile(
-      join(templateDir, ".bundle-type.yaml"),
-      stringifyYaml(templateSchema),
-    );
-    await writeFile(
-      join(templateDir, "template.yaml"),
-      stringifyYaml({
-        version: 1,
-        root: "project",
-        render: { suffix: ".liquid" },
-        parameters: {
-          name: { type: "string", required: true },
-          description: { type: "string", default: "" },
-        },
-      }),
-    );
-    await writeFile(
-      join(templateDir, "project", "README.md.liquid"),
-      "# {{ name }}\n",
-    );
-
-    process.chdir(workCwd);
-    const escapedDir = join(root, "escaped-app");
-    for (const unsafeName of [
-      "../escaped-app",
-      "..\\escaped-app",
-      ".",
-      "..",
-      "",
-      "   ",
-      "nested/app",
-      "nested\\app",
-      "C:escaped",
-      "bad\0name",
-      "bad\nname",
-    ]) {
-      await expect(
-        initApp(unsafeName, undefined, { template: templateDir }),
-      ).rejects.toThrow();
-    }
-    expect(existsSync(escapedDir)).toBe(false);
-
-    // Explicit DIR argument remains allowed.
-    const explicitDir = join(root, "explicit-app");
-    const created = await initApp("safe-name", explicitDir, {
-      template: templateDir,
-    });
-    expect(created.directory).toBe(explicitDir);
-    expect(existsSync(join(explicitDir, "README.md"))).toBe(true);
   });
 
   it("BUG-R2-03: MCP session_call should reject non-object arguments instead of silently coercing to {}", async () => {

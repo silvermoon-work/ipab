@@ -5,9 +5,7 @@ import {
   type DaemonMcpBackendHost,
 } from "../src/daemon-service/mcp-backend.js";
 import * as swarmModule from "../src/swarm.js";
-import * as bundleModule from "@ipab/bundle";
-import * as templatesModule from "../src/templates.js";
-import * as templatePresModule from "../src/template-presentation.js";
+import type * as bundleModule from "@ipab/bundle";
 
 vi.mock("../src/swarm.js", async (original) => {
   const actual = await original<typeof swarmModule>();
@@ -16,12 +14,7 @@ vi.mock("../src/swarm.js", async (original) => {
     inspectSwarmStatus: vi.fn(),
     swarmMembers: vi.fn(),
     accountProfile: vi.fn(),
-    swarmTemplates: vi.fn(),
-    swarmSkills: vi.fn(),
-    swarmTypeSkills: vi.fn(),
-    swarmTypeSkill: vi.fn(),
     resolveReference: vi.fn(),
-    resolveTemplateSelector: vi.fn(),
   };
 });
 
@@ -30,22 +23,6 @@ vi.mock("@ipab/bundle", async (original) => {
   return {
     ...actual,
     openBundle: vi.fn(),
-  };
-});
-
-vi.mock("../src/templates.js", async (original) => {
-  const actual = await original<typeof templatesModule>();
-  return {
-    ...actual,
-    inspectTemplate: vi.fn(),
-  };
-});
-
-vi.mock("../src/template-presentation.js", async (original) => {
-  const actual = await original<typeof templatePresModule>();
-  return {
-    ...actual,
-    templateOutputTree: vi.fn(),
   };
 });
 
@@ -401,103 +378,6 @@ describe(
         appRef: "demo-app",
       });
       expect(bSet.appCid).toBe("demo-app");
-
-      // templateList with empty record fields
-      vi.mocked(swarmModule.swarmTemplates).mockResolvedValueOnce([
-        {} as never,
-      ]);
-      const tList = await m.backend.templateList({});
-      const templates = tList.templates as Array<Record<string, unknown>>;
-      expect(templates[0]).toEqual({ name: "", cid: "", schemaCid: null });
-
-      // templateInspect with empty title -> falls back to template param
-      vi.mocked(swarmModule.resolveTemplateSelector).mockResolvedValueOnce(
-        "bafkreitpl",
-      );
-      vi.mocked(templatesModule.inspectTemplate).mockResolvedValueOnce({
-        title: "",
-        templateCid: "bafkreitpl",
-        typeCid: "bafkreitype",
-        description: "",
-        parameters: [],
-      } as never);
-      vi.mocked(templatePresModule.templateOutputTree).mockResolvedValueOnce({
-        entries: [],
-        truncated: undefined,
-      });
-      const tInsp = await m.backend.templateInspect({ template: "my-tpl" });
-      expect(tInsp.name).toBe("my-tpl");
-
-      // templateRm when swarmTemplates returns empty -> NOT_FOUND
-      vi.mocked(swarmModule.swarmTemplates).mockResolvedValueOnce([]);
-      await expect(
-        m.backend.templateRm({ name: "missing-tpl" }),
-      ).rejects.toMatchObject({ code: "NOT_FOUND" });
-
-      // skillList with schemaCid (description empty) and without schemaCid (descriptions empty)
-      vi.mocked(swarmModule.swarmTypeSkill).mockResolvedValueOnce({
-        name: "ts1",
-        cid: "bafkrei1",
-        schemaCid: "bafkreisch",
-        description: "",
-      } as never);
-      const sl1 = await m.backend.skillList({ schemaCid: "bafkreisch" });
-      const skills1 = sl1.skills as Array<Record<string, unknown>>;
-      expect(skills1[0]).not.toHaveProperty("description");
-
-      vi.mocked(swarmModule.swarmSkills).mockResolvedValueOnce([
-        { name: "gs1", cid: "bafkrei2", description: "" } as never,
-      ]);
-      vi.mocked(swarmModule.swarmTypeSkills).mockResolvedValueOnce([
-        {
-          name: "ts2",
-          cid: "bafkrei3",
-          schemaCid: "bafkreisch2",
-          description: "",
-        } as never,
-      ]);
-      const sl2 = await m.backend.skillList({});
-      expect(sl2.skills).toHaveLength(2);
-
-      // skillGet matching typed skill, builtin:// skill, and global skill with empty identity
-      const validCid =
-        "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-      const fakeBundle = {
-        manifest: { title: "", description: "", entry: "SKILL.md" },
-        schemaKey: "bafkreisch",
-        readFile: () =>
-          Promise.resolve(
-            (async function* () {
-              await Promise.resolve();
-              yield new TextEncoder().encode("# Skill");
-            })(),
-          ),
-      };
-      vi.mocked(bundleModule.openBundle).mockResolvedValue(fakeBundle as never);
-
-      // 1) global skill with empty identity -> uses found.name, empty title -> uses skillName
-      vi.mocked(swarmModule.swarmSkills).mockResolvedValueOnce([
-        { name: "my-global", identity: "", cid: validCid } as never,
-      ]);
-      const sg1 = await m.backend.skillGet({ skill: "my-global" });
-      expect(sg1.name).toBe("my-global");
-
-      // 2) typed skill match
-      vi.mocked(swarmModule.swarmSkills).mockResolvedValueOnce([]);
-      vi.mocked(swarmModule.swarmTypeSkills).mockResolvedValueOnce([
-        { name: "my-typed", schemaCid: "bafkreisch", cid: validCid } as never,
-      ]);
-      const sg2 = await m.backend.skillGet({ skill: "my-typed" });
-      expect(sg2.name).toBe("my-typed");
-
-      // 3) builtin:// skill fallback
-      vi.mocked(swarmModule.swarmSkills).mockResolvedValueOnce([]);
-      vi.mocked(swarmModule.swarmTypeSkills).mockResolvedValueOnce([]);
-      vi.mocked(swarmModule.resolveReference).mockResolvedValueOnce({
-        cid: validCid,
-      } as never);
-      const sg3 = await m.backend.skillGet({ skill: "builtin://skill/demo" });
-      expect(sg3.name).toBe("builtin://skill/demo");
     });
   },
 );

@@ -8,16 +8,8 @@ import {
 } from "../cli-daemon.js";
 import { isLocalSwarm, LOCAL_SWARM_ALIAS } from "../config.js";
 import { HostError } from "../host-error.js";
-import { formatNameReference, parseNameReference } from "../name-reference.js";
-import type { manageSkills } from "../skills.js";
+import { parseNameReference } from "../name-reference.js";
 import type { Association } from "../state.js";
-import type {
-  removeSwarmSkill,
-  removeSwarmTemplate,
-  swarmTemplates,
-  swarmTypeSkills,
-} from "../swarm.js";
-import type { templateOutputTree } from "../template-presentation.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
 import { assertSwarmTargetConsistent } from "./parse.js";
@@ -27,7 +19,6 @@ export async function runCatalogCommand(
 ): Promise<number | undefined> {
   const {
     parsed,
-    io,
     client,
     emit,
     resolveSwarm,
@@ -38,143 +29,6 @@ export async function runCatalogCommand(
     first,
     second,
   } = ctx;
-
-  // ---- template list/show/set/rm ----
-  if (
-    parsed.path.startsWith("template ") &&
-    parsed.path !== "template render"
-  ) {
-    const configUrl = requireSwarm();
-    const expected =
-      typeof parsed.options.expect === "string"
-        ? parsed.options.expect
-        : undefined;
-    if (parsed.path === "template list") {
-      const response = (await client.swarms.fsLs(
-        {
-          swarm: configUrl,
-          kind: "templates",
-          refresh: explicitRefresh,
-        },
-        { ndjson: true },
-      )) as unknown as {
-        items: Awaited<ReturnType<typeof swarmTemplates>>;
-        alias: string | null;
-      };
-      emit(
-        { items: response.items },
-        `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nTemplates: ${response.items.length}\n\n${table(
-          ["NAME", "TITLE", "TARGET CID", "TEMPLATE CID"],
-          response.items.map((item) => [
-            item.selector,
-            item.title,
-            item.targetCid,
-            item.templateCid,
-          ]),
-          "No templates registered in this Swarm.\nAdd a template: ipab template publish NAME SOURCE",
-        )}`,
-      );
-    } else if (parsed.path === "template show") {
-      const { templateRenderExample, templateParameterRows } =
-        await import("../template-presentation.js");
-      const response = (await client.swarms.fsStat(
-        {
-          swarm: configUrl,
-          kind: "template",
-          name: first!,
-          includeTree: !parsed.flags.json,
-          refresh: explicitRefresh,
-        },
-        { ndjson: true },
-      )) as unknown as {
-        item: Awaited<ReturnType<typeof swarmTemplates>>[number];
-        tree?: Awaited<ReturnType<typeof templateOutputTree>>;
-        alias: string | null;
-      };
-      const { item, tree, alias } = response;
-      if (parsed.flags.json) io.out(JSON.stringify(item));
-      else {
-        const previewTree = tree ?? { entries: [], truncated: null };
-        const swarm = alias ?? configUrl;
-        const reference = formatNameReference(swarm, item.name);
-        const shell = process.platform === "win32" ? "powershell" : "posix";
-        io.out(
-          [
-            `${printable(item.selector)} — ${printable(item.title)}`,
-            printable(item.description) || "(No description.)",
-            "",
-            "Location",
-            `  Swarm: ${printable(swarm)}`,
-            `  Name: ${printable(item.name)}`,
-            "",
-            `Create a project (${shell === "powershell" ? "PowerShell" : "POSIX shell"})`,
-            `  ${templateRenderExample(reference, swarm, item.definition, shell)}`,
-            "  Replace example parameter values as needed. No code is run by show.",
-            "",
-            "Parameters",
-            table(
-              ["NAME", "TYPE", "REQUIRED", "DEFAULT", "INPUT"],
-              templateParameterRows(item.definition),
-              "No parameters declared.",
-            ),
-            "Required means an input is needed when no default is declared.",
-            "",
-            "Output files (from project/)",
-            "  my-project/",
-            ...previewTree.entries.map(
-              (entry) =>
-                `${"  ".repeat(entry.path.split("/").length + 1)}${printable(entry.path.split("/").at(-1)!)}${entry.kind === "directory" ? "/" : ""}`,
-            ),
-            ...(previewTree.truncated
-              ? [
-                  `  ... truncated: ${previewTree.truncated}; more files may exist.`,
-                ]
-              : previewTree.entries.length
-                ? []
-                : ["    (no output files)"]),
-            "",
-            "Versions",
-            `  Template CID: ${item.templateCid}`,
-            `  Reference: ${reference}`,
-            ...(item.targetCid !== item.templateCid
-              ? [`  Target CID (--expect): ${item.targetCid}`]
-              : []),
-          ].join("\n"),
-        );
-      }
-    } else if (parsed.path === "template publish") {
-      const source = await resolveLocalPathIfPresent(second!);
-      const item = await client.swarms.fsSet(
-        {
-          swarm: configUrl,
-          kind: "template",
-          name: first!,
-          source,
-          expect: expected,
-        },
-        { ndjson: true },
-      );
-      emit(
-        item,
-        `${item.reference} → ${item.targetCid} (Template ${item.templateCid})`,
-      );
-    } else {
-      const item = (await client.swarms.fsRm(
-        {
-          swarm: configUrl,
-          kind: "template",
-          name: first!,
-          expect: expected!,
-        },
-        { ndjson: true },
-      )) as unknown as Awaited<ReturnType<typeof removeSwarmTemplate>>;
-      emit(
-        { removed: item },
-        `Removed ${item.reference}; content and history are retained.`,
-      );
-    }
-    return 0;
-  }
 
   // ---- app list/inspect/set/rm ----
   if (parsed.path.startsWith("app ")) {
@@ -283,7 +137,7 @@ export async function runCatalogCommand(
             : []),
         "",
         table(
-          ["TYPE / SCHEMA", "DEFAULT", "SKILL"],
+          ["TYPE / SCHEMA", "DEFAULT"],
           app.supportedTypes.map((type) => [
             type.title
               ? `${printable(type.title)} (${shortCid(type.schemaCid)})`
@@ -291,7 +145,6 @@ export async function runCatalogCommand(
                 ? `${printable(type.contentType)} (${shortCid(type.schemaCid)})`
                 : shortCid(type.schemaCid),
             type.isDefault ? "yes" : "no",
-            type.skill ? printable(type.skill.name) : "-",
           ]),
           "No supported Bundle Types declared.",
         ),
@@ -401,15 +254,6 @@ export async function runCatalogCommand(
               ),
             ]
           : ["Candidate Apps: (none)"]),
-        ...(inspected.skill
-          ? [
-              `Type Skill: ${printable(inspected.skill.name)} (${shortCid(inspected.skill.cid)})`,
-              ...(inspected.skill.description
-                ? [`  ${printable(inspected.skill.description)}`]
-                : []),
-              `  Hint: ${inspected.skill.getHint}`,
-            ]
-          : ["Type Skill: (none)"]),
         ...(inspected.bundleType
           ? [
               "",
@@ -458,9 +302,6 @@ export async function runCatalogCommand(
             ? [
                 `Candidates: ${resolved.candidateApps.map((app) => printable(app.appName ?? app.name)).join(", ")}`,
               ]
-            : []),
-          ...(resolved.skill
-            ? [`Skill: ${printable(resolved.skill.name)}`]
             : []),
         ].join("\n"),
       );
@@ -562,7 +403,7 @@ export async function runCatalogCommand(
               : "";
           human.push(
             `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\n${countLabel}: ${response.items.length}\n\n${table(
-              ["TYPE / SCHEMA", "DEFAULT APP", "CANDIDATES", "SKILL"],
+              ["TYPE / SCHEMA", "DEFAULT APP", "CANDIDATES"],
               response.items.map((item) => [
                 item.schemaTitle
                   ? `${printable(item.schemaTitle)} (${shortCid(item.schemaCid)})`
@@ -573,7 +414,6 @@ export async function runCatalogCommand(
                   ? `${printable(item.defaultApp.appName ?? item.defaultApp.name)} (${shortCid(item.defaultApp.cid)})`
                   : "(unbound)",
                 String(item.candidateApps.length),
-                item.skill ? printable(item.skill.name) : "-",
               ]),
               emptyMessage,
             )}${cidHint}`,
@@ -638,252 +478,7 @@ export async function runCatalogCommand(
   }
 
   switch (parsed.path) {
-    // ---- skill list/show/set/rm/sync ----
-    case "skill list": {
-      const targetSwarm = requireSwarm();
-      const result = (await client.swarms.fsLs(
-        {
-          swarm: targetSwarm,
-          kind: "skills",
-          names: [],
-          agents: [],
-          refresh: explicitRefresh,
-        },
-        { ndjson: true },
-      )) as unknown as Awaited<ReturnType<typeof manageSkills>> & {
-        typeSkills: Awaited<ReturnType<typeof swarmTypeSkills>>;
-      };
-      const globalLines = [
-        table(
-          ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
-          result.items.map((skill) => [
-            skill.name,
-            skill.cid,
-            skill.identity,
-            skill.status,
-          ]),
-          "No Global Skills.",
-        ),
-        ...result.items.flatMap((skill) => skill.problems),
-        ...result.orphaned.map(
-          (skill) =>
-            `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
-        ),
-      ];
-      const typeLines = [
-        "Type Skills:",
-        table(
-          ["SCHEMA CID", "SKILL NAME", "SKILL CID"],
-          result.typeSkills.map((entry) => [
-            entry.schemaCid,
-            entry.identity,
-            entry.cid,
-          ]),
-          "No Type Skills.",
-        ),
-      ];
-      emit(result, [...globalLines, "", ...typeLines].join("\n"));
-      if (!result.ok) return 1;
-      break;
-    }
-
-    case "skill resolve": {
-      const named = parseNameReference(first!);
-      assertSwarmTargetConsistent(
-        named?.swarm,
-        parsed.flags.swarm,
-        resolveSwarm,
-      );
-      const targetSwarm = named?.swarm
-        ? resolveSwarm(named.swarm)
-        : requireSwarm();
-      const ref = await resolveLocalPathIfPresent(first!);
-      const payload = (await client.swarms.fsStat(
-        {
-          swarm: targetSwarm,
-          kind: "skill",
-          ref,
-          ...(explicitRefresh !== undefined
-            ? { refresh: explicitRefresh }
-            : {}),
-        },
-        { ndjson: true },
-      )) as unknown as {
-        swarm: string;
-        schemaCid: string;
-        resolvedFrom: string;
-        contentCid?: string;
-        reference?: string;
-        name: string;
-        cid: string;
-        identity: string;
-        description: string;
-      };
-      const lines = [
-        `Swarm: ${payload.swarm}`,
-        `Schema: ${payload.schemaCid}`,
-        ...(payload.contentCid ? [`Content CID: ${payload.contentCid}`] : []),
-        `Skill: ${payload.identity}`,
-        `Skill CID: ${payload.cid}`,
-        `Path: ${payload.name}`,
-        `Description: ${payload.description}`,
-      ];
-      emit(payload, lines.join("\n"));
-      break;
-    }
-
-    case "skill set": {
-      const targetSwarm = requireSwarm();
-      const skill = await resolveLocalPathIfPresent(first!);
-      const result = await client.swarms.fsSet(
-        {
-          swarm: targetSwarm,
-          kind: "skill",
-          skill,
-          global: Boolean(parsed.options.global),
-          types: parsed.schemas ?? [],
-          replace: Boolean(parsed.options.replace),
-        },
-        { ndjson: true },
-      );
-      const text = result.changed
-        ? [
-            `Skill: ${result.identity} (${result.cid})`,
-            `HEAD: ${result.headCid}`,
-            ...result.targets.map((target) => {
-              const status = !target.changed
-                ? "unchanged"
-                : target.previousCid
-                  ? "updated"
-                  : "created";
-              return target.scope === "global"
-                ? `  global -> ${target.name} (${status})`
-                : `  type ${target.schemaCid} -> ${target.name} (${status})`;
-            }),
-          ].join("\n")
-        : `Unchanged: ${result.identity} (${result.cid}) (HEAD ${result.headCid})`;
-      emit(result, text);
-      break;
-    }
-
-    case "skill rm": {
-      const targetSwarm = requireSwarm();
-      const result = (await client.swarms.fsRm(
-        {
-          swarm: targetSwarm,
-          kind: "skill",
-          ...(first !== undefined ? { globalName: first } : {}),
-          types: parsed.schemas ?? [],
-        },
-        { ndjson: true },
-      )) as unknown as Awaited<ReturnType<typeof removeSwarmSkill>>;
-      const lines = [
-        `Removed ${result.removed.length} Skill association(s) (HEAD ${result.headCid}):`,
-        ...result.removed.map((entry) =>
-          entry.scope === "global"
-            ? `  global ${entry.name} (was ${entry.removedCid})`
-            : `  type ${entry.schemaCid} ${entry.name} (was ${entry.removedCid})`,
-        ),
-      ];
-      emit(result, lines.join("\n"));
-      break;
-    }
-
-    case "skill sync": {
-      const targetSwarm = requireSwarm();
-      const syncParams = {
-        swarm: targetSwarm,
-        names: parsed.positional,
-        agents: parsed.agents ?? [],
-        overrideExisting: Boolean(parsed.options.replace),
-        refresh: explicitRefresh,
-      };
-      let result: Awaited<ReturnType<typeof manageSkills>>;
-      if (parsed.options["dry-run"] || parsed.options.yes || !io.tty) {
-        result = (await client.host.syncSkills(
-          {
-            ...syncParams,
-            dryRun: Boolean(parsed.options["dry-run"]),
-            yes: Boolean(parsed.options.yes),
-          },
-          { ndjson: true },
-        )) as Awaited<ReturnType<typeof manageSkills>>;
-      } else {
-        const preview = (await client.host.syncSkills(
-          {
-            ...syncParams,
-            dryRun: true,
-            yes: false,
-          },
-          { ndjson: true },
-        )) as Awaited<ReturnType<typeof manageSkills>>;
-        if (!preview.ok) {
-          result = preview;
-        } else {
-          const selected = preview.items.filter(
-            (skill) =>
-              !parsed.positional.length ||
-              parsed.positional.includes(skill.name) ||
-              parsed.positional.includes(skill.identity),
-          );
-          const hasChanges = selected.some((skill) =>
-            skill.agents.some((agent) => agent.status !== "current"),
-          );
-          if (!selected.length) {
-            result = { ...preview, dryRun: false };
-          } else {
-            if (
-              hasChanges &&
-              !(await io.confirm(
-                `Authorize ${preview.installer} and the changes above?`,
-              ))
-            ) {
-              throw new HostError(
-                "Skill sync requires --yes or interactive consent. Use --replace to authorize replacing existing Skills; source and link conflicts remain protected.",
-              );
-            }
-            result = (await client.host.syncSkills(
-              {
-                ...syncParams,
-                dryRun: false,
-                yes: true,
-                quietPreview: true,
-              },
-              { ndjson: true },
-            )) as Awaited<ReturnType<typeof manageSkills>>;
-          }
-        }
-      }
-      emit(
-        result,
-        [
-          table(
-            ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
-            result.items.map((skill) => [
-              skill.name,
-              skill.cid,
-              skill.identity,
-              skill.status,
-            ]),
-            "No Skills.",
-          ),
-          ...result.items.flatMap((skill) => skill.problems),
-          ...result.orphaned.map(
-            (skill) =>
-              `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
-          ),
-          ...result.results.map(
-            (entry) =>
-              `${entry.name} / ${entry.agent}: ${entry.status}${entry.error ? `: ${entry.error}` : ""}`,
-          ),
-        ].join("\n"),
-      );
-      if (!result.ok) return 1;
-      break;
-    }
-
-    // ---- template render & bundle build/assemble/inspect/import ----
-    case "template render":
+    // ---- bundle build/assemble/inspect/import ----
     case "bundle assemble":
     case "bundle build":
     case "bundle inspect":
@@ -908,35 +503,7 @@ export async function runCatalogCommand(
             : undefined;
         const outputDirOpt = String(value("bundle.outputDir"));
         let result: Record<string, unknown>;
-        if (parsed.path === "template render") {
-          const template = await resolveLocalPathIfPresent(first!);
-          let destination: string;
-          if (outputOpt !== undefined) {
-            destination = outputOpt;
-          } else {
-            const { assertSafeDefaultDirectoryName } =
-              await import("../app-authoring.js");
-            destination = resolve(assertSafeDefaultDirectoryName(second!));
-          }
-          const parameters = [
-            ...(parsed.parameters ?? []),
-            ...(typeof parsed.options.description === "string"
-              ? [`description=${parsed.options.description}`]
-              : []),
-          ];
-          result = await client.store.export(
-            {
-              mode: "render-template",
-              template,
-              name: second!,
-              destination,
-              parameters,
-              swarm: selectedSwarm,
-              refresh: explicitRefresh,
-            },
-            requestOpts,
-          );
-        } else if (parsed.path === "bundle assemble") {
+        if (parsed.path === "bundle assemble") {
           const sourcePath = first ? resolve(first) : process.cwd();
           result = (await client.store.import(
             {
@@ -998,29 +565,6 @@ export async function runCatalogCommand(
             result,
             `Imported CID: ${String(result.cid)}\nSchema CID: ${String(result.schemaCid)}\nBlocks: ${String(result.blocks)}\n${source.toLowerCase().endsWith(".car") ? "CAR" : "Source"}: ${source}\nEntry validation: ${validation?.status ?? "not-applicable"}`,
           );
-        } else if (result.kind === "project-init") {
-          const directory = String(result.directory);
-          const files = Array.isArray(result.files)
-            ? (result.files as string[])
-            : [];
-          const templateCid =
-            typeof result.templateCid === "string"
-              ? result.templateCid
-              : undefined;
-          emit(
-            result,
-            `Created project: ${directory}${templateCid ? `\nTemplate CID: ${templateCid}` : ""}`,
-          );
-          if (
-            files.includes("package.json") &&
-            (files.includes("ipab.yaml") || files.includes("ipab.json"))
-          ) {
-            io.err(
-              `Next: install declared dependencies in ${JSON.stringify(directory)} (e.g. pnpm install), then run pnpm build.`,
-            );
-          } else if (files.includes(".bundle.yaml")) {
-            io.err(`Next: ipab bundle build ${JSON.stringify(directory)}`);
-          }
         } else {
           const manifest = result.manifest as
             { title: string; entry: string; type: string } | undefined;

@@ -23,15 +23,12 @@ import {
   swarmMeta,
 } from "../src/swarm.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
-import {
-  SWARM_ROOT_SCHEMA_CID,
-  legacySwarmMetaType,
-  swarmMetaType,
-  swarmRootType,
-} from "../src/swarm-meta.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
-import { openBundle } from "@ipab/bundle";
 import { State, createAssociation } from "../src/state.js";
+import {
+  encodeUnixfsDirectory,
+  listUnixfsDirectory,
+} from "../src/unixfs-tree.js";
 import { applyUnixfsMutations } from "../src/unixfs-tree.js";
 import { app, content, fixture, importFiles } from "./helpers.js";
 
@@ -110,12 +107,9 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       return cid;
     };
     try {
-      const rootCid = await jsonBundle(store, swarmRootType, {
-        appPath: "ipab/apps",
-        bindingPath: "ipab/bindings",
-        skillPath: "ipab/skills",
-        templatePath: "ipab/templates",
-      });
+      const emptyRoot = await encodeUnixfsDirectory([]);
+      await store.put(emptyRoot.cid, emptyRoot.bytes);
+      const rootCid = emptyRoot.cid.toV1().toString();
       const restored = await readSnapshot(store, rootCid);
       expect(restored.v).toBe(1);
       expect(restored.stateBundle?.cid).toBe(rootCid);
@@ -159,59 +153,21 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     }
   });
 
-  it("validates Swarm Meta bundles and rejects mismatched or missing Meta", async () => {
+  it("returns default Swarm Meta paths for plain UnixFS snapshots", async () => {
     const store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("missing")) },
     });
     try {
-      for (const meta of [
-        {
-          appPath: "ipab/apps",
-          bindingPath: "registry",
-          templatePath: "templates",
-          registryPath: "registry",
-        },
-        {
-          appPath: "ipab/apps",
-          bindingPath: "registry",
-          templatePath: "templates",
-          registryPath: "registry",
-          skillPath: "skills",
-        },
-      ]) {
-        const legacyMetaPayload = {
-          templatePath: meta.templatePath,
-          registryPath: meta.registryPath,
-          ...(meta.skillPath ? { skillPath: meta.skillPath } : {}),
-        };
-        const metaRoot = await jsonBundle(
-          store,
-          meta.skillPath ? swarmMetaType : legacySwarmMetaType,
-          legacyMetaPayload,
-        );
-        const context = { store, stateDir: "", env: {} };
-        expect(
-          await swarmMeta(context, {
-            snapshot: { v: 1, names: { ipab: CID.parse(metaRoot) } },
-          }),
-        ).toEqual(meta);
-        const wrongBundle = await jsonBundle(
-          store,
-          { contentType: "application/json" },
-          { value: metaRoot },
-        );
-        await expect(
-          swarmMeta(context, {
-            snapshot: { v: 1, names: { ipab: CID.parse(wrongBundle) } },
-          }),
-        ).rejects.toThrow("direct typed Meta");
-      }
-      await expect(
-        swarmMeta(
-          { store, stateDir: "", env: {} },
-          { snapshot: { v: 1, names: {} } },
-        ),
-      ).rejects.toThrow('Meta Name "ipab" is missing');
+      const context = { store, stateDir: "", env: {} };
+      expect(
+        await swarmMeta(context, {
+          snapshot: { v: 1, names: {} },
+        }),
+      ).toEqual({
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+        registryPath: "ipab/bindings",
+      });
     } finally {
       await store.close();
     }
@@ -241,15 +197,11 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
           }),
           "resources/app.cjs": "process.exitCode = 0;",
         });
-        const emptyRoot = await jsonBundle(store, swarmRootType, {
-          appPath: "ipab/apps",
-          bindingPath: "ipab/bindings",
-          skillPath: "ipab/skills",
-          templatePath: "ipab/templates",
-        });
+        const emptyRoot = await encodeUnixfsDirectory([]);
+        await store.put(emptyRoot.cid, emptyRoot.bytes);
         const { newRootCid } = await applyUnixfsMutations(
           store,
-          CID.parse(emptyRoot),
+          emptyRoot.cid,
           [{ op: "set", path: "apps/current", targetCid: CID.parse(current) }],
         );
         expect(
@@ -266,7 +218,7 @@ describe(
   "Swarm root and ipab/apps store (UT-ROOT-06, UT-APPSTORE-01..04)",
   { tags: ["unit"] },
   () => {
-    it("UT-ROOT-06: initializes new Local Swarm with Swarm Root Bundle and 4 directories", async ({
+    it("UT-ROOT-06: initializes new Local Swarm with an empty UnixFS root directory", async ({
       signal,
     }) => {
       const work = await fixture(signal);
@@ -280,20 +232,11 @@ describe(
         };
         await swarmApps(ctx, LOCAL_SWARM_URL);
         const record = state.localSwarmHead()!;
-        const bundle = await openBundle(CID.parse(record.headCid), {
-          shallow: true,
-          resolveCid: (cid) => work.store.block.get(cid.toString()),
-        });
-        expect(bundle.schemaKey).toBe(SWARM_ROOT_SCHEMA_CID);
-        const entry = JSON.parse(
-          await new Response(await bundle.readFile("entry.json")).text(),
-        ) as Record<string, unknown>;
-        expect(entry).toEqual({
-          appPath: "ipab/apps",
-          bindingPath: "ipab/bindings",
-          skillPath: "ipab/skills",
-          templatePath: "ipab/templates",
-        });
+        const entries = await listUnixfsDirectory(
+          work.store,
+          CID.parse(record.headCid),
+        );
+        expect(entries.size).toBe(0);
       } finally {
         state.close();
         await work.cleanup();

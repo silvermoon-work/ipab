@@ -66,7 +66,7 @@ describe(
 
       const status = await inspectSwarmStatus(wf.context, LOCAL_SWARM_URL);
       expect(status.mode).toBe("local");
-      expect(status.local.templates).toBeGreaterThan(0);
+      expect(status.local.names).toBeGreaterThanOrEqual(0);
 
       await expect(swarmMembers(wf.context, LEGACY_URL)).rejects.toMatchObject({
         code: "LEGACY_SWARM_RETIRED",

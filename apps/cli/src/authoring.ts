@@ -54,10 +54,6 @@ import { HostError, message } from "./errors.js";
 import type { Ownership } from "./history.js";
 import { CaseCollisionTracker, relativePath } from "./space-path.js";
 import { builtinAppSchema, schemaAlias } from "./app-definition.js";
-import {
-  builtinTemplateSchema,
-  templateBuiltinAlias,
-} from "./template-definition.js";
 
 export interface AuthoringOptions {
   signal?: AbortSignal;
@@ -417,10 +413,8 @@ export async function snapshotLocalBundle(
 }
 async function artifact(source: string, options: AuthoringOptions) {
   if (isBuiltinReference(source)) {
-    const resolvedCid = schemaAlias(source);
-    const schema = await (resolvedCid === schemaAlias(templateBuiltinAlias)
-      ? builtinTemplateSchema()
-      : builtinAppSchema());
+    schemaAlias(source);
+    const schema = await builtinAppSchema();
     return {
       schema,
       kind: "bundle-schema" as const,

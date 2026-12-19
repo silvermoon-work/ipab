@@ -6,9 +6,6 @@ engineStrict: true
 saveExact: false
 strictPeerDependencies: true
 
-allowBuilds:
-  esbuild: true
-
 catalog:
   "@ipab/app-sdk": 0.1.0-rc.1
   "@ipab/kernel": 0.1.0
@@ -18,9 +15,7 @@ catalog:
   "@ipab/web-app-sdk": 0.1.0-rc.2
   "@modelcontextprotocol/sdk": 1.32.2
   zod: 4.6.7
-  liquidjs: 10.30.1
   vite: 8.3.8
-  esbuild: 0.28.2
   "@ipld/dag-pb": 4.2.0
   "@helia/http": 3.0.4
   "@helia/unixfs": 8.0.9

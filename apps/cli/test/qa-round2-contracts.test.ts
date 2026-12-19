@@ -1,13 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { memoryTree } from "@ipab/bundle-builder";
-import { initApp } from "../src/app-authoring.js";
-import { appTemplate, renderTemplate } from "../src/app-templates.js";
 import { parse as parseCli, runCli } from "../src/cli.js";
 import {
   effectiveConfig,
@@ -26,18 +22,7 @@ import {
 import { prepareStateStorage } from "../src/state-storage.js";
 import { State } from "../src/state.js";
 import { createConsoleGrant } from "../src/system-console.js";
-import {
-  templateParameters,
-  templateSchema,
-  type TemplateDefinition,
-} from "../src/template-definition.js";
-import { templateOutputPath } from "../src/template-paths.js";
-import {
-  seedTemplateNames,
-  seedTemplateSource,
-} from "../src/template-source.js";
 import { startHarness } from "./daemon-mcp-harness.js";
-import { fixture } from "./helpers.js";
 
 async function makeCidV1(label: string): Promise<string> {
   const digest = await sha256.digest(new TextEncoder().encode(label));
@@ -346,191 +331,6 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
     } finally {
       await harness.close();
     }
-  });
-});
-
-describe("Round 2 QA: Area 2 — Built-in 4 project templates (node, web-app, mcp-app, open-app)", () => {
-  const tempDirs: string[] = [];
-
-  afterEach(async () => {
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop()!;
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-
-  const requiredParamsByTemplate: Record<
-    (typeof seedTemplateNames)[number],
-    readonly string[]
-  > = {
-    node: [],
-    "web-app": ["webAppDependency=0.1.0"],
-    "mcp-app": ["mcpAppsSdkDependency=0.1.0"],
-    "open-app": ["openSdkDependency=0.1.0"],
-  };
-
-  it.each(seedTemplateNames)(
-    "renders built-in template %s with special characters into valid JSON and YAML files",
-    async (templateName) => {
-      const source = await seedTemplateSource(templateName);
-      const projectName = `qa-${templateName}-demo`;
-      const trickyDescription =
-        "Quotes \"double\" & 'single', backslash \\, colon: yes, hash #1, unicode 你好";
-      const files = await renderTemplate(source.tree, projectName, {
-        parameters: [
-          `description=${trickyDescription}`,
-          ...requiredParamsByTemplate[templateName],
-        ],
-      });
-
-      expect(files.has("package.json")).toBe(true);
-      expect(files.has(".bundle.yaml")).toBe(true);
-
-      for (const [path, content] of files) {
-        const text =
-          typeof content === "string"
-            ? content
-            : new TextDecoder("utf-8", { fatal: true }).decode(content);
-        if (path.endsWith(".json")) {
-          const parsed = JSON.parse(text) as Record<string, unknown>;
-          expect(typeof parsed).toBe("object");
-          if (path === "package.json") {
-            expect(parsed.name).toBe(projectName);
-            expect(parsed.description).toBe(trickyDescription);
-          }
-        } else if (path.endsWith(".yaml") || path.endsWith(".yml")) {
-          const parsed = parseYaml(text) as Record<string, unknown>;
-          expect(typeof parsed).toBe("object");
-          if (path === ".bundle.yaml") {
-            expect(parsed.title).toBe(projectName);
-            expect(parsed.description).toBe(trickyDescription);
-          }
-        }
-      }
-    },
-  );
-
-  it("rejects invalid template name with a clear HostError", async () => {
-    await expect(
-      appTemplate("definitely-not-a-real-template-xyz", "my-app", {}),
-    ).rejects.toThrow(/Unknown template/);
-  });
-
-  it("rejects non-empty target directory and regular file target without modifying existing contents", async () => {
-    const work = await fixture();
-    try {
-      const templateDir = join(work.root, "tpl");
-      await mkdir(join(templateDir, "project"), { recursive: true });
-      await writeFile(
-        join(templateDir, ".bundle.yaml"),
-        stringifyYaml({
-          title: "Simple",
-          entry: "template.yaml",
-          type: ".bundle-type.yaml",
-        }),
-      );
-      await writeFile(
-        join(templateDir, ".bundle-type.yaml"),
-        stringifyYaml(templateSchema),
-      );
-      await writeFile(
-        join(templateDir, "template.yaml"),
-        stringifyYaml({
-          version: 1,
-          root: "project",
-          render: { suffix: ".liquid" },
-          parameters: {
-            name: { type: "string", required: true },
-            description: { type: "string", default: "" },
-          },
-        }),
-      );
-      await writeFile(
-        join(templateDir, "project", "README.md.liquid"),
-        "# {{ name }}\n",
-      );
-
-      // Non-empty directory
-      const nonEmptyDir = join(work.root, "existing-dir");
-      await mkdir(nonEmptyDir, { recursive: true });
-      await writeFile(join(nonEmptyDir, "keep.txt"), "precious");
-      await expect(
-        initApp("my-app", nonEmptyDir, { template: templateDir }),
-      ).rejects.toThrow(/not empty or not a regular directory/);
-      expect(await readFile(join(nonEmptyDir, "keep.txt"), "utf8")).toBe(
-        "precious",
-      );
-
-      // Regular file target
-      const fileTarget = join(work.root, "existing-file");
-      await writeFile(fileTarget, "untouched");
-      await expect(
-        initApp("my-app", fileTarget, { template: templateDir }),
-      ).rejects.toThrow(/not empty or not a regular directory/);
-      expect(await readFile(fileTarget, "utf8")).toBe("untouched");
-    } finally {
-      await work.cleanup();
-    }
-  });
-
-  it("rejects path traversal and unsafe output paths in templates and prototype-pollution --param keys", async () => {
-    for (const unsafe of [
-      "project/../escape.txt",
-      "project/sub/../../escape.txt",
-      "project/node_modules/evil.js",
-      "project/.git/config",
-      "project/dist/out.js",
-      "project/CON.txt",
-      "project/nul",
-    ]) {
-      expect(() => templateOutputPath(unsafe, "file")).toThrow();
-    }
-
-    const def: TemplateDefinition = {
-      version: 1,
-      root: "project",
-      render: { suffix: ".liquid" },
-      parameters: {
-        name: { type: "string", required: true },
-        description: { type: "string", default: "" },
-        meta: { type: "json", default: {} },
-      },
-    };
-    expect(() =>
-      templateParameters(def, "demo", ["__proto__=polluted"]),
-    ).toThrow(/Invalid template parameter name/);
-    expect(() =>
-      templateParameters(def, "demo", ["constructor=polluted"]),
-    ).toThrow(/Invalid template parameter name/);
-    expect(() =>
-      templateParameters(def, "demo", ['meta={"__proto__":{"a":1}}']),
-    ).toThrow(/Unsafe template JSON key/);
-    expect(() =>
-      templateParameters(def, "demo", ['meta={"constructor":{}}']),
-    ).toThrow(/Unsafe template JSON key/);
-
-    // Also verify renderTemplate rejects a template tree containing traversal output paths
-    const encode = (s: string) => new TextEncoder().encode(s);
-    const badTree = memoryTree(
-      new Map([
-        [
-          ".bundle.yaml",
-          encode(
-            stringifyYaml({
-              title: "Bad",
-              entry: "template.yaml",
-              type: ".bundle-type.yaml",
-            }),
-          ),
-        ],
-        [".bundle-type.yaml", encode(stringifyYaml(templateSchema))],
-        ["template.yaml", encode(stringifyYaml(def))],
-        ["project/CON.txt", encode("nope")],
-      ]),
-    );
-    await expect(renderTemplate(badTree, "demo", {})).rejects.toThrow(
-      /Unsafe template output path/,
-    );
   });
 });
 

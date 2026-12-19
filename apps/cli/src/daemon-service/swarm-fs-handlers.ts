@@ -26,23 +26,15 @@ import {
   queryLocalSearchIndex,
   validateSearchParams,
 } from "../search-index.js";
-import { manageSkills } from "../skills.js";
 import { createAssociation, exactCid, type State } from "../state.js";
 import {
   bindPublicationSource,
   removeSwarmAssociation,
-  removeSwarmSkill,
-  removeSwarmTemplate,
   resolveReference,
   retiredLegacySwarmError,
   searchNames,
   setSwarmAssociation,
-  setSwarmSkill,
-  setSwarmTemplate,
   swarmRegistrations,
-  swarmTemplates,
-  swarmTypeSkill,
-  swarmTypeSkills,
   updateAccountProfile,
   type InProcessKeyedMutex,
   type SwarmContext,
@@ -63,8 +55,6 @@ import {
   statDirectCidPath,
   statSwarmFsPath,
 } from "../swarm-fs.js";
-import { templateOutputTree } from "../template-presentation.js";
-import { inspectTemplate } from "../templates.js";
 import {
   defined,
   inspectBundleEntry,
@@ -638,51 +628,12 @@ export class DaemonSwarmFsHandlers {
           );
         }
         const url = resolvedSwarmTarget.url;
-        if (kind === "templates") {
-          const items = await swarmTemplates(ctx, url);
-          const alias =
-            this.ctx.state.allSwarms().find((entry) => entry.cid === url)
-              ?.alias ?? null;
-          return { items, alias };
-        }
         if (kind === "register") {
           const items = await swarmRegistrations(ctx, url);
           const alias =
             this.ctx.state.allSwarms().find((entry) => entry.cid === url)
               ?.alias ?? null;
           return { items, alias };
-        }
-        if (kind === "skills") {
-          const names = optionalStringArray(body, "names") ?? [];
-          const agents = optionalStringArray(body, "agents") ?? [];
-          const managed = await manageSkills(ctx, url, {
-            sync: false,
-            names,
-            agents,
-            overrideExisting: false,
-            dryRun: false,
-            yes: false,
-            tty: false,
-            confirm: () => Promise.resolve(false),
-            preview: (text) => {
-              diagnostic(text);
-            },
-          });
-          const typeSkills = await swarmTypeSkills(ctx, url, {
-            mode: "local-first",
-            ...defined({ forceRefresh: refresh }),
-          });
-          return {
-            swarm: managed.swarm,
-            installer: managed.installer,
-            agents: managed.agents,
-            dryRun: managed.dryRun,
-            items: managed.items,
-            typeSkills,
-            orphaned: managed.orphaned,
-            results: managed.results,
-            ok: managed.ok,
-          };
         }
       }
       const resolved = await this.resolveFsReadRequest(body, {
@@ -728,162 +679,11 @@ export class DaemonSwarmFsHandlers {
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
   ): Promise<unknown> {
-    const kind = optionalString(body, "kind") ?? "fs";
     const refresh = optionalBoolean(body, "refresh");
     const ctx = await this.ctx.createSwarmContext(diagnostic, {
       forceRefresh: refresh,
     });
     try {
-      if (kind !== "fs") {
-        const swarm = requireSwarmParam(body);
-        const url = this.ctx.state.resolveSwarm(swarm);
-        if (kind === "template") {
-          const name = requireString(body, "name");
-          const includeTree = optionalBoolean(body, "includeTree") ?? true;
-          const item = (await swarmTemplates(ctx, url, name))[0]!;
-          const tree = includeTree
-            ? await templateOutputTree(ctx.store, item.templateCid)
-            : undefined;
-          const alias =
-            this.ctx.state.allSwarms().find((entry) => entry.cid === url)
-              ?.alias ?? null;
-          return { item, ...(tree !== undefined ? { tree } : {}), alias };
-        }
-        if (kind === "skill") {
-          const ref = requireString(body, "ref");
-          const refreshOption = defined({ forceRefresh: refresh });
-          const named = parseNameReference(ref);
-          let targetSwarm = url;
-          let schemaCid: string;
-          let resolvedFrom: "uri" | "local" | "schema" | "content";
-          let contentCid: string | undefined;
-          let reference: string | undefined;
-          let association:
-            Awaited<ReturnType<typeof swarmTypeSkill>> | undefined;
-
-          if (named) {
-            targetSwarm = named.swarm
-              ? this.ctx.state.resolveSwarm(named.swarm)
-              : url;
-            const resolved = await resolveReference(
-              ctx,
-              ref,
-              targetSwarm,
-              (localRef) => this.ctx.state.resolve(localRef),
-              false,
-              "local-first",
-            );
-            contentCid = resolved.cid;
-            reference = ref;
-            const bundle = await openBundle(CID.parse(contentCid), {
-              resolveCid: (key) => ctx.store.block.get(key.toString()),
-            });
-            schemaCid = bundle.schemaKey;
-            resolvedFrom = "uri";
-            association = await swarmTypeSkill(ctx, targetSwarm, schemaCid, {
-              mode: "local-first",
-              ...refreshOption,
-            });
-          } else {
-            const localInput = await resolveLocalBundleInput(ref);
-            if (localInput) {
-              const store = await this.ctx.getStore();
-              const session = `skills-show:${randomUUID()}`;
-              const owner = await Ownership.create(
-                this.ctx.state,
-                store,
-                `skills-show:${randomUUID()}`,
-                session,
-              );
-              try {
-                const root = await snapshotLocalBundle(
-                  localInput,
-                  owner,
-                  session,
-                  {
-                    diagnostic: (text) => {
-                      diagnostic(text);
-                    },
-                  },
-                );
-                contentCid = root;
-                const bundle = await openBundle(CID.parse(contentCid), {
-                  resolveCid: (key) => store.block.get(key.toString()),
-                });
-                schemaCid = bundle.schemaKey;
-                resolvedFrom = "local";
-                association = await swarmTypeSkill(
-                  ctx,
-                  targetSwarm,
-                  schemaCid,
-                  {
-                    mode: "local-first",
-                    ...refreshOption,
-                  },
-                );
-              } finally {
-                await owner.release();
-              }
-            } else {
-              const resolved = this.ctx.state.resolve(schemaAlias(ref));
-              const parsedCid = CID.parse(resolved);
-              const isSchemaCid =
-                parsedCid.code === 0x71 && parsedCid.multihash.code === 0x12;
-              schemaCid = resolved;
-              resolvedFrom = "schema";
-              if (isSchemaCid) {
-                association = await swarmTypeSkill(ctx, targetSwarm, resolved, {
-                  mode: "local-first",
-                  ...refreshOption,
-                });
-              } else {
-                const refResolved = await resolveReference(
-                  ctx,
-                  resolved,
-                  targetSwarm,
-                  (localRef) => this.ctx.state.resolve(localRef),
-                  false,
-                  "local-first",
-                );
-                const bundle = await openBundle(CID.parse(refResolved.cid), {
-                  resolveCid: (key) => ctx.store.block.get(key.toString()),
-                });
-                schemaCid = bundle.schemaKey;
-                contentCid = refResolved.cid;
-                resolvedFrom = "content";
-                association = await swarmTypeSkill(
-                  ctx,
-                  targetSwarm,
-                  schemaCid,
-                  {
-                    mode: "local-first",
-                    ...refreshOption,
-                  },
-                );
-              }
-            }
-          }
-          if (!association) {
-            throw new HostError(
-              `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarm}. Associate one with: ipab skill set SKILL --schema ${schemaCid}`,
-              1,
-              "SKILL_NOT_FOUND",
-              "state",
-            );
-          }
-          return {
-            swarm: targetSwarm,
-            schemaCid,
-            resolvedFrom,
-            ...(contentCid ? { contentCid } : {}),
-            ...(reference ? { reference } : {}),
-            name: association.name,
-            cid: association.cid,
-            identity: association.identity,
-            description: association.description,
-          };
-        }
-      }
       const resolved = await this.resolveFsReadRequest(body, {
         allowTrailingSlash: true,
         allowEmpty: true,
@@ -1104,7 +904,7 @@ export class DaemonSwarmFsHandlers {
         "--snapshot was removed. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
       );
     const kind = body.kind === undefined ? "fs" : requireString(body, "kind");
-    if (!["fs", "template", "register", "skill"].includes(kind))
+    if (!["fs", "register"].includes(kind))
       syntax(`Unknown binding kind "${kind}".`);
     if (kind === "fs") {
       if (Object.hasOwn(body, "cid") === Object.hasOwn(body, "source"))
@@ -1314,18 +1114,6 @@ export class DaemonSwarmFsHandlers {
 
     const url = resolvedSwarmTarget.url;
 
-    if (kind === "template") {
-      const name = requireString(body, "name");
-      const source = requireString(body, "source");
-      const expect = optionalString(body, "expect");
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(
-          (ctx) => setSwarmTemplate(ctx, url, name, source, expect),
-          diagnostic,
-        ),
-      );
-    }
-
     if (kind === "register") {
       const schemaRaw = requireString(body, "schema");
       const appRaw = requireString(body, "app");
@@ -1473,64 +1261,6 @@ export class DaemonSwarmFsHandlers {
       }
     }
 
-    if (kind === "skill") {
-      const skillRaw = requireString(body, "skill");
-      const globalFlag = optionalBoolean(body, "global") ?? false;
-      const typesRaw = optionalStringArray(body, "types") ?? [];
-      const replace = optionalBoolean(body, "replace") ?? false;
-      const types = typesRaw.map((schema) =>
-        this.ctx.state.resolve(schemaAlias(schema), true),
-      );
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(async (ctx) => {
-          const localSkill = !parseNameReference(skillRaw)
-            ? await resolveLocalBundleInput(skillRaw)
-            : undefined;
-          let owner: Ownership | undefined;
-          try {
-            let skillCid: string;
-            if (localSkill) {
-              const store = await this.ctx.getStore();
-              const session = `skills-set:${randomUUID()}`;
-              owner = await Ownership.create(
-                this.ctx.state,
-                store,
-                `skills-set:${randomUUID()}`,
-                session,
-              );
-              skillCid = await snapshotLocalBundle(localSkill, owner, session, {
-                diagnostic: (text) => {
-                  diagnostic(text);
-                },
-              });
-            } else if (parseNameReference(skillRaw)) {
-              skillCid = (
-                await resolveReference(
-                  ctx,
-                  skillRaw,
-                  url,
-                  (ref) => this.ctx.state.resolve(ref),
-                  false,
-                )
-              ).cid;
-            } else {
-              skillCid = this.ctx.state.resolve(skillRaw);
-            }
-            const result = await setSwarmSkill(ctx, url, {
-              skillCid,
-              global: globalFlag,
-              types,
-              replace,
-            });
-            this.ctx.invalidateSwarmDirectory(url);
-            return result;
-          } finally {
-            await owner?.release();
-          }
-        }, diagnostic),
-      );
-    }
-
     const path = requireString(body, "path");
     const expect = optionalString(body, "expect");
     const replace = optionalBoolean(body, "replace");
@@ -1562,10 +1292,7 @@ export class DaemonSwarmFsHandlers {
     }
     const cid = exactCid(requireString(body, "cid"));
 
-    if (validator === "template") {
-      const store = await this.ctx.getStore();
-      await inspectTemplate(store, cid);
-    } else if (validator === "app") {
+    if (validator === "app") {
       const store = await this.ctx.getStore();
       const bundle = await openBundle(CID.parse(cid), {
         resolveCid: (key) => store.block.get(key.toString()),
@@ -1636,17 +1363,6 @@ export class DaemonSwarmFsHandlers {
 
     const url = resolvedSwarmTarget.url;
 
-    if (kind === "template") {
-      const name = requireString(body, "name");
-      const expect = requireString(body, "expect");
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(
-          (ctx) => removeSwarmTemplate(ctx, url, name, expect),
-          diagnostic,
-        ),
-      );
-    }
-
     if (kind === "register") {
       const schemaRaw = requireString(body, "schema");
       const schema = this.ctx.state.resolve(schemaAlias(schemaRaw), true);
@@ -1655,24 +1371,6 @@ export class DaemonSwarmFsHandlers {
           const removed = await removeSwarmAssociation(ctx, url, schema);
           this.ctx.invalidateSwarmDirectory(url);
           return { removed };
-        }, diagnostic),
-      );
-    }
-
-    if (kind === "skill") {
-      const globalName = optionalString(body, "globalName");
-      const typesRaw = optionalStringArray(body, "types") ?? [];
-      const types = typesRaw.map((schema) =>
-        this.ctx.state.resolve(schemaAlias(schema), true),
-      );
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(async (ctx) => {
-          const removed = await removeSwarmSkill(ctx, url, {
-            ...(globalName !== undefined ? { globalName } : {}),
-            types,
-          });
-          this.ctx.invalidateSwarmDirectory(url);
-          return removed;
         }, diagnostic),
       );
     }

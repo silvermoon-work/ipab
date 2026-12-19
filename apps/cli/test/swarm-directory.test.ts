@@ -19,7 +19,6 @@ import {
 } from "../src/app-discovery.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { HostError } from "../src/errors.js";
-import { skillType } from "../src/skill-definition.js";
 import {
   buildSupportedSchemas,
   supportedSchemasPath,
@@ -164,34 +163,6 @@ async function createAppBundle(
   return importBundleFiles(store, files);
 }
 
-async function createSkillBundle(
-  store: MemoryBlockStore,
-  options: {
-    readonly name: string;
-    readonly description: string;
-    readonly body?: string;
-  },
-): Promise<string> {
-  const markdown = [
-    "---",
-    `name: ${options.name}`,
-    `description: ${options.description}`,
-    "---",
-    "",
-    options.body ?? "# Full Skill Body\nSECRET_SKILL_BODY_MARKER",
-  ].join("\n");
-  return importBundleFiles(store, {
-    ".bundle.yaml": JSON.stringify({
-      title: options.name,
-      description: options.description,
-      entry: "SKILL.md",
-      type: ".bundle-type.yaml",
-    }),
-    ".bundle-type.yaml": JSON.stringify(skillType),
-    "SKILL.md": markdown,
-  });
-}
-
 async function fakeMissingCid(label: string): Promise<string> {
   const digest = await sha256.digest(new TextEncoder().encode(label));
   return CID.createV1(0x70, digest).toString();
@@ -204,7 +175,6 @@ function makeSource(
     snapshotKey: string;
     appEntries: Array<{ name: string; cid: string }>;
     bindings: Array<{ schemaCid: string; appCid: string }>;
-    typeSkills: Array<{ schemaCid: string; cid: string; path: string }>;
     readBlock: (cid: string, signal?: AbortSignal) => Promise<Uint8Array>;
   },
   counters?: { headCalls: number; snapshotCalls: number; refreshCalls: number },
@@ -236,13 +206,10 @@ function makeSource(
         paths: {
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
-          skillPath: "ipab/skills",
-          templatePath: "ipab/templates",
           rootVersion: 8,
         },
         appEntries: [...state.appEntries],
         bindings: [...state.bindings],
-        typeSkills: [...state.typeSkills],
         readBlock: state.readBlock,
       });
     },
@@ -304,7 +271,6 @@ describe(
             { schemaCid: s1Cid, appCid: appMulti },
             { schemaCid: s2Cid, appCid: appOnlyS2 },
           ],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -390,7 +356,6 @@ describe(
             { schemaCid: s1.cid.toString(), appCid: cidBoth },
             { schemaCid: s2.cid.toString(), appCid: cidLegacy },
           ],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -449,7 +414,6 @@ describe(
             { name: "mid-app", cid: appCid },
           ],
           bindings: [],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -506,10 +470,6 @@ describe(
         });
         const appB = await fakeMissingCid("missing-app-b");
         const appC = await fakeMissingCid("missing-app-c");
-        const skillCid = await createSkillBundle(store, {
-          name: "note-skill",
-          description: "Guides agents on note bundles",
-        });
 
         const agg = new SwarmDirectoryAggregator();
         const source = makeSource({
@@ -522,13 +482,6 @@ describe(
             { schemaCid: s1.cid.toString(), appCid: appA },
             { schemaCid: s2.cid.toString(), appCid: appC },
           ],
-          typeSkills: [
-            {
-              schemaCid: s1.cid.toString(),
-              cid: skillCid,
-              path: `ipab/skills/types/${s1.cid.toString()}`,
-            },
-          ],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -540,19 +493,11 @@ describe(
         expect(entryA.name).toBe("Readable App A");
         expect(entryB.name).toBe("app-b");
         expect(entryC.name).toBe(appC);
-        expect(entryA.supportedTypes[0]?.skill).toEqual({
-          cid: skillCid,
-          name: "note-skill",
-          description: "Guides agents on note bundles",
-          path: `ipab/skills/types/${s1.cid.toString()}`,
-          metadataAvailable: true,
-        });
 
         const bindingsRes = await agg.listBindings(source);
         const b1 = bindingsRes.items.find(
           (b) => b.schemaCid === s1.cid.toString(),
         )!;
-        expect(b1.skill?.name).toBe("note-skill");
         expect(b1.schemaTitle).toBe("Note Schema");
 
         const b2 = bindingsRes.items.find(
@@ -595,10 +540,6 @@ describe(
           supportedTypes: [imgType],
           discovery: { mode: "viewer", tags: ["photo"] },
         });
-        const mdSkillCid = await createSkillBundle(store, {
-          name: "collab-skill",
-          description: "Tips for collaborative markdown editing",
-        });
 
         const agg = new SwarmDirectoryAggregator();
         const source = makeSource({
@@ -610,13 +551,6 @@ describe(
           bindings: [
             { schemaCid: mdSchema.cid.toString(), appCid: editorCid },
             { schemaCid: imgSchema.cid.toString(), appCid: viewerCid },
-          ],
-          typeSkills: [
-            {
-              schemaCid: mdSchema.cid.toString(),
-              cid: mdSkillCid,
-              path: `ipab/skills/types/${mdSchema.cid.toString()}`,
-            },
           ],
           readBlock: (cid) => store.block.get(cid),
         });
@@ -632,12 +566,12 @@ describe(
 
         // Multi-token AND across App discovery.mode, Schema title, Type Skill name
         const matchedApps = await agg.listApps(source, {
-          query: "  EDITOR   markdown   collab-skill  ",
+          query: "  EDITOR   markdown  ",
         });
         expect(matchedApps.apps.map((a) => a.cid)).toEqual([editorCid]);
 
         const matchedBindings = await agg.listBindings(source, {
-          query: "  EDITOR   markdown   collab-skill  ",
+          query: "  EDITOR   markdown  ",
         });
         expect(matchedBindings.items.map((b) => b.schemaCid)).toEqual([
           mdSchema.cid.toString(),
@@ -710,7 +644,6 @@ describe(
             { schemaCid: sBound.cid.toString(), appCid: appBoth },
             { schemaCid: sRegOnly.cid.toString(), appCid: appRegOnly },
           ],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -771,24 +704,12 @@ describe(
           author: { name: "Alice", email: "alice@example.com" },
           license: "MIT",
         });
-        const skillCid = await createSkillBundle(store, {
-          name: "rich-skill",
-          description: "Short frontmatter description",
-          body: "# Secret Full Body\nDO_NOT_INLINE_IN_LIST",
-        });
 
         const agg = new SwarmDirectoryAggregator();
         const source = makeSource({
           snapshotKey: "snap-7",
           appEntries: [{ name: "rich-app", cid: appCid }],
           bindings: [{ schemaCid: richSchema.cid.toString(), appCid }],
-          typeSkills: [
-            {
-              schemaCid: richSchema.cid.toString(),
-              cid: skillCid,
-              path: `ipab/skills/types/${richSchema.cid.toString()}`,
-            },
-          ],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -817,7 +738,6 @@ describe(
         );
         expect(bindingInspect.bundleType).toEqual(richType);
         expect(bindingInspect.schemaDescription).toBe(longSchemaDesc);
-        expect(bindingInspect.skill?.getHint).toContain("skill_get");
       } finally {
         await store.close();
       }
@@ -827,11 +747,18 @@ describe(
       const store = createMemoryStore();
       try {
         const goodCid = await createAppBundle(store, { name: "Good App" });
-        const missingCid = await fakeMissingCid("totally-missing-app");
-        const nonAppCid = await createSkillBundle(store, {
-          name: "not-an-app",
-          description: "Actually a skill",
+        const nonAppCid = await importBundleFiles(store, {
+          ".bundle.yaml": JSON.stringify({
+            title: "Not An App",
+            entry: "entry.json",
+            type: ".bundle-type.yaml",
+          }),
+          ".bundle-type.yaml": JSON.stringify({
+            contentType: "application/json",
+          }),
+          "entry.json": JSON.stringify({ hello: true }),
         });
+        const missingCid = await fakeMissingCid("totally-missing-app");
 
         const agg = new SwarmDirectoryAggregator();
         const source = makeSource({
@@ -842,7 +769,6 @@ describe(
             { name: "corrupt-app", cid: nonAppCid },
           ],
           bindings: [],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -893,7 +819,6 @@ describe(
           name: "Untitled Schema App",
           supportedTypes: [untitledType],
         });
-        const missingSkillCid = await fakeMissingCid("missing-skill-block");
 
         const agg = new SwarmDirectoryAggregator();
         const source = makeSource({
@@ -905,13 +830,6 @@ describe(
           ],
           bindings: [
             { schemaCid: untitledSchema.cid.toString(), appCid: untitledApp },
-          ],
-          typeSkills: [
-            {
-              schemaCid: untitledSchema.cid.toString(),
-              cid: missingSkillCid,
-              path: `ipab/skills/types/${untitledSchema.cid.toString()}`,
-            },
           ],
           readBlock: (cid) => store.block.get(cid),
         });
@@ -944,13 +862,6 @@ describe(
         expect(b.metadataAvailable).toBe(true);
         expect(b.schemaTitle).toBeNull();
         expect(b.schemaDescription).toBeNull();
-        expect(b.skill).toEqual({
-          cid: missingSkillCid,
-          name: missingSkillCid,
-          description: "",
-          path: `ipab/skills/types/${untitledSchema.cid.toString()}`,
-          metadataAvailable: false,
-        });
       } finally {
         await store.close();
       }
@@ -988,7 +899,6 @@ describe(
           snapshotKey: "snap-10",
           appEntries: [{ name: "static-app", cid: appCid }],
           bindings: [{ schemaCid: s.cid.toString(), appCid }],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -1024,7 +934,6 @@ describe(
             { name: "healing-app", cid: healingAppCid },
           ],
           bindings: [],
-          typeSkills: [],
           readBlock: async (cid: string) => {
             if (cid === goodCid) goodReads++;
             if (cid === healingAppCid) {
@@ -1082,7 +991,6 @@ describe(
           snapshotKey: "snap-12-v1",
           appEntries: [{ name: "app-one", cid: app1 }],
           bindings: [{ schemaCid: s.cid.toString(), appCid: app1 }],
-          typeSkills: [],
           readBlock: (cid: string) => store.block.get(cid),
         };
         const source = makeSource(state, counters);
@@ -1141,7 +1049,6 @@ describe(
               appCid: regOnlyAppCid,
             },
           ],
-          typeSkills: [],
           readBlock: (cid) => store.block.get(cid),
         });
 
@@ -1311,13 +1218,6 @@ describe(
             bindings: [
               { schemaCid: "invalid-schema-cid", appCid: emptyDescAppCid },
             ],
-            typeSkills: [
-              {
-                schemaCid: "invalid-schema-cid",
-                cid: emptyDescAppCid,
-                path: "ipab/skills/types/invalid",
-              },
-            ],
             readBlock: async (cid) => {
               const thrower = errByCid.get(cid);
               if (thrower) thrower();
@@ -1459,13 +1359,8 @@ describe(
           });
           const missingRegOnlyA = await fakeMissingCid("missing-reg-only-a");
           const missingRegOnlyB = await fakeMissingCid("missing-reg-only-b");
-          const skillCid = await createSkillBundle(store, {
-            name: "cached-skill",
-            description: "Skill cached across snapshots",
-          });
           const missingAppCid = await fakeMissingCid("unknown-app-cid");
 
-          let skillReads = 0;
           const state = {
             swarm: "ipab://inspect-edge",
             alias: null as string | null,
@@ -1489,17 +1384,7 @@ describe(
                 appCid: missingRegOnlyB,
               },
             ],
-            typeSkills: [
-              {
-                schemaCid: s1.cid.toString(),
-                cid: skillCid,
-                path: `ipab/skills/types/${s1.cid.toString()}`,
-              },
-            ],
-            readBlock: async (cid: string) => {
-              if (cid === skillCid) skillReads++;
-              return store.block.get(cid);
-            },
+            readBlock: (cid: string) => store.block.get(cid),
           };
           const source = makeSource(state);
           const agg = new SwarmDirectoryAggregator();
@@ -1531,15 +1416,14 @@ describe(
             agg.inspectApp(source, missingAppCid),
           ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
-          // Skill cache hit on snap-edge-2, plus onlyBound filtering and query on unbound bindings
-          const readsAfterSecondSnap = skillReads;
+          // onlyBound filtering and query on unbound bindings
           state.snapshotKey = "snap-edge-3";
           const boundOnly = await agg.listBindings(source, {
             onlyBound: true,
-            query: "cached-skill",
+            query: "application/json",
             signal: controller.signal,
           });
-          expect(boundOnly.items).toHaveLength(1);
+          expect(boundOnly.items.length).toBeGreaterThanOrEqual(1);
           const unboundQuery = await agg.listBindings(source, {
             onlyBound: false,
             query: "text/plain",
@@ -1547,7 +1431,6 @@ describe(
           expect(unboundQuery.items.some((b) => b.defaultApp === null)).toBe(
             true,
           );
-          expect(skillReads).toBe(readsAfterSecondSnap);
 
           // inspectBinding for schema not present in snapshot
           const unknownBinding = await agg.inspectBinding(
@@ -1617,10 +1500,6 @@ describe(
           name: "Local Test App",
           supportedTypes: [sType],
         });
-        const skillCid = await createSkillBundle(memStore, {
-          name: "local-skill",
-          description: "Local type skill",
-        });
         for (const [k, v] of memStore.blocks) {
           await store.put(CID.parse(k), v);
         }
@@ -1634,8 +1513,6 @@ describe(
         await writePath("ipab/apps/INVALID_NAME!", appCid);
         await writePath(`ipab/bindings/${schema.cid.toString()}`, appCid);
         await writePath("ipab/bindings/not-a-cid", appCid);
-        await writePath(`ipab/skills/types/${schema.cid.toString()}`, skillCid);
-        await writePath("ipab/skills/types/not-a-cid", skillCid);
 
         const localSource = createLocalDirectorySource(
           context,
@@ -1664,7 +1541,6 @@ describe(
           (b) => b.schemaCid === schema.cid.toString(),
         );
         expect(binding?.defaultApp?.cid).toBe(appCid);
-        expect(binding?.skill?.name).toBe("local-skill");
       });
 
       it("reads Hub Swarm directory via createHubDirectorySource (with and without explicit alias)", async () => {
@@ -1678,10 +1554,6 @@ describe(
           const appCid = await createAppBundle(store, {
             name: "Hub Test App",
             supportedTypes: [sType],
-          });
-          const skillCid = await createSkillBundle(store, {
-            name: "hub-skill",
-            description: "Hub type skill",
           });
 
           const fakeHubManager = {
@@ -1698,8 +1570,6 @@ describe(
                   appPath: "ipab/apps",
                   bindingPath: "ipab/bindings",
                   registryPath: "ipab/bindings",
-                  skillPath: "ipab/skills",
-                  templatePath: "ipab/templates",
                 },
                 fsRootCid: "bafy-hub-root",
                 offline: false,
@@ -1719,17 +1589,6 @@ describe(
                     schemaCid: schema.cid.toString(),
                     appCid,
                     argv: ["%"],
-                  },
-                ],
-                alias: "hub-alias",
-              }),
-            listTypeSkills: () =>
-              Promise.resolve({
-                items: [
-                  {
-                    schemaCid: schema.cid.toString(),
-                    cid: skillCid,
-                    path: `ipab/skills/types/${schema.cid.toString()}`,
                   },
                 ],
                 alias: "hub-alias",
@@ -1763,9 +1622,6 @@ describe(
           expect(appsRes.alias).toBe("hub-alias");
           expect(appsRes.apps).toHaveLength(1);
           expect(appsRes.apps[0]?.title).toBe("Hub Test App");
-          expect(appsRes.apps[0]?.supportedTypes[0]?.skill?.name).toBe(
-            "hub-skill",
-          );
 
           // Also exercise createHubDirectorySource with explicit alias and without AbortSignal
           const aliasedHubSource = createHubDirectorySource(
@@ -1820,15 +1676,12 @@ describe(
                 paths: {
                   appPath: "ipab/apps",
                   bindingPath: "ipab/bindings",
-                  skillPath: "ipab/skills",
-                  templatePath: "ipab/templates",
                 },
                 appEntries: [
                   { name: "alpha", cid: app1 },
                   { name: "beta", cid: app2 },
                 ],
                 bindings: [],
-                typeSkills: [],
                 readBlock: (cid) => store.block.get(cid),
               };
             },

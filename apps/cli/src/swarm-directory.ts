@@ -6,17 +6,13 @@ import {
   type AppStaticDiscovery,
 } from "./app-discovery.js";
 import { HostError } from "./errors.js";
-import { inspectSkillBundle } from "./skill-definition.js";
 import { bytes as readStreamBytes } from "./space.js";
 import { createAssociation, exactCid, type Association } from "./state.js";
 import {
   readSupportedSchemaBlocks,
   supportedSchemasPath,
 } from "./supported-schemas.js";
-import {
-  DEFAULT_SWARM_SKILL_PATH,
-  type ResolvedSwarmRootPaths,
-} from "./swarm-meta.js";
+import type { ResolvedSwarmRootPaths } from "./swarm-meta.js";
 import {
   listSubtreeNames,
   swarmMeta,
@@ -38,7 +34,6 @@ const MAX_LIST_DESCRIPTION_LENGTH = 240;
 const MAX_QUERY_TOKENS = 16;
 const TIER1_MAX_ENTRIES = 256;
 const TIER1_APP_MAX_BYTES = 8 * 1024 * 1024;
-const TIER1_SKILL_MAX_BYTES = 1 * 1024 * 1024;
 const TIER2_MAX_ENTRIES = 32;
 export const DEFAULT_HUB_DIRECTORY_HEAD_TTL_MS = 2_000;
 
@@ -47,14 +42,6 @@ export interface SchemaSummary {
   readonly contentType: string | null;
   readonly title: string | null;
   readonly description: string | null;
-  readonly metadataAvailable: boolean;
-}
-
-export interface TypeSkillSummary {
-  readonly cid: string;
-  readonly name: string;
-  readonly description: string;
-  readonly path: string;
   readonly metadataAvailable: boolean;
 }
 
@@ -78,7 +65,6 @@ export interface AppCompactSummary {
 
 export interface AppSupportedTypeSummary extends SchemaSummary {
   readonly isDefault: boolean;
-  readonly skill: TypeSkillSummary | null;
 }
 
 export interface AppDirectoryEntry extends AppCompactSummary {
@@ -100,7 +86,6 @@ export interface BindingDirectoryEntry {
   readonly schema: SchemaSummary;
   readonly defaultApp: AppCompactSummary | null;
   readonly candidateApps: readonly AppCompactSummary[];
-  readonly skill: TypeSkillSummary | null;
   readonly metadataAvailable: boolean;
   readonly degradedReason?: string | null;
 }
@@ -133,7 +118,6 @@ export interface BindingInspectResult {
   readonly bundleType: BundleType | null;
   readonly defaultApp: AppCompactSummary | null;
   readonly candidateApps: readonly AppCompactSummary[];
-  readonly skill: (TypeSkillSummary & { readonly getHint: string }) | null;
   readonly metadataAvailable: boolean;
   readonly degradedReason?: string | null;
 }
@@ -167,8 +151,6 @@ export interface SwarmDirectoryRawSnapshot {
   readonly paths: {
     readonly appPath: string;
     readonly bindingPath: string;
-    readonly skillPath: string;
-    readonly templatePath: string;
   };
   readonly appEntries: ReadonlyArray<{
     readonly name: string;
@@ -177,11 +159,6 @@ export interface SwarmDirectoryRawSnapshot {
   readonly bindings: ReadonlyArray<{
     readonly schemaCid: string;
     readonly appCid: string;
-  }>;
-  readonly typeSkills: ReadonlyArray<{
-    readonly schemaCid: string;
-    readonly cid: string;
-    readonly path: string;
   }>;
   readonly readBlock: (
     cid: string,
@@ -210,7 +187,6 @@ export interface SwarmDirectorySource {
 
 export interface SwarmDirectoryAggregatorOptions {
   readonly appCacheMaxBytes?: number;
-  readonly skillCacheMaxBytes?: number;
   readonly now?: () => number;
 }
 
@@ -233,13 +209,6 @@ interface DecodedAppStaticInfo {
   readonly supportedSchemaBlocks: ReadonlyMap<string, BundleType>;
   readonly metadataAvailable: boolean;
   readonly degradedReason: string | null;
-}
-
-interface CachedSkillStaticInfo {
-  readonly cid: string;
-  readonly name: string;
-  readonly description: string;
-  readonly metadataAvailable: true;
 }
 
 interface BuiltSwarmDirectorySnapshot {
@@ -367,15 +336,6 @@ function estimateAppDecodeBytes(info: DecodedAppStaticInfo): number {
     bytes += schemaCid.length * 2 + JSON.stringify(bundleType).length * 2;
   }
   return bytes;
-}
-
-function estimateSkillDecodeBytes(info: CachedSkillStaticInfo): number {
-  return (
-    128 +
-    info.cid.length * 2 +
-    info.name.length * 2 +
-    info.description.length * 2
-  );
 }
 
 async function raceWithAbortSignal<T>(
@@ -668,46 +628,8 @@ async function decodeAppStatic(
   };
 }
 
-async function decodeTypeSkillStatic(
-  skillCid: string,
-  path: string,
-  readBlock: (cid: string, signal?: AbortSignal) => Promise<Uint8Array>,
-  signal?: AbortSignal,
-): Promise<TypeSkillSummary> {
-  try {
-    const parsedCid = CID.parse(skillCid).toV1();
-    const rootBytes = await readBlock(parsedCid.toString(), signal);
-    const bundle = await openBundle(parsedCid, {
-      resolveCid: (cid, req) => {
-        const key = cid.toV1().toString();
-        return key === parsedCid.toString()
-          ? Promise.resolve(rootBytes)
-          : readBlock(key, req.signal ?? signal);
-      },
-      ...(signal ? { signal } : {}),
-    });
-    const metadata = await inspectSkillBundle(bundle);
-    return {
-      cid: skillCid,
-      name: metadata.name,
-      description: truncateDescription(metadata.description) ?? "",
-      path,
-      metadataAvailable: true,
-    };
-  } catch {
-    return {
-      cid: skillCid,
-      name: skillCid,
-      description: "",
-      path,
-      metadataAvailable: false,
-    };
-  }
-}
-
 export class SwarmDirectoryAggregator {
   private readonly appDecodeCache: LruCache<string, DecodedAppStaticInfo>;
-  private readonly skillDecodeCache: LruCache<string, CachedSkillStaticInfo>;
   private readonly snapshotCache = new LruCache<
     string,
     BuiltSwarmDirectorySnapshot
@@ -735,13 +657,6 @@ export class SwarmDirectoryAggregator {
         estimateBytes: estimateAppDecodeBytes,
       },
     );
-    this.skillDecodeCache = new LruCache<string, CachedSkillStaticInfo>(
-      TIER1_MAX_ENTRIES,
-      {
-        maxBytes: options?.skillCacheMaxBytes ?? TIER1_SKILL_MAX_BYTES,
-        estimateBytes: estimateSkillDecodeBytes,
-      },
-    );
   }
 
   get appCacheEntries(): number {
@@ -759,7 +674,6 @@ export class SwarmDirectoryAggregator {
 
   clearAll(): void {
     this.appDecodeCache.clear();
-    this.skillDecodeCache.clear();
     this.snapshotCache.clear();
     this.headFreshness.clear();
   }
@@ -774,39 +688,6 @@ export class SwarmDirectoryAggregator {
     const decoded = await decodeAppStatic(appCid, readBlock, signal);
     if (decoded.metadataAvailable) {
       this.appDecodeCache.set(appCid, decoded);
-    }
-    return decoded;
-  }
-
-  private async getOrDecodeSkill(
-    skillCid: string,
-    path: string,
-    readBlock: (cid: string, signal?: AbortSignal) => Promise<Uint8Array>,
-    signal?: AbortSignal,
-  ): Promise<TypeSkillSummary> {
-    const cached = this.skillDecodeCache.get(skillCid);
-    if (cached) {
-      return {
-        cid: cached.cid,
-        name: cached.name,
-        description: cached.description,
-        path,
-        metadataAvailable: true,
-      };
-    }
-    const decoded = await decodeTypeSkillStatic(
-      skillCid,
-      path,
-      readBlock,
-      signal,
-    );
-    if (decoded.metadataAvailable) {
-      this.skillDecodeCache.set(skillCid, {
-        cid: decoded.cid,
-        name: decoded.name,
-        description: decoded.description,
-        metadataAvailable: true,
-      });
     }
     return decoded;
   }
@@ -905,15 +786,11 @@ export class SwarmDirectoryAggregator {
   private async prefetchDirectoryMetadataBlocks(
     raw: SwarmDirectoryRawSnapshot,
     appCids: readonly string[],
-    skillCids: readonly string[],
     signal?: AbortSignal,
   ): Promise<void> {
     if (!raw.prefetchBlocks) return;
     const uncachedApps = appCids.filter((cid) => !this.appDecodeCache.has(cid));
-    const uncachedSkills = skillCids.filter(
-      (cid) => !this.skillDecodeCache.has(cid),
-    );
-    const rootCids = [...new Set([...uncachedApps, ...uncachedSkills])];
+    const rootCids = [...new Set(uncachedApps)];
     if (rootCids.length === 0) return;
 
     await raw.prefetchBlocks(rootCids, signal).catch(() => {});
@@ -1031,33 +908,8 @@ export class SwarmDirectoryAggregator {
       ...boundSchemasByAppCid.keys(),
     ]);
 
-    // Batch-prefetch all uncached App & Type Skill root/metadata blocks before parallel decode.
-    await this.prefetchDirectoryMetadataBlocks(
-      raw,
-      [...allAppCids],
-      raw.typeSkills.map((entry) => entry.cid),
-      signal,
-    );
-
-    // Decode Type Skills in parallel.
-    const typeSkillBySchema = new Map<string, TypeSkillSummary>();
-    await Promise.all(
-      raw.typeSkills.map(async (entry) => {
-        let canonicalSchema: string;
-        try {
-          canonicalSchema = exactCid(entry.schemaCid, true);
-        } catch {
-          return;
-        }
-        const summary = await this.getOrDecodeSkill(
-          entry.cid,
-          entry.path,
-          raw.readBlock,
-          signal,
-        );
-        typeSkillBySchema.set(canonicalSchema, summary);
-      }),
-    );
+    // Batch-prefetch all uncached App root/metadata blocks before parallel decode.
+    await this.prefetchDirectoryMetadataBlocks(raw, [...allAppCids], signal);
 
     // Decode all unique App Bundles statically.
     const decodedApps = new Map<string, DecodedAppStaticInfo>();
@@ -1208,7 +1060,6 @@ export class SwarmDirectoryAggregator {
           return {
             ...summary,
             isDefault: defaultSet.has(schemaCid),
-            skill: typeSkillBySchema.get(schemaCid) ?? null,
           };
         },
       );
@@ -1305,7 +1156,6 @@ export class SwarmDirectoryAggregator {
         return codePointCompare(a.cid, b.cid);
       });
 
-      const skill = typeSkillBySchema.get(schemaCid) ?? null;
       const entry: BindingDirectoryEntry = {
         schemaCid,
         appCid: defaultAppCid,
@@ -1315,7 +1165,6 @@ export class SwarmDirectoryAggregator {
         schema: schemaSummary,
         defaultApp,
         candidateApps,
-        skill,
         metadataAvailable: schemaSummary.metadataAvailable,
         degradedReason: schemaSummary.metadataAvailable
           ? null
@@ -1382,8 +1231,6 @@ export class SwarmDirectoryAggregator {
                 type.contentType,
                 type.title,
                 type.description,
-                type.skill?.name,
-                type.skill?.description,
               );
             }
             return matchesTokens(tokens, fields);
@@ -1417,8 +1264,6 @@ export class SwarmDirectoryAggregator {
         item.contentType,
         item.schemaTitle,
         item.schemaDescription,
-        item.skill?.name,
-        item.skill?.description,
       ];
       const relatedApps = [
         ...(item.defaultApp ? [item.defaultApp] : []),
@@ -1519,13 +1364,6 @@ export class SwarmDirectoryAggregator {
         ? schemaObj.description
         : (existing?.schemaDescription ?? null);
 
-    const skill = existing?.skill
-      ? {
-          ...existing.skill,
-          getHint: `Call skill_get with type="${canonicalSchema}" or run "ipab skill show --type ${canonicalSchema}" to read the full SKILL.md guidance.`,
-        }
-      : null;
-
     return {
       swarm: snapshot.swarm,
       alias: snapshot.alias,
@@ -1537,7 +1375,6 @@ export class SwarmDirectoryAggregator {
       bundleType,
       defaultApp: existing?.defaultApp ?? null,
       candidateApps: existing?.candidateApps ?? [],
-      skill,
       metadataAvailable: existing?.metadataAvailable ?? bundleType !== null,
       degradedReason:
         existing?.degradedReason ??
@@ -1625,19 +1462,11 @@ export function createLocalDirectorySource(
     async readSnapshot(options) {
       const ctx = await readLocalCtx(options?.refresh);
       const meta = await swarmMeta(context, ctx.header);
-      const skillPath = meta.skillPath ?? DEFAULT_SWARM_SKILL_PATH;
 
-      const [rawAppEntries, rawBindingEntries, rawTypeSkillEntries] =
-        await Promise.all([
-          listSubtreeNames(context.store, ctx.snapshot, meta.appPath, true),
-          listSubtreeNames(context.store, ctx.snapshot, meta.bindingPath, true),
-          listSubtreeNames(
-            context.store,
-            ctx.snapshot,
-            `${skillPath}/types`,
-            true,
-          ),
-        ]);
+      const [rawAppEntries, rawBindingEntries] = await Promise.all([
+        listSubtreeNames(context.store, ctx.snapshot, meta.appPath, true),
+        listSubtreeNames(context.store, ctx.snapshot, meta.bindingPath, true),
+      ]);
 
       const appPrefix = `${meta.appPath}/`;
       const appEntries: Array<{ name: string; cid: string }> = [];
@@ -1666,28 +1495,6 @@ export function createLocalDirectorySource(
         }
       }
 
-      const skillPrefix = `${skillPath}/types/`;
-      const typeSkills: Array<{
-        schemaCid: string;
-        cid: string;
-        path: string;
-      }> = [];
-      for (const entry of rawTypeSkillEntries) {
-        if (!entry.name.startsWith(skillPrefix)) continue;
-        const schemaCid = entry.name.slice(skillPrefix.length);
-        try {
-          if (exactCid(schemaCid, true) === schemaCid) {
-            typeSkills.push({
-              schemaCid,
-              cid: entry.cid.toString(),
-              path: entry.name,
-            });
-          }
-        } catch {
-          continue;
-        }
-      }
-
       return {
         swarm: configUrl,
         alias,
@@ -1695,12 +1502,9 @@ export function createLocalDirectorySource(
         paths: {
           appPath: meta.appPath,
           bindingPath: meta.bindingPath,
-          skillPath,
-          templatePath: meta.templatePath,
         },
         appEntries,
         bindings,
-        typeSkills,
         readBlock: (cid, signal) =>
           context.store.block.get(cid, signal ? { signal } : undefined),
       };
@@ -1739,7 +1543,6 @@ export function createHubDirectorySource(
           paths: session.paths,
           appEntries: session.appEntries,
           bindings: session.bindings,
-          typeSkills: session.typeSkills,
           readBlock: session.readBlock,
           ...(session.prefetchBlocks
             ? { prefetchBlocks: session.prefetchBlocks }
@@ -1754,10 +1557,9 @@ export function createHubDirectorySource(
         readonly fsRootCid: string;
       } = await hubManager.resolveSwarmPaths(ref, readOptions);
 
-      const [appsResult, bindingsResult, typeSkillsResult] = await Promise.all([
+      const [appsResult, bindingsResult] = await Promise.all([
         hubManager.listApps(resolved.entry.alias, readOptions),
         hubManager.listBindings(resolved.entry.alias, readOptions),
-        hubManager.listTypeSkills(resolved.entry.alias, readOptions),
       ]);
 
       return {
@@ -1773,7 +1575,6 @@ export function createHubDirectorySource(
           schemaCid: item.schemaCid,
           appCid: item.appCid,
         })),
-        typeSkills: typeSkillsResult.items,
         readBlock: async (cid, signal) => {
           const entry = await hubManager.requireEntry(resolved.entry.alias);
           return hubManager.withVerifiedFsStore(

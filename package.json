@@ -35,7 +35,7 @@
     "prepare": "node scripts/prepare.mjs",
     "test": "turbo run test --concurrency=1",
     "test-ci": "turbo run test-ci --concurrency=2",
-    "test-package-smoke": "package-smoke --verify scripts/package-smoke.mjs --allow-build esbuild",
+    "test-package-smoke": "package-smoke --verify scripts/package-smoke.mjs",
     "test-coverage": "turbo run test-coverage --concurrency=1",
     "typecheck": "tsc --noEmit --project tsconfig.json && turbo run typecheck"
   },

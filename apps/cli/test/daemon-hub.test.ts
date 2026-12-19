@@ -2224,8 +2224,6 @@ describe(
       expect(onlineStatus.meta).toEqual({
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
-        skillPath: "ipab/skills",
-        templatePath: "ipab/templates",
       });
       const resolvedOnline = await service.hubManager.resolveSwarmPaths("team");
       expect(resolvedOnline.paths.bindingPath).toBe("ipab/bindings");
@@ -2323,8 +2321,6 @@ describe(
       expect(offlineStatus.meta).toEqual({
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
-        skillPath: "ipab/skills",
-        templatePath: "ipab/templates",
       });
     }, 30_000);
 

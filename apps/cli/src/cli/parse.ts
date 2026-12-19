@@ -10,7 +10,6 @@ import {
 import { configKey, parseValue, type GlobalOptions } from "../config.js";
 import type { SessionStatus } from "../daemon-session-registry.js";
 import { HostError, syntax } from "../host-error.js";
-import { templateName } from "../name-reference.js";
 import { exactCid } from "../state.js";
 import { normalizeSwarmFsPath, parseFsReadTarget } from "../swarm-fs-path.js";
 import { help } from "./format.js";
@@ -20,7 +19,6 @@ const SEARCH_KINDS = new Set(["all", "bundle", "dir", "file"]);
 const ROOT_USAGE = "Usage: ipab [--state-dir PATH] COMMAND [ARGS...]";
 const PUBKEY_43_RE = /^[A-Za-z0-9_-]{43}$/;
 const PUBKEY_DASH_PREFIX_RE = /^-[A-Za-z0-9_-]{42}$/;
-const KEBAB_SKILL_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 
 export interface Parsed {
   flags: GlobalOptions;
@@ -719,47 +717,6 @@ export function parse(argv: readonly string[]): Parsed {
       }
       if (hasUrl && flags.swarm !== undefined) {
         syntax("--hub-url/--owner-key cannot be combined with --swarm.");
-      }
-      break;
-    }
-    case "template show":
-    case "template publish":
-    case "template rm": {
-      templateName(result.positional[0]!);
-      if (typeof result.options.expect === "string") {
-        exactCid(result.options.expect);
-      }
-      if (path === "template rm" && !result.options.expect) {
-        syntax("template rm requires --expect OLD_TARGET_CID.");
-      }
-      break;
-    }
-    case "skill set": {
-      if (!result.options.global && !(result.schemas?.length ?? 0)) {
-        syntax(
-          "skill set requires --global and/or at least one --schema SCHEMA.",
-        );
-      }
-      for (const schema of result.schemas ?? []) {
-        validateSchemaRef(schema);
-      }
-      break;
-    }
-    case "skill rm": {
-      const globalName = result.positional[0];
-      if (globalName === undefined && !(result.schemas?.length ?? 0)) {
-        syntax("skill rm requires NAME and/or at least one --schema SCHEMA.");
-      }
-      if (
-        globalName !== undefined &&
-        (!KEBAB_SKILL_RE.test(globalName) || globalName.length > 64)
-      ) {
-        syntax(
-          `Invalid global Skill name "${globalName}". Expected lowercase kebab-case (1..64 characters).`,
-        );
-      }
-      for (const schema of result.schemas ?? []) {
-        validateSchemaRef(schema);
       }
       break;
     }

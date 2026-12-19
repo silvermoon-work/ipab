@@ -1,8 +1,6 @@
-import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import { openBundle } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import { schemaAlias } from "../app-definition.js";
 import {
   configKey,
   effectiveConfig,
@@ -28,20 +26,13 @@ import type {
   SessionNoteHistoryResponse,
   SetSessionNoteResult,
 } from "../session-note.js";
-import { manageSkills } from "../skills.js";
 import type { RunRecord, State } from "../state.js";
 import {
   accountProfile,
   inspectSwarmStatus,
-  resolveReference,
-  resolveTemplateSelector,
   swarmHeader,
   swarmMembers,
   swarmMeta,
-  swarmSkills,
-  swarmTemplates,
-  swarmTypeSkill,
-  swarmTypeSkills,
   type SwarmContext,
 } from "../swarm.js";
 import type {
@@ -51,7 +42,6 @@ import type {
   BindingInspectResult,
   BindingsDirectoryListResult,
   SchemaSummary,
-  TypeSkillSummary,
 } from "../swarm-directory.js";
 import {
   inspectBlockMetadata,
@@ -60,8 +50,6 @@ import {
   type SwarmFsNodeKind,
   type SwarmFsStatResult,
 } from "../swarm-fs-core.js";
-import { templateOutputTree } from "../template-presentation.js";
-import { inspectTemplate } from "../templates.js";
 import { tryParseCid, type DaemonCardPreview } from "./helpers.js";
 
 export interface DaemonMcpBackendHost {
@@ -156,7 +144,6 @@ export interface DaemonMcpBackendHost {
     readonly schema: SchemaSummary;
     readonly defaultApp: AppCompactSummary | null;
     readonly candidateApps: readonly AppCompactSummary[];
-    readonly skill: TypeSkillSummary | null;
     readonly metadataAvailable: boolean;
   }>;
   listUnifiedSessions(query?: {
@@ -1245,351 +1232,6 @@ export class DaemonMcpBackendFactory {
           noopDiagnostic,
         );
         return { schemaCid, updated: true };
-      },
-
-      // ---- 6. Templates ----
-      templateList: async ({ swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        const list = await this.ctx.withSwarmContext(
-          (ctx) => swarmTemplates(ctx, url),
-          noopDiagnostic,
-          { includeSecrets: false },
-        );
-        return {
-          swarm: url,
-          templates: list.map((tpl) => {
-            const rec = tpl as unknown as Record<string, unknown>;
-            return {
-              name: rec.name ?? "",
-              cid: rec.cid ?? rec.templateCid ?? "",
-              schemaCid: rec.schemaCid ?? rec.typeCid ?? null,
-              ...(typeof rec.description === "string"
-                ? { description: rec.description }
-                : {}),
-            };
-          }),
-        };
-      },
-
-      templateInspect: async ({ template, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        return this.ctx.withSwarmContext(async (ctx) => {
-          let resolvedCid: string;
-          if (tryParseCid(template)) {
-            resolvedCid = template;
-          } else if (parseNameReference(template)) {
-            const resolved = await resolveReference(
-              ctx,
-              template,
-              url,
-              (localRef) => this.ctx.state.resolve(localRef),
-            );
-            resolvedCid = resolved.cid;
-          } else {
-            resolvedCid = await resolveTemplateSelector(ctx, template, url);
-          }
-          const inspected = await inspectTemplate(ctx.store, resolvedCid);
-          const outputTree = await templateOutputTree(
-            ctx.store,
-            inspected.templateCid,
-          );
-          return {
-            name: inspected.title || template,
-            cid: inspected.templateCid,
-            schemaCid: inspected.typeCid,
-            description: inspected.description,
-            parameters: inspected.parameters,
-            outputTree,
-          };
-        }, noopDiagnostic);
-      },
-
-      templateSet: async ({ name, cid, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        const controller = new AbortController();
-        const res = (await this.ctx.handleSwarmFsSet(
-          {
-            kind: "template",
-            swarm: url,
-            name,
-            source: cid,
-          },
-          noopDiagnostic,
-          controller.signal,
-        )) as Record<string, unknown>;
-        return { name, cid: res.cid ?? cid, updated: true };
-      },
-
-      templateRm: async ({ name, swarm, expectedCid }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        let expect = expectedCid;
-        if (expect === undefined) {
-          try {
-            const items = await this.ctx.withSwarmContext(
-              (ctx) => swarmTemplates(ctx, url, name),
-              noopDiagnostic,
-              { includeSecrets: false },
-            );
-            expect = items[0]?.targetCid ?? items[0]?.templateCid;
-          } catch (cause) {
-            if (
-              cause instanceof HostError &&
-              cause.message.includes("was not found")
-            ) {
-              throw new SessionRegistryError(
-                "NOT_FOUND",
-                `Template "${name}" was not found in swarm "${url}".`,
-                { name, swarm: url },
-                1,
-              );
-            }
-            throw cause;
-          }
-        }
-        if (!expect) {
-          throw new SessionRegistryError(
-            "NOT_FOUND",
-            `Template "${name}" was not found in swarm "${url}".`,
-            { name, swarm: url },
-            1,
-          );
-        }
-        await this.ctx.handleSwarmFsRm(
-          {
-            kind: "template",
-            swarm: url,
-            name,
-            expect,
-          },
-          noopDiagnostic,
-        );
-        return { name, updated: true };
-      },
-
-      // ---- 7. Skills ----
-      skillList: async ({ swarm, schemaCid }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        return this.ctx.withSwarmContext(
-          async (ctx) => {
-            const skills: Array<Record<string, unknown>> = [];
-            if (schemaCid) {
-              const resolvedSchema = this.ctx.state.resolve(
-                schemaAlias(schemaCid),
-                true,
-              );
-              const bound = await swarmTypeSkill(ctx, url, resolvedSchema);
-              if (bound) {
-                skills.push({
-                  name: bound.name,
-                  cid: bound.cid,
-                  schemaCid: bound.schemaCid,
-                  ...(bound.description
-                    ? { description: bound.description }
-                    : {}),
-                });
-              }
-            } else {
-              const owner = `mcp-skill-list:${randomUUID()}`;
-              try {
-                const universal = await swarmSkills(ctx, url, [], owner);
-                for (const s of universal) {
-                  skills.push({
-                    name: s.name,
-                    cid: s.cid,
-                    ...(s.description ? { description: s.description } : {}),
-                  });
-                }
-              } finally {
-                await ctx.store.retain(owner, []).catch(() => {});
-              }
-              const typed = await swarmTypeSkills(ctx, url);
-              for (const t of typed) {
-                skills.push({
-                  name: t.name,
-                  cid: t.cid,
-                  schemaCid: t.schemaCid,
-                  ...(t.description ? { description: t.description } : {}),
-                });
-              }
-            }
-            return { swarm: url, skills };
-          },
-          noopDiagnostic,
-          { includeSecrets: false },
-        );
-      },
-
-      skillGet: async ({ skill, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        return this.ctx.withSwarmContext(async (ctx) => {
-          let cid: string;
-          let skillName = skill;
-          if (tryParseCid(skill)) {
-            cid = skill;
-          } else if (parseNameReference(skill)) {
-            const resolved = await resolveReference(
-              ctx,
-              skill,
-              url,
-              (localRef) => this.ctx.state.resolve(localRef),
-            );
-            cid = resolved.cid;
-          } else {
-            const owner = `mcp-skill-get:${randomUUID()}`;
-            try {
-              const list = await swarmSkills(ctx, url, [], owner);
-              const found = list.find(
-                (s) => s.name === skill || s.identity === skill,
-              );
-              if (found) {
-                cid = found.cid;
-                skillName = found.identity || found.name;
-              } else {
-                const typed = await swarmTypeSkills(ctx, url);
-                const foundTyped = typed.find(
-                  (t) => t.name === skill || t.schemaCid === skill,
-                );
-                if (foundTyped) {
-                  cid = foundTyped.cid;
-                  skillName = foundTyped.name;
-                } else if (skill.startsWith("builtin://")) {
-                  const resolved = await resolveReference(
-                    ctx,
-                    skill,
-                    url,
-                    (localRef) => this.ctx.state.resolve(localRef),
-                  );
-                  cid = resolved.cid;
-                } else {
-                  throw new HostError(
-                    `Skill "${skill}" was not found.`,
-                    1,
-                    "NOT_FOUND",
-                    "state",
-                  );
-                }
-              }
-            } finally {
-              await ctx.store.retain(owner, []).catch(() => {});
-            }
-          }
-          const bundle = await openBundle(CID.parse(cid), {
-            resolveCid: (key, options) =>
-              this.ctx.resolveCidWithBuiltins(key, options, ctx.store),
-          });
-          const entryStream = await bundle.readFile(bundle.manifest.entry);
-          const chunks: Buffer[] = [];
-          for await (const chunk of entryStream) {
-            chunks.push(Buffer.from(chunk));
-          }
-          return {
-            name: bundle.manifest.title || skillName,
-            cid,
-            content: Buffer.concat(chunks).toString("utf8"),
-            metadata: {
-              title: bundle.manifest.title,
-              description: bundle.manifest.description,
-              entry: bundle.manifest.entry,
-              schemaCid: bundle.schemaKey,
-            },
-          };
-        }, noopDiagnostic);
-      },
-
-      skillSet: async ({ name, cid, schemaCid, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        const controller = new AbortController();
-        await this.ctx.handleSwarmFsSet(
-          {
-            kind: "skill",
-            swarm: url,
-            skill: cid,
-            global: !schemaCid,
-            ...(schemaCid ? { types: [schemaCid] } : {}),
-            replace: true,
-          },
-          noopDiagnostic,
-          controller.signal,
-        );
-        return {
-          name,
-          cid,
-          ...(schemaCid ? { schemaCid } : {}),
-          updated: true,
-        };
-      },
-
-      skillRm: async ({ name, schemaCid, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        await this.ctx.handleSwarmFsRm(
-          {
-            kind: "skill",
-            swarm: url,
-            ...(!schemaCid ? { globalName: name } : {}),
-            ...(schemaCid ? { types: [schemaCid] } : {}),
-          },
-          noopDiagnostic,
-        );
-        return { name, ...(schemaCid ? { schemaCid } : {}), updated: true };
-      },
-
-      skillSync: async ({ swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        const result = await this.ctx.withSwarmContext(async (ctx) => {
-          await swarmHeader(ctx, url, true, "local-first");
-          ctx.forceRefresh = false;
-          const managed = await manageSkills(ctx, url, {
-            sync: true,
-            names: [],
-            agents: [],
-            overrideExisting: false,
-            dryRun: false,
-            yes: true,
-            tty: false,
-            confirm: () => Promise.resolve(false),
-            preview: (text) => ctx.diagnostic?.(`[${url}] ${text}`),
-          });
-          if (!managed.ok) {
-            throw new HostError(
-              "Skills synchronization failed; inspect conflicts and installer diagnostics above. Existing protected installations were preserved.",
-            );
-          }
-          return managed;
-        }, noopDiagnostic);
-        const synced = result.results.filter(
-          (entry) =>
-            entry.status === "installed" || entry.status === "recovered",
-        );
-        const syncedNames = new Set(synced.map((entry) => entry.name));
-        const failedNames = new Set(
-          result.results
-            .filter((entry) => entry.status === "failed")
-            .map((entry) => entry.name),
-        );
-        const skipped = result.items
-          .filter(
-            (item) =>
-              !syncedNames.has(item.name) && !failedNames.has(item.name),
-          )
-          .map((item) => ({
-            name: item.name,
-            cid: item.cid,
-            status: item.status,
-            ...(item.problems.length > 0 ? { problems: item.problems } : {}),
-          }));
-        return {
-          swarm: url,
-          synced,
-          skipped,
-          details: {
-            ok: result.ok,
-            installer: result.installer,
-            agents: result.agents,
-            items: result.items,
-            results: result.results,
-            orphaned: result.orphaned,
-          },
-        };
       },
     };
   }

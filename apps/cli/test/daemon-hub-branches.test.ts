@@ -733,10 +733,9 @@ describe(
       const localStore = new IpfsStore({ dataDir: join(root, "local-ipfs") });
       cleanups.push(() => localStore.close());
 
-      // Empty listings when ipab/bindings, ipab/apps, ipab/skills/types do not exist yet
+      // Empty listings when ipab/bindings and ipab/apps do not exist yet
       expect((await manager.listBindings("work")).items).toEqual([]);
       expect((await manager.listApps("work")).items).toEqual([]);
-      expect((await manager.listTypeSkills("work")).items).toEqual([]);
       expect(
         await manager.resolveAppByName("work", "missing-app"),
       ).toBeUndefined();
@@ -946,27 +945,6 @@ describe(
       });
       expect(removedClean.referencedByBindings).toEqual([]);
       expect(removedClean.warning).toBeNull();
-
-      // listTypeSkills: valid schemaCid entries & invalid name skipped
-      await manager.fsSet("work", {
-        path: `ipab/skills/types/${s1Cid}`,
-        cid: nonAppCid,
-        sourceStore: localStore,
-      });
-      await manager.fsSet("work", {
-        path: `ipab/skills/types/${s2Cid}`,
-        cid: nonAppCid,
-        sourceStore: localStore,
-      });
-      await manager.fsSet("work", {
-        path: "ipab/skills/types/not-a-cid",
-        cid: nonAppCid,
-        sourceStore: localStore,
-      });
-      const skills = await manager.listTypeSkills("work");
-      expect(skills.items.map((s) => s.schemaCid)).toEqual(
-        [s1Cid, s2Cid].sort(),
-      );
     });
 
     it("covers legacy .ipab/meta online/offline fallbacks, onObservation auth/error/unavailable branches, and no-head offline error propagation", async () => {
@@ -986,46 +964,11 @@ describe(
       cleanups.push(() => localStore.close());
       const controller = new AbortController();
 
-      // Get CIDs of protected root metadata files so our custom fetchImpl can simulate a legacy Hub without them
-      const entryJsonCid = (
-        await manager.fsStat("work", { path: "entry.json" })
-      ).cid;
-      const bundleYamlCid = (
-        await manager.fsStat("work", { path: ".bundle.yaml" })
-      ).cid;
-
-      // Separate stateDir so entry.json & .bundle.yaml are never cached in its hub-cache
       const legacyStateDir = join(root, "legacy-state");
       const customFetchMgr = new DaemonHubManager({
         stateDir: legacyStateDir,
         env: memberEnv,
         mutex: passthroughMutex,
-        fetchImpl: async (input, init) => {
-          const urlStr =
-            typeof input === "string"
-              ? input
-              : input instanceof URL
-                ? input.href
-                : input.url;
-          const bodyStr =
-            typeof init?.body === "string"
-              ? init.body
-              : init?.body instanceof Uint8Array
-                ? new TextDecoder().decode(init.body)
-                : "";
-          if (
-            urlStr.includes(entryJsonCid) ||
-            urlStr.includes(bundleYamlCid) ||
-            bodyStr.includes(entryJsonCid) ||
-            bodyStr.includes(bundleYamlCid)
-          ) {
-            return new Response(
-              JSON.stringify({ code: "NOT_FOUND", message: "legacy-missing" }),
-              { status: 404, headers: { "content-type": "application/json" } },
-            );
-          }
-          return fetch(input, init);
-        },
         onDiagnostic: () => {},
       });
       const legacyOfflineMgr = new DaemonHubManager({
@@ -1068,8 +1011,6 @@ describe(
       expect(stFull.meta).toMatchObject({
         appPath: "c/apps",
         bindingPath: "c/bind",
-        templatePath: "c/tpl",
-        skillPath: "c/sk",
       });
       const offStFull = await legacyOfflineMgr.status("work");
       expect(offStFull.meta).toMatchObject({
@@ -1095,21 +1036,30 @@ describe(
       const resolvedEmpty = await customFetchMgr.resolveSwarmPaths("work");
       expect(resolvedEmpty.paths.bindingPath).toBe("ipab/bindings");
 
-      // 4. .ipab/meta with array [], null, string, and invalid JSON -> meta: null
+      // 4. .ipab/meta with array [], null, string, and invalid JSON -> falls back to default paths
       for (const bad of ["[]", "null", '"str"', "{bad-json"]) {
         await writeLegacyMeta(bad);
         const stBad = await customFetchMgr.status("work");
-        expect(stBad.meta).toBeNull();
+        expect(stBad.meta).toEqual({
+          appPath: "ipab/apps",
+          bindingPath: "ipab/bindings",
+        });
       }
 
-      // 5. Both entry.json and .ipab/meta missing -> online & offline meta: null
+      // 5. .ipab/meta missing -> online & offline fall back to default paths
       await manager.fsRm("work", { path: ".ipab/meta" });
       const stNone = await customFetchMgr.status("work");
-      expect(stNone.meta).toBeNull();
+      expect(stNone.meta).toEqual({
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+      });
       const offStNone = await legacyOfflineMgr.status("work");
-      expect(offStNone.meta).toBeNull();
+      expect(offStNone.meta).toEqual({
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+      });
 
-      // 5b. .ipab/meta as a directory -> offline readOfflineUnixfsFile returns null
+      // 5b. .ipab/meta as a directory -> offline falls back to default paths
       await manager.fsSet("work", {
         path: ".ipab/meta/sub.txt",
         cid: (await content(localStore, { x: 1 })).root,
@@ -1117,7 +1067,10 @@ describe(
       });
       await customFetchMgr.status("work");
       const offStDirMeta = await legacyOfflineMgr.status("work");
-      expect(offStDirMeta.meta).toBeNull();
+      expect(offStDirMeta.meta).toEqual({
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+      });
 
       const offlineMgr = makeOfflineManager();
 
@@ -1240,9 +1193,6 @@ describe(
       await expect(
         offlineMgr.removeApp("no-head", { name: "foo" }),
       ).rejects.toMatchObject({ code: "HUB_UNAVAILABLE" });
-      await expect(offlineMgr.listTypeSkills("no-head")).rejects.toMatchObject({
-        code: "HUB_UNAVAILABLE",
-      });
 
       // Sync on entry without lastHeadCid (covers previousHeadCid = null)
       const syncNoHead = await manager.sync("no-head");

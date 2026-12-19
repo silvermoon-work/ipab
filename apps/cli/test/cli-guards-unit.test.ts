@@ -9,9 +9,7 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { openBundle } from "@ipab/bundle";
-import { memoryTree } from "@ipab/bundle-builder";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { buildChain } from "../src/app-prebuild.js";
 import {
   createContext,
   type Port,
@@ -21,8 +19,6 @@ import {
 import { daemonEndpoint, openLoopbackUrl, serveDaemon } from "../src/daemon.js";
 import { ContextServer } from "../src/ipc.js";
 import { ExecutionLogs, logFiles, removeLogs } from "../src/logs.js";
-import { appTemplate, renderTemplate } from "../src/app-templates.js";
-import { builtinTemplateSchema } from "../src/template-definition.js";
 import {
   CHUNK_BYTES,
   EMPTY_UNIXFS_DIRECTORY_CID,
@@ -117,127 +113,6 @@ describe("ExecutionLogs edge cases", { tags: ["unit"] }, () => {
       await logs.close();
     }
     await removeLogs(work, "exec-1");
-  });
-});
-
-describe("app-templates guards", { tags: ["unit"] }, () => {
-  let work: string;
-
-  beforeEach(async () => {
-    await mkdir(resolve(".test-work"), { recursive: true });
-    work = await mkdtemp(join(resolve(".test-work"), "templates-unit-"));
-  });
-
-  afterEach(async () => {
-    await rm(work, { recursive: true, force: true });
-  });
-
-  const makeTemplateTree = async (projectFiles: Map<string, Uint8Array>) => {
-    const schema = await builtinTemplateSchema();
-    const all = new Map<string, Uint8Array>([
-      [
-        ".bundle.yaml",
-        new TextEncoder().encode(
-          JSON.stringify({
-            title: "Test Template",
-            entry: "template.json",
-            type: ".bundle-type.yaml",
-          }),
-        ),
-      ],
-      [
-        ".bundle-type.yaml",
-        new TextEncoder().encode(JSON.stringify(schema.type)),
-      ],
-      [
-        "template.json",
-        new TextEncoder().encode(
-          JSON.stringify({
-            version: 1,
-            root: "project",
-            render: { suffix: ".liquid" },
-            parameters: {
-              name: { type: "string", required: true },
-              description: { type: "string", default: "" },
-            },
-          }),
-        ),
-      ],
-      ...projectFiles,
-    ]);
-    return memoryTree(all);
-  };
-
-  it("rejects unknown templates and retired ipab-template.json directories without .bundle.yaml", async () => {
-    await expect(
-      appTemplate(join(work, "missing-template"), "demo", {}),
-    ).rejects.toThrow('Unknown template "');
-
-    const legacyDir = join(work, "legacy");
-    await mkdir(legacyDir);
-    await writeFile(
-      join(legacyDir, "ipab-template.json"),
-      JSON.stringify({
-        version: 1,
-        files: [
-          { source: "package.txt", target: "package.json", render: true },
-        ],
-      }),
-    );
-    await writeFile(join(legacyDir, "package.txt"), '{"name":"{{name}}"}');
-    await expect(appTemplate(legacyDir, "good-name", {})).rejects.toThrow();
-  });
-
-  it("enforces depth, path count, and Liquid rendering step limits in renderTemplate", async () => {
-    // Deep tree > 32 levels
-    const deepPath = `project/${Array.from({ length: 34 }, () => "d").join("/")}/f.txt`;
-    const deepTree = await makeTemplateTree(
-      new Map([[deepPath, new TextEncoder().encode("hi")]]),
-    );
-    await expect(renderTemplate(deepTree, "demo", {})).rejects.toThrow(
-      "exceeds depth 32",
-    );
-
-    // > 256 project paths
-    const manyFiles = new Map<string, Uint8Array>();
-    for (let i = 0; i < 257; i++)
-      manyFiles.set(`project/f-${i}.txt`, new TextEncoder().encode("x"));
-    const manyTree = await makeTemplateTree(manyFiles);
-    await expect(renderTemplate(manyTree, "demo", {})).rejects.toThrow(
-      "exceeds 256 project paths",
-    );
-
-    // > 10000 Liquid steps
-    const loopTree = await makeTemplateTree(
-      new Map([
-        [
-          "project/loop.txt.liquid",
-          new TextEncoder().encode(
-            "{% for i in (1..120) %}{% for j in (1..100) %}x{% endfor %}{% endfor %}",
-          ),
-        ],
-      ]),
-    );
-    await expect(renderTemplate(loopTree, "demo", {})).rejects.toThrow(
-      "Liquid exceeds 10000 rendering steps",
-    );
-
-    // Empty project files -> throws
-    const emptyTree = await makeTemplateTree(new Map());
-    await expect(renderTemplate(emptyTree, "demo", {})).rejects.toThrow();
-
-    // Oversized rendered output (> 1 MiB) -> throws
-    const bigTree = await makeTemplateTree(
-      new Map([
-        [
-          "project/big.txt.liquid",
-          new TextEncoder().encode(
-            `{% for i in (1..1050) %}${"x".repeat(1024)}{% endfor %}`,
-          ),
-        ],
-      ]),
-    );
-    await expect(renderTemplate(bigTree, "demo", {})).rejects.toThrow();
   });
 });
 
@@ -788,7 +663,7 @@ describe(
   },
 );
 
-describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
+describe("unixfs-tree and ipc guards", { tags: ["unit"] }, () => {
   let work: string;
   let store: IpfsStore;
   let state: State;
@@ -981,23 +856,6 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
     }
   });
 
-  it("validates IPAB_BUILD_CHAIN JSON, shape, and recursion detection", async () => {
-    vi.stubEnv("IPAB_BUILD_CHAIN", "{not-json");
-    await expect(buildChain(work)).rejects.toThrow("Invalid IPAB_BUILD_CHAIN.");
-
-    vi.stubEnv("IPAB_BUILD_CHAIN", JSON.stringify([123]));
-    await expect(buildChain(work)).rejects.toThrow("Invalid IPAB_BUILD_CHAIN.");
-
-    vi.stubEnv("IPAB_BUILD_CHAIN", "");
-    const first = await buildChain(work);
-    expect(first).toHaveLength(1);
-
-    vi.stubEnv("IPAB_BUILD_CHAIN", JSON.stringify(first));
-    await expect(buildChain(work)).rejects.toThrow(
-      "Recursive ipab build detected",
-    );
-  });
-
   it(
     "covers State swarm/local-swarm/builtin/projection/search guards and errors.message ContentBundleError duck-typing",
     { timeout: 20_000 },
@@ -1056,9 +914,9 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
         );
 
         // resolve() builtin schema succeeds; builtin://<app> and unknown builtin schema throw
-        expect(
-          state.resolve("builtin://schema/project-template.v1", true),
-        ).toMatch(/^baf/);
+        expect(state.resolve("builtin://schema/node-app.v1", true)).toMatch(
+          /^baf/,
+        );
         expect(() => state.resolve("builtin://schema/unknown", true)).toThrow(
           /Unknown CID/,
         );

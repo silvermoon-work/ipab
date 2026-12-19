@@ -877,7 +877,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
   it("exposes only packaged kernel schema blocks from builtinContent", async () => {
     const builtins = await builtinContent();
     expect(Object.keys(builtins)).toEqual(["blocks"]);
-    expect(builtins.blocks.size).toBe(2);
+    expect(builtins.blocks.size).toBe(1);
   });
 });
 
@@ -2630,7 +2630,7 @@ describe(
     it("does not bundle app.console.car and rejects builtin://console with INVALID_BUILTIN_URI (TC-13 & TC-19)", async () => {
       const builtins = await builtinContent();
       expect(Object.keys(builtins)).toEqual(["blocks"]);
-      expect(builtins.blocks.size).toBe(2);
+      expect(builtins.blocks.size).toBe(1);
 
       const harness = await startHarness();
       try {

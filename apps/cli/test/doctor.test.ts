@@ -18,19 +18,11 @@ import { processIO, runCli } from "../src/cli.js";
 import type * as Identities from "../src/identity.js";
 import type * as StateStorage from "../src/state-storage.js";
 import type * as Protection from "@ipab/hub-protocol/node/protected-files";
-import type * as BundledSkills from "../src/bundled-skills.js";
-
-vi.mock("../src/bundled-skills.js", () => ({
-  inspectBundledSkills: ports.inspectSkill,
-  installBundledSkills: ports.installSkill,
-}));
 
 const ports = vi.hoisted(() => ({
   identity: vi.fn(),
   verify: vi.fn(),
   prepare: vi.fn(),
-  inspectSkill: vi.fn<typeof BundledSkills.inspectBundledSkills>(),
-  installSkill: vi.fn<typeof BundledSkills.installBundledSkills>(),
 }));
 vi.mock("../src/identity.js", async (original) => ({
   ...(await original<typeof Identities>()),
@@ -55,12 +47,6 @@ describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
 
   beforeEach(async () => {
     vi.resetAllMocks();
-    ports.inspectSkill.mockResolvedValue({
-      status: "not-checked",
-      repairable: false,
-      message: "No fixture Agents.",
-      guidance: "",
-    });
     root = resolve(".test-work", `doctor-${randomUUID()}`);
     state = join(root, "state");
     home = join(root, "home");
@@ -97,126 +83,15 @@ describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
     await mkdir(join(home, ".ipab", "identity"), { recursive: true });
   }
 
-  it("checks bundled Skills without installation and repairs only after consent", async () => {
-    await healthy();
-    const missing = {
-      status: "missing" as const,
-      repairable: true,
-      message: "IPAB Skill CID -> Agent path; skills@1.9.1",
-      guidance: "Run ipab doctor --fix.",
-    };
-    ports.inspectSkill.mockResolvedValue(missing);
-    await doctorDevice(state, { HOME: home }, options());
-    expect(ports.installSkill).not.toHaveBeenCalled();
-    const denied = await doctorDevice(
-      state,
-      { HOME: home },
-      { ...options(), fix: true },
-    );
-    expect(denied.repairs).toContainEqual(
-      expect.objectContaining({ id: "ipab-skill", status: "skipped" }),
-    );
-    ports.installSkill.mockImplementation(() => {
-      ports.inspectSkill.mockResolvedValue({
-        ...missing,
-        status: "ok",
-        repairable: false,
-      });
-      return Promise.resolve();
-    });
-    const result = await doctorDevice(
-      state,
-      { HOME: home },
-      { ...options(), fix: true, yes: true },
-    );
-    expect(result.repairs).toContainEqual(
-      expect.objectContaining({ id: "ipab-skill", status: "completed" }),
-    );
-    expect(ports.installSkill).toHaveBeenCalledTimes(1);
-    expect(diagnostic).toHaveBeenCalledWith(
-      expect.stringContaining("IPAB Skill CID -> Agent path"),
-    );
-  });
-
-  it("surfaces Skill inspection and installer failures without claiming readiness", async () => {
-    await healthy();
-    ports.inspectSkill.mockRejectedValue(new Error("unsafe Agent symlink"));
-    const invalid = await doctorDevice(state, { HOME: home }, options());
-    expect(invalid.checks).toContainEqual(
-      expect.objectContaining({
-        id: "ipab-skill",
-        status: "invalid",
-      }),
-    );
-    expect(
-      invalid.checks.find((item) => item.id === "ipab-skill")?.message,
-    ).toContain("unsafe Agent symlink");
-    expect(invalid.ready).toBe(false);
-    ports.inspectSkill.mockResolvedValue({
-      status: "missing",
-      repairable: true,
-      message: "Bundled IPAB Skill",
-      guidance: "",
-    });
-    ports.installSkill.mockRejectedValue(new Error("installer failed"));
-    const failed = await doctorDevice(
-      state,
-      { HOME: home },
-      { ...options(), fix: true, yes: true },
-    );
-    expect(failed.repairs).toContainEqual(
-      expect.objectContaining({ id: "ipab-skill", status: "failed" }),
-    );
-    expect(failed.ready).toBe(false);
-    expect(diagnostic).toHaveBeenCalledWith(
-      expect.stringContaining("installer failed"),
-    );
-  });
-
   it("renders readiness, actionable guidance and actual repair outcomes", async () => {
     const missing = await doctorDevice(state, { HOME: home }, options());
     expect(doctorText(missing)).toContain("Run ipab doctor --fix.");
     expect(doctorText(missing)).toContain("Not ready");
-    let skillInstalled = false;
-    ports.inspectSkill.mockImplementation(() =>
-      Promise.resolve(
-        skillInstalled
-          ? {
-              status: "ok" as const,
-              repairable: false,
-              message:
-                "Bundled IPAB Skill bafybeitestcid, installer skills@1.9.1: copilot (/tmp/skills/ipab).",
-              guidance: "",
-            }
-          : {
-              status: "missing" as const,
-              repairable: true,
-              message:
-                "Bundled IPAB Skill bafybeitestcid, installer skills@1.9.1: copilot (/tmp/skills/ipab).",
-              guidance: "Run ipab doctor --fix.",
-            },
-      ),
-    );
-    ports.installSkill.mockImplementation(() => {
-      skillInstalled = true;
-      return Promise.resolve();
-    });
     const repaired = await doctorDevice(
       state,
       { HOME: home },
       { ...options(), fix: true, yes: true },
     );
-    expect(diagnostic).toHaveBeenCalledWith(
-      "Planned repair: Install/update bundled IPAB Skill: bafybeitestcid, installer skills@1.9.1: copilot (/tmp/skills/ipab).",
-    );
-    expect(
-      diagnostic.mock.calls.some(([text]) =>
-        String(text).includes("Bundled IPAB Skill: Bundled IPAB Skill"),
-      ),
-    ).toBe(false);
-    expect(
-      diagnostic.mock.calls.some(([text]) => String(text).endsWith("..")),
-    ).toBe(false);
     expect(doctorText(repaired)).toContain("COMPLETED");
     expect(doctorText(repaired)).toContain(
       "Local operations are ready. Optional Swarm and System Console readiness is shown above.",
@@ -304,7 +179,6 @@ describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
       "state",
       "identity",
       "swarm-registry",
-      "ipab-skill",
       "system-console",
       "daemon",
       "sessions",
@@ -408,7 +282,7 @@ describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
     "cancels on %s and removes signal listeners",
     async (signal, code) => {
       const count = process.listenerCount(signal);
-      ports.inspectSkill.mockImplementation(() => {
+      ports.identity.mockImplementation(() => {
         process.emit(signal);
         return Promise.reject(new Error("interrupted"));
       });
@@ -451,7 +325,6 @@ describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
       "state",
       "identity",
       "swarm-registry",
-      "ipab-skill",
       "system-console",
       "daemon",
       "sessions",

@@ -2948,7 +2948,7 @@ describe(
       ).rejects.toThrow();
 
       // listFsRootNames helper
-      expect((await server.engine.listFsRootNames()).size).toBeGreaterThan(0);
+      expect((await server.engine.listFsRootNames()).size).toBe(0);
 
       // Server raw HTTP validation: 404, 405, invalid JSON, malformed mutateFs / parseCidBatch bodies
       const signedPost = async (path: string, bodyObj: unknown) => {

@@ -57,16 +57,12 @@ import {
   type HubSwarmEntry,
 } from "./hub-store.js";
 import { accountIdentity } from "./identity.js";
-import { bytes as readStreamBytes } from "./space.js";
 import { createAssociation, exactCid, type Association } from "./state.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
-  DEFAULT_SWARM_SKILL_PATH,
-  DEFAULT_SWARM_TEMPLATE_PATH,
-  parseSwarmRootState,
-  resolveSwarmRootPaths,
+  defaultSwarmRootPaths,
   type ResolvedSwarmRootPaths,
 } from "./swarm-meta.js";
 import {
@@ -383,11 +379,6 @@ export interface HubVerifiedDirectorySession {
     readonly schemaCid: string;
     readonly appCid: string;
   }>;
-  readonly typeSkills: ReadonlyArray<{
-    readonly schemaCid: string;
-    readonly cid: string;
-    readonly path: string;
-  }>;
   readonly offline: boolean;
   readonly readBlock: (
     cid: string,
@@ -443,8 +434,6 @@ export interface HubStatusResult {
     readonly appPath?: string;
     readonly bindingPath?: string;
     readonly registryPath?: string;
-    readonly skillPath?: string;
-    readonly templatePath?: string;
   } | null;
   readonly offline?: true;
 }
@@ -473,8 +462,6 @@ export interface HubMetaResult {
     readonly appPath?: string;
     readonly bindingPath?: string;
     readonly registryPath?: string;
-    readonly skillPath?: string;
-    readonly templatePath?: string;
   };
   readonly offline?: true;
 }
@@ -1424,12 +1411,6 @@ export class DaemonHubManager {
         ...(bindingPath !== undefined
           ? { bindingPath, registryPath: bindingPath }
           : {}),
-        ...(typeof record.templatePath === "string"
-          ? { templatePath: record.templatePath }
-          : {}),
-        ...(typeof record.skillPath === "string"
-          ? { skillPath: record.skillPath }
-          : {}),
       };
     } catch {
       return null;
@@ -1467,33 +1448,20 @@ export class DaemonHubManager {
     signal?: AbortSignal,
   ): Promise<NonNullable<HubStatusResult["meta"]> | null> {
     try {
-      const entryBytes = await this.readUnixfsFileFromStore(
-        store,
-        fsRootCid,
-        "entry.json",
-        signal,
-      );
-      if (entryBytes) {
-        const parsedEntry: unknown = JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
-        );
-        const rootState = parseSwarmRootState(parsedEntry);
-        return resolveSwarmRootPaths(rootState);
-      }
-    } catch {
-      // Fall through to legacy .ipab/meta fallback.
-    }
-    try {
       const metaBytes = await this.readUnixfsFileFromStore(
         store,
         fsRootCid,
         ".ipab/meta",
         signal,
       );
-      return metaBytes ? this.parseLegacyDotIpabMeta(metaBytes) : null;
+      if (metaBytes) {
+        const parsed = this.parseLegacyDotIpabMeta(metaBytes);
+        if (parsed) return parsed;
+      }
     } catch {
-      return null;
+      // Fall through to default path conventions.
     }
+    return defaultSwarmRootPaths();
   }
 
   /** Prefetch fsRootCid directory block and root metadata files so offline fallback remains usable after sync(). */
@@ -1569,53 +1537,19 @@ export class DaemonHubManager {
     signal?: AbortSignal,
   ): Promise<NonNullable<HubStatusResult["meta"]> | null> {
     try {
-      const bundle = await openBundle(offline.fsRootCid, {
-        shallow: true,
-        resolveCid: (cid, req) =>
-          offline.store.block.get(
-            cid.toString(),
-            req.signal ? { signal: req.signal } : undefined,
-          ),
-        ...(signal ? { signal } : {}),
-      });
-      const entryBytes = await readStreamBytes(
-        await bundle.readFile(bundle.manifest.entry, signal ? { signal } : {}),
-        1024 * 1024,
-      );
-      const parsedEntry: unknown = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
-      );
-      const rootState = parseSwarmRootState(parsedEntry);
-      return resolveSwarmRootPaths(rootState);
-    } catch {
-      // Fall through to direct entry.json read (when .bundle.yaml was not cached online).
-    }
-    try {
-      const entryBytes = await this.readOfflineUnixfsFile(
-        offline,
-        "entry.json",
-        signal,
-      );
-      if (entryBytes) {
-        const parsedEntry: unknown = JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
-        );
-        const rootState = parseSwarmRootState(parsedEntry);
-        return resolveSwarmRootPaths(rootState);
-      }
-    } catch {
-      // Fall through to legacy .ipab/meta fallback.
-    }
-    try {
       const metaBytes = await this.readOfflineUnixfsFile(
         offline,
         ".ipab/meta",
         signal,
       );
-      return metaBytes ? this.parseLegacyDotIpabMeta(metaBytes) : null;
+      if (metaBytes) {
+        const parsed = this.parseLegacyDotIpabMeta(metaBytes);
+        if (parsed) return parsed;
+      }
     } catch {
-      return null;
+      // Fall through to default path conventions.
     }
+    return defaultSwarmRootPaths();
   }
 
   async status(
@@ -1750,12 +1684,6 @@ export class DaemonHubManager {
           : {}),
         ...(bindingPath !== undefined
           ? { bindingPath, registryPath: bindingPath }
-          : {}),
-        ...(statusResult.meta?.skillPath !== undefined
-          ? { skillPath: statusResult.meta.skillPath }
-          : {}),
-        ...(statusResult.meta?.templatePath !== undefined
-          ? { templatePath: statusResult.meta.templatePath }
           : {}),
       },
       ...(statusResult.offline ? { offline: true as const } : {}),
@@ -2646,9 +2574,6 @@ export class DaemonHubManager {
     const paths: ResolvedSwarmRootPaths = {
       appPath: statusResult.meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
       bindingPath,
-      skillPath: statusResult.meta?.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
-      templatePath:
-        statusResult.meta?.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,
     };
     return {
       entry,
@@ -3138,56 +3063,6 @@ export class DaemonHubManager {
     };
   }
 
-  async listTypeSkills(
-    ref: string,
-    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
-  ): Promise<{
-    readonly items: ReadonlyArray<{
-      readonly schemaCid: string;
-      readonly cid: string;
-      readonly path: string;
-    }>;
-    readonly alias: string;
-  }> {
-    const { entry, paths } = await this.resolveSwarmPaths(ref, options);
-    const typesPath = `${paths.skillPath}/types`;
-    try {
-      const listed = await this.fsLs(entry.alias, {
-        path: typesPath,
-        ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
-        ...(options?.signal ? { signal: options.signal } : {}),
-      });
-      const items: Array<{
-        readonly schemaCid: string;
-        readonly cid: string;
-        readonly path: string;
-      }> = [];
-      for (const item of listed.entries) {
-        let canonicalSchema: string;
-        try {
-          canonicalSchema = exactCid(item.name, true);
-        } catch {
-          continue;
-        }
-        if (canonicalSchema !== item.name) continue;
-        items.push({
-          schemaCid: canonicalSchema,
-          cid: item.cid,
-          path: `${typesPath}/${canonicalSchema}`,
-        });
-      }
-      items.sort((a, b) =>
-        a.schemaCid < b.schemaCid ? -1 : a.schemaCid > b.schemaCid ? 1 : 0,
-      );
-      return { items, alias: entry.alias };
-    } catch (cause) {
-      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
-        return { items: [], alias: entry.alias };
-      }
-      throw cause;
-    }
-  }
-
   async probe(
     entry: HubSwarmEntry,
     signal: AbortSignal,
@@ -3271,10 +3146,7 @@ export class DaemonHubManager {
         const paths: ResolvedSwarmRootPaths = {
           appPath: meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
           bindingPath,
-          skillPath: meta?.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
-          templatePath: meta?.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,
         };
-        const typesPath = `${paths.skillPath}/types`;
 
         const listDirectoryLinksSafe = async (
           dirPath: string,
@@ -3293,10 +3165,9 @@ export class DaemonHubManager {
           }
         };
 
-        const [appLinks, bindingLinks, typeSkillLinks] = await Promise.all([
+        const [appLinks, bindingLinks] = await Promise.all([
           listDirectoryLinksSafe(paths.appPath),
           listDirectoryLinksSafe(paths.bindingPath),
-          listDirectoryLinksSafe(typesPath),
         ]);
 
         const appEntries: Array<{ name: string; cid: string }> = [];
@@ -3328,29 +3199,6 @@ export class DaemonHubManager {
         }
         bindings.sort((a, b) => a.schemaCid.localeCompare(b.schemaCid));
 
-        const typeSkills: Array<{
-          schemaCid: string;
-          cid: string;
-          path: string;
-        }> = [];
-        for (const [name, link] of typeSkillLinks) {
-          let canonicalSchema: string;
-          try {
-            canonicalSchema = exactCid(name, true);
-          } catch {
-            continue;
-          }
-          if (canonicalSchema !== name) continue;
-          typeSkills.push({
-            schemaCid: canonicalSchema,
-            cid: link.cid.toV1().toString(),
-            path: `${typesPath}/${canonicalSchema}`,
-          });
-        }
-        typeSkills.sort((a, b) =>
-          a.schemaCid < b.schemaCid ? -1 : a.schemaCid > b.schemaCid ? 1 : 0,
-        );
-
         let closed = false;
         return {
           swarm: entry.url,
@@ -3359,7 +3207,6 @@ export class DaemonHubManager {
           paths,
           appEntries,
           bindings,
-          typeSkills,
           offline,
           readBlock: (cid, blockSignal) => {
             const effectiveSignal = blockSignal ?? signal;

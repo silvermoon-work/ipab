@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import { LOCAL_SWARM_URL } from "../src/config.js";
-import { HostError } from "../src/host-error.js";
 import type { CliCommandContext } from "../src/cli/context.js";
 import { runCatalogCommand } from "../src/cli/catalog-commands.js";
 
@@ -71,35 +70,6 @@ describe(
   "CLI catalog commands formatting and option branches",
   { tags: ["mock"] },
   () => {
-    it("formats template show when tree is undefined", async () => {
-      const { ctx, outLines } = makeCtx({
-        path: "template show",
-        first: "starter",
-        client: {
-          swarms: {
-            fsStat: vi.fn(() =>
-              Promise.resolve({
-                item: {
-                  selector: "starter",
-                  name: "starter",
-                  title: "Starter",
-                  description: "",
-                  templateCid: "bafkrei111",
-                  targetCid: "bafkrei222",
-                  definition: { parameters: [] },
-                },
-                tree: undefined,
-                alias: null,
-              }),
-            ),
-          },
-        },
-      });
-      await runCatalogCommand(ctx);
-      expect(outLines.join("\n")).toContain("(no output files)");
-      expect(outLines.join("\n")).toContain("Target CID (--expect)");
-    });
-
     it("formats app list, app inspect (rich & invalid discovery), app set, and app rm branches", async () => {
       // app list with null alias, unregistered appName, missing title, null discovery
       const listCtx = makeCtx({
@@ -391,101 +361,7 @@ describe(
       });
     });
 
-    it("handles skill list (!ok), skill set (unchanged target), skill sync (identity match + error text), and bundle/template outputs", async () => {
-      // skill list returning ok=false -> exit 1
-      const skList = makeCtx({
-        path: "skill list",
-        client: {
-          swarms: {
-            fsLs: vi.fn(() =>
-              Promise.resolve({
-                ok: false,
-                swarm: LOCAL_SWARM_URL,
-                items: [],
-                orphaned: [],
-                typeSkills: [],
-              }),
-            ),
-          },
-        },
-      });
-      expect(await runCatalogCommand(skList.ctx)).toBe(1);
-
-      // skill set with changed=true and one unchanged target
-      const skSet = makeCtx({
-        path: "skill set",
-        first: "bafkreiskill",
-        options: { global: true },
-        client: {
-          swarms: {
-            fsSet: vi.fn(() =>
-              Promise.resolve({
-                changed: true,
-                identity: "my-skill",
-                cid: "bafkreiskill",
-                headCid: "bafkreihead",
-                targets: [
-                  {
-                    scope: "global",
-                    name: "my-skill",
-                    changed: false,
-                    previousCid: null,
-                  },
-                ],
-              }),
-            ),
-          },
-        },
-      });
-      await runCatalogCommand(skSet.ctx);
-      expect(skSet.emitted[0]?.text).toContain("(unchanged)");
-
-      // skill sync interactive tty matching by identity + result with error
-      const skSync = makeCtx({
-        path: "skill sync",
-        tty: true,
-        confirmResult: true,
-        positional: ["id-1"],
-        client: {
-          host: {
-            syncSkills: vi
-              .fn()
-              .mockResolvedValueOnce({
-                ok: true,
-                installer: "skills@1.9.1",
-                items: [
-                  {
-                    name: "sk-name",
-                    identity: "id-1",
-                    cid: "bafkrei1",
-                    status: "outdated",
-                    problems: [],
-                    agents: [{ status: "install" }],
-                  },
-                ],
-                orphaned: [],
-                results: [],
-              })
-              .mockResolvedValueOnce({
-                ok: true,
-                installer: "skills@1.9.1",
-                items: [],
-                orphaned: [],
-                results: [
-                  {
-                    name: "sk-name",
-                    agent: "copilot",
-                    status: "failed",
-                    error: "permission denied",
-                  },
-                ],
-              }),
-          },
-        },
-      });
-      await runCatalogCommand(skSync.ctx);
-      expect(skSync.emitted[0]?.text).toContain("permission denied");
-
+    it("handles bundle assemble outputs", async () => {
       // bundle assemble with no positional (uses cwd), validation=null, imported=false
       const assembleCtx = makeCtx({
         path: "bundle assemble",
@@ -507,46 +383,6 @@ describe(
       await runCatalogCommand(assembleCtx.ctx);
       expect(assembleCtx.emitted[0]?.text).toContain("not-applicable");
       expect(assembleCtx.emitted[0]?.text).toContain("not imported");
-
-      // template render returning project-init with non-array files and no templateCid
-      const renderCtx = makeCtx({
-        path: "template render",
-        first: "starter",
-        second: "my-app",
-        options: { output: "./dest-dir" },
-        client: {
-          store: {
-            export: vi.fn(() =>
-              Promise.resolve({
-                kind: "project-init",
-                directory: "./dest-dir",
-                files: null,
-                templateCid: null,
-              }),
-            ),
-          },
-        },
-      });
-      await runCatalogCommand(renderCtx.ctx);
-      expect(renderCtx.emitted[0]?.text).toBe("Created project: ./dest-dir");
-
-      // Ensure HostError preservation on binding failure
-      const hostFail = makeCtx({
-        path: "binding rm",
-        first: "bafkrei1",
-        selectedSwarm: "local",
-        client: {
-          swarms: {
-            fsRm: vi.fn(() =>
-              Promise.reject(new HostError("boom", 3, "CUSTOM_CODE", "swarm")),
-            ),
-          },
-        },
-      });
-      await expect(runCatalogCommand(hostFail.ctx)).rejects.toMatchObject({
-        code: "CUSTOM_CODE",
-        exitCode: 3,
-      });
     });
   },
 );

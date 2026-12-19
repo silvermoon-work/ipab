@@ -1,6 +1,3 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CID } from "multiformats/cid";
 import { CarBlockIterator } from "@ipld/car/iterator";
@@ -15,9 +12,13 @@ import {
   discoveryResourcePath,
   readDiscoveryDeclaration,
 } from "../src/app-discovery.js";
-import { buildApp } from "../src/app-authoring.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
-import { appData } from "./app-authoring-helpers.js";
+
+const appData = {
+  name: "demo-app",
+  version: "1.0.0",
+  entry: "resources/app.cjs",
+};
 
 const BASELINE_NODE_APP_V1_CID =
   "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
@@ -164,38 +165,6 @@ describe(
       ];
       for (const invalid of invalidInputs) {
         expect(() => buildDiscoveryDeclaration(invalid)).toThrow();
-      }
-    });
-
-    it("UT-DISC-03: detects resources/ipab-discovery.v1.json collision when discovery is declared", async () => {
-      const dir = await mkdtemp(join(tmpdir(), "ipab-disc-collision-"));
-      try {
-        await mkdir(join(dir, "src"), { recursive: true });
-        await writeFile(join(dir, "src", "index.ts"), "export {};\n");
-        await writeFile(
-          join(dir, "package.json"),
-          JSON.stringify({ name: "demo-app", version: "1.0.0" }),
-        );
-        await writeFile(
-          join(dir, "ipab.yaml"),
-          [
-            "entry: app.cjs",
-            "build:",
-            "  strategy: ipab-prebuild",
-            "  typecheck:",
-            "    - config: tsconfig.json",
-            "      entry: src/index.ts",
-            "resources:",
-            "  - ipab-discovery.v1.json",
-            "discovery:",
-            "  mode: viewer",
-          ].join("\n"),
-        );
-        await expect(buildApp(dir, { includeSource: false })).rejects.toThrow(
-          "conflicts with generated resources/ipab-discovery.v1.json",
-        );
-      } finally {
-        await rm(dir, { recursive: true, force: true });
       }
     });
 

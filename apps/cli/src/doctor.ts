@@ -12,7 +12,6 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
-import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { requireAccountOnlyMany } from "@ipab/hub-protocol/node/protected-files";
 import { SWARM_ROOT_METADATA_FILES } from "@ipab/hub-protocol/unixfs";
@@ -39,12 +38,7 @@ import {
   collectLocalSwarmRetentionRoots,
   localSwarmHoldOwner,
 } from "./swarm.js";
-import {
-  DEFAULT_SWARM_APP_PATH,
-  parseSwarmRootState,
-  resolveSwarmRootPaths,
-} from "./swarm-meta.js";
-import { bytes } from "./space.js";
+import { DEFAULT_SWARM_APP_PATH } from "./swarm-meta.js";
 import { applyUnixfsMutations } from "./unixfs-tree.js";
 import {
   prepareStateStorage,
@@ -52,11 +46,6 @@ import {
   verifyStateStorage,
 } from "./state-storage.js";
 import { HostError, message } from "./errors.js";
-import {
-  inspectBundledSkills,
-  installBundledSkills,
-} from "./bundled-skills.js";
-import type { SkillsPort } from "./skills.js";
 
 export type CheckStatus =
   | "ok"
@@ -88,7 +77,6 @@ export interface DoctorOptions {
   signal?: AbortSignal;
   diagnostic?: (text: string, progress?: boolean) => void;
   fetch?: typeof fetch;
-  skillsPort?: SkillsPort;
   fix?: boolean;
   yes?: boolean;
   tty: boolean;
@@ -130,7 +118,6 @@ async function present(path: string): Promise<boolean> {
 }
 const BASE_CHECK_IDS = new Set([
   "state",
-  "ipab-skill",
   "system-console",
   "daemon",
   "sessions",
@@ -384,37 +371,10 @@ async function inspectLocalSwarmConsoleApp(
     );
     if (!headBytes) return { installedCid: null };
 
-    let appPath = DEFAULT_SWARM_APP_PATH;
-    try {
-      const rootBundle = await openBundle(canonicalHead, {
-        shallow: true,
-        resolveCid: async (key, req) => {
-          const cidStr = key.toV1().toString();
-          const data = await readLocalBlockBytes(
-            blocksDir,
-            cidStr,
-            req.signal ?? signal,
-          );
-          if (!data) throw new Error(`Missing block ${cidStr}`);
-          return data;
-        },
-        ...(signal ? { signal } : {}),
-      });
-      const rawEntry: unknown = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(
-          await bytes(
-            await rootBundle.readFile(rootBundle.manifest.entry),
-            1024 * 1024,
-          ),
-        ),
-      );
-      const paths = resolveSwarmRootPaths(parseSwarmRootState(rawEntry));
-      if (paths.appPath) appPath = paths.appPath;
-    } catch {
-      signal?.throwIfAborted();
-    }
-
-    const segments = [...appPath.split("/").filter(Boolean), "console"];
+    const segments = [
+      ...DEFAULT_SWARM_APP_PATH.split("/").filter(Boolean),
+      "console",
+    ];
     let currentCid = canonicalHead.toString();
     let currentBytes: Uint8Array | undefined = headBytes;
     for (let i = 0; i < segments.length; i++) {
@@ -739,10 +699,7 @@ async function repairLocalSwarm(
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
-  options: Pick<
-    DoctorOptions,
-    "signal" | "diagnostic" | "skillsPort" | "fetch"
-  >,
+  options: Pick<DoctorOptions, "signal" | "diagnostic" | "fetch">,
 ): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
   const report: DoctorReport = { ready: false, checks, repairs: [] };
@@ -931,29 +888,6 @@ async function inspect(
         "Existing local Swarm registry is inconsistent.",
         false,
         "Inspect the saved URLs, aliases and default; no registrations were removed.",
-      ),
-    );
-  }
-  try {
-    const skill = await inspectBundledSkills(options.skillsPort, env);
-    checks.push(
-      check(
-        "ipab-skill",
-        skill.status,
-        skill.message,
-        skill.repairable,
-        skill.guidance,
-      ),
-    );
-  } catch (cause) {
-    options.signal?.throwIfAborted();
-    checks.push(
-      check(
-        "ipab-skill",
-        "invalid",
-        `Could not inspect bundled IPAB Skill: ${message(cause)}`,
-        false,
-        "Inspect Agent directories and the protected Skills ledger; no Skill files were changed.",
       ),
     );
   }
@@ -1380,13 +1314,6 @@ async function inspect(
   options.signal?.throwIfAborted();
   return report;
 }
-function formatSkillRepairAction(detail: string): string {
-  const trimmed = detail.trim().replace(/\.+$/, "");
-  const stripped = trimmed.replace(/^Bundled IPAB Skill\b[:\s]*/i, "");
-  return stripped
-    ? `Install/update bundled IPAB Skill: ${stripped}`
-    : "Install/update bundled IPAB Skill";
-}
 export async function doctorDevice(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -1407,11 +1334,9 @@ export async function doctorDevice(
       action:
         item.id === "identity"
           ? "Create missing protected HOME account identity"
-          : item.id === "ipab-skill"
-            ? formatSkillRepairAction(item.message)
-            : item.id === "local-swarm"
-              ? `Repair Local Swarm HEAD & retention: ${item.message}`
-              : "Create missing protected local state",
+          : item.id === "local-swarm"
+            ? `Repair Local Swarm HEAD & retention: ${item.message}`
+            : "Create missing protected local state",
     }));
   if (!actions.length) return report;
   for (const item of actions)
@@ -1454,13 +1379,7 @@ export async function doctorDevice(
         throw new Error("State dependency is invalid.");
       if (action.id === "state") prepareStateStorage(stateDir, env);
       else if (action.id === "identity") await accountIdentity(env, true, true);
-      else if (action.id === "ipab-skill") {
-        await installBundledSkills(
-          env,
-          (text) => options.diagnostic?.(text),
-          options.skillsPort,
-        );
-      } else if (action.id === "local-swarm") {
+      else if (action.id === "local-swarm") {
         const snapshot = await stateSnapshot(
           join(stateDir, "state.sqlite"),
           options.signal,

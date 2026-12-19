@@ -25,21 +25,10 @@ import {
 } from "vitest";
 import { writeFile } from "node:fs/promises";
 import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
-import {
-  encodeBundleCar,
-  memoryTree,
-  streamChunks,
-} from "@ipab/bundle-builder";
-import { CarBlockIterator } from "@ipld/car/iterator";
+import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
 import { CID } from "multiformats/cid";
 import { appSchema } from "../src/space.js";
 import { swarmFsTransport } from "../src/swarm.js";
-import { swarmMetaType } from "../src/swarm-meta.js";
-import { templateSchema } from "../src/template-definition.js";
-import * as templateSources from "../src/template-source.js";
-import { seedTemplateNames } from "../src/template-source.js";
-import { skillType } from "../src/skill-definition.js";
-import * as skillSources from "../src/skill-source.js";
 import { Ownership } from "../src/history.js";
 import { Retention } from "../../../packages/ipfs-store/dist/retention.js";
 import { IpfsStore } from "@ipab/ipfs-store";
@@ -64,9 +53,6 @@ import {
 import { HostError } from "../src/errors.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import * as swarmModule from "../src/swarm.js";
-import * as skillsModule from "../src/skills.js";
-import * as templatesModule from "../src/templates.js";
-import { cli } from "./helpers.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
   app as makeAppBundle,
@@ -230,11 +216,10 @@ describe(
         }
         await writeBindingCar(
           meta,
-          swarmMetaType,
+          { contentType: "application/json" },
           JSON.stringify({
-            templatePath: "ipab/templates",
-            registryPath: "ipab/registry",
-            skillPath: "ipab/skills",
+            appPath: "ipab/apps",
+            bindingPath: "ipab/bindings",
           }),
         );
         const direct = JSON.parse(
@@ -452,44 +437,7 @@ function rawRequest(options: {
   });
 }
 
-async function tinySeedFixture(
-  title: string,
-  entry: string,
-  definition: BundleType,
-  value: string,
-  resources: Record<string, string> = {},
-) {
-  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
-  const tree = memoryTree(
-    new Map(
-      Object.entries({
-        ".bundle.yaml": JSON.stringify(manifest),
-        ".bundle-type.yaml": JSON.stringify(definition),
-        [entry]: value,
-        ...resources,
-      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
-    ),
-  );
-  const encoded = await encodeBundleCar(tree);
-  try {
-    const iterator = await CarBlockIterator.fromIterable(
-      streamChunks(encoded.stream),
-    );
-    const blocks = new Map<string, Uint8Array>();
-    for await (const block of iterator)
-      blocks.set(block.cid.toString(), block.bytes);
-    return { cid: encoded.cid.toString(), tree, manifest, blocks };
-  } finally {
-    await encoded.close();
-  }
-}
-
 describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
-  const seedTemplates = new Map<
-    (typeof seedTemplateNames)[number],
-    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
-  >();
-  let seedSkill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
   let workDir: string;
   let stateDir: string;
   let storeDir: string;
@@ -499,34 +447,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
   let closeServer: (() => Promise<void>) | undefined;
   const extraCleanups: Array<() => Promise<void> | void> = [];
 
-  beforeAll(async () => {
-    for (const selector of seedTemplateNames) {
-      seedTemplates.set(
-        selector,
-        await tinySeedFixture(
-          `Daemon ${selector}`,
-          "template.json",
-          templateSchema,
-          JSON.stringify({
-            version: 1,
-            root: "project",
-            render: { suffix: ".liquid" },
-            parameters: {
-              name: { type: "string", required: true },
-              description: { type: "string", default: "" },
-            },
-          }),
-          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
-        ),
-      );
-    }
-    seedSkill = await tinySeedFixture(
-      "ipab",
-      "SKILL.md",
-      skillType,
-      "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
-    );
-  });
+  beforeAll(async () => {});
 
   async function mountDaemon(
     options: {
@@ -588,15 +509,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
   }
 
   beforeEach(async () => {
-    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
-      (selector) => {
-        const source = seedTemplates.get(selector);
-        if (!source)
-          return Promise.reject(new Error("Missing local template fixture"));
-        return Promise.resolve(source);
-      },
-    );
-    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(seedSkill);
     workDir = await mkdtemp(join(await realpath(tmpdir()), "ipab-daemon-api-"));
     stateDir = join(workDir, "state");
     storeDir = join(workDir, "blocks");
@@ -858,34 +770,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             entry: "resources/app.cjs",
           }),
           { "resources/app.cjs": "console.log('app')" },
-        ],
-        [
-          "meta",
-          swarmMetaType,
-          JSON.stringify({
-            templatePath: "ipab/templates",
-            registryPath: "ipab/registry",
-            skillPath: "ipab/skills",
-          }),
-        ],
-        [
-          "template",
-          templateSchema,
-          JSON.stringify({
-            version: 1,
-            root: "project",
-            render: { suffix: ".liquid" },
-            parameters: {
-              name: { type: "string", required: true },
-              description: { type: "string", default: "" },
-            },
-          }),
-          { "project/README.md": "Template" },
-        ],
-        [
-          "skill",
-          skillType,
-          "---\nname: binding\ndescription: Test binding\n---\n# Binding\n",
         ],
       ];
       for (const [name, type, value, resources] of cases) {
@@ -3875,16 +3759,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       })) as { cid: string };
       expect(snapped.cid).toMatch(/^bafy/);
 
-      // Render-template selector without swarm -> error
-      await expect(
-        client.store.export({
-          mode: "render-template",
-          template: "node",
-          name: "my-app",
-          destination: join(workDir, "rendered"),
-        }),
-      ).rejects.toThrow("require a selected Swarm");
-
       // Swarm fs/set validator & mutually exclusive expect/replace errors
       await expect(
         client.swarms.fsSet({
@@ -4071,53 +3945,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       client.request("POST", "/v1/swarms/replicate", { swarm: swarmUrl }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
-    // 2. /v1/host/skills/sync daemonSync & quietPreview modes
-    const daemonSyncSpy = vi
-      .spyOn(skillsModule, "syncDaemonSkills")
-      .mockResolvedValue(2);
-    await expect(
-      client.host.syncSkills({ swarm: LOCAL_SWARM_URL, daemonSync: true }),
-    ).resolves.toBe(2);
-    daemonSyncSpy.mockRestore();
-
-    const manageSpy = vi
-      .spyOn(skillsModule, "manageSkills")
-      .mockImplementation((_ctx, _url, opts) => {
-        opts.preview("preview text");
-        return Promise.resolve({
-          swarm: LOCAL_SWARM_URL,
-          installer: "npx",
-          agents: [],
-          dryRun: false,
-          items: [],
-          orphaned: [],
-          results: [],
-          ok: true,
-        });
-      });
-    const diags: string[] = [];
-    await client.host.syncSkills(
-      { swarm: LOCAL_SWARM_URL, quietPreview: true },
-      {
-        ndjson: true,
-        onDiagnostic: (text) => {
-          diags.push(text);
-        },
-      },
-    );
-    expect(diags).toEqual([]);
-    await client.host.syncSkills(
-      { swarm: LOCAL_SWARM_URL, quietPreview: false },
-      {
-        ndjson: true,
-        onDiagnostic: (text) => {
-          diags.push(text);
-        },
-      },
-    );
-    expect(diags).toEqual(["preview text"]);
-    manageSpy.mockRestore();
-
     // 3. Search with numeric limit/offset and invalid string limit
     const searchSpy = vi
       .spyOn(swarmModule, "searchNames")
@@ -4292,89 +4119,8 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(profAcctSpy).toHaveBeenCalledOnce();
     profAcctSpy.mockRestore();
 
-    // 3. fs/set with validator: "template" and fs/stat default path
-    const sample = await makeContentBundle(store!);
-    const inspectTplSpy = vi
-      .spyOn(templatesModule, "inspectTemplate")
-      .mockResolvedValue(
-        {} as Awaited<ReturnType<typeof templatesModule.inspectTemplate>>,
-      );
-    await client.swarms.fsSet({
-      swarm: LOCAL_SWARM_URL,
-      path: "/tpl-node",
-      cid: sample.root,
-      validator: "template",
-    });
-    expect(inspectTplSpy).toHaveBeenCalledOnce();
-    inspectTplSpy.mockRestore();
-
     const rootStat = await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL });
     expect(rootStat.kind).toBe("directory");
-
-    // 4. Interactive TTY skills sync (preview failed, empty selection, decline, confirm)
-    const skillSpy = vi.spyOn(skillsModule, "manageSkills");
-    const makeSkillResult = (
-      ok: boolean,
-      items: Awaited<ReturnType<typeof skillsModule.manageSkills>>["items"],
-    ) => ({
-      swarm: LOCAL_SWARM_URL,
-      installer: "npx",
-      agents: ["universal"],
-      dryRun: false,
-      items,
-      orphaned: [],
-      results: [],
-      ok,
-    });
-
-    skillSpy.mockResolvedValueOnce(makeSkillResult(false, []));
-    const failedSync = await cli(stateDir, ["skill", "sync"], { tty: true });
-    expect(failedSync.code).toBe(1);
-
-    skillSpy.mockResolvedValueOnce(makeSkillResult(true, []));
-    const emptySync = await cli(stateDir, ["skill", "sync"], { tty: true });
-    expect(emptySync.code, emptySync.err).toBe(0);
-
-    const demoSkillPath = join(workDir, "demo-skill");
-    const pendingItem = {
-      name: "demo",
-      identity: "demo",
-      cid: sample.root,
-      description: "Demo",
-      status: "not installed",
-      agents: [
-        { id: "universal", path: demoSkillPath, status: "not installed" },
-      ],
-      problems: [],
-    };
-    skillSpy.mockResolvedValueOnce(makeSkillResult(true, [pendingItem]));
-    const declined = await cli(stateDir, ["skill", "sync", "demo"], {
-      tty: true,
-      confirm: () => Promise.resolve(false),
-    });
-    expect(declined.code).toBe(1);
-    expect(declined.err).toContain("Skill sync requires --yes");
-
-    skillSpy
-      .mockResolvedValueOnce(makeSkillResult(true, [pendingItem]))
-      .mockResolvedValueOnce({
-        ...makeSkillResult(true, [pendingItem]),
-        results: [
-          {
-            name: "demo",
-            agent: "universal",
-            status: "installed",
-            path: demoSkillPath,
-          },
-        ],
-      });
-    const confirmed = await cli(stateDir, ["skill", "sync", "demo"], {
-      tty: true,
-      confirm: () => Promise.resolve(true),
-    });
-    expect(confirmed.code, confirmed.err).toBe(0);
-    expect(confirmed.out).toContain("demo / universal: installed");
-    skillSpy.mockRestore();
 
     // 5. runPreparedApp duplicate IPC id violation & IPC error reply
     const origIpc = client.runs.ipc.bind(client.runs);
@@ -4514,23 +4260,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       }),
     ).resolves.toMatchObject({ kind: "content-bundle" });
 
-    // Swarm defaults: fs/ls skills without names/agents, fs/set register batch failure, fs/set skill defaults, fs/rm skill defaults, governance create defaults
-    const manageSpy = vi.spyOn(skillsModule, "manageSkills").mockResolvedValue({
-      swarm: LOCAL_SWARM_URL,
-      installer: "npx",
-      agents: [],
-      dryRun: false,
-      items: [],
-      orphaned: [],
-      results: [],
-      ok: true,
-    });
-    await customClient.request("POST", "/v1/swarms/fs/ls", {
-      swarm: LOCAL_SWARM_URL,
-      kind: "skills",
-    });
-    manageSpy.mockRestore();
-
     const regSpy = vi
       .spyOn(swarmModule, "setSwarmAssociation")
       .mockResolvedValueOnce({
@@ -4549,30 +4278,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       }),
     ).rejects.toThrow("Completed Swarms:");
     regSpy.mockRestore();
-
-    const setSkillSpy = vi
-      .spyOn(swarmModule, "setSwarmSkill")
-      .mockResolvedValue(
-        {} as Awaited<ReturnType<typeof swarmModule.setSwarmSkill>>,
-      );
-    await customClient.request("POST", "/v1/swarms/fs/set", {
-      swarm: LOCAL_SWARM_URL,
-      kind: "skill",
-      skill: sample.root,
-    });
-    setSkillSpy.mockRestore();
-
-    const rmSkillSpy = vi
-      .spyOn(swarmModule, "removeSwarmSkill")
-      .mockResolvedValue(
-        {} as Awaited<ReturnType<typeof swarmModule.removeSwarmSkill>>,
-      );
-    await customClient.request("POST", "/v1/swarms/fs/rm", {
-      swarm: LOCAL_SWARM_URL,
-      kind: "skill",
-      globalName: "demo",
-    });
-    rmSkillSpy.mockRestore();
 
     await rm(join(customStateDir, "swarm-daemon", "endpoint.json"), {
       force: true,

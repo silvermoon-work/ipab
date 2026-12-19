@@ -91,8 +91,11 @@ export function isUnixfsSnapshot(snapshot: Snapshot): boolean {
 
 export function swarmRootSkipFiles(snapshot: Snapshot): Set<string> {
   const root = snapshot.stateBundle?.unixfsRoot;
-  if (!root) return new Set();
-  return new Set([".bundle.yaml", root.typeFile, root.entryFile]);
+  if (!root || (!root.typeFile && !root.entryFile)) return new Set();
+  const skip = new Set<string>([".bundle.yaml"]);
+  if (root.typeFile) skip.add(root.typeFile);
+  if (root.entryFile) skip.add(root.entryFile);
+  return skip;
 }
 
 export async function resolveSnapshotName(

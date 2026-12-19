@@ -50,7 +50,7 @@ export interface DaemonStoreImportRequestDto {
 }
 
 export interface DaemonSwarmFsLsRequestDto {
-  readonly kind?: "fs" | "templates" | "register" | "skills";
+  readonly kind?: "fs" | "register";
   readonly swarm?: string;
   readonly target?: string;
   readonly path?: string;
@@ -67,7 +67,7 @@ export interface DaemonSwarmFsStatRequestDto {
 }
 
 export interface DaemonSwarmFsSetRequestDto {
-  readonly kind?: "fs" | "template" | "register" | "skill";
+  readonly kind?: "fs" | "register";
   readonly swarm: string;
   readonly path?: string;
   readonly name?: string;
@@ -76,11 +76,11 @@ export interface DaemonSwarmFsSetRequestDto {
   readonly appLocalFallbackPath?: string;
   readonly expect?: string;
   readonly replace?: boolean;
-  readonly validator?: "template" | "app" | "bundle";
+  readonly validator?: "app" | "bundle";
 }
 
 export interface DaemonSwarmFsRmRequestDto {
-  readonly kind?: "fs" | "template" | "register" | "skill";
+  readonly kind?: "fs" | "register";
   readonly swarm: string;
   readonly path?: string;
   readonly name?: string;
@@ -126,7 +126,6 @@ export const DAEMON_API_ROUTES = Object.freeze({
   runsList: "/v1/runs/list",
   runsRemove: "/v1/runs/remove",
   hostConfig: "/v1/host/config",
-  hostSkillsSync: "/v1/host/skills/sync",
   sessions: "/v1/sessions",
   daemonStatus: "/v1/daemon/status",
   daemonShutdown: "/v1/daemon/shutdown",

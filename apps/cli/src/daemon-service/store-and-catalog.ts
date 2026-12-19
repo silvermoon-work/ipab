@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
 import { CID } from "multiformats/cid";
 import {
   ContentBundleError,
@@ -8,7 +7,6 @@ import {
   type BundleCardPreview,
 } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { initApp } from "../app-authoring.js";
 import { schemaAlias } from "../app-definition.js";
 import {
   classifyAppReference,
@@ -20,7 +18,6 @@ import {
   buildBundle,
   importBundle,
   inspectBundle,
-  nodeError,
   resolveLocalBundleInput,
   snapshotLocalBundle,
 } from "../authoring.js";
@@ -40,12 +37,11 @@ import { HostError, message, syntax } from "../errors.js";
 import { exportFsTarget } from "../fs-export.js";
 import { Ownership } from "../history.js";
 import type { HubSwarmEntry } from "../hub-store.js";
-import { parseNameReference, templateName } from "../name-reference.js";
+import { parseNameReference } from "../name-reference.js";
 import { exactCid, type State } from "../state.js";
 import {
   removeSwarmApp,
   resolveReference,
-  resolveTemplateSelector,
   setSwarmApp,
   swarmAssociation,
   type InProcessKeyedMutex,
@@ -61,7 +57,6 @@ import {
   type BindingsDirectoryListResult,
   type SchemaSummary,
   type SwarmDirectoryAggregator,
-  type TypeSkillSummary,
 } from "../swarm-directory.js";
 import { parseFsReadTarget, type SwarmFsStatResult } from "../swarm-fs-core.js";
 import { statDirectCidPath, statSwarmFsPath } from "../swarm-fs.js";
@@ -71,7 +66,6 @@ import {
   inspectBundleEntry,
   optionalBoolean,
   optionalString,
-  optionalStringArray,
   readExportedBundleManifest,
   requireString,
   requireSwarmParam,
@@ -690,82 +684,8 @@ export class DaemonStoreAndCatalog {
     signal: AbortSignal,
     diagnostic: (text: string, progress?: boolean) => void,
   ): Promise<unknown> {
-    const mode = optionalString(body, "mode") ?? "get";
     const swarm = optionalString(body, "swarm");
     const refresh = optionalBoolean(body, "refresh");
-
-    if (mode === "render-template") {
-      const selector = requireString(body, "template");
-      const name = requireString(body, "name");
-      const destination = optionalString(body, "destination");
-      const parameters = optionalStringArray(body, "parameters") ?? [];
-      const ctx = await this.ctx.createSwarmContext(diagnostic, {
-        forceRefresh: refresh,
-      });
-      try {
-        let selectedTemplate = selector;
-        if (parseNameReference(selector)) {
-          const swarmUrl = swarm
-            ? this.ctx.state.resolveSwarm(swarm)
-            : undefined;
-          selectedTemplate = (
-            await resolveReference(
-              ctx,
-              selector,
-              swarmUrl,
-              (localRef) => this.ctx.state.resolve(localRef),
-              false,
-              "local-first",
-            )
-          ).cid;
-        } else {
-          let explicit = false;
-          try {
-            CID.parse(selector);
-            explicit = true;
-          } catch {
-            /* Not a CID. */
-          }
-          explicit ||= selector.toLowerCase().endsWith(".car");
-          if (!explicit) {
-            try {
-              await lstat(selector);
-              explicit = true;
-            } catch (cause) {
-              if (!nodeError(cause, "ENOENT") && !nodeError(cause, "ENOTDIR")) {
-                throw cause;
-              }
-            }
-          }
-          if (!explicit) {
-            templateName(selector);
-            if (!swarm) {
-              throw new HostError(
-                "Template selectors require a selected Swarm. Use --swarm or swarm use, or supply an explicit Bundle directory, CAR, exact CID or IPAB URI.",
-              );
-            }
-            const swarmUrl = this.ctx.state.resolveSwarm(swarm);
-            selectedTemplate = await resolveTemplateSelector(
-              ctx,
-              selector,
-              swarmUrl,
-            );
-          }
-        }
-        return await initApp(name, destination, {
-          signal,
-          diagnostic: (text) => {
-            diagnostic(text);
-          },
-          resolveCid: (cid, options) =>
-            this.resolveCidWithBuiltins(cid, options, ctx.store),
-          template: selectedTemplate,
-          parameters,
-        });
-      } finally {
-        await this.ctx.finishSwarmContext(ctx);
-      }
-    }
 
     const target = optionalString(body, "target") ?? requireString(body, "ref");
     const destination = optionalString(body, "destination");
@@ -1155,8 +1075,6 @@ export class DaemonStoreAndCatalog {
                   paths: {
                     appPath: baseBindings.appPath,
                     bindingPath: baseBindings.bindingPath,
-                    skillPath: "ipab/skills",
-                    templatePath: "ipab/templates",
                   },
                   appEntries: [{ name: "local", cid: localCid }],
                   bindings: baseBindings.items
@@ -1164,13 +1082,6 @@ export class DaemonStoreAndCatalog {
                     .map((item) => ({
                       schemaCid: item.schemaCid,
                       appCid: item.appCid!,
-                    })),
-                  typeSkills: baseBindings.items
-                    .filter((item) => item.skill !== null)
-                    .map((item) => ({
-                      schemaCid: item.schemaCid,
-                      cid: item.skill!.cid,
-                      path: item.skill!.path,
                     })),
                   readBlock: (cid, blockSignal) =>
                     this.resolveCidWithBuiltins(
@@ -1696,7 +1607,6 @@ export class DaemonStoreAndCatalog {
     readonly schema: SchemaSummary;
     readonly defaultApp: AppCompactSummary | null;
     readonly candidateApps: readonly AppCompactSummary[];
-    readonly skill: TypeSkillSummary | null;
     readonly metadataAvailable: boolean;
   }> {
     const targetOrSchema = requireString(body, "targetOrSchema");
@@ -1792,15 +1702,6 @@ export class DaemonStoreAndCatalog {
       description: inspected?.schemaDescription ?? null,
       metadataAvailable: inspected?.metadataAvailable ?? false,
     };
-    const skill: TypeSkillSummary | null = inspected?.skill
-      ? {
-          cid: inspected.skill.cid,
-          name: inspected.skill.name,
-          description: inspected.skill.description,
-          path: inspected.skill.path,
-          metadataAvailable: inspected.skill.metadataAvailable,
-        }
-      : null;
 
     return {
       target,
@@ -1813,7 +1714,6 @@ export class DaemonStoreAndCatalog {
       schema: schemaSummary,
       defaultApp,
       candidateApps: inspected?.candidateApps ?? [],
-      skill,
       metadataAvailable: inspected?.metadataAvailable ?? false,
     };
   }

@@ -1,5 +1,4 @@
 import { builtinAppSchema } from "./app-definition.js";
-import { builtinTemplateSchema } from "./template-definition.js";
 
 export interface BuiltinContentSnapshot {
   readonly blocks: ReadonlyMap<string, Uint8Array>;
@@ -7,12 +6,8 @@ export interface BuiltinContentSnapshot {
 
 async function loadBuiltins(): Promise<BuiltinContentSnapshot> {
   const blocks = new Map<string, Uint8Array>();
-  for (const schema of [
-    await builtinAppSchema(),
-    await builtinTemplateSchema(),
-  ]) {
-    blocks.set(schema.cid.toString(), schema.bytes);
-  }
+  const appSchema = await builtinAppSchema();
+  blocks.set(appSchema.cid.toString(), appSchema.bytes);
   return { blocks };
 }
 

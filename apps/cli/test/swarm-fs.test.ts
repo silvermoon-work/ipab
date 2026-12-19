@@ -482,9 +482,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         "",
         { all: true },
       );
-      const protectedEntries = rootLsAll.entries.filter((e) => e.protected);
-      expect(protectedEntries.length).toBeGreaterThanOrEqual(2);
-      expect(protectedEntries.map((e) => e.name)).toContain(".bundle.yaml");
+      expect(rootLsAll.entries.map((e) => e.name)).toContain("items");
 
       // Non-recursive ls on plainDir does not fetch plainChild block
       const blockGetSpy = vi.spyOn(env.store.block, "get");
@@ -516,10 +514,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       });
       expect(recLs.recursive).toBe(true);
       expect(recLs.entries.map((e) => e.path)).toContain("items/bundle");
-      expect(
-        recLs.entries.some((e) => e.name === ".bundle.yaml" && e.protected),
-      ).toBe(true);
-
       const recSub = await listSwarmFsPath(
         env.context,
         LOCAL_SWARM_URL,
@@ -534,8 +528,8 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       // 3. stat each kind
       const statRoot = await statSwarmFsPath(env.context, LOCAL_SWARM_URL, "/");
       expect(statRoot.kind).toBe("directory");
-      expect(statRoot.isBundle).toBe(true);
-      expect(statRoot.entryCount).toBeGreaterThanOrEqual(3);
+      expect(statRoot.isBundle).toBe(false);
+      expect(statRoot.entryCount).toBeGreaterThanOrEqual(1);
 
       const statBundle = await statSwarmFsPath(
         env.context,

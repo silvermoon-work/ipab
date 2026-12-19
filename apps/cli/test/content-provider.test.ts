@@ -6,8 +6,10 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { contentCar, shallowContentCar } from "../src/content-provider.js";
 import { frozenPublicationClosure, jsonBundle } from "../src/swarm.js";
-import { swarmRootType } from "../src/swarm-meta.js";
-import { applyUnixfsMutations } from "../src/unixfs-tree.js";
+import {
+  applyUnixfsMutations,
+  encodeUnixfsDirectory,
+} from "../src/unixfs-tree.js";
 
 describe("CAR content packaging", { tags: ["mock"] }, () => {
   let store: IpfsStore, root: string;
@@ -54,17 +56,11 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
     const payload = await jsonBundle(store, type, {
       message: "published payload",
     });
-    const emptyRoot = await jsonBundle(store, swarmRootType, {
-      appPath: "ipab/apps",
-      bindingPath: "ipab/bindings",
-      skillPath: "ipab/skills",
-      templatePath: "ipab/templates",
-    });
-    const { newRootCid } = await applyUnixfsMutations(
-      store,
-      CID.parse(emptyRoot),
-      [{ op: "set", path: "payload", targetCid: CID.parse(payload) }],
-    );
+    const emptyRoot = await encodeUnixfsDirectory([]);
+    await store.put(emptyRoot.cid, emptyRoot.bytes);
+    const { newRootCid } = await applyUnixfsMutations(store, emptyRoot.cid, [
+      { op: "set", path: "payload", targetCid: CID.parse(payload) },
+    ]);
     const roots = await frozenPublicationClosure(store, newRootCid.toString());
     expect(roots).toEqual(
       expect.arrayContaining([newRootCid.toString(), payload]),

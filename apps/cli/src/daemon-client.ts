@@ -23,7 +23,6 @@ import type {
   SwarmFsStatResult,
 } from "./swarm-fs-core.js";
 import type { Association } from "./state.js";
-import type { setSwarmSkill, setSwarmTemplate } from "./swarm.js";
 import type {
   AppCompactSummary,
   AppInspectResult,
@@ -31,7 +30,6 @@ import type {
   BindingInspectResult,
   BindingsDirectoryListResult,
   SchemaSummary,
-  TypeSkillSummary,
 } from "./swarm-directory.js";
 import type {
   SessionNoteHistoryParams,
@@ -70,18 +68,11 @@ type FsBinding = {
   expect?: string | undefined;
   replace?: boolean | undefined;
 } & (
-  | { cid: string; source?: never; validator?: "template" | "app" | "bundle" }
+  | { cid: string; source?: never; validator?: "app" | "bundle" }
   | { source: string; cid?: never; validator?: never }
 );
 export type BindingRequest =
   | FsBinding
-  | {
-      kind: "template";
-      swarm: string;
-      name: string;
-      source: string;
-      expect?: string | undefined;
-    }
   | ({
       kind: "register";
       swarm: string;
@@ -90,27 +81,16 @@ export type BindingRequest =
       appLocalFallbackPath?: string | undefined;
       argv?: string[];
       replace?: boolean;
-    } & ({ swarms?: never } | { swarms: [string, ...string[]] }))
-  | {
-      kind: "skill";
-      swarm: string;
-      skill: string;
-      global?: boolean;
-      types?: string[];
-      replace?: boolean;
-    };
+    } & ({ swarms?: never } | { swarms: [string, ...string[]] }));
 
 export type BindingResult<T extends BindingRequest> = T extends {
-  kind: "template";
+  kind: "register";
+  swarms: string[];
 }
-  ? Awaited<ReturnType<typeof setSwarmTemplate>>
-  : T extends { kind: "register"; swarms: string[] }
-    ? { associations: Association[] }
-    : T extends { kind: "register" }
-      ? Association
-      : T extends { kind: "skill" }
-        ? Awaited<ReturnType<typeof setSwarmSkill>>
-        : SetSwarmFsPathResult;
+  ? { associations: Association[] }
+  : T extends { kind: "register" }
+    ? Association
+    : SetSwarmFsPathResult;
 
 export const DEFAULT_MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
 
@@ -864,16 +844,13 @@ export class DaemonClient {
 
     export: (
       params: {
-        mode?: "get" | "render-template";
+        mode?: "get";
         target?: string | undefined;
         ref?: string | undefined;
         destination?: string | undefined;
         swarm?: string | undefined;
         raw?: boolean | undefined;
         refresh?: boolean | undefined;
-        template?: string | undefined;
-        name?: string | undefined;
-        parameters?: string[] | undefined;
       },
       options?: DaemonRequestOptions,
     ) =>
@@ -1014,7 +991,7 @@ export class DaemonClient {
       params: {
         swarm?: string | undefined;
         target?: string | undefined;
-        kind?: "fs" | "templates" | "register" | "skills";
+        kind?: "fs" | "register";
         path?: string | undefined;
         recursive?: boolean | undefined;
         all?: boolean | undefined;
@@ -1035,7 +1012,7 @@ export class DaemonClient {
       params: {
         swarm?: string | undefined;
         target?: string | undefined;
-        kind?: "fs" | "template" | "skill";
+        kind?: "fs";
         path?: string | undefined;
         name?: string | undefined;
         ref?: string | undefined;
@@ -1079,7 +1056,7 @@ export class DaemonClient {
     fsRm: (
       params: {
         swarm: string;
-        kind?: "fs" | "template" | "register" | "skill";
+        kind?: "fs" | "register";
         path?: string | undefined;
         name?: string | undefined;
         expect?: string | undefined;
@@ -1253,7 +1230,6 @@ export class DaemonClient {
         schema?: SchemaSummary;
         defaultApp?: AppCompactSummary | null;
         candidateApps?: readonly AppCompactSummary[];
-        skill?: TypeSkillSummary | null;
         metadataAvailable?: boolean;
       }>("POST", "/v1/swarms/bindings/resolve", params, options),
 
@@ -1684,21 +1660,6 @@ export class DaemonClient {
         undefined,
         options,
       ),
-
-    syncSkills: (
-      params: {
-        swarm: string;
-        names?: string[] | undefined;
-        agents?: string[] | undefined;
-        overrideExisting?: boolean | undefined;
-        dryRun?: boolean | undefined;
-        yes?: boolean | undefined;
-        refresh?: boolean | undefined;
-        quietPreview?: boolean | undefined;
-        daemonSync?: boolean | undefined;
-      },
-      options?: DaemonRequestOptions,
-    ) => this.request("POST", "/v1/host/skills/sync", params, options),
   };
 
   // ---- 5. /v1/sessions/* ----

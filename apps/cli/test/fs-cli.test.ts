@@ -2,24 +2,9 @@ import { mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import type { BundleType } from "@ipab/bundle";
-import {
-  encodeBundleCar,
-  memoryTree,
-  streamChunks,
-} from "@ipab/bundle-builder";
-import { CarBlockIterator } from "@ipld/car/iterator";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL, storeConfiguration } from "../src/config.js";
 import { HostError } from "../src/errors.js";
@@ -27,12 +12,7 @@ import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { serveDaemon } from "../src/daemon.js";
 import { help, parse } from "../src/cli.js";
 import type * as IdentityModule from "../src/identity.js";
-import { skillType } from "../src/skill-definition.js";
-import * as skillSources from "../src/skill-source.js";
 import type * as SwarmFsModule from "../src/swarm-fs.js";
-import { templateSchema } from "../src/template-definition.js";
-import * as templateSources from "../src/template-source.js";
-import { seedTemplateNames } from "../src/template-source.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import { cli } from "./helpers.js";
 
@@ -158,85 +138,7 @@ async function createCliWorkspace(): Promise<{
   };
 }
 
-async function tinySeedFixture(
-  title: string,
-  entry: string,
-  definition: BundleType,
-  value: string,
-  resources: Record<string, string> = {},
-) {
-  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
-  const tree = memoryTree(
-    new Map(
-      Object.entries({
-        ".bundle.yaml": JSON.stringify(manifest),
-        ".bundle-type.yaml": JSON.stringify(definition),
-        [entry]: value,
-        ...resources,
-      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
-    ),
-  );
-  const encoded = await encodeBundleCar(tree);
-  try {
-    const iterator = await CarBlockIterator.fromIterable(
-      streamChunks(encoded.stream),
-    );
-    const blocks = new Map<string, Uint8Array>();
-    for await (const block of iterator)
-      blocks.set(block.cid.toString(), block.bytes);
-    return { cid: encoded.cid.toString(), tree, manifest, blocks };
-  } finally {
-    await encoded.close();
-  }
-}
-
 describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
-  const seedTemplates = new Map<
-    (typeof seedTemplateNames)[number],
-    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
-  >();
-  let seedSkill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
-
-  beforeAll(async () => {
-    for (const selector of seedTemplateNames) {
-      seedTemplates.set(
-        selector,
-        await tinySeedFixture(
-          `FS ${selector}`,
-          "template.json",
-          templateSchema,
-          JSON.stringify({
-            version: 1,
-            root: "project",
-            render: { suffix: ".liquid" },
-            parameters: {
-              name: { type: "string", required: true },
-              description: { type: "string", default: "" },
-            },
-          }),
-          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
-        ),
-      );
-    }
-    seedSkill = await tinySeedFixture(
-      "ipab",
-      "SKILL.md",
-      skillType,
-      "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
-    );
-  });
-
-  beforeEach(() => {
-    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
-      (selector) => {
-        const source = seedTemplates.get(selector);
-        if (!source)
-          return Promise.reject(new Error("Missing local template fixture"));
-        return Promise.resolve(source);
-      },
-    );
-    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(seedSkill);
-  });
   it("I02: accepts exactly one raw CID or explicit source and preserves overwrite options", () => {
     const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     for (const overwrite of [[], ["--expect", cid], ["--replace"]]) {
@@ -441,7 +343,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         env: work.env,
       });
       expect(allLs.code, allLs.err).toBe(0);
-      expect(allLs.out).toContain(".bundle.yaml\t");
+      expect(allLs.out).toContain("apps\t");
 
       const recLs = await cli(work.stateDir, ["fs", "ls", "--recursive"], {
         env: work.env,
@@ -671,21 +573,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         ).code,
       ).toBe(0);
 
-      // Exit 1: PROTECTED_PATH, CONTENT_NOT_FOUND, PATH_NOT_FOUND, NOT_A_DIRECTORY
-      expect(
-        (
-          await cli(work.stateDir, ["fs", "set", ".bundle.yaml", cidA], {
-            env: work.env,
-          })
-        ).code,
-      ).toBe(1);
-      expect(
-        (
-          await cli(work.stateDir, ["fs", "rm", ".bundle.yaml"], {
-            env: work.env,
-          })
-        ).code,
-      ).toBe(1);
+      // Exit 1: CONTENT_NOT_FOUND, PATH_NOT_FOUND, NOT_A_DIRECTORY
       expect(
         (
           await cli(work.stateDir, ["fs", "set", "p/m", cidMissing], {

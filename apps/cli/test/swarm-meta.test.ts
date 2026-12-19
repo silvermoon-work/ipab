@@ -1,59 +1,37 @@
 import { describe, expect, it } from "vitest";
 import {
-  SWARM_ROOT_SCHEMA_CID,
-  getSwarmRootSchema,
-  isSwarmRootSchema,
+  DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_BINDING_PATH,
+  defaultSwarmMeta,
   parseSwarmMeta,
 } from "../src/swarm-meta.js";
 
 describe("Swarm Meta paths", { tags: ["unit"] }, () => {
-  it("accepts only current-Swarm flat Name prefixes and normalizes root paths", async () => {
-    expect(
-      parseSwarmMeta({
-        templatePath: "custom/templates",
-        registryPath: "apps",
-      }),
-    ).toEqual({
-      appPath: "ipab/apps",
-      bindingPath: "apps",
-      templatePath: "custom/templates",
-      registryPath: "apps",
+  it("accepts only current-Swarm flat Name prefixes and normalizes root paths", () => {
+    expect(defaultSwarmMeta()).toEqual({
+      appPath: DEFAULT_SWARM_APP_PATH,
+      bindingPath: DEFAULT_SWARM_BINDING_PATH,
+      registryPath: DEFAULT_SWARM_BINDING_PATH,
     });
     expect(
       parseSwarmMeta({
-        templatePath: "templates",
         registryPath: "apps",
-        skillPath: "custom/skills",
       }),
     ).toEqual({
       appPath: "ipab/apps",
       bindingPath: "apps",
-      templatePath: "templates",
       registryPath: "apps",
-      skillPath: "custom/skills",
     });
     expect(
       parseSwarmMeta({
         appPath: "custom/apps",
         bindingPath: "custom/bindings",
-        templatePath: "custom/templates",
-        skillPath: "custom/skills",
       }),
     ).toEqual({
       appPath: "custom/apps",
       bindingPath: "custom/bindings",
       registryPath: "custom/bindings",
-      templatePath: "custom/templates",
-      skillPath: "custom/skills",
     });
-    const swarmRootSchema = await getSwarmRootSchema();
-    expect(isSwarmRootSchema(SWARM_ROOT_SCHEMA_CID)).toBe(true);
-    expect(isSwarmRootSchema(swarmRootSchema.cid.toString())).toBe(true);
-    expect(
-      isSwarmRootSchema(
-        "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",
-      ),
-    ).toBe(false);
     for (const path of [
       "",
       "/absolute",
@@ -61,38 +39,30 @@ describe("Swarm Meta paths", { tags: ["unit"] }, () => {
       "x//y",
       "x\\y",
       "https://example.test/x",
-      "ipab:///templates",
-      "builtin:template.node",
+      "ipab:///apps",
+      "builtin:app.node",
     ]) {
+      expect(() => parseSwarmMeta({ registryPath: path })).toThrow();
       expect(() =>
-        parseSwarmMeta({ templatePath: path, registryPath: "apps" }),
-      ).toThrow();
-      expect(() =>
-        parseSwarmMeta({ templatePath: "templates", registryPath: path }),
-      ).toThrow();
-      expect(() =>
-        parseSwarmMeta({
-          templatePath: "templates",
-          registryPath: "apps",
-          skillPath: path,
-        }),
-      ).toThrow();
-      expect(() =>
-        parseSwarmMeta({
-          appPath: path,
-          bindingPath: "ipab/bindings",
-          templatePath: "templates",
-        }),
+        parseSwarmMeta({ appPath: path, bindingPath: "ipab/bindings" }),
       ).toThrow();
     }
     for (const value of [
-      { templatePath: "templates" },
-      { templatePath: "templates", registryPath: "apps", swarm: "elsewhere" },
-      { templatePath: { name: "templates" }, registryPath: "apps" },
+      { registryPath: "apps", swarm: "elsewhere" },
+      { appPath: { name: "apps" } },
       {
-        templatePath: "templates",
         bindingPath: "ipab/bindings",
         registryPath: "ipab/registry",
+      },
+      {
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+        skillPath: "ipab/skills",
+      },
+      {
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+        templatePath: "ipab/templates",
       },
     ])
       expect(() => parseSwarmMeta(value)).toThrow();

@@ -235,11 +235,9 @@ export async function runDirectCommand(
       const [
         { createDaemonSignalShutdownHandler, serveDaemon },
         { swarmDaemon },
-        { syncDaemonSwarm },
       ] = await Promise.all([
         import("../daemon.js"),
         import("../daemon-bootstrap.js"),
-        import("../skills.js"),
       ]);
       const bootState = new State(stateDir, env);
       let items;
@@ -293,9 +291,7 @@ export async function runDirectCommand(
       };
       process.on("SIGINT", onSigInt);
       process.on("SIGTERM", onSigTerm);
-      await swarmDaemon(context, controller.signal, (ctx, url, report) =>
-        syncDaemonSwarm(ctx, url, undefined, report),
-      );
+      await swarmDaemon(context, controller.signal);
     } catch (cause) {
       if (!controller.signal.aborted) {
         if (logAppendStream) {

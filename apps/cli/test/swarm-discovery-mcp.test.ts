@@ -20,7 +20,6 @@ import {
 import { DaemonService } from "../src/daemon-api.js";
 import { DAEMON_STATIC_TOOLS, DaemonMcpServer } from "../src/daemon-mcp.js";
 import { accountIdentity } from "../src/identity.js";
-import { skillType } from "../src/skill-definition.js";
 import {
   buildSupportedSchemas,
   supportedSchemasPath,
@@ -139,23 +138,6 @@ async function createAppBundleInStore(
   return importCarIntoStore(store, files);
 }
 
-async function createSkillBundleInStore(
-  store: IpfsStore,
-  name: string,
-  description: string,
-): Promise<string> {
-  return importCarIntoStore(store, {
-    ".bundle.yaml": JSON.stringify({
-      title: name,
-      description,
-      entry: "SKILL.md",
-      type: ".bundle-type.yaml",
-    }),
-    ".bundle-type.yaml": JSON.stringify(skillType),
-    "SKILL.md": `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\nDetailed instructions body that must NOT be inlined in list views.\n`,
-  });
-}
-
 async function createDataBundleInStore(
   store: IpfsStore,
   bundleType: BundleType,
@@ -239,7 +221,7 @@ describe(
 
     async function createDiscoveryFixture() {
       const env = await createTestEnv();
-      const { mcp, store, service } = env;
+      const { mcp, store } = env;
       const mdSchemaCid = (await encodeSchema(MARKDOWN_SCHEMA)).cid.toString();
       const canvasSchemaCid = (
         await encodeSchema(CANVAS_SCHEMA)
@@ -287,18 +269,7 @@ describe(
           schemaCid: mdSchemaCid,
           appRef: "md-editor",
         });
-      const registerSkill = async () => {
-        const mdSkillCid = await createSkillBundleInStore(
-          store,
-          "markdown-authoring",
-          "How to author clean Markdown documents.",
-        );
-        await service.createMcpBackend().skillSet({
-          name: "markdown-authoring",
-          cid: mdSkillCid,
-          schemaCid: mdSchemaCid,
-        });
-      };
+      const registerSkill = async () => Promise.resolve();
       const createSample = () =>
         createDataBundleInStore(store, MARKDOWN_SCHEMA, "# Hello World\n");
 
@@ -508,9 +479,6 @@ describe(
       expect(mdBinding.bundleType).toBeUndefined();
       expect(mdBinding.schemaTitle).toBe("Markdown Document");
       expect((mdBinding.candidateApps as unknown[]).length).toBe(2);
-      expect((mdBinding.skill as { name: string }).name).toBe(
-        "markdown-authoring",
-      );
       expect(JSON.stringify(bindAllData)).not.toContain(
         "Detailed instructions body",
       );
@@ -566,12 +534,10 @@ describe(
         bundleType: BundleType | null;
         defaultApp: { cid: string } | null;
         candidateApps: Array<{ cid: string }>;
-        skill: { getHint: string } | null;
       };
       expect(biData.bundleType?.contentType).toBe("text/markdown");
       expect(biData.defaultApp?.cid).toBe(editorCid);
       expect(biData.candidateApps).toHaveLength(2);
-      expect(biData.skill?.getHint).toContain("skill_get");
       expect(
         (biBuiltin.structuredContent as { bundleType: BundleType | null })
           .bundleType?.contentType,
@@ -622,9 +588,6 @@ describe(
       expect(resData.appTitle).toBe("Markdown Editor");
       expect(resData.metadataAvailable).toBe(true);
       expect((resData.candidateApps as unknown[]).length).toBe(2);
-      expect((resData.skill as { name: string }).name).toBe(
-        "markdown-authoring",
-      );
     });
 
     it("UT-MCP-03: app_rm rejects stale expectedCid and reports referenced bindings and warning", async () => {

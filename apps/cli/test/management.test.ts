@@ -4,7 +4,7 @@ import { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import { base58btc } from "multiformats/bases/base58";
 import { sha256 } from "multiformats/hashes/sha2";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli, help, parse } from "../src/cli.js";
 import {
@@ -24,17 +24,12 @@ import { DaemonService } from "../src/daemon-api.js";
 import { SessionRegistry } from "../src/daemon-session-registry.js";
 import { DaemonTelemetry } from "../src/daemon-telemetry.js";
 import { appSchemaCid } from "../src/space.js";
-import { appBuiltinAlias } from "../src/app-definition.js";
-import { builtinContent } from "../src/builtins.js";
-import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import * as swarmModule from "../src/swarm.js";
 import {
   SwarmDirectoryAggregator,
   type BindingDirectoryEntry,
   type BindingsDirectoryListResult,
 } from "../src/swarm-directory.js";
-import * as templatePresentation from "../src/template-presentation.js";
-import * as skillsModule from "../src/skills.js";
 import { fixture, cli, record, importFiles } from "./helpers.js";
 
 function bindingDirectoryItem(
@@ -68,7 +63,6 @@ function bindingDirectoryItem(
       metadataAvailable: false,
     },
     candidateApps: [],
-    skill: null,
     metadataAvailable: false,
   };
 }
@@ -103,8 +97,6 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       "swarm",
       "app",
       "binding",
-      "template",
-      "skill",
       "bundle",
       "store",
       "profile",
@@ -145,8 +137,7 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       ["fs", "ls"],
       ["fs", "set", "x", cid],
       ["fs", "search", "x"],
-      ["template", "list"],
-      ["skill", "sync"],
+      ["app", "list"],
       ["binding", "list"],
       ["swarm", "member", "list"],
       ["fs", "get", cid],
@@ -203,81 +194,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
-  it("uses the current or explicitly selected Swarm and preserves Skills JSON on partial failure", async () => {
-    const current =
-      "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const explicit =
-      "https://pointer.example/v1/1111111111111111/3333333333333333";
-    const state = new State(work.stateDir);
-    state.setConfig("swarm.default", current);
-    state.close();
-    vi.spyOn(swarmModule, "swarmTypeSkills").mockResolvedValue([]);
-    const managed = vi
-      .spyOn(skillsModule, "manageSkills")
-      .mockImplementation((_context, swarm, options) => {
-        options.preview("Pinned installer preview");
-        return Promise.resolve({
-          swarm,
-          installer: "skills@1.9.1",
-          agents: [...options.agents],
-          dryRun: options.dryRun,
-          items: [],
-          orphaned: [],
-          results: [],
-          ok: !options.sync,
-        });
-      });
-    const listed = await cli(work.stateDir, ["skill", "list", "--json"]);
-    expect(listed.code, listed.err).toBe(0);
-    expect(JSON.parse(listed.out)).toMatchObject({ swarm: current, ok: true });
-    const synced = await cli(work.stateDir, [
-      "skill",
-      "sync",
-      "ipab",
-      "--swarm",
-      explicit,
-      "--agent",
-      "github-copilot",
-      "--dry-run",
-      "--json",
-    ]);
-    expect(synced.code).toBe(1);
-    expect(JSON.parse(synced.out)).toMatchObject({
-      swarm: explicit,
-      agents: ["github-copilot"],
-      dryRun: true,
-      ok: false,
-    });
-    expect(synced.out).not.toContain("Pinned installer preview");
-    expect(synced.err).toContain("Pinned installer preview");
-    expect(managed.mock.calls[1]?.[2]).toMatchObject({
-      sync: true,
-      names: ["ipab"],
-      dryRun: true,
-      yes: false,
-    });
-  });
-
-  it("defaults to built-in local Swarm when discovering or syncing Skills", async () => {
-    const managed = vi.spyOn(skillsModule, "manageSkills").mockResolvedValue({
-      swarm: LOCAL_SWARM_URL,
-      installer: "npx",
-      agents: [],
-      dryRun: false,
-      items: [],
-      orphaned: [],
-      results: [],
-      ok: true,
-    });
-    for (const command of ["list", "sync"]) {
-      const response = await cli(work.stateDir, ["skill", command]);
-      expect(response.code, response.err).toBe(0);
-    }
-    expect(managed).toHaveBeenCalledTimes(2);
-    expect(managed.mock.calls[0]?.[1]).toBe(LOCAL_SWARM_URL);
-    expect(managed.mock.calls[1]?.[1]).toBe(LOCAL_SWARM_URL);
-  });
-
   it("leaves fresh state without a local registrations table", async () => {
     const state = new State(work.stateDir);
     expect(
@@ -295,271 +211,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(publication).not.toHaveBeenCalled();
   });
 
-  it("keeps personal profile reads Swarm-independent and exposes nonzero partial synchronization results in JSON", async () => {
-    const first =
-      "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const state = new State(work.stateDir);
-    state.registerSwarm(first, "work");
-    state.close();
-    const profile = {
-      publicKey: "A".repeat(43),
-      name: "Personal",
-      description: "Biography",
-      updatedAt: new Date().toISOString(),
-    };
-    const read = vi
-      .spyOn(swarmModule, "accountProfile")
-      .mockResolvedValue(profile);
-    const update = vi
-      .spyOn(swarmModule, "updateAccountProfile")
-      .mockResolvedValue({
-        profile: { ...profile, description: "" },
-        localPersisted: true,
-        swarms: [
-          { configUrl: first, synchronized: false, error: "Write failed" },
-          {
-            configUrl:
-              "https://pointer.example/v1/3333333333333333/4444444444444444",
-            synchronized: true,
-          },
-        ],
-      });
-    const result = await cli(work.stateDir, ["profile", "show", "--json"]);
-    expect(result.code, result.err).toBe(0);
-    expect(JSON.parse(result.out)).toMatchObject({
-      scope: "account",
-      profile,
-      localPersisted: true,
-    });
-    expect(read).toHaveBeenCalledOnce();
-    expect(update).not.toHaveBeenCalled();
-    const partial = await cli(work.stateDir, [
-      "profile",
-      "set",
-      "--description",
-      "",
-      "--json",
-    ]);
-    expect(partial.code).toBe(1);
-    expect(JSON.parse(partial.out)).toMatchObject({
-      localPersisted: true,
-      swarms: [
-        { configUrl: first, synchronized: false },
-        { synchronized: true },
-      ],
-    });
-    expect(update.mock.calls[0]![1]).toEqual({ description: "" });
-    expect(partial.err).toContain("Profile saved locally");
-    expect(partial.err).toContain("Retry");
-  });
-
-  it("selects only the saved or explicit template Swarm and emits consistent item metadata", async () => {
-    const first =
-      "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const second =
-      "https://pointer.example/v1/3333333333333333/4444444444444444";
-    const list = vi.spyOn(swarmModule, "swarmTemplates");
-    const preview = vi
-      .spyOn(templatePresentation, "templateOutputTree")
-      .mockResolvedValue({
-        entries: [{ path: "README.md", kind: "file" }],
-        truncated: undefined,
-      });
-    const defaultLocal = await cli(work.stateDir, ["template", "list"]);
-    expect(defaultLocal.code, defaultLocal.err).toBe(0);
-    expect(list).toHaveBeenCalledWith(expect.anything(), LOCAL_SWARM_URL);
-    list.mockClear();
-    const state = new State(work.stateDir);
-    state.registerSwarm(first, "work");
-    state.registerSwarm(second, "team");
-    state.setConfig("swarm.default", second);
-    state.close();
-    const item = {
-      swarm: second,
-      templatePath: "custom/templates",
-      metaCid: another,
-      name: "custom/templates/team/node",
-      selector: "team/node",
-      reference: swarmModule.formatNameReference(
-        second,
-        "custom/templates/team/node",
-      ),
-      targetCid: another,
-      templateCid: another,
-      typeCid: another,
-      title: "Test Template",
-      description: "Template metadata",
-      definition: {
-        version: 1 as const,
-        root: "project" as const,
-        render: { suffix: ".liquid" as const },
-        parameters: {},
-      },
-      parameters: {},
-    };
-    list.mockResolvedValue([item]);
-    const result = await cli(work.stateDir, [
-      "template",
-      "list",
-      "--no-refresh",
-      "--json",
-    ]);
-    expect(result.code, result.err).toBe(0);
-    expect(JSON.parse(result.out)).toEqual({ items: [item] });
-    expect(list).toHaveBeenLastCalledWith(
-      expect.objectContaining({ forceRefresh: false }),
-      second,
-    );
-    const text = await cli(work.stateDir, ["template", "list"]);
-    expect(text.code, text.err).toBe(0);
-    for (const value of ["Swarm: team", second, "Templates: 1", item.selector])
-      expect(text.out).toContain(value);
-    list.mockResolvedValueOnce([]);
-    const empty = await cli(work.stateDir, ["template", "list"]);
-    expect(empty.code, empty.err).toBe(0);
-    expect(empty.out).toContain("Templates: 0");
-    expect(empty.out).toContain("ipab template publish NAME SOURCE");
-    expect(preview).not.toHaveBeenCalled();
-    const jsonShow = await cli(work.stateDir, [
-      "template",
-      "show",
-      "team/node",
-      "--json",
-    ]);
-    expect(JSON.parse(jsonShow.out)).toEqual(item);
-    expect(preview).not.toHaveBeenCalled();
-    const shown = await cli(work.stateDir, [
-      "template",
-      "show",
-      "team/node",
-      "--swarm",
-      "work",
-      "--refresh",
-    ]);
-    expect(shown.code, shown.err).toBe(0);
-    expect(list).toHaveBeenLastCalledWith(
-      expect.objectContaining({ forceRefresh: true }),
-      first,
-      "team/node",
-    );
-    for (const text of [
-      item.title,
-      item.description,
-      item.name,
-      "Parameters",
-      "Create a project",
-      "Output files (from project/)",
-      "Versions",
-      "Swarm: work",
-      "README.md",
-    ])
-      expect(shown.out).toContain(text);
-    expect(shown.out).not.toContain("Definition:");
-    expect(shown.out).not.toContain("Meta CID:");
-    expect(shown.out).not.toContain("Target CID");
-    expect(preview).toHaveBeenCalledTimes(1);
-    expect(shown.out).toBe(
-      [
-        "team/node — Test Template",
-        "Template metadata",
-        "",
-        "Location",
-        "  Swarm: work",
-        "  Name: custom/templates/team/node",
-        "",
-        `Create a project (${process.platform === "win32" ? "PowerShell" : "POSIX shell"})`,
-        `  ipab template render '${swarmModule.formatNameReference("work", item.name)}' 'my-project' --swarm 'work'`,
-        "  Replace example parameter values as needed. No code is run by show.",
-        "",
-        "Parameters",
-        "No parameters declared.",
-        "Required means an input is needed when no default is declared.",
-        "",
-        "Output files (from project/)",
-        "  my-project/",
-        "    README.md",
-        "",
-        "Versions",
-        `  Template CID: ${another}`,
-        `  Reference: ${swarmModule.formatNameReference("work", item.name)}`,
-      ].join("\n"),
-    );
-    preview.mockResolvedValueOnce({
-      entries: [],
-      truncated: "entry limit (64)",
-    });
-    list.mockResolvedValueOnce([{ ...item, targetCid: schema }]);
-    const wrapped = await cli(work.stateDir, ["template", "show", "team/node"]);
-    expect(wrapped.out).toContain(`Target CID (--expect): ${schema}`);
-    expect(wrapped.out).toContain(
-      "... truncated: entry limit (64); more files may exist.",
-    );
-    preview.mockRejectedValueOnce(new Error("preview source unavailable"));
-    const failedShow = await cli(work.stateDir, [
-      "template",
-      "show",
-      "team/node",
-    ]);
-    expect(failedShow.code).not.toBe(0);
-    expect(failedShow.err).toContain("preview source unavailable");
-    expect(failedShow.out).toBe("");
-    const fallbackUrl =
-      "https://pointer.example/v1/5555555555555555/6666666666666666";
-    const fallback = await cli(work.stateDir, [
-      "template",
-      "show",
-      "team/node",
-      "--swarm",
-      fallbackUrl,
-    ]);
-    expect(fallback.code, fallback.err).toBe(0);
-    expect(fallback.out).toContain(`Swarm: ${fallbackUrl}`);
-    expect(fallback.out).toContain(`--swarm '${fallbackUrl}'`);
-    const previewCount = preview.mock.calls.length;
-    const removed = {
-      swarm: second,
-      templatePath: item.templatePath,
-      metaCid: item.metaCid,
-      selector: item.selector,
-      name: item.name,
-      reference: item.reference,
-      targetCid: item.targetCid,
-    };
-    const remove = vi
-      .spyOn(swarmModule, "removeSwarmTemplate")
-      .mockResolvedValue(removed);
-    const removal = await cli(work.stateDir, [
-      "template",
-      "rm",
-      item.selector,
-      "--expect",
-      another,
-      "--json",
-    ]);
-    expect(removal.code, removal.err).toBe(0);
-    expect(JSON.parse(removal.out)).toEqual({ removed });
-    expect(remove).toHaveBeenCalledWith(
-      expect.anything(),
-      second,
-      item.selector,
-      another,
-    );
-    const set = vi
-      .spyOn(swarmModule, "setSwarmTemplate")
-      .mockResolvedValue(item);
-    expect(
-      (await cli(work.stateDir, ["template", "publish", "team/node", another]))
-        .code,
-    ).toBe(0);
-    expect(set).toHaveBeenCalledWith(
-      expect.anything(),
-      second,
-      "team/node",
-      another,
-      undefined,
-    );
-    expect(preview).toHaveBeenCalledTimes(previewCount);
-  });
   it("lists only the current or selected Swarm with a useful summary and unchanged JSON", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
@@ -1021,74 +672,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       state.close();
     }
   });
-  it("gets an explicitly cached Skill CID offline without a runtime builtin source", async () => {
-    const contentConfig = join(work.root, "get-store.json");
-    await writeFile(
-      contentConfig,
-      JSON.stringify({
-        backend: "local",
-        dataDir: join(work.root, "get-blocks"),
-      }),
-    );
-    vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
-    const fetcher = vi
-      .spyOn(globalThis, "fetch")
-      .mockRejectedValue(new Error("Network must not be used for builtin get"));
-    const seed = await seedSkillSource();
-    const cached = new IpfsStore({ dataDir: join(work.root, "get-blocks") });
-    try {
-      for (const [cid, data] of seed.blocks)
-        await cached.put(CID.parse(cid), data);
-    } finally {
-      await cached.close();
-    }
-    const removed = await cli(work.stateDir, [
-      "fs",
-      "get",
-      "builtin:skill.ipab",
-    ]);
-    expect(removed.code).not.toBe(0);
-    {
-      const byCid = await cli(work.stateDir, ["fs", "get", seed.cid, "--json"]);
-      expect(byCid.code, byCid.err).toBe(0);
-      const result = JSON.parse(byCid.out) as { destination: string };
-      try {
-        expect(JSON.parse(byCid.out)).toMatchObject({
-          cid: seed.cid,
-          targetCid: seed.cid,
-          destination: result.destination,
-        });
-        const bundled = await bundledSkillSource();
-        for (const path of ["SKILL.md", "references/USAGE.md"])
-          expect(await readFile(join(result.destination, path))).toEqual(
-            Buffer.from(bundled.files.get(path)!),
-          );
-        const rebuilt = await cli(work.stateDir, [
-          "bundle",
-          "build",
-          result.destination,
-          "--no-import",
-          "--output",
-          join(work.root, "skill.car"),
-          "--json",
-        ]);
-        expect(rebuilt.code, rebuilt.err).toBe(0);
-        expect(JSON.parse(rebuilt.out)).toMatchObject({ cid: seed.cid });
-      } finally {
-        await rm(result.destination, { recursive: true, force: true });
-      }
-    }
-    expect(fetcher).not.toHaveBeenCalled();
-    const store = new IpfsStore({
-      dataDir: join(work.root, "get-blocks"),
-    });
-    try {
-      expect((await store.usage()).cachedBytes).toBeGreaterThan(0);
-    } finally {
-      await store.close();
-    }
-  });
-
   it("safely ignores retired pointers configuration fields in user config and state database", async () => {
     const { validateUserConfig } = await import("../src/config.js");
     expect(
@@ -1891,46 +1474,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     reopened.close();
   });
 
-  it("runtime builtin Skill pins are removed while exact type aliases remain read-only", async () => {
-    const builtins = await builtinContent();
-    expect(Object.keys(builtins)).toEqual(["blocks"]);
-    expect(builtins.blocks.size).toBe(2);
-    const configured = new State(work.stateDir);
-    configured.setConfig(
-      "swarm.default",
-      "https://pointer.example/v1/1111111111111111/2222222222222222",
-    );
-    configured.close();
-    vi.spyOn(swarmModule, "setSwarmAssociation").mockImplementation(
-      (_context, _url, association) => Promise.resolve(association),
-    );
-    expect(
-      (await cli(work.stateDir, ["binding", "set", appBuiltinAlias, another]))
-        .out,
-    ).toContain(schema);
-    const state = new State(work.stateDir);
-    expect(
-      state.db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name='aliases'",
-        )
-        .get(),
-    ).toBeUndefined();
-    state.close();
-    for (const args of [
-      ["pin", "add", appBuiltinAlias, another],
-      ["pin", "delete", appBuiltinAlias],
-      ["pin", "rename", appBuiltinAlias, "new-name"],
-      ["pin", "rename", "reader", appBuiltinAlias],
-      ["pin", "list"],
-      ["pin", "show", "builtin:skill.ipab"],
-      ["pin", "show", appBuiltinAlias],
-    ]) {
-      const response = await cli(work.stateDir, args);
-      expect(response.code).toBe(2);
-    }
-  });
-
   it("defaults registry operations to the built-in local Swarm when none is explicitly selected", async () => {
     const list = vi
       .spyOn(SwarmDirectoryAggregator.prototype, "listBindings")
@@ -2548,121 +2091,6 @@ describe(
       ).toBe(2);
       const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
       expect((await cli(work.stateDir, ["pin", "show", cid])).code).toBe(2);
-    });
-
-    it("rejects removed pin and swarm subcommands", async () => {
-      const url =
-        "https://pointer.example/v1/1111111111111111/2222222222222222";
-      const otherUrl =
-        "https://pointer.example/v1/3333333333333333/4444444444444444";
-      const headCid =
-        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-      const stPin = new State(work.stateDir);
-      stPin.registerSwarm(url, "team");
-      stPin.close();
-      expect((await cli(work.stateDir, ["pin", "list"])).code).toBe(2);
-
-      expect(
-        (await cli(work.stateDir, ["swarm", "remove-member", "A".repeat(43)]))
-          .code,
-      ).not.toBe(0);
-      expect((await cli(work.stateDir, ["swarm", "resume"])).code).not.toBe(0);
-      expect(
-        (await cli(work.stateDir, ["swarm", "request-export"])).code,
-      ).not.toBe(0);
-
-      const stErr = new State(work.stateDir);
-      try {
-        expect(() => stErr.registerSwarm(LOCAL_SWARM_URL, "bad")).toThrow();
-        expect(() => stErr.registerSwarm(otherUrl, "local")).toThrow();
-        expect(() => stErr.setSwarm("team", otherUrl, otherUrl)).toThrow();
-        stErr.setConfig("history.enabled", false);
-      } finally {
-        stErr.close();
-      }
-      const logDisabled = await cli(work.stateDir, ["exec", "--log", headCid]);
-      expect(logDisabled.code).not.toBe(0);
-
-      // session list with MAX_SAFE_INTEGER limit, session rm with positional id, template list/show formatting
-      const maxLim = await cli(work.stateDir, [
-        "session",
-        "list",
-        "--all",
-        "--limit",
-        String(Number.MAX_SAFE_INTEGER),
-        "--json",
-      ]);
-      expect(maxLim.code, maxLim.err).toBe(0);
-
-      const remById = await cli(work.stateDir, [
-        "session",
-        "rm",
-        "nonexistent-run",
-        "--yes",
-        "--json",
-      ]);
-      expect(remById.code).not.toBe(0);
-
-      vi.spyOn(swarmModule, "swarmTemplates").mockResolvedValue([
-        {
-          swarm: otherUrl,
-          templatePath: "ipab/templates",
-          selector: "empty-desc",
-          name: "ipab/templates/empty-desc",
-          targetCid: headCid,
-          templateCid: headCid,
-          metaCid: headCid,
-          title: "Empty",
-          description: "",
-          parameters: {},
-          definition: { parameters: {} },
-          files: [],
-        },
-      ] as unknown as Awaited<ReturnType<typeof swarmModule.swarmTemplates>>);
-      const tplList = await cli(work.stateDir, [
-        "template",
-        "list",
-        "--swarm",
-        otherUrl,
-      ]);
-      expect(tplList.code, tplList.err).toBe(0);
-      expect(tplList.out).toContain("(no local alias)");
-      vi.spyOn(templatePresentation, "templateOutputTree").mockResolvedValue({
-        entries: [],
-        truncated: undefined,
-      });
-      const tplShow = await cli(work.stateDir, [
-        "template",
-        "show",
-        "empty-desc",
-        "--swarm",
-        otherUrl,
-      ]);
-      expect(tplShow.code, tplShow.err).toBe(0);
-      expect(tplShow.out).toContain("(No description.)");
-      expect(tplShow.out).toContain("(no output files)");
-
-      // binding set with named app reference (ipab://...)
-      vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
-        cid: headCid,
-        targetCid: headCid,
-      });
-      vi.spyOn(swarmModule, "setSwarmAssociation").mockResolvedValue({
-        schemaCid:
-          "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-        appCid: headCid,
-        argv: ["%"],
-      });
-      const regNamed = await cli(work.stateDir, [
-        "binding",
-        "set",
-        "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-        "ipab://team/apps/reader",
-        "--swarm",
-        url,
-        "--json",
-      ]);
-      expect(regNamed.code, regNamed.err).toBe(0);
     });
   },
 );

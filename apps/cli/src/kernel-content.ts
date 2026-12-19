@@ -435,6 +435,29 @@ export async function uploadCarWithProbe(
     };
   }
 
+  if (missingKeys.length === 0) {
+    const reprobe = await client.content.probe({ cids: [rootKey] }, callOpts);
+    if (reprobe.states[0] === "complete") {
+      return {
+        cid: rootKey,
+        protectedUntil: reprobe.protectedUntil,
+        uploadedBlocks: 0,
+        skippedComplete: skippedComplete + 1,
+        totalBlocks: visited.size,
+      };
+    }
+    const fallbackKeys = [...visited];
+    const fallbackCar = encodeCarBytes(rootCid, blocks, fallbackKeys);
+    const receipt = await client.uploadCar(fallbackCar, callOpts);
+    return {
+      cid: receipt.cid,
+      protectedUntil: receipt.protectedUntil,
+      uploadedBlocks: fallbackKeys.length,
+      skippedComplete,
+      totalBlocks: visited.size,
+    };
+  }
+
   const deltaCar = encodeCarBytes(rootCid, blocks, missingKeys);
   const receipt = await client.uploadCar(deltaCar, callOpts);
   return {

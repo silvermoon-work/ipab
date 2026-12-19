@@ -215,6 +215,76 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
     expect(uploadCarDelta).toHaveBeenCalledTimes(1);
   });
 
+  it("uploadCarWithProbe handles concurrent race where root is partial and all children become complete (ISS-005)", async () => {
+    const child = await makeRawBlock("race-child");
+    const dir = await makeDirBlock([
+      { name: "child.txt", cid: child.cid, size: child.bytes.byteLength },
+    ]);
+    const blocks = new Map<string, Uint8Array>([
+      [dir.cid.toString(), dir.bytes],
+      [child.cid.toString(), child.bytes],
+    ]);
+
+    // Case 1: Re-probe confirms root is now complete -> 0-block upload avoided.
+    const probeReprobeComplete = vi
+      .fn()
+      .mockResolvedValueOnce({
+        states: ["partial"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["complete"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["complete"],
+        protectedUntil: "2026-12-20T04:05:00.000Z",
+      });
+    const uploadNever = vi.fn();
+    const clientVerified = {
+      content: { probe: probeReprobeComplete },
+      uploadCar: uploadNever,
+    } as unknown as KernelClient;
+
+    const verified = await uploadCarWithProbe(clientVerified, dir.cid, blocks);
+    expect(verified.cid).toBe(dir.cid.toString());
+    expect(verified.uploadedBlocks).toBe(0);
+    expect(verified.protectedUntil).toBe("2026-12-20T04:05:00.000Z");
+    expect(uploadNever).not.toHaveBeenCalled();
+
+    // Case 2: Re-probe still not complete -> falls back to uploading full closure (never 0-block CAR).
+    const probeReprobeStillPartial = vi
+      .fn()
+      .mockResolvedValueOnce({
+        states: ["partial"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["complete"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["partial"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      });
+    const uploadFallback = vi.fn(() =>
+      Promise.resolve({
+        cid: dir.cid.toString(),
+        protectedUntil: "2026-12-20T04:10:00.000Z",
+      }),
+    );
+    const clientFallback = {
+      content: { probe: probeReprobeStillPartial },
+      uploadCar: uploadFallback,
+    } as unknown as KernelClient;
+
+    const fallback = await uploadCarWithProbe(clientFallback, dir.cid, blocks);
+    expect(fallback.cid).toBe(dir.cid.toString());
+    expect(fallback.uploadedBlocks).toBe(2);
+    expect(fallback.protectedUntil).toBe("2026-12-20T04:10:00.000Z");
+    expect(uploadFallback).toHaveBeenCalledTimes(1);
+  });
+
   it("fsLs follows ABI §4.2 pagination continuation and filters hidden entries", async () => {
     const dirCid =
       "bafybeid24s36f4da6pfcadpyzmnqgg5fscrbygy7x46hjenre73uttiykm";

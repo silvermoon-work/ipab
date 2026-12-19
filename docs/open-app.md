@@ -268,15 +268,18 @@ writable Swarm Target URIs. Layer 0 `@ipab/app-sdk` and Layer 1
   - Returns a discriminated `OpenSaveResult` with `isError: false`:
     - `saved`: `{ status: "saved", bundleCid, revision, uri }` — advances
       `confirmedCid` to `bundleCid`, clears `dirty`, clears any pending draft,
-      and keeps the Session open.
+      records an observable Session checkpoint `(bundleCid, revision)`
+      (deduplicated with explicit SDK checkpoint reports and persisted for
+      `session show` / `session_inspect` across daemon restarts, retaining up to
+      the latest 50 checkpoints), and keeps the Session open.
     - `unchanged`: `{ status: "unchanged", bundleCid, revision, uri }` — no
-      changes since `confirmedCid`.
+      changes since `confirmedCid`; does **not** append a Session checkpoint.
     - `conflict`:
       `{ status: "conflict", uri, baseCid, localCid, remoteCid, revision }` —
       returned on writable Target CAS mismatch; leaves the target untouched,
-      does **not** advance `confirmedCid`, keeps `localCid` retained locally,
-      and lets the View/Agent resolve the conflict (e.g. explicitly retrying
-      with `save({ expectCid: remoteCid })`).
+      does **not** advance `confirmedCid` or append a Session checkpoint, keeps
+      `localCid` retained locally, and lets the View/Agent resolve the conflict
+      (e.g. explicitly retrying with `save({ expectCid: remoteCid })`).
 - **Graceful `close`**: stops admitting writes, drains in-flight operations,
   submits `confirmedCid` (or `inputCid` if never saved) as the authoritative
   `outputCid`, flushes the reply over `ipab.mcp`, and closes the channel.

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -472,7 +473,9 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       const logfile = join(stateDir, "swarm-daemon", "daemon.log");
       await writeFile(logfile, "existing diagnostics\n");
       await expect(ensureDaemon(stateDir, {})).rejects.toThrow("Inspect");
-      expect(await readFile(logfile, "utf8")).toBe("existing diagnostics\n");
+      const savedLog = await readFile(logfile, "utf8");
+      expect(savedLog).toContain("existing diagnostics\n");
+      expect(savedLog).toContain("[daemon-launch] failed");
     },
   );
   it(
@@ -486,13 +489,13 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
         unref: vi.fn(),
         kill: vi.fn(),
       });
-      const realNow = Date.now.bind(Date);
-      const base = realNow();
+      const realPerfNow = performance.now.bind(performance);
+      const base = realPerfNow();
       let clockReads = 0;
       mocks.spawn.mockImplementation(() => {
-        // Arm the deadline clock only after acquiring the launch lock while keeping it monotonic.
-        vi.spyOn(Date, "now").mockImplementation(() =>
-          clockReads++ === 0 ? base : realNow() + 20_000,
+        // Arm the monotonic readiness clock only after acquiring the launch lock.
+        vi.spyOn(performance, "now").mockImplementation(() =>
+          clockReads++ <= 1 ? base : base + 35_000,
         );
         return child as unknown as ChildProcess.ChildProcess;
       });

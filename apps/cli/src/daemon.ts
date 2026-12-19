@@ -1,7 +1,15 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import {
+  appendFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+} from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
@@ -9,6 +17,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { HostError, object } from "./host-error.js";
@@ -314,9 +323,109 @@ export async function rotateDaemonLogIfOversized(
   }
 }
 
-export async function daemonClientEndpoint(
+export const DAEMON_READINESS_TIMEOUT_MS = 30_000;
+export const DAEMON_READINESS_POLL_INTERVAL_MS = 100;
+export const DAEMON_LAUNCH_LOCK_ATTEMPTS = 600;
+
+export type DaemonProbeFailureCategory =
+  | "endpoint_missing"
+  | "health_unreachable"
+  | "health_unauthorized"
+  | "health_http_error"
+  | "health_invalid_json"
+  | "health_identity_mismatch";
+
+export interface DaemonProbeOutcome {
+  readonly endpoint: DaemonClientEndpointInfo | null;
+  readonly category?: DaemonProbeFailureCategory;
+  readonly statusCode?: number;
+}
+
+export class DaemonReadinessTimeoutError extends HostError {
+  readonly elapsedMs: number;
+  readonly lastProbeCategory: DaemonProbeFailureCategory;
+  readonly lastStatusCode: number | undefined;
+
+  constructor(
+    elapsedMs: number,
+    lastProbeCategory: DaemonProbeFailureCategory,
+    lastStatusCode?: number,
+  ) {
+    super("Timed out waiting for daemon readiness.");
+    this.name = "DaemonReadinessTimeoutError";
+    this.elapsedMs = elapsedMs;
+    this.lastProbeCategory = lastProbeCategory;
+    this.lastStatusCode = lastStatusCode;
+  }
+}
+
+export interface WaitForDaemonReadinessOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  probe: () => Promise<DaemonProbeOutcome>;
+  checkLaunch?: () => void;
+  onProbeFailure?: (
+    category: DaemonProbeFailureCategory,
+    statusCode?: number,
+  ) => void;
+}
+
+export interface WaitForDaemonReadinessResult {
+  readonly endpoint: DaemonClientEndpointInfo;
+  readonly elapsedMs: number;
+}
+
+export async function waitForDaemonReadiness(
+  options: WaitForDaemonReadinessOptions,
+): Promise<WaitForDaemonReadinessResult> {
+  const timeoutMs = options.timeoutMs ?? DAEMON_READINESS_TIMEOUT_MS;
+  const pollIntervalMs =
+    options.pollIntervalMs ?? DAEMON_READINESS_POLL_INTERVAL_MS;
+  const now = options.now ?? (() => performance.now());
+  const sleep = options.sleep ?? ((ms: number) => delay(ms));
+  const startedAt = now();
+  const deadline = startedAt + timeoutMs;
+  let lastCategory: DaemonProbeFailureCategory = "endpoint_missing";
+  let lastStatusCode: number | undefined;
+
+  const runProbe = async (): Promise<DaemonClientEndpointInfo | null> => {
+    const outcome = await options.probe();
+    if (outcome.endpoint) return outcome.endpoint;
+    if (outcome.category) {
+      lastCategory = outcome.category;
+      lastStatusCode = outcome.statusCode;
+      options.onProbeFailure?.(outcome.category, outcome.statusCode);
+    }
+    return null;
+  };
+
+  for (;;) {
+    const live = await runProbe();
+    if (live) {
+      return {
+        endpoint: live,
+        elapsedMs: Math.max(0, Math.round(now() - startedAt)),
+      };
+    }
+    options.checkLaunch?.();
+    const remaining = deadline - now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(pollIntervalMs, remaining));
+  }
+
+  const elapsedMs = Math.max(0, Math.round(now() - startedAt));
+  throw new DaemonReadinessTimeoutError(
+    elapsedMs,
+    lastCategory,
+    lastStatusCode,
+  );
+}
+
+export async function probeDaemonClientEndpoint(
   stateDir: string,
-): Promise<DaemonClientEndpointInfo | null> {
+): Promise<DaemonProbeOutcome> {
   let raw: unknown;
   try {
     raw = await readPrivate<unknown>(
@@ -324,10 +433,14 @@ export async function daemonClientEndpoint(
       "endpoint.json",
     );
   } catch (cause) {
-    if (nodeError(cause, "ENOENT")) return null;
+    if (nodeError(cause, "ENOENT")) {
+      return { endpoint: null, category: "endpoint_missing" };
+    }
     throw cause;
   }
-  if (raw === undefined) return null;
+  if (raw === undefined) {
+    return { endpoint: null, category: "endpoint_missing" };
+  }
   const endpoint = object(raw, "daemon endpoint");
   if (
     !Number.isSafeInteger(endpoint.pid) ||
@@ -381,24 +494,39 @@ export async function daemonClientEndpoint(
       },
     );
   } catch {
-    return null;
+    return { endpoint: null, category: "health_unreachable" };
   }
-  if (response.status < 200 || response.status >= 300) return null;
+  if (response.status === 401 || response.status === 403) {
+    return {
+      endpoint: null,
+      category: "health_unauthorized",
+      statusCode: response.status,
+    };
+  }
+  if (response.status < 200 || response.status >= 300) {
+    return {
+      endpoint: null,
+      category: "health_http_error",
+      statusCode: response.status,
+    };
+  }
   let health: unknown;
   try {
     health = JSON.parse(response.body);
   } catch {
-    return null;
+    return { endpoint: null, category: "health_invalid_json" };
   }
-  if (typeof health !== "object" || health === null || Array.isArray(health))
-    return null;
+  if (typeof health !== "object" || health === null || Array.isArray(health)) {
+    return { endpoint: null, category: "health_invalid_json" };
+  }
   const record = health as Record<string, unknown>;
   if (
     record.pid !== pid ||
     typeof record.stateDir !== "string" ||
     !sameStateDir(record.stateDir, resolvedDir)
-  )
-    return null;
+  ) {
+    return { endpoint: null, category: "health_identity_mismatch" };
+  }
   if (record.api !== "v1")
     throw new HostError(
       `An older IPAB daemon (pid ${pid}) is running for this state directory without the v1 loopback API. Stop or restart the daemon and retry.`,
@@ -407,12 +535,20 @@ export async function daemonClientEndpoint(
       "daemon",
     );
   return {
-    pid,
-    port,
-    url: `http://127.0.0.1:${port}/`,
-    stateDir: resolvedDir,
-    token,
+    endpoint: {
+      pid,
+      port,
+      url: `http://127.0.0.1:${port}/`,
+      stateDir: resolvedDir,
+      token,
+    },
   };
+}
+
+export async function daemonClientEndpoint(
+  stateDir: string,
+): Promise<DaemonClientEndpointInfo | null> {
+  return (await probeDaemonClientEndpoint(stateDir)).endpoint;
 }
 
 export async function daemonEndpoint(
@@ -1288,137 +1424,241 @@ function tryLaunchDetachedWindowsDaemon(
     : undefined;
 }
 
+export interface EnsureDaemonOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  launchLockAttempts?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  probe?: (stateDir: string) => Promise<DaemonProbeOutcome>;
+  launchWindowsDetached?: (
+    executable: string,
+    args: readonly string[],
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    logfile: string,
+  ) => number | undefined;
+  spawnChild?: typeof spawn;
+  isAlive?: (pid: number) => boolean;
+  killProcessTree?: typeof killProcessTreeAsync;
+  platform?: NodeJS.Platform;
+}
+
+function formatProbeCategory(
+  category: DaemonProbeFailureCategory,
+  statusCode?: number,
+): string {
+  return statusCode !== undefined
+    ? `${category}(${String(statusCode)})`
+    : category;
+}
+
+async function appendRedactedLaunchDiagnostic(
+  logfile: string,
+  line: string,
+): Promise<void> {
+  const safeLine = redactText(line, [], { maxLength: 512 }).replace(
+    /[\r\n]+/g,
+    " ",
+  );
+  await appendFile(logfile, `${safeLine}\n`, "utf8").catch(() => {});
+}
+
 export async function ensureDaemon(
   stateDir: string,
   env: NodeJS.ProcessEnv,
   diagnostic?: (text: string) => void,
+  options: EnsureDaemonOptions = {},
 ): Promise<void> {
-  if (await daemonResponsive(stateDir)) return;
+  const probe = options.probe ?? probeDaemonClientEndpoint;
+  const now = options.now ?? (() => performance.now());
+  const sleep = options.sleep ?? ((ms: number) => delay(ms));
+  const timeoutMs = options.timeoutMs ?? DAEMON_READINESS_TIMEOUT_MS;
+  const pollIntervalMs =
+    options.pollIntervalMs ?? DAEMON_READINESS_POLL_INTERVAL_MS;
+  const launchLockAttempts =
+    options.launchLockAttempts ?? DAEMON_LAUNCH_LOCK_ATTEMPTS;
+  const checkAlive = options.isAlive ?? isProcessAlive;
+  const killTree = options.killProcessTree ?? killProcessTreeAsync;
+  const platform = options.platform ?? process.platform;
+  const launchWindows =
+    options.launchWindowsDetached ?? tryLaunchDetachedWindowsDaemon;
+  const spawnFn = options.spawnChild ?? spawn;
+
+  if ((await probe(stateDir)).endpoint) return;
   const resolvedStateDir = await ensureStateDirectory(stateDir);
   const directory = await privateDirectory(resolvedStateDir, "swarm-daemon");
   const launch = await privateDirectory(directory, "launch");
-  await withPrivateLock(launch, async () => {
-    if (await daemonResponsive(stateDir)) return;
-    const logfile = join(directory, "daemon.log");
-    await rotateDaemonLogIfOversized(logfile);
-    let log;
-    let created = false;
-    try {
-      log = await open(logfile, "ax", 0o600);
-      created = true;
-    } catch (cause) {
-      if (!nodeError(cause, "EEXIST")) throw cause;
-      await protectedPath(logfile);
-      log = await open(logfile, "a");
-    }
-    try {
-      if (created) await secureNew(logfile, false);
-    } catch (cause) {
-      await log.close();
-      throw cause;
-    }
-    const daemonArgs = [
-      fileURLToPath(new URL("../dist/main.js", import.meta.url)),
-      "--state-dir",
-      resolve(stateDir),
-      "daemon",
-      "run",
-    ];
-    const daemonCwd = fileURLToPath(new URL("..", import.meta.url));
-    const windowsDetachedPid =
-      process.platform === "win32"
-        ? tryLaunchDetachedWindowsDaemon(
-            process.execPath,
-            daemonArgs,
-            daemonCwd,
-            env,
-            logfile,
-          )
-        : undefined;
-    if (windowsDetachedPid !== undefined) {
-      await log.close();
+  await withPrivateLock(
+    launch,
+    async () => {
+      if ((await probe(stateDir)).endpoint) return;
+      const logfile = join(directory, "daemon.log");
+      await rotateDaemonLogIfOversized(logfile);
+      let log;
+      let created = false;
       try {
-        const deadline = Date.now() + 15_000;
-        do {
-          const live = await daemonEndpoint(stateDir);
-          if (live) {
-            diagnostic?.(
-              `IPAB daemon is running in the background. Log: ${logfile}`,
-            );
-            return;
-          }
-          if (!isProcessAlive(windowsDetachedPid)) {
-            throw new HostError("Daemon exited before readiness.");
-          }
-          await delay(100);
-        } while (Date.now() < deadline);
-        throw new HostError("Timed out waiting for daemon readiness.");
+        log = await open(logfile, "ax", 0o600);
+        created = true;
       } catch (cause) {
-        if (isProcessAlive(windowsDetachedPid)) {
-          await killProcessTreeAsync(windowsDetachedPid).catch(() => {});
-        }
-        const logTail = await readDaemonLogTail(logfile, 10);
-        throw new HostError(
-          `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
-        );
+        if (!nodeError(cause, "EEXIST")) throw cause;
+        await protectedPath(logfile);
+        log = await open(logfile, "a");
       }
-    }
-    const child = spawn(process.execPath, daemonArgs, {
-      env:
-        process.platform === "win32"
-          ? { ...env, IPAB_DAEMON_LOG_FILE: logfile }
-          : env,
-      cwd: daemonCwd,
-      detached: true,
-      windowsHide: true,
-      shell: false,
-      stdio:
-        process.platform === "win32" ? "ignore" : ["ignore", log.fd, log.fd],
-    });
-    child.unref();
-    let failure: Error | undefined;
-    const onError = (error: Error) => {
-      failure = error;
-    };
-    const onExit = (code: number | null) => {
-      failure = new HostError(
-        `Daemon exited before readiness (exit ${code ?? "signal"}).`,
-      );
-    };
-    child.once("error", onError);
-    child.once("exit", onExit);
-    try {
-      const deadline = Date.now() + 15_000;
-      do {
-        const live = await daemonEndpoint(stateDir);
-        if (live) {
+      try {
+        if (created) await secureNew(logfile, false);
+      } catch (cause) {
+        await log.close();
+        throw cause;
+      }
+      const daemonArgs = [
+        fileURLToPath(new URL("../dist/main.js", import.meta.url)),
+        "--state-dir",
+        resolve(stateDir),
+        "daemon",
+        "run",
+      ];
+      const daemonCwd = fileURLToPath(new URL("..", import.meta.url));
+      const windowsDetachedPid =
+        platform === "win32"
+          ? launchWindows(process.execPath, daemonArgs, daemonCwd, env, logfile)
+          : undefined;
+      if (windowsDetachedPid !== undefined) {
+        await log.close();
+        const attemptStartMs = now();
+        let lastProbeCategory: DaemonProbeFailureCategory = "endpoint_missing";
+        let lastProbeStatus: number | undefined;
+        try {
+          await waitForDaemonReadiness({
+            timeoutMs,
+            pollIntervalMs,
+            now,
+            sleep,
+            probe: () => probe(stateDir),
+            checkLaunch: () => {
+              if (!checkAlive(windowsDetachedPid)) {
+                throw new HostError("Daemon exited before readiness.");
+              }
+            },
+            onProbeFailure: (category, statusCode) => {
+              lastProbeCategory = category;
+              lastProbeStatus = statusCode;
+            },
+          });
           diagnostic?.(
             `IPAB daemon is running in the background. Log: ${logfile}`,
           );
           return;
-        }
-        if (failure) throw failure;
-        await delay(100);
-      } while (Date.now() < deadline);
-      throw new HostError("Timed out waiting for daemon readiness.");
-    } catch (cause) {
-      if (child.pid && child.exitCode === null && child.signalCode === null) {
-        if (isProcessAlive(child.pid)) {
-          await killProcessTreeAsync(child.pid, child).catch(() => {});
-        } else {
-          child.kill();
+        } catch (cause) {
+          if (checkAlive(windowsDetachedPid)) {
+            await killTree(windowsDetachedPid).catch(() => {});
+          }
+          const elapsedMs = Math.max(0, Math.round(now() - attemptStartMs));
+          const safeCause = redactText(
+            cause instanceof Error ? cause.message : String(cause),
+            [],
+            { maxLength: 512 },
+          );
+          const launchSummary = `branch=windows-wmi pid=${String(windowsDetachedPid)} elapsedMs=${String(elapsedMs)} lastProbe=${formatProbeCategory(lastProbeCategory, lastProbeStatus)}`;
+          await appendRedactedLaunchDiagnostic(
+            logfile,
+            `[daemon-launch] failed ${launchSummary} reason=${safeCause}`,
+          );
+          const logTail = redactText(await readDaemonLogTail(logfile, 10), [], {
+            maxLength: 4096,
+          });
+          throw new HostError(
+            `Could not start background IPAB daemon. Inspect ${logfile}. ${safeCause} (${launchSummary})${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
+          );
         }
       }
-      const logTail = await readDaemonLogTail(logfile, 10);
-      throw new HostError(
-        `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
-      );
-    } finally {
-      child.removeListener("error", onError);
-      child.removeListener("exit", onExit);
-      await log.close();
-    }
-  });
+      const child: ChildProcess = spawnFn(process.execPath, daemonArgs, {
+        env:
+          platform === "win32"
+            ? { ...env, IPAB_DAEMON_LOG_FILE: logfile }
+            : env,
+        cwd: daemonCwd,
+        detached: true,
+        windowsHide: true,
+        shell: false,
+        stdio: platform === "win32" ? "ignore" : ["ignore", log.fd, log.fd],
+      });
+      child.unref();
+      let failure: Error | undefined;
+      const onError = (error: Error) => {
+        failure = error;
+      };
+      const onExit = (code: number | null) => {
+        failure = new HostError(
+          `Daemon exited before readiness (exit ${code ?? "signal"}).`,
+        );
+      };
+      child.once("error", onError);
+      child.once("exit", onExit);
+      const attemptStartMs = now();
+      let lastProbeCategory: DaemonProbeFailureCategory = "endpoint_missing";
+      let lastProbeStatus: number | undefined;
+      let logClosed = false;
+      const closeLog = async () => {
+        if (!logClosed) {
+          logClosed = true;
+          await log.close();
+        }
+      };
+      try {
+        await waitForDaemonReadiness({
+          timeoutMs,
+          pollIntervalMs,
+          now,
+          sleep,
+          probe: () => probe(stateDir),
+          checkLaunch: () => {
+            if (failure) throw failure;
+          },
+          onProbeFailure: (category, statusCode) => {
+            lastProbeCategory = category;
+            lastProbeStatus = statusCode;
+          },
+        });
+        diagnostic?.(
+          `IPAB daemon is running in the background. Log: ${logfile}`,
+        );
+        return;
+      } catch (cause) {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          if (checkAlive(child.pid)) {
+            await killTree(child.pid, child).catch(() => {});
+          } else {
+            child.kill();
+          }
+        }
+        await closeLog();
+        const elapsedMs = Math.max(0, Math.round(now() - attemptStartMs));
+        const safeCause = redactText(
+          cause instanceof Error ? cause.message : String(cause),
+          [],
+          { maxLength: 512 },
+        );
+        const launchSummary = `branch=spawn pid=${child.pid !== undefined ? String(child.pid) : "none"} elapsedMs=${String(elapsedMs)} lastProbe=${formatProbeCategory(lastProbeCategory, lastProbeStatus)}`;
+        await appendRedactedLaunchDiagnostic(
+          logfile,
+          `[daemon-launch] failed ${launchSummary} reason=${safeCause}`,
+        );
+        const logTail = redactText(await readDaemonLogTail(logfile, 10), [], {
+          maxLength: 4096,
+        });
+        throw new HostError(
+          `Could not start background IPAB daemon. Inspect ${logfile}. ${safeCause} (${launchSummary})${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
+        );
+      } finally {
+        child.removeListener("error", onError);
+        child.removeListener("exit", onExit);
+        await closeLog();
+      }
+    },
+    undefined,
+    launchLockAttempts,
+  );
 }
 
 export interface DaemonStartResult {

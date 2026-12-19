@@ -2517,3 +2517,300 @@ describe(
     });
   },
 );
+
+describe(
+  "BUG-005: standard Open App save checkpoint observation",
+  { tags: ["mock"] },
+  () => {
+    const CID_B = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    const CID_C = "bafybeihr44popgdmjmkomrpqpv527fclqiceplldw5s3q2man65j272hk4";
+
+    it("records checkpoints for both bare and writable Open save results, deduplicates with SDK reports in either order, and ignores non-saved/invalid/exec calls", async () => {
+      const dir = await makeTempDir("bug005-save-history");
+      await privateDirectory(dir, "swarm-daemon");
+      let currentMs = Date.parse("2026-12-19T10:00:00.000Z");
+      const nextSaveResponses: Array<{
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+      }> = [];
+
+      const makeStubClient = (): DownstreamMcpClient => ({
+        listTools: () =>
+          Promise.resolve({
+            tools: [
+              {
+                name: "update_document",
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "save",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          }),
+        listResources: () => Promise.resolve({ resources: [] }),
+        callTool: ({ name }) => {
+          if (name === "update_document") {
+            return Promise.resolve({
+              content: [{ type: "text", text: "dirty" }],
+              structuredContent: { revision: 1, dirty: true },
+            });
+          }
+          const next = nextSaveResponses.shift() ?? {
+            structuredContent: {
+              status: "unchanged",
+              bundleCid: CID_B,
+              revision: 1,
+              uri: null,
+            },
+          };
+          return Promise.resolve({
+            content: [{ type: "text", text: "save" }],
+            ...(next.isError ? { isError: true } : {}),
+            ...(next.structuredContent
+              ? { structuredContent: next.structuredContent }
+              : {}),
+          });
+        },
+        readResource: () => Promise.resolve({ contents: [] }),
+        close: () => Promise.resolve(),
+      });
+
+      const runHost = new FakeSessionRunHost();
+      const reg = new SessionRegistry({
+        stateDir: dir,
+        now: () => currentMs,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp(),
+        createDownstreamClient: () => Promise.resolve(makeStubClient()),
+      });
+      await reg.init();
+
+      // 1. Bare CID Open session: save result first, then duplicate SDK checkpoint report -> single entry preserving first createdAt.
+      const bareOpened = await reg.openSession({ target: FAKE_BUNDLE_CID });
+      const bareSid = bareOpened.session.sessionId;
+      const bareRunId = bareOpened.session.runId!;
+
+      // Dirty edit must add zero checkpoints.
+      await reg.callTool(bareSid, "update_document", {});
+      expect(reg.getSessionDetail(bareSid)?.checkpoints).toEqual([]);
+
+      // Invalid / non-saved results must add zero checkpoints.
+      nextSaveResponses.push(
+        {
+          structuredContent: {
+            status: "unchanged",
+            bundleCid: CID_B,
+            revision: 1,
+            uri: null,
+          },
+        },
+        {
+          structuredContent: {
+            status: "conflict",
+            uri: "ipab://local/notes/a",
+            baseCid: FAKE_BUNDLE_CID,
+            localCid: CID_B,
+            remoteCid: CID_C,
+            revision: 1,
+          },
+        },
+        {
+          isError: true,
+          structuredContent: {
+            status: "saved",
+            bundleCid: CID_B,
+            revision: 1,
+            uri: null,
+          },
+        },
+        {
+          structuredContent: {
+            status: "saved",
+            bundleCid: "not-a-valid-cid",
+            revision: 1,
+            uri: null,
+          },
+        },
+        {
+          structuredContent: {
+            status: "saved",
+            bundleCid: CID_B,
+            revision: -1,
+            uri: null,
+          },
+        },
+        {
+          structuredContent: {
+            status: "saved",
+            bundleCid: CID_B,
+            revision: 1.5,
+            uri: null,
+          },
+        },
+        {
+          structuredContent: {
+            status: "saved",
+            bundleCid: CID_B,
+            revision: 1,
+            uri: "https://example.invalid/notes/a",
+          },
+        },
+        {
+          structuredContent: {
+            status: "saved",
+            bundleCid: CID_B,
+            revision: 1,
+          },
+        },
+      );
+      for (let i = 0; i < 8; i++) {
+        await reg.callTool(bareSid, "save", {});
+      }
+      reg.notifyOpenTargetSaved(bareRunId, CID_B, CID_B);
+      expect(reg.getSessionDetail(bareSid)?.checkpoints).toEqual([]);
+
+      // Real bare save (uri: null) -> checkpoint recorded immediately & persisted before show.
+      const firstTimestamp = new Date(currentMs).toISOString();
+      nextSaveResponses.push({
+        structuredContent: {
+          status: "saved",
+          bundleCid: CID_B,
+          revision: 1,
+          uri: null,
+        },
+      });
+      await reg.callTool(bareSid, "save", {});
+      const bareAfterFirst = reg.getSessionDetail(bareSid)!;
+      expect(bareAfterFirst.checkpointsCount).toBe(1);
+      expect(bareAfterFirst.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: firstTimestamp },
+      ]);
+
+      // Later duplicate SDK report for (CID_B, 1) must preserve original createdAt & count 1.
+      currentMs += 5_000;
+      reg.reportOpenSessionMetadata(bareRunId, {
+        sequence: 1,
+        revision: 1,
+        status: "open",
+        inputCid: FAKE_BUNDLE_CID,
+        confirmedCid: CID_B,
+        lastSavedRevision: 1,
+        dirty: false,
+        changedFromInput: true,
+        checkpoint: { bundleCid: CID_B, revision: 1 },
+      });
+      expect(reg.getSessionDetail(bareSid)?.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: firstTimestamp },
+      ]);
+
+      // Distinct second save (CID_C, 2) -> appended in order.
+      currentMs += 5_000;
+      const secondTimestamp = new Date(currentMs).toISOString();
+      nextSaveResponses.push({
+        structuredContent: {
+          status: "saved",
+          bundleCid: CID_C,
+          revision: 2,
+          uri: null,
+        },
+      });
+      await reg.callTool(bareSid, "save", {});
+      expect(reg.getSessionDetail(bareSid)?.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: firstTimestamp },
+        { bundleCid: CID_C, revision: 2, createdAt: secondTimestamp },
+      ]);
+
+      // 2. Writable URI Open session: SDK checkpoint report arrives FIRST, then save tool returns -> still 1 entry, independent of bare session.
+      const writableOpened = await reg.openSession({
+        target: "ipab://local/notes/a",
+        swarm: "local",
+      });
+      const writableSid = writableOpened.session.sessionId;
+      const writableRunId = writableOpened.session.runId!;
+      expect(reg.getSessionDetail(writableSid)?.checkpoints).toEqual([]);
+
+      reg.reportOpenSessionMetadata(writableRunId, {
+        sequence: 1,
+        revision: 1,
+        status: "open",
+        inputCid: FAKE_BUNDLE_CID,
+        confirmedCid: CID_B,
+        lastSavedRevision: 1,
+        dirty: false,
+        changedFromInput: true,
+        checkpoint: { bundleCid: CID_B, revision: 1 },
+      });
+      const reportCreatedAt =
+        reg.getSessionDetail(writableSid)!.checkpoints[0]!.createdAt;
+
+      currentMs += 5_000;
+      nextSaveResponses.push({
+        structuredContent: {
+          status: "saved",
+          bundleCid: CID_B,
+          revision: 1,
+          uri: "ipab://local/notes/a",
+        },
+      });
+      await reg.callTool(writableSid, "save", {});
+      expect(reg.getSessionDetail(writableSid)?.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: reportCreatedAt },
+      ]);
+
+      // Writable save without prior SDK checkpoint report also records cleanly.
+      currentMs += 5_000;
+      const writableSecondTs = new Date(currentMs).toISOString();
+      nextSaveResponses.push({
+        structuredContent: {
+          status: "saved",
+          bundleCid: CID_C,
+          revision: 2,
+          uri: "ipab://local/notes/a",
+        },
+      });
+      await reg.callTool(writableSid, "save", {});
+      expect(reg.getSessionDetail(writableSid)?.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: reportCreatedAt },
+        { bundleCid: CID_C, revision: 2, createdAt: writableSecondTs },
+      ]);
+
+      // 3. Unrelated exec session with a tool named "save" must NOT record Open checkpoints.
+      const execSession = await reg.registerCliSession({
+        mode: "exec",
+        mcpUrl: "http://127.0.0.1:4999/mcp",
+      });
+      nextSaveResponses.push({
+        structuredContent: {
+          status: "saved",
+          bundleCid: CID_B,
+          revision: 1,
+          uri: null,
+        },
+      });
+      await reg.callTool(execSession.sessionId, "save", {});
+      expect(reg.getSessionDetail(execSession.sessionId)?.checkpoints).toEqual(
+        [],
+      );
+
+      // 4. Persisted checkpoints survive registry reload from disk.
+      const reloaded = new SessionRegistry({
+        stateDir: dir,
+        isProcessAlive: () => false,
+      });
+      await reloaded.init();
+      expect(reloaded.getSessionDetail(bareSid)?.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: firstTimestamp },
+        { bundleCid: CID_C, revision: 2, createdAt: secondTimestamp },
+      ]);
+      expect(reloaded.getSessionDetail(writableSid)?.checkpoints).toEqual([
+        { bundleCid: CID_B, revision: 1, createdAt: reportCreatedAt },
+        { bundleCid: CID_C, revision: 2, createdAt: writableSecondTs },
+      ]);
+
+      await reg.shutdown({ force: true });
+      await reloaded.shutdown({ force: true });
+    });
+  },
+);

@@ -855,8 +855,12 @@ ipab skill sync ipab --replace --yes
 Skills 子命令需要 Node >=22.20.0；其他 CLI 命令最低环境不变。
 真实安装调用精确固定的
 `npx --yes --package skills@1.9.1 skills add LOCAL --global --agent AGENT --skill NAME --copy --yes --json`；
-不自行安装、不假设 canonical 目录对所有 Agents 有效。确认前显示源、准确版本、
-CID、文件变更与目标目录；`--dry-run` 不调用 npx、不改全局 Skills。
+不自行安装、不假设 canonical 目录对所有 Agents 有效。确认前显示源、准确版本、CID、文件变更与目标目录；`skill list`
+与
+`skill sync --dry-run` 为纯只读操作：不创建 HOME 下 `.ipab/skills` 目录或锁文件
+（`operation.sqlite`）、不落盘暂存目录、不调用 npx、不写入归属账本，也不改
+动全局 Skills（若已有受保护账本则以只读方式校验并读取，缺失视为空、损坏或不
+安全权限则报错）。真实安装仅在授权应用阶段获取 HOME 锁并重新校验后再执行。
 非交互安装需要 `--yes`，仅跳过 IPAB 确认，不隐含覆盖授权。
 `skill sync --replace` 可显式覆盖选中目录的非托管内容和本地编辑；
 跨来源归属、未选目录、预览后的并发修改及 symlink／junction 仍受保护。
@@ -972,8 +976,12 @@ ipab daemon run      # 前台运行（不支持 --json）
 `flag > env > user > default`。
 状态目录由 `--state-dir` / `IPAB_STATE_DIR` 引导；Content Store 数据目录由
 `--store-data-dir` / `IPAB_STORE_DIR` 引导（用于沙箱隔离，无需依赖未公开的
-`TASK_CONTENT_CONFIG`）。Daemon 首次自启提示严格输出到 `stderr`；若启动失败，
-错误消息自动附带 `<state-dir>/swarm-daemon/daemon.log` 末尾诊断行。
+`TASK_CONTENT_CONFIG`）。同一客户端实例内的并发冷启动请求共享单次端点解析与
+Daemon 拉起（避免重复启动或矛盾诊断）；Daemon 首次自启提示严格输出到 `stderr`
+（绝不污染 `--json` 标准输出）。冷启动就绪轮询采用单调时钟与 30 秒上限（并在
+截止时刻执行末次已认证 `/health` 校验）；启动各阶段耗时与失败时的脱敏启动摘要
+（分支、PID、耗时与最后探活分类）均记录于受保护
+`<state-dir>/swarm-daemon/daemon.log`，并在启动失败时附带末尾脱敏诊断行。
 
 ## 会话、运行历史与隐私
 

@@ -65,6 +65,7 @@ import {
 } from "../swarm-directory.js";
 import { parseFsReadTarget, type SwarmFsStatResult } from "../swarm-fs-core.js";
 import { statDirectCidPath, statSwarmFsPath } from "../swarm-fs.js";
+import { resolveHubTemplateSelector } from "./hub-catalog.js";
 import {
   MAX_CARD_PREVIEW_BATCH_TARGETS,
   defined,
@@ -704,64 +705,135 @@ export class DaemonStoreAndCatalog {
       });
       try {
         let selectedTemplate = selector;
-        if (parseNameReference(selector)) {
-          const swarmUrl = swarm
-            ? this.ctx.state.resolveSwarm(swarm)
-            : undefined;
-          selectedTemplate = (
-            await resolveReference(
-              ctx,
-              selector,
-              swarmUrl,
-              (localRef) => this.ctx.state.resolve(localRef),
-              false,
-              "local-first",
-            )
-          ).cid;
-        } else {
-          let explicit = false;
-          try {
-            CID.parse(selector);
-            explicit = true;
-          } catch {
-            /* Not a CID. */
+        let bridgeOwner: Ownership | undefined;
+        const bridgeHubTemplate = async (
+          hubEntry: HubSwarmEntry,
+          templateCid: string,
+        ) => {
+          const canRetain =
+            typeof ctx.store.registerOwnerAsync === "function" &&
+            typeof this.ctx.state.saveHold === "function";
+          if (canRetain) {
+            const session = `template-render:${randomUUID()}`;
+            bridgeOwner = await Ownership.create(
+              this.ctx.state,
+              ctx.store,
+              session,
+              session,
+            );
+            await this.ctx.hubManager.bridgeCidToStore(
+              hubEntry,
+              templateCid,
+              ctx.store,
+              { signal, stageSession: session, owner: bridgeOwner },
+            );
+          } else {
+            await this.ctx.hubManager.bridgeCidToStore(
+              hubEntry,
+              templateCid,
+              ctx.store,
+              { signal },
+            );
           }
-          explicit ||= selector.toLowerCase().endsWith(".car");
-          if (!explicit) {
+        };
+        try {
+          const named = parseNameReference(selector);
+          if (named) {
+            const hubCandidateRef = named.swarm ?? swarm;
+            const hubEntry = hubCandidateRef
+              ? await this.ctx.hubManager.resolve(hubCandidateRef)
+              : undefined;
+            if (hubEntry) {
+              const resolved = await this.ctx.hubManager.resolvePath(
+                hubEntry.alias,
+                named.name,
+                {
+                  ...(refresh !== undefined ? { refresh } : {}),
+                  signal,
+                },
+              );
+              await bridgeHubTemplate(hubEntry, resolved.cid);
+              selectedTemplate = resolved.cid;
+            } else {
+              const swarmUrl = swarm
+                ? this.ctx.state.resolveSwarm(swarm)
+                : undefined;
+              selectedTemplate = (
+                await resolveReference(
+                  ctx,
+                  selector,
+                  swarmUrl,
+                  (localRef) => this.ctx.state.resolve(localRef),
+                  false,
+                  "local-first",
+                )
+              ).cid;
+            }
+          } else {
+            let explicit = false;
             try {
-              await lstat(selector);
+              CID.parse(selector);
               explicit = true;
-            } catch (cause) {
-              if (!nodeError(cause, "ENOENT") && !nodeError(cause, "ENOTDIR")) {
-                throw cause;
+            } catch {
+              /* Not a CID. */
+            }
+            explicit ||= selector.toLowerCase().endsWith(".car");
+            if (!explicit) {
+              try {
+                await lstat(selector);
+                explicit = true;
+              } catch (cause) {
+                if (
+                  !nodeError(cause, "ENOENT") &&
+                  !nodeError(cause, "ENOTDIR")
+                ) {
+                  throw cause;
+                }
+              }
+            }
+            if (!explicit) {
+              templateName(selector);
+              if (!swarm) {
+                throw new HostError(
+                  "Template selectors require a selected Swarm. Use --swarm or swarm use, or supply an explicit Bundle directory, CAR, exact CID or IPAB URI.",
+                );
+              }
+              const resolvedSwarm = await this.ctx.resolveTargetSwarm(swarm);
+              if (resolvedSwarm.kind === "hub") {
+                const templateCid =
+                  await this.ctx.hubManager.withVerifiedCatalogSession(
+                    resolvedSwarm.entry.alias,
+                    {
+                      ...(refresh !== undefined ? { refresh } : {}),
+                      signal,
+                    },
+                    (session) =>
+                      resolveHubTemplateSelector(session, selector, signal),
+                  );
+                await bridgeHubTemplate(resolvedSwarm.entry, templateCid);
+                selectedTemplate = templateCid;
+              } else {
+                selectedTemplate = await resolveTemplateSelector(
+                  ctx,
+                  selector,
+                  resolvedSwarm.url,
+                );
               }
             }
           }
-          if (!explicit) {
-            templateName(selector);
-            if (!swarm) {
-              throw new HostError(
-                "Template selectors require a selected Swarm. Use --swarm or swarm use, or supply an explicit Bundle directory, CAR, exact CID or IPAB URI.",
-              );
-            }
-            const swarmUrl = this.ctx.state.resolveSwarm(swarm);
-            selectedTemplate = await resolveTemplateSelector(
-              ctx,
-              selector,
-              swarmUrl,
-            );
-          }
+          return await initApp(name, destination, {
+            signal,
+            diagnostic: (text) => {
+              diagnostic(text);
+            },
+            resolveCid: (cid, options) =>
+              this.resolveCidWithBuiltins(cid, options, ctx.store),
+            template: selectedTemplate,
+            parameters,
+          });
+        } finally {
+          await bridgeOwner?.release().catch(() => {});
         }
-        return await initApp(name, destination, {
-          signal,
-          diagnostic: (text) => {
-            diagnostic(text);
-          },
-          resolveCid: (cid, options) =>
-            this.resolveCidWithBuiltins(cid, options, ctx.store),
-          template: selectedTemplate,
-          parameters,
-        });
       } finally {
         await this.ctx.finishSwarmContext(ctx);
       }
@@ -1078,7 +1150,6 @@ export class DaemonStoreAndCatalog {
   ): Promise<AppInspectResult> {
     const swarm = requireSwarmParam(body);
     const appRaw = requireString(body, "app");
-    const appLocalFallbackPath = optionalString(body, "appLocalFallbackPath");
     const refresh = optionalBoolean(body, "refresh") ?? false;
     const resolvedSwarm = await this.ctx.resolveTargetSwarm(swarm);
     const classified = classifyAppReference(appRaw);
@@ -1220,9 +1291,6 @@ export class DaemonStoreAndCatalog {
           );
         } catch (cause) {
           if (this.ctx.isPathNotFoundError(cause)) {
-            if (appLocalFallbackPath) {
-              return await inspectLocalPath(appLocalFallbackPath);
-            }
             throw this.ctx.bareAppNotFoundError(classified.name, [
               this.ctx.formatSwarmDisplayLabel(resolvedSwarm),
             ]);

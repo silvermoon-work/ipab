@@ -369,12 +369,13 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "CID   Exact CIDv1 to bind (mutually exclusive with --source)",
     ],
     options: [
-      "--source SOURCE    Local file, directory, or CAR to import and bind",
+      "--source SOURCE    Local file, directory, CAR, or ipab:// named snapshot source",
       "--expect OLD_CID   Compare-and-swap precondition on existing CID",
       "--replace          Overwrite an existing path without --expect",
     ],
     examples: [
       "ipab fs set docs/spec.md --source ./spec.md --replace",
+      "ipab fs set notes/copy --source ipab://local/notes/a",
       "ipab fs set apps/demo bafy... --swarm team",
     ],
   },
@@ -1608,7 +1609,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "none",
     acceptsJson: true,
     arguments: ["KEY    Configuration key", "VALUE  New value"],
-    examples: ["ipab config set history.limit 50"],
+    examples: [
+      "ipab config set history.limit 50",
+      "ipab config set swarm.default local",
+    ],
   },
   "config reset": {
     path: "config reset",

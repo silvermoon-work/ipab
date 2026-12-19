@@ -27,20 +27,22 @@ way. All App reference entrypoints (`ipab exec`, `session_exec`,
 explicit forms (`ipab://`, `ipfs://<CID>`, exact CID, and explicit local paths
 such as `./`, `../`, absolute paths, or `*.car`) are classified first; a valid
 bare `<name>` prioritizes `ipab/apps/<name>` (never hijacked by a same-named
-directory in the CLI cwd); for launch commands without an explicit `--swarm` /
-`swarm`, if the default Swarm is not `local` and lacks `ipab/apps/<name>`,
-resolution falls back to the `local` Swarm's `ipab/apps/<name>`, then to a CLI
-cwd fallback directory if present. `builtin://` URIs are strictly reserved for
-packaged kernel schemas (`builtin://schema/node-app.v1`,
-`builtin://schema/project-template.v1`); any `builtin://<app>` URI (including
-`builtin://console`) is rejected with `INVALID_BUILTIN_URI`. Local directory
-snapshots honor `.bundle-ignore` and validate the metadata, type and entry using
-the normal Bundle encoder. They do not compile source, generate a CAR in the
-source directory, publish (except explicit `binding set`), or write App edits
-back to the directory. Temporary ownership protects the snapshot through
-execution or registration and is then released; existing history retention rules
-apply. `--raw` has no additional effect on a local snapshot; refresh flags still
-control the Swarm registry lookup.
+directory in the CLI cwd); management commands (`app inspect`, `binding set`,
+and MCP `app_*`/`binding_*`, which default to effective `swarm.default` when
+`swarm` is omitted) stay strictly in the selected Swarm with no cross-Swarm or
+cwd fallback; launch commands fall back to `local` and then (CLI only) a cwd
+directory **only** when `--swarm` / `swarm` is not explicitly specified.
+`builtin://` URIs are strictly reserved for packaged kernel schemas
+(`builtin://schema/node-app.v1`, `builtin://schema/project-template.v1`); any
+`builtin://<app>` URI (including `builtin://console`) is rejected with
+`INVALID_BUILTIN_URI`. Local directory snapshots honor `.bundle-ignore` and
+validate the metadata, type and entry using the normal Bundle encoder. They do
+not compile source, generate a CAR in the source directory, publish (except
+explicit `binding set`), or write App edits back to the directory. Temporary
+ownership protects the snapshot through execution or registration and is then
+released; existing history retention rules apply. `--raw` has no additional
+effect on a local snapshot; refresh flags still control the Swarm registry
+lookup.
 
 Browser preferences and cancellation signals are runtime controls, not
 additional business inputs. Registration stays

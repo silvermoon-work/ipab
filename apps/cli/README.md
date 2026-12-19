@@ -38,10 +38,12 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
     `ipfs://<CID>`, exact CID, and explicit local paths such as `./`, `../`,
     absolute paths, or `*.car`) are matched first; a valid bare `<name>`
     prioritizes `ipab/apps/<name>` (never hijacked by a same-named directory in
-    the CLI cwd); for launch commands without an explicit `--swarm` / `swarm`,
-    if the default Swarm is not `local` and does not contain `ipab/apps/<name>`,
-    resolution falls back to the `local` Swarm's `ipab/apps/<name>`, then to a
-    CLI cwd fallback directory if present.
+    the CLI cwd); management commands (`app inspect`, `binding set`, and MCP
+    `app_*`/`binding_*`, which follow the effective `swarm.default` when `swarm`
+    is omitted) stay strictly scoped to the selected Swarm with no cross-Swarm
+    or cwd fallback; launch commands (`exec`, `open --app`) fall back to the
+    `local` Swarm and then (CLI only) a cwd directory **only** when `--swarm` /
+    `swarm` is not explicitly specified.
   - `ipab session list [--all] | show | note get|set|clear|history | view | call | close | kill | rm`
     unifies live sessions and archived run history under the 8-state
     SessionStatus v2 model (`starting`, `active`, `detached`, `disconnected`,

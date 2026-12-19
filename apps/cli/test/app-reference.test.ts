@@ -212,10 +212,10 @@ describe(
 );
 
 describe(
-  "prepareCliAppReference anti-hijack contract (AR-07, AR-09)",
+  "prepareCliAppReference anti-hijack contract (AR-07, BUG-012)",
   { tags: ["unit"] },
   () => {
-    it("keeps bare app name intact and attaches appLocalFallbackPath only for a regular non-symlink directory", async () => {
+    it("omits appLocalFallbackPath by default and attaches it only when allowLocalCwdFallback is explicitly enabled for a regular non-symlink directory", async () => {
       const cwd = await makeTempWorkDir("prepare-cli-app");
       const regularDir = join(cwd, "console");
       await mkdir(regularDir, { recursive: true });
@@ -224,19 +224,36 @@ describe(
 
       vi.spyOn(process, "cwd").mockReturnValue(cwd);
 
-      // Regular same-named directory: app stays bare "console", fallback path attached
+      // Default (management & explicit --swarm): NEVER probes or attaches cwd fallback
       expect(await prepareCliAppReference("console")).toEqual({
+        app: "console",
+      });
+
+      // Implicit launch opt-in: attaches fallback path only for a regular non-symlink directory
+      expect(
+        await prepareCliAppReference("console", {
+          allowLocalCwdFallback: true,
+        }),
+      ).toEqual({
         app: "console",
         appLocalFallbackPath: resolve(cwd, "console"),
       });
 
       // Regular file with same name: never attached as directory fallback
-      expect(await prepareCliAppReference("plain-file")).toEqual({
+      expect(
+        await prepareCliAppReference("plain-file", {
+          allowLocalCwdFallback: true,
+        }),
+      ).toEqual({
         app: "plain-file",
       });
 
       // Nonexistent bare name: never attached
-      expect(await prepareCliAppReference("missing-app")).toEqual({
+      expect(
+        await prepareCliAppReference("missing-app", {
+          allowLocalCwdFallback: true,
+        }),
+      ).toEqual({
         app: "missing-app",
       });
 
@@ -250,7 +267,11 @@ describe(
         /* Platform/privilege may disallow symlink creation. */
       }
       if (symlinkCreated) {
-        expect(await prepareCliAppReference("symlink-app")).toEqual({
+        expect(
+          await prepareCliAppReference("symlink-app", {
+            allowLocalCwdFallback: true,
+          }),
+        ).toEqual({
           app: "symlink-app",
         });
       }
@@ -401,20 +422,31 @@ describe(
           expect(openBare.code, openBare.err).toBe(0);
           expect(JSON.parse(openBare.out)).toMatchObject({ appCid: cidA });
 
-          // AR-09: Missing ipab/apps/my-local-app falls back to CLI cwd ./my-local-app across all 4 CLI entrypoints
-          const inspectFallback = await cli(harness.stateDir, [
+          // BUG-012: Management commands NEVER fall back to CLI cwd for bare names; explicit ./path still works
+          const inspectBareMiss = await cli(harness.stateDir, [
             "app",
             "inspect",
             "my-local-app",
             "--json",
           ]);
-          expect(inspectFallback.code, inspectFallback.err).toBe(0);
+          expect(inspectBareMiss.code).toBe(1);
+          expect(JSON.parse(inspectBareMiss.out)).toMatchObject({
+            code: "NOT_FOUND",
+          });
+
+          const inspectExplicitLocal = await cli(harness.stateDir, [
+            "app",
+            "inspect",
+            "./my-local-app",
+            "--json",
+          ]);
+          expect(inspectExplicitLocal.code, inspectExplicitLocal.err).toBe(0);
           const localDirCid = (
-            JSON.parse(inspectFallback.out) as { app: { cid: string } }
+            JSON.parse(inspectExplicitLocal.out) as { app: { cid: string } }
           ).app.cid;
           expect(localDirCid).toBeTruthy();
 
-          const bindFallback = await cli(harness.stateDir, [
+          const bindBareMiss = await cli(harness.stateDir, [
             "binding",
             "set",
             note.schema,
@@ -422,7 +454,20 @@ describe(
             "--replace",
             "--json",
           ]);
-          expect(bindFallback.code, bindFallback.err).toBe(0);
+          expect(bindBareMiss.code).toBe(1);
+          expect(JSON.parse(bindBareMiss.out)).toMatchObject({
+            code: "NOT_FOUND",
+          });
+
+          const bindExplicitLocal = await cli(harness.stateDir, [
+            "binding",
+            "set",
+            note.schema,
+            "./my-local-app",
+            "--replace",
+            "--json",
+          ]);
+          expect(bindExplicitLocal.code, bindExplicitLocal.err).toBe(0);
           const bindFallbackResolved = await cli(harness.stateDir, [
             "binding",
             "resolve",
@@ -433,6 +478,7 @@ describe(
             appCid: localDirCid,
           });
 
+          // Implicit CLI launch (no --swarm) falls back to CLI cwd ./my-local-app
           const execFallback = await cli(harness.stateDir, [
             "exec",
             "--wait",
@@ -457,6 +503,35 @@ describe(
           expect(openFallback.code, openFallback.err).toBe(0);
           expect(JSON.parse(openFallback.out)).toMatchObject({
             appCid: localDirCid,
+          });
+
+          // Explicit --swarm launch NEVER falls back to CLI cwd ./my-local-app
+          const execExplicitSwarmMiss = await cli(harness.stateDir, [
+            "exec",
+            "--swarm",
+            "local",
+            "--no-browser",
+            "--json",
+            "my-local-app",
+          ]);
+          expect(execExplicitSwarmMiss.code).toBe(1);
+          expect(JSON.parse(execExplicitSwarmMiss.out)).toMatchObject({
+            code: "NOT_FOUND",
+          });
+
+          const openExplicitSwarmMiss = await cli(harness.stateDir, [
+            "open",
+            "--swarm",
+            "local",
+            "--no-browser",
+            "--json",
+            note.root,
+            "--app",
+            "my-local-app",
+          ]);
+          expect(openExplicitSwarmMiss.code).toBe(1);
+          expect(JSON.parse(openExplicitSwarmMiss.out)).toMatchObject({
+            code: "NOT_FOUND",
           });
 
           // AR-08: Daemon cwd (which is mocked to cliCwd containing ./console and ./my-local-app) NEVER pollutes MCP!

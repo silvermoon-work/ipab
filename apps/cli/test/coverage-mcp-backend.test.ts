@@ -55,7 +55,10 @@ function createMcpHostMocks() {
   const hubRemove = vi.fn();
   const hubMeta = vi.fn();
   const hubUpdateProfile = vi.fn();
-  const resolveTargetSwarm = vi.fn();
+  const resolveTargetSwarm = vi.fn(
+    (ref: string): Promise<Record<string, unknown>> =>
+      Promise.resolve({ kind: "local", url: ref || LOCAL_SWARM_URL }),
+  );
   const handleSwarmFsLs = vi.fn();
   const handleSwarmFsStat = vi.fn();
   const handleSwarmFsSet = vi.fn();
@@ -71,6 +74,9 @@ function createMcpHostMocks() {
   const getSessionNoteHistory = vi.fn();
   const parseTargetUriOrPath = vi.fn();
   const resolveMcpSwarmUrl = vi.fn(() => Promise.resolve(LOCAL_SWARM_URL));
+  const resolveMcpCatalogSwarmUrl = vi.fn(() =>
+    Promise.resolve(LOCAL_SWARM_URL),
+  );
   const resolveSwarm = vi.fn((ref: string) => ref);
   const resetConfig = vi.fn();
   const retain = vi.fn(() => Promise.resolve());
@@ -100,6 +106,7 @@ function createMcpHostMocks() {
     resolveTargetSwarm,
     resolveMcpSwarmRef: (s?: string) => s ?? "local",
     resolveMcpSwarmUrl,
+    resolveMcpCatalogSwarmUrl,
     defaultSwarmForMcpTarget: (_t?: string, s?: string) => s,
     handleSwarmFsLs,
     handleSwarmFsStat,

@@ -234,9 +234,6 @@ export async function runCatalogCommand(
         {
           swarm,
           app: preparedApp.app,
-          ...(preparedApp.appLocalFallbackPath !== undefined
-            ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
-            : {}),
           ...(explicitRefresh !== undefined
             ? { refresh: explicitRefresh }
             : {}),
@@ -499,11 +496,6 @@ export async function runCatalogCommand(
           kind: "register",
           schema: first!,
           app: preparedBindingApp!.app,
-          ...(preparedBindingApp?.appLocalFallbackPath !== undefined
-            ? {
-                appLocalFallbackPath: preparedBindingApp.appLocalFallbackPath,
-              }
-            : {}),
           argv: ["%"],
           replace: Boolean(parsed.options.replace),
         },
@@ -585,12 +577,6 @@ export async function runCatalogCommand(
               kind: "register",
               schema: first!,
               app: preparedBindingApp!.app,
-              ...(preparedBindingApp?.appLocalFallbackPath !== undefined
-                ? {
-                    appLocalFallbackPath:
-                      preparedBindingApp.appLocalFallbackPath,
-                  }
-                : {}),
               argv: ["%"],
               replace: Boolean(parsed.options.replace),
             },

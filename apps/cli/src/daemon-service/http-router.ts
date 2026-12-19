@@ -40,7 +40,13 @@ import type {
   SessionNoteResponse,
   SetSessionNoteResult,
 } from "../session-note.js";
-import { manageSkills, syncDaemonSkills } from "../skills.js";
+import { getBundle, readBundleFiles } from "../get.js";
+import {
+  expectedFilesFromEntries,
+  manageSkills,
+  syncDaemonSkills,
+} from "../skills.js";
+import { listHubGlobalSkills } from "./hub-catalog.js";
 import type { RunRecord, State } from "../state.js";
 import {
   accountProfile,
@@ -1301,12 +1307,65 @@ export class DaemonHttpRouter {
         params: {},
         handler: async ({ body, diagnostic }) => {
           const swarm = requireSwarmParam(body);
-          const url = this.ctx.state.resolveSwarm(swarm);
+          const resolvedSwarm = await this.ctx.resolveTargetSwarm(swarm);
           const refresh = optionalBoolean(body, "refresh");
           const ctx = await this.ctx.createSwarmContext(diagnostic, {
             forceRefresh: refresh,
           });
           try {
+            if (resolvedSwarm.kind === "hub") {
+              if (body.daemonSync === true) {
+                return 0;
+              }
+              const hubEntry = resolvedSwarm.entry;
+              const names = optionalStringArray(body, "names") ?? [];
+              const agents = optionalStringArray(body, "agents") ?? [];
+              const overrideExisting =
+                optionalBoolean(body, "overrideExisting") ?? false;
+              const dryRun = optionalBoolean(body, "dryRun") ?? false;
+              const yes = optionalBoolean(body, "yes") ?? false;
+              const quietPreview =
+                optionalBoolean(body, "quietPreview") ?? false;
+              return await manageSkills(ctx, hubEntry.url, {
+                sync: true,
+                names,
+                agents,
+                overrideExisting,
+                dryRun,
+                yes,
+                tty: false,
+                confirm: () => Promise.resolve(false),
+                preview: (text) => {
+                  if (!quietPreview) diagnostic(text);
+                },
+                discovery: {
+                  discover: () =>
+                    this.ctx.hubManager.withVerifiedCatalogSession(
+                      hubEntry.alias,
+                      { ...(refresh !== undefined ? { refresh } : {}) },
+                      (session) => listHubGlobalSkills(session, names),
+                    ),
+                  expectedFiles: (skill) =>
+                    this.ctx.hubManager.withVerifiedCatalogSession(
+                      hubEntry.alias,
+                      { ...(refresh !== undefined ? { refresh } : {}) },
+                      async (session) =>
+                        expectedFilesFromEntries(
+                          await readBundleFiles(session.store, skill.cid),
+                        ),
+                    ),
+                  stageSkill: async (skill, destination) => {
+                    await this.ctx.hubManager.bridgeCidToStore(
+                      hubEntry,
+                      skill.cid,
+                      ctx.store,
+                    );
+                    return getBundle(ctx.store, skill.cid, destination);
+                  },
+                },
+              });
+            }
+            const url = resolvedSwarm.url;
             if (body.daemonSync === true) {
               return await syncDaemonSkills(ctx, url);
             }

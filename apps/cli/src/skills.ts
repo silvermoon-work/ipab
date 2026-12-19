@@ -597,6 +597,14 @@ export function parseSkillsLedger(value: unknown): Ledger {
   }
   return { v: 1, installations };
 }
+export interface SkillDiscoveryAdapter {
+  readonly discover: () => Promise<SharedSkill[]>;
+  readonly expectedFiles?: (skill: SharedSkill) => Promise<Fingerprint>;
+  readonly stageSkill?: (
+    skill: SharedSkill,
+    destination: string,
+  ) => Promise<string>;
+}
 export interface SkillsOptions {
   sync: boolean;
   names: readonly string[];
@@ -607,6 +615,7 @@ export interface SkillsOptions {
   tty: boolean;
   confirm: (text: string) => Promise<boolean>;
   preview: (text: string) => void;
+  discovery?: SkillDiscoveryAdapter;
 }
 export async function syncDaemonSkills(
   context: SwarmContext,
@@ -1142,8 +1151,9 @@ export async function manageSkills(
     const ledger = await readSkillsLedgerReadOnly(port.home);
     const owner = `skills-discovery:${hash(Buffer.from(swarm))}:${randomUUID()}`;
     try {
-      const discovered =
-        "bundledSkill" in context
+      const discovered = options.discovery
+        ? await options.discovery.discover()
+        : "bundledSkill" in context
           ? [
               {
                 name: "ipab",
@@ -1165,11 +1175,13 @@ export async function manageSkills(
         ...(options.sync
           ? {
               expectedFilesFor: async (skill) =>
-                "bundledSkill" in context
-                  ? expectedFilesFromEntries(context.bundledSkill.files)
-                  : expectedFilesFromEntries(
-                      await readBundleFiles(context.store, skill.cid),
-                    ),
+                options.discovery?.expectedFiles
+                  ? options.discovery.expectedFiles(skill)
+                  : "bundledSkill" in context
+                    ? expectedFilesFromEntries(context.bundledSkill.files)
+                    : expectedFilesFromEntries(
+                        await readBundleFiles(context.store, skill.cid),
+                      ),
             }
           : {}),
       });
@@ -1178,7 +1190,7 @@ export async function manageSkills(
       }
       return planned.result;
     } finally {
-      if (!("bundledSkill" in context)) {
+      if (!("bundledSkill" in context) && !options.discovery) {
         await context.store.recoverOwner(owner, []);
         await context.store.reconcile(owner, []);
       }
@@ -1223,8 +1235,9 @@ export async function manageSkills(
     const owner = `skills-discovery:${hash(Buffer.from(swarm))}:${randomUUID()}`;
     let staging: string | undefined;
     try {
-      const discovered =
-        "bundledSkill" in context
+      const discovered = options.discovery
+        ? await options.discovery.discover()
+        : "bundledSkill" in context
           ? [
               {
                 name: "ipab",
@@ -1240,8 +1253,12 @@ export async function manageSkills(
       const stageSkill = async (skill: SharedSkill): Promise<string> => {
         const existingSource = sources.get(skill.identity);
         if (existingSource) return existingSource;
-        const source =
-          "bundledSkill" in context
+        const source = options.discovery?.stageSkill
+          ? await options.discovery.stageSkill(
+              skill,
+              join(staging!, skill.identity),
+            )
+          : "bundledSkill" in context
             ? await scaffoldFiles(
                 join(staging!, skill.identity),
                 context.bundledSkill.files,
@@ -1488,7 +1505,7 @@ export async function manageSkills(
       return result;
     } finally {
       if (staging) await rm(staging, { recursive: true, force: true });
-      if (!("bundledSkill" in context)) {
+      if (!("bundledSkill" in context) && !options.discovery) {
         await context.store.recoverOwner(owner, []);
         await context.store.reconcile(owner, []);
       }

@@ -1181,6 +1181,8 @@ export async function walkUnixfsNames(
 export interface WalkUnixfsTreeOptions {
   /** Root-level metadata files to skip (e.g. .bundle.yaml, .bundle-type.yaml, entry.json). */
   skipRootFiles?: ReadonlySet<string>;
+  /** Skip dot-prefixed entries (e.g. `.bundle.yaml`, `.hidden`) at every depth before reading or descending. */
+  skipDotEntries?: boolean;
   /** Prefix prepended to discovered paths when walking a subtree. */
   prefix?: string;
   /** Maximum directory traversal depth (default: 16). */
@@ -1232,6 +1234,7 @@ export async function walkUnixfsTree(
   options: WalkUnixfsTreeOptions = {},
 ): Promise<WalkUnixfsTreeResult> {
   const skipRoot = options.skipRootFiles ?? new Set<string>();
+  const skipDotEntries = Boolean(options.skipDotEntries);
   const prefix = options.prefix ?? "";
   const maxDepth = options.maxDepth ?? 16;
   const maxNodes = options.maxNodes ?? 2048;
@@ -1272,6 +1275,7 @@ export async function walkUnixfsTree(
     );
     for (const name of sortedNames) {
       if (isRoot && skipRoot.has(name)) continue;
+      if (skipDotEntries && name.startsWith(".")) continue;
       const link = dir.links.get(name)!;
       const childCid = link.Hash.toV1();
       const childPath = currentPath ? `${currentPath}/${name}` : name;

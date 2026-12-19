@@ -27,6 +27,8 @@ vi.mock("../src/swarm.js", async (original) => {
     swarmRegistrations: vi.fn(),
     swarmTemplates: vi.fn(),
     setSwarmAssociation: vi.fn(),
+    resolveReference: vi.fn(),
+    bindPublicationSource: vi.fn(),
   };
 });
 
@@ -54,12 +56,15 @@ async function makeCid(label: string): Promise<string> {
 
 function createHostMocks() {
   const hubResolve = vi.fn();
+  const hubResolvePath = vi.fn();
   const hubFsCat = vi.fn();
   const hubFsStat = vi.fn();
   const hubFsSet = vi.fn();
   const hubBridgeCid = vi.fn(() => Promise.resolve());
   const hubListBindings = vi.fn();
   const hubSetBinding = vi.fn();
+  const hubWithVerifiedCatalog = vi.fn();
+  const hubWithVerifiedWrite = vi.fn();
   const blockGet = vi.fn(() => Promise.resolve(new Uint8Array([1, 2, 3])));
   const invalidateSwarmDirectory = vi.fn();
   const lookupBareAppInSwarm = vi.fn();
@@ -75,12 +80,15 @@ function createHostMocks() {
     },
     hubManager: {
       resolve: hubResolve,
+      resolvePath: hubResolvePath,
       fsCat: hubFsCat,
       fsStat: hubFsStat,
       fsSet: hubFsSet,
       bridgeCidToStore: hubBridgeCid,
       listBindings: hubListBindings,
       setBinding: hubSetBinding,
+      withVerifiedCatalogSession: hubWithVerifiedCatalog,
+      withVerifiedHubWriteSession: hubWithVerifiedWrite,
     },
     getStore: vi.fn(() => Promise.resolve({ block: { get: blockGet } })),
     createSwarmContext: vi.fn(() =>
@@ -101,12 +109,15 @@ function createHostMocks() {
   return {
     handlers,
     hubResolve,
+    hubResolvePath,
     hubFsCat,
     hubFsStat,
     hubFsSet,
     hubBridgeCid,
     hubListBindings,
     hubSetBinding,
+    hubWithVerifiedCatalog,
+    hubWithVerifiedWrite,
     blockGet,
     invalidateSwarmDirectory,
   };
@@ -277,16 +288,31 @@ describe(
       );
       expect(m.hubListBindings).toHaveBeenCalledWith("hub", { refresh: true });
 
-      // Hub unsupported kind throws UNSUPPORTED_OPERATION
+      // Hub templates listing dispatches through verified catalog session (BUG-003)
+      m.hubResolve.mockResolvedValueOnce({
+        alias: "hub",
+        url: "https://hub.example",
+      });
+      m.hubWithVerifiedCatalog.mockResolvedValueOnce([]);
+      const hubTemplates = await m.handlers.handleSwarmFsLs(
+        { kind: "templates", swarm: "hub", refresh: true },
+        () => {},
+      );
+      expect(hubTemplates).toEqual({ items: [], alias: "hub" });
+      expect(m.hubWithVerifiedCatalog).toHaveBeenCalledWith(
+        "hub",
+        { refresh: true },
+        expect.any(Function),
+      );
+      expect(swarmModule.swarmTemplates).not.toHaveBeenCalled();
+
+      // Hub genuinely invalid kind still throws UNSUPPORTED_OPERATION
       m.hubResolve.mockResolvedValueOnce({
         alias: "hub",
         url: "https://hub.example",
       });
       await expect(
-        m.handlers.handleSwarmFsLs(
-          { kind: "templates", swarm: "hub" },
-          () => {},
-        ),
+        m.handlers.handleSwarmFsLs({ kind: "bogus", swarm: "hub" }, () => {}),
       ).rejects.toMatchObject({ code: "UNSUPPORTED_OPERATION" });
 
       // Local register listing with no matching alias -> alias: null
@@ -421,6 +447,232 @@ describe(
           ac.signal,
         ),
       ).rejects.toMatchObject({ code: "REGISTRY_FAILED" });
+    });
+
+    it("resolves named ipab:// sources once for local fs set while keeping non-name inputs untouched (BUG-001)", async () => {
+      const m = createHostMocks();
+      const cidA = await makeCid("bug001-A");
+      const cidB = await makeCid("bug001-B");
+      const ac = new AbortController();
+
+      // 1. Local named source -> local destination: single raw local-first lookup, passes CID A + expect/signal
+      m.hubResolve.mockResolvedValue(undefined);
+      vi.mocked(swarmModule.resolveReference).mockResolvedValueOnce({
+        cid: cidA,
+        targetCid: cidA,
+      });
+      vi.mocked(swarmModule.bindPublicationSource).mockResolvedValueOnce({
+        cid: cidA,
+        changed: true,
+      } as never);
+
+      const res = await m.handlers.handleSwarmFsSet(
+        {
+          kind: "fs",
+          swarm: "local",
+          path: "notes/copy",
+          source: "ipab://local/notes/a",
+          expect: cidB,
+        },
+        () => {},
+        ac.signal,
+      );
+      expect(res).toMatchObject({ cid: cidA, changed: true });
+      expect(swarmModule.resolveReference).toHaveBeenCalledTimes(1);
+      expect(swarmModule.resolveReference).toHaveBeenCalledWith(
+        expect.anything(),
+        "ipab://local/notes/a",
+        LOCAL_SWARM_URL,
+        expect.any(Function),
+        true,
+        "local-first",
+      );
+      expect(swarmModule.bindPublicationSource).toHaveBeenCalledTimes(1);
+      expect(swarmModule.bindPublicationSource).toHaveBeenCalledWith(
+        expect.anything(),
+        cidA,
+        expect.objectContaining({
+          kind: "fs",
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/copy",
+          expect: cidB,
+          signal: ac.signal,
+        }),
+      );
+
+      // 2. Hub named source -> local destination: resolves on source alias, bridges, binds CID A
+      vi.clearAllMocks();
+      m.hubResolve.mockImplementation((ref: string) =>
+        Promise.resolve(
+          ref === "work"
+            ? { alias: "work", url: "https://work.example" }
+            : undefined,
+        ),
+      );
+      m.hubResolvePath.mockResolvedValueOnce({ cid: cidA });
+      vi.mocked(swarmModule.bindPublicationSource).mockResolvedValueOnce({
+        cid: cidA,
+        changed: true,
+      } as never);
+
+      await m.handlers.handleSwarmFsSet(
+        {
+          kind: "fs",
+          swarm: "local",
+          path: "notes/from-hub",
+          source: "ipab://work/notes/a",
+          replace: true,
+        },
+        () => {},
+        ac.signal,
+      );
+      expect(m.hubResolvePath).toHaveBeenCalledTimes(1);
+      expect(m.hubResolvePath).toHaveBeenCalledWith("work", "notes/a", {
+        signal: ac.signal,
+      });
+      expect(m.hubBridgeCid).toHaveBeenCalledTimes(1);
+      expect(swarmModule.bindPublicationSource).toHaveBeenCalledWith(
+        expect.anything(),
+        cidA,
+        expect.objectContaining({
+          kind: "fs",
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/from-hub",
+          replace: true,
+          signal: ac.signal,
+        }),
+      );
+
+      // 3. Failure guards: malformed source, missing source, aborted bridge, validator misuse -> never bind
+      vi.clearAllMocks();
+      m.hubResolve.mockResolvedValue(undefined);
+      await expect(
+        m.handlers.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "notes/bad",
+            source: "name:legacy",
+          },
+          () => {},
+          ac.signal,
+        ),
+      ).rejects.toMatchObject({ exitCode: 2 });
+
+      vi.mocked(swarmModule.resolveReference).mockRejectedValueOnce(
+        new HostError('Formal Name "missing" was not found.', 1, "NOT_FOUND"),
+      );
+      await expect(
+        m.handlers.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "notes/missing",
+            source: "ipab://local/missing",
+          },
+          () => {},
+          ac.signal,
+        ),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+      await expect(
+        m.handlers.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "notes/val",
+            source: "ipab://local/notes/a",
+            validator: "bundle",
+          },
+          () => {},
+          ac.signal,
+        ),
+      ).rejects.toMatchObject({ exitCode: 2 });
+
+      const aborted = new AbortController();
+      m.hubResolve.mockImplementation((ref: string) =>
+        Promise.resolve(
+          ref === "work"
+            ? { alias: "work", url: "https://work.example" }
+            : undefined,
+        ),
+      );
+      m.hubResolvePath.mockResolvedValueOnce({ cid: cidA });
+      m.hubBridgeCid.mockImplementationOnce(() => {
+        aborted.abort(new Error("cancelled"));
+        return Promise.resolve();
+      });
+      await expect(
+        m.handlers.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "notes/aborted",
+            source: "ipab://work/notes/a",
+          },
+          () => {},
+          aborted.signal,
+        ),
+      ).rejects.toThrow(/cancelled/);
+      expect(swarmModule.bindPublicationSource).not.toHaveBeenCalled();
+
+      // 4. Non-name sources (CID, CAR, directory, regular file, Windows drive path) bypass resolver untouched
+      vi.clearAllMocks();
+      m.hubResolve.mockResolvedValue(undefined);
+      const passthroughInputs = [
+        cidA,
+        "./demo.car",
+        "./folder",
+        "./file.txt",
+        "C:\\Users\\demo\\note.md",
+      ];
+      for (const raw of passthroughInputs) {
+        vi.mocked(swarmModule.bindPublicationSource).mockResolvedValueOnce({
+          cid: cidA,
+          changed: true,
+        } as never);
+        await m.handlers.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "notes/raw",
+            source: raw,
+          },
+          () => {},
+          ac.signal,
+        );
+        expect(swarmModule.bindPublicationSource).toHaveBeenLastCalledWith(
+          expect.anything(),
+          raw,
+          expect.objectContaining({ name: "notes/raw" }),
+        );
+      }
+      expect(swarmModule.resolveReference).not.toHaveBeenCalled();
+
+      // 5. BUG-012: raw management register payload with appLocalFallbackPath cannot override scope or publish
+      vi.clearAllMocks();
+      m.hubResolve.mockResolvedValueOnce({
+        alias: "work",
+        url: "https://work.example",
+      });
+      m.hubResolve.mockResolvedValueOnce({
+        alias: "work",
+        url: "https://work.example",
+      });
+      await expect(
+        m.handlers.handleSwarmFsSet(
+          {
+            kind: "register",
+            swarm: "work",
+            schema: cidA,
+            app: "probe",
+            appLocalFallbackPath: "/some/decoy/dir",
+          },
+          () => {},
+          ac.signal,
+        ),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(m.hubSetBinding).not.toHaveBeenCalled();
     });
   },
 );

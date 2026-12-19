@@ -28,7 +28,15 @@ import type {
   SessionNoteHistoryResponse,
   SetSessionNoteResult,
 } from "../session-note.js";
-import { manageSkills } from "../skills.js";
+import { getBundle, readBundleFiles } from "../get.js";
+import { expectedFilesFromEntries, manageSkills } from "../skills.js";
+import {
+  listHubGlobalSkills,
+  listHubTemplates,
+  listHubTypeSkills,
+  resolveHubTemplateSelector,
+  resolveHubTypeSkill,
+} from "./hub-catalog.js";
 import type { RunRecord, State } from "../state.js";
 import {
   accountProfile,
@@ -267,6 +275,7 @@ export interface DaemonMcpBackendHost {
   handleRunsList(body: Record<string, unknown>): unknown;
   resolveMcpSwarmRef(explicit?: string): string;
   resolveMcpSwarmUrl(explicit?: string): Promise<string>;
+  resolveMcpCatalogSwarmUrl(explicit?: string): Promise<string>;
   defaultSwarmForMcpTarget(
     target: string | undefined,
     swarm: string | undefined,
@@ -1112,7 +1121,7 @@ export class DaemonMcpBackendFactory {
 
       // ---- 5. Apps ----
       appList: async ({ swarm, query }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const result = await this.ctx.handleSwarmAppsList(
           {
             swarm: url,
@@ -1124,7 +1133,7 @@ export class DaemonMcpBackendFactory {
       },
 
       appInspect: async ({ app, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const result = await this.ctx.handleSwarmAppsInspect(
           {
             swarm: url,
@@ -1136,7 +1145,7 @@ export class DaemonMcpBackendFactory {
       },
 
       appSet: async ({ name, appRef, swarm, replace, expectedCid }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const result = await this.ctx.handleSwarmAppsSet(
           {
             swarm: url,
@@ -1151,7 +1160,7 @@ export class DaemonMcpBackendFactory {
       },
 
       appRm: async ({ name, swarm, expectedCid }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const result = await this.ctx.handleSwarmAppsRm(
           {
             swarm: url,
@@ -1164,7 +1173,7 @@ export class DaemonMcpBackendFactory {
       },
 
       bindingList: async ({ swarm, query, onlyBound }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const result = await this.ctx.handleSwarmBindingsList(
           {
             swarm: url,
@@ -1177,7 +1186,7 @@ export class DaemonMcpBackendFactory {
       },
 
       bindingInspect: async ({ schemaCid, target, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const result = await this.ctx.handleSwarmBindingsInspect(
           {
             swarm: url,
@@ -1190,7 +1199,7 @@ export class DaemonMcpBackendFactory {
       },
 
       bindingResolve: async ({ target, schemaCid, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         if (!target && !schemaCid) {
           throw new SessionRegistryError(
             "VALIDATION_ERROR",
@@ -1214,7 +1223,7 @@ export class DaemonMcpBackendFactory {
       },
 
       bindingSet: async ({ schemaCid, appRef, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         const controller = new AbortController();
         const res = (await this.ctx.handleSwarmFsSet(
           {
@@ -1235,7 +1244,7 @@ export class DaemonMcpBackendFactory {
       },
 
       bindingRm: async ({ schemaCid, swarm }) => {
-        const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const url = await this.ctx.resolveMcpCatalogSwarmUrl(swarm);
         await this.ctx.handleSwarmFsRm(
           {
             kind: "register",
@@ -1250,13 +1259,21 @@ export class DaemonMcpBackendFactory {
       // ---- 6. Templates ----
       templateList: async ({ swarm }) => {
         const url = await this.ctx.resolveMcpSwarmUrl(swarm);
-        const list = await this.ctx.withSwarmContext(
-          (ctx) => swarmTemplates(ctx, url),
-          noopDiagnostic,
-          { includeSecrets: false },
-        );
+        const resolvedSwarm = await this.ctx.resolveTargetSwarm(url);
+        const list =
+          resolvedSwarm.kind === "hub"
+            ? await this.ctx.hubManager.withVerifiedCatalogSession(
+                resolvedSwarm.entry.alias,
+                {},
+                (session) => listHubTemplates(session),
+              )
+            : await this.ctx.withSwarmContext(
+                (ctx) => swarmTemplates(ctx, resolvedSwarm.url),
+                noopDiagnostic,
+                { includeSecrets: false },
+              );
         return {
-          swarm: url,
+          swarm: resolvedSwarm.url,
           templates: list.map((tpl) => {
             const rec = tpl as unknown as Record<string, unknown>;
             return {
@@ -1273,6 +1290,79 @@ export class DaemonMcpBackendFactory {
 
       templateInspect: async ({ template, swarm }) => {
         const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const resolvedSwarm = await this.ctx.resolveTargetSwarm(url);
+        if (resolvedSwarm.kind === "hub") {
+          const named = parseNameReference(template);
+          if (named && named.swarm) {
+            const namedSwarm = await this.ctx.resolveTargetSwarm(named.swarm);
+            if (namedSwarm.kind === "hub") {
+              return await this.ctx.hubManager.withVerifiedCatalogSession(
+                namedSwarm.entry.alias,
+                {},
+                async (session) => {
+                  const resolved = await this.ctx.hubManager.resolvePath(
+                    namedSwarm.entry.alias,
+                    named.name,
+                  );
+                  const inspected = await inspectTemplate(
+                    session.store,
+                    resolved.cid,
+                  );
+                  const outputTree = await templateOutputTree(
+                    session.store,
+                    inspected.templateCid,
+                  );
+                  return {
+                    name: inspected.title || template,
+                    cid: inspected.templateCid,
+                    schemaCid: inspected.typeCid,
+                    description: inspected.description,
+                    parameters: inspected.parameters,
+                    outputTree,
+                  };
+                },
+              );
+            }
+          } else {
+            return await this.ctx.hubManager.withVerifiedCatalogSession(
+              resolvedSwarm.entry.alias,
+              {},
+              async (session) => {
+                let resolvedCid: string;
+                if (tryParseCid(template)) {
+                  resolvedCid = template;
+                } else if (named) {
+                  const resolved = await this.ctx.hubManager.resolvePath(
+                    resolvedSwarm.entry.alias,
+                    named.name,
+                  );
+                  resolvedCid = resolved.cid;
+                } else {
+                  resolvedCid = await resolveHubTemplateSelector(
+                    session,
+                    template,
+                  );
+                }
+                const inspected = await inspectTemplate(
+                  session.store,
+                  resolvedCid,
+                );
+                const outputTree = await templateOutputTree(
+                  session.store,
+                  inspected.templateCid,
+                );
+                return {
+                  name: inspected.title || template,
+                  cid: inspected.templateCid,
+                  schemaCid: inspected.typeCid,
+                  description: inspected.description,
+                  parameters: inspected.parameters,
+                  outputTree,
+                };
+              },
+            );
+          }
+        }
         return this.ctx.withSwarmContext(async (ctx) => {
           let resolvedCid: string;
           if (tryParseCid(template)) {
@@ -1281,12 +1371,16 @@ export class DaemonMcpBackendFactory {
             const resolved = await resolveReference(
               ctx,
               template,
-              url,
+              resolvedSwarm.url,
               (localRef) => this.ctx.state.resolve(localRef),
             );
             resolvedCid = resolved.cid;
           } else {
-            resolvedCid = await resolveTemplateSelector(ctx, template, url);
+            resolvedCid = await resolveTemplateSelector(
+              ctx,
+              template,
+              resolvedSwarm.url,
+            );
           }
           const inspected = await inspectTemplate(ctx.store, resolvedCid);
           const outputTree = await templateOutputTree(
@@ -1317,24 +1411,40 @@ export class DaemonMcpBackendFactory {
           noopDiagnostic,
           controller.signal,
         )) as Record<string, unknown>;
-        return { name, cid: res.cid ?? cid, updated: true };
+        return {
+          name,
+          cid: res.targetCid ?? res.cid ?? cid,
+          updated: true,
+        };
       },
 
       templateRm: async ({ name, swarm, expectedCid }) => {
         const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const resolvedSwarm = await this.ctx.resolveTargetSwarm(url);
         let expect = expectedCid;
         if (expect === undefined) {
           try {
-            const items = await this.ctx.withSwarmContext(
-              (ctx) => swarmTemplates(ctx, url, name),
-              noopDiagnostic,
-              { includeSecrets: false },
-            );
-            expect = items[0]?.targetCid ?? items[0]?.templateCid;
+            if (resolvedSwarm.kind === "hub") {
+              const items =
+                await this.ctx.hubManager.withVerifiedCatalogSession(
+                  resolvedSwarm.entry.alias,
+                  { refresh: true },
+                  (session) => listHubTemplates(session, name),
+                );
+              expect = items[0]?.targetCid ?? items[0]?.templateCid;
+            } else {
+              const items = await this.ctx.withSwarmContext(
+                (ctx) => swarmTemplates(ctx, resolvedSwarm.url, name),
+                noopDiagnostic,
+                { includeSecrets: false },
+              );
+              expect = items[0]?.targetCid ?? items[0]?.templateCid;
+            }
           } catch (cause) {
             if (
               cause instanceof HostError &&
-              cause.message.includes("was not found")
+              (cause.code === "NOT_FOUND" ||
+                cause.message.includes("was not found"))
             ) {
               throw new SessionRegistryError(
                 "NOT_FOUND",
@@ -1369,6 +1479,57 @@ export class DaemonMcpBackendFactory {
       // ---- 7. Skills ----
       skillList: async ({ swarm, schemaCid }) => {
         const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const resolvedSwarm = await this.ctx.resolveTargetSwarm(url);
+        if (resolvedSwarm.kind === "hub") {
+          const skills: Array<Record<string, unknown>> = [];
+          await this.ctx.hubManager.withVerifiedCatalogSession(
+            resolvedSwarm.entry.alias,
+            {},
+            async (session) => {
+              if (schemaCid) {
+                const resolvedSchema = this.ctx.state.resolve(
+                  schemaAlias(schemaCid),
+                  true,
+                );
+                const bound = await resolveHubTypeSkill(
+                  session,
+                  resolvedSchema,
+                );
+                if (bound) {
+                  skills.push({
+                    name: bound.name,
+                    cid: bound.cid,
+                    schemaCid: bound.schemaCid,
+                    ...(bound.description
+                      ? { description: bound.description }
+                      : {}),
+                  });
+                }
+              } else {
+                const [universal, typed] = await Promise.all([
+                  listHubGlobalSkills(session, []),
+                  listHubTypeSkills(session),
+                ]);
+                for (const s of universal) {
+                  skills.push({
+                    name: s.name,
+                    cid: s.cid,
+                    ...(s.description ? { description: s.description } : {}),
+                  });
+                }
+                for (const t of typed) {
+                  skills.push({
+                    name: t.name,
+                    cid: t.cid,
+                    schemaCid: t.schemaCid,
+                    ...(t.description ? { description: t.description } : {}),
+                  });
+                }
+              }
+            },
+          );
+          return { swarm: resolvedSwarm.url, skills };
+        }
         return this.ctx.withSwarmContext(
           async (ctx) => {
             const skills: Array<Record<string, unknown>> = [];
@@ -1421,6 +1582,83 @@ export class DaemonMcpBackendFactory {
 
       skillGet: async ({ skill, swarm }) => {
         const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const resolvedSwarm = await this.ctx.resolveTargetSwarm(url);
+        if (resolvedSwarm.kind === "hub") {
+          return await this.ctx.hubManager.withVerifiedCatalogSession(
+            resolvedSwarm.entry.alias,
+            {},
+            async (session) => {
+              let cid: string;
+              let skillName = skill;
+              const named = parseNameReference(skill);
+              if (tryParseCid(skill)) {
+                cid = skill;
+              } else if (named) {
+                const targetHub = named.swarm
+                  ? await this.ctx.resolveTargetSwarm(named.swarm)
+                  : resolvedSwarm;
+                if (targetHub.kind !== "hub") {
+                  throw new HostError(
+                    `Cross-swarm local URI "${skill}" is not supported on Hub skill_get.`,
+                    1,
+                    "NOT_FOUND",
+                    "state",
+                  );
+                }
+                const resolved = await this.ctx.hubManager.resolvePath(
+                  targetHub.entry.alias,
+                  named.name,
+                );
+                cid = resolved.cid;
+              } else {
+                const list = await listHubGlobalSkills(session, []);
+                const found = list.find(
+                  (s) => s.name === skill || s.identity === skill,
+                );
+                if (found) {
+                  cid = found.cid;
+                  skillName = found.identity || found.name;
+                } else {
+                  const typed = await listHubTypeSkills(session);
+                  const foundTyped = typed.find(
+                    (t) => t.name === skill || t.schemaCid === skill,
+                  );
+                  if (foundTyped) {
+                    cid = foundTyped.cid;
+                    skillName = foundTyped.name;
+                  } else {
+                    throw new HostError(
+                      `Skill "${skill}" was not found.`,
+                      1,
+                      "NOT_FOUND",
+                      "state",
+                    );
+                  }
+                }
+              }
+              const bundle = await openBundle(CID.parse(cid), {
+                resolveCid: (key, options) =>
+                  this.ctx.resolveCidWithBuiltins(key, options, session.store),
+              });
+              const entryStream = await bundle.readFile(bundle.manifest.entry);
+              const chunks: Buffer[] = [];
+              for await (const chunk of entryStream) {
+                chunks.push(Buffer.from(chunk));
+              }
+              return {
+                name: bundle.manifest.title || skillName,
+                cid,
+                content: Buffer.concat(chunks).toString("utf8"),
+                metadata: {
+                  title: bundle.manifest.title,
+                  description: bundle.manifest.description,
+                  entry: bundle.manifest.entry,
+                  schemaCid: bundle.schemaKey,
+                },
+              };
+            },
+          );
+        }
         return this.ctx.withSwarmContext(async (ctx) => {
           let cid: string;
           let skillName = skill;
@@ -1535,7 +1773,53 @@ export class DaemonMcpBackendFactory {
 
       skillSync: async ({ swarm }) => {
         const url = await this.ctx.resolveMcpSwarmUrl(swarm);
+        const resolvedSwarm = await this.ctx.resolveTargetSwarm(url);
         const result = await this.ctx.withSwarmContext(async (ctx) => {
+          if (resolvedSwarm.kind === "hub") {
+            const hubEntry = resolvedSwarm.entry;
+            const managed = await manageSkills(ctx, hubEntry.url, {
+              sync: true,
+              names: [],
+              agents: [],
+              overrideExisting: false,
+              dryRun: false,
+              yes: true,
+              tty: false,
+              confirm: () => Promise.resolve(false),
+              preview: (text) => ctx.diagnostic?.(`[${hubEntry.url}] ${text}`),
+              discovery: {
+                discover: () =>
+                  this.ctx.hubManager.withVerifiedCatalogSession(
+                    hubEntry.alias,
+                    { refresh: true },
+                    (session) => listHubGlobalSkills(session, []),
+                  ),
+                expectedFiles: (skill) =>
+                  this.ctx.hubManager.withVerifiedCatalogSession(
+                    hubEntry.alias,
+                    {},
+                    async (session) =>
+                      expectedFilesFromEntries(
+                        await readBundleFiles(session.store, skill.cid),
+                      ),
+                  ),
+                stageSkill: async (skill, destination) => {
+                  await this.ctx.hubManager.bridgeCidToStore(
+                    hubEntry,
+                    skill.cid,
+                    ctx.store,
+                  );
+                  return getBundle(ctx.store, skill.cid, destination);
+                },
+              },
+            });
+            if (!managed.ok) {
+              throw new HostError(
+                "Skills synchronization failed; inspect conflicts and installer diagnostics above. Existing protected installations were preserved.",
+              );
+            }
+            return managed;
+          }
           await swarmHeader(ctx, url, true, "local-first");
           ctx.forceRefresh = false;
           const managed = await manageSkills(ctx, url, {

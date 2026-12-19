@@ -13,4 +13,7 @@ DAG-CBOR / CARv1 utilities, and path-level UnixFS tree mutations shared between
   normalization, and permission parsing.
 - `@ipab/hub-protocol/unixfs`: `normalizeSwarmFsPath`, `decodeUnixfsDirectory`,
   `encodeUnixfsDirectory`, `resolveUnixfsPath`, `listUnixfsDirectory`,
-  `listUnixfsDirectoryLinks`, `applyUnixfsMutations`, and `createJsonBundle`.
+  `listUnixfsDirectoryLinks`, `walkUnixfsTree` (bounded recursive traversal;
+  optional `skipDotEntries` skips dot-prefixed entries at every depth before
+  reading child blocks or descending, defaulting to `false`),
+  `applyUnixfsMutations`, and `createJsonBundle`.

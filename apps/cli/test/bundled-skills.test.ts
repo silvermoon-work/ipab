@@ -1,10 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import {
+  access,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentInfo } from "skills";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { buildBundle } from "../src/authoring.js";
 import {
   inspectBundledSkills,
   installBundledSkills,
@@ -15,6 +29,11 @@ import {
   type SkillsPort,
 } from "../src/skills.js";
 import { writePrivate } from "../src/swarm-files.js";
+import {
+  seedTemplateNames,
+  seedTemplateSource,
+} from "../src/template-source.js";
+import { renderTemplate } from "../src/app-templates.js";
 import type * as Identity from "../src/identity.js";
 
 const source = vi.hoisted(() => ({
@@ -226,3 +245,168 @@ describe("bundled IPAB Skill setup", { tags: ["mock"] }, () => {
     expect(port.install).toHaveBeenCalledTimes(2);
   });
 });
+
+describe(
+  "packaged skill.ipab.car fidelity and zero-override template renders (BUG-002)",
+  { tags: ["release-e2e"] },
+  () => {
+    const distMainPath = fileURLToPath(
+      new URL("../dist/main.js", import.meta.url),
+    );
+    const packedCarPath = fileURLToPath(
+      new URL("../dist/builtins/skill.ipab.car", import.meta.url),
+    );
+    const skillSourceDir = fileURLToPath(
+      new URL("../../../skills/ipab/", import.meta.url),
+    );
+    const cliPackageJsonPath = fileURLToPath(
+      new URL("../package.json", import.meta.url),
+    );
+
+    function runBuiltCli(
+      args: string[],
+      env: NodeJS.ProcessEnv,
+    ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+      return new Promise((accept, reject) => {
+        const child = spawn(process.execPath, [distMainPath, ...args], {
+          env,
+          shell: false,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+        child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+        child.once("error", reject);
+        child.once("close", (code) => {
+          accept({
+            code,
+            stdout: Buffer.concat(out).toString("utf8"),
+            stderr: Buffer.concat(err).toString("utf8"),
+          });
+        });
+      });
+    }
+
+    it(
+      "matches source->packed->fresh-seed CID and bytes for SKILL.md and USAGE.md, and renders all 4 templates without overrides",
+      { timeout: 60_000 },
+      async () => {
+        const root = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-bug002-fidelity-"),
+        );
+        const home = join(root, "home");
+        const stateDir = join(root, "state");
+        const storeDir = join(root, "store");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          IPAB_STATE_DIR: stateDir,
+          IPAB_STORE_DIR: storeDir,
+        };
+        try {
+          // 1. Independent source build (--no-import) CID
+          const tempCar = join(root, "source-skill.car");
+          const sourceBuilt = await buildBundle(skillSourceDir, {
+            output: tempCar,
+            replace: true,
+          });
+
+          // 2. Packed dist/builtins/skill.ipab.car inspection CID
+          const inspectPacked = await runBuiltCli(
+            ["bundle", "inspect", packedCarPath, "--json"],
+            env,
+          );
+          expect(inspectPacked.code, inspectPacked.stderr).toBe(0);
+          const packedCid = (
+            JSON.parse(inspectPacked.stdout) as { cid: string }
+          ).cid;
+          expect(packedCid).toBe(sourceBuilt.cid);
+
+          // 3. Fresh local Swarm seed export of ipab/skills/global/ipab
+          const exportDir = join(root, "exported-skill");
+          const exported = await runBuiltCli(
+            [
+              "--state-dir",
+              stateDir,
+              "--store-data-dir",
+              storeDir,
+              "fs",
+              "get",
+              "ipab/skills/global/ipab",
+              "-o",
+              exportDir,
+              "--json",
+            ],
+            env,
+          );
+          expect(exported.code, exported.stderr).toBe(0);
+          const exportedJson = JSON.parse(exported.stdout) as {
+            cid: string;
+            targetCid: string;
+          };
+          expect(exportedJson.cid).toBe(sourceBuilt.cid);
+          expect(exportedJson.targetCid).toBe(sourceBuilt.cid);
+
+          // Byte-equal SKILL.md and references/USAGE.md
+          expect(await readFile(join(exportDir, "SKILL.md"))).toEqual(
+            await readFile(join(skillSourceDir, "SKILL.md")),
+          );
+          expect(
+            await readFile(join(exportDir, "references", "USAGE.md")),
+          ).toEqual(
+            await readFile(join(skillSourceDir, "references", "USAGE.md")),
+          );
+
+          // 4. All 4 packaged templates render with NO SDK override and match candidate CLI version without installing
+          const cliPkg = JSON.parse(
+            await readFile(cliPackageJsonPath, "utf8"),
+          ) as { version: string };
+          for (const selector of seedTemplateNames) {
+            const tpl = await seedTemplateSource(selector);
+            const rendered = await renderTemplate(
+              tpl.tree,
+              `sample-${selector}`,
+              {},
+            );
+            const pkgRaw = rendered.get("package.json");
+            expect(pkgRaw, `${selector} package.json`).toBeDefined();
+            const pkg = JSON.parse(
+              typeof pkgRaw === "string"
+                ? pkgRaw
+                : new TextDecoder("utf-8", { fatal: true }).decode(pkgRaw),
+            ) as {
+              devDependencies?: Record<string, string>;
+              dependencies?: Record<string, string>;
+            };
+            const cliDep =
+              pkg.devDependencies?.["@ipab/cli"] ??
+              pkg.dependencies?.["@ipab/cli"];
+            expect(cliDep, `${selector} @ipab/cli version`).toBe(
+              cliPkg.version,
+            );
+            expect(rendered.has("node_modules")).toBe(false);
+          }
+
+          // Stop the spawned daemon cleanly before cleanup
+          await runBuiltCli(
+            [
+              "--state-dir",
+              stateDir,
+              "--store-data-dir",
+              storeDir,
+              "daemon",
+              "stop",
+            ],
+            env,
+          );
+          await expect(access(join(home, ".agents"))).rejects.toThrow();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);

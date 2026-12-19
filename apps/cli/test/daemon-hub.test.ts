@@ -2869,7 +2869,7 @@ describe(
         cid: note.root,
       });
 
-      // ---- SW-01: Directory/binding commands NEVER fall back across Swarms; MCP directory tools stay deterministic "local" ----
+      // ---- SW-01 (BUG-012): Directory/binding commands NEVER fall back across Swarms; MCP app_*/binding_* follow effective swarm.default ----
       expect(
         (
           service as unknown as {
@@ -2896,13 +2896,22 @@ describe(
       });
       expect(sw01InspectPayload.error).toContain("hub-a");
 
-      // MCP omitted swarm stays deterministic "local" even when CLI swarm.default is hub-a
-      const sw01InspectMcpDefaultLocal = await mcp.callTool({
+      // MCP omitted swarm follows effective swarm.default (hub-a) -> NOT_FOUND; explicit swarm:"local" succeeds
+      const sw01InspectMcpDefaultHub = await mcp.callTool({
         name: "app_inspect",
         arguments: { app: "console" },
       });
-      expect(sw01InspectMcpDefaultLocal.isError).not.toBe(true);
-      expect(sw01InspectMcpDefaultLocal.structuredContent).toMatchObject({
+      expect(sw01InspectMcpDefaultHub.isError).toBe(true);
+      expect(sw01InspectMcpDefaultHub.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      const sw01InspectMcpExplicitLocal = await mcp.callTool({
+        name: "app_inspect",
+        arguments: { app: "console", swarm: "local" },
+      });
+      expect(sw01InspectMcpExplicitLocal.isError).not.toBe(true);
+      expect(sw01InspectMcpExplicitLocal.structuredContent).toMatchObject({
         app: { cid: localConsoleCid },
       });
 
@@ -2925,6 +2934,18 @@ describe(
       expect(sw01BindCli.code).toBe(1);
       expect(JSON.parse(sw01BindCli.out)).toMatchObject({ code: "NOT_FOUND" });
 
+      const sw01BindMcpOmitted = await mcp.callTool({
+        name: "binding_set",
+        arguments: {
+          schemaCid: note.schema,
+          appRef: "console",
+        },
+      });
+      expect(sw01BindMcpOmitted.isError).toBe(true);
+      expect(sw01BindMcpOmitted.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
       const sw01BindMcp = await mcp.callTool({
         name: "binding_set",
         arguments: {
@@ -2935,6 +2956,29 @@ describe(
       });
       expect(sw01BindMcp.isError).toBe(true);
       expect(sw01BindMcp.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      // Raw HTTP explicit-swarm exec with a bogus appLocalFallbackPath must still deny (no cwd fallback)
+      const explicitFallbackRes = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/sessions/exec`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            app: "console",
+            swarm: "hub-a",
+            swarmExplicit: true,
+            appLocalFallbackPath: memberState,
+            openBrowser: false,
+          }),
+        },
+      );
+      expect(explicitFallbackRes.ok).toBe(false);
+      expect(await explicitFallbackRes.json()).toMatchObject({
         code: "NOT_FOUND",
       });
 
@@ -3215,6 +3259,16 @@ describe(
       const useLocal = await cli(["swarm", "use", "local"]);
       expect(useLocal.code, useLocal.err).toBe(0);
 
+      // BUG-012 bidirectional check: after switching swarm.default back to local, MCP omitted-swarm app_inspect follows local
+      const mcpInspectBackToLocal = await mcp.callTool({
+        name: "app_inspect",
+        arguments: { app: "console" },
+      });
+      expect(mcpInspectBackToLocal.isError).not.toBe(true);
+      expect(mcpInspectBackToLocal.structuredContent).toMatchObject({
+        app: { cid: localConsoleCid },
+      });
+
       // Without explicit --swarm, opening ipab://hub-a/... --app demo resolves demo from hub-a first (not local)
       const openEmbeddedHubApp = await cli([
         "open",
@@ -3398,6 +3452,288 @@ describe(
         )
         .get(`hub:${hub.url}:${initialized.owner}:%`);
       expect(Number(afterRemoveEntries?.c ?? 0)).toBe(0);
+    }, 30_000);
+
+    it("supports local->Hub, Hub->Hub, and cold Hub->local ipab:// snapshot copies with GC survival and atomic failure (BUG-001)", async () => {
+      const {
+        root,
+        ownerIdentity,
+        initialized: initA,
+        hub: hubA,
+        service: writerService,
+        client: writerClient,
+      } = await setupDaemonAndHub({ publishEndpoint: false });
+
+      // Start second Hub B on the same owner identity
+      const hubBDir = join(root, "hub-b-data");
+      const initB = await initHub({
+        hubDir: hubBDir,
+        name: "Hub B Snapshot",
+        ownerIdentity,
+      });
+      const hubB = await startHubServer({
+        hubDir: hubBDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => hubB.close());
+
+      // Join & approve writer on both Hub A and Hub B
+      const joinA = await writerClient.swarms.hubJoin({
+        url: hubA.url,
+        owner: initA.owner,
+        name: "WriterA",
+        alias: "hub-a",
+      });
+      await hubA.engine.reviewJoinRequest(initA.owner, {
+        requestId: joinA.requestId,
+        decision: "approve",
+      });
+      await writerClient.swarms.hubConnect({
+        url: hubA.url,
+        owner: initA.owner,
+        alias: "hub-a",
+      });
+
+      const joinB = await writerClient.swarms.hubJoin({
+        url: hubB.url,
+        owner: initB.owner,
+        name: "WriterB",
+        alias: "hub-b",
+      });
+      await hubB.engine.reviewJoinRequest(initB.owner, {
+        requestId: joinB.requestId,
+        decision: "approve",
+      });
+      await writerClient.swarms.hubConnect({
+        url: hubB.url,
+        owner: initB.owner,
+        alias: "hub-b",
+      });
+
+      // Cold peer with completely isolated state + store (does NOT initially have A blocks)
+      const peerHome = join(root, "peer-home");
+      const peerState = join(root, "peer-state");
+      const peerStoreDir = join(root, "peer-store");
+      const peerEnv: NodeJS.ProcessEnv = {
+        HOME: peerHome,
+        USERPROFILE: peerHome,
+        IPAB_STORE_DIR: peerStoreDir,
+      };
+      await accountIdentity(peerEnv, true);
+      const peerService = await DaemonService.create({
+        stateDir: peerState,
+        env: peerEnv,
+      });
+      cleanups.push(() => peerService.close());
+      let peerEndpoint!: DaemonClientEndpointInfo;
+      const closePeer = await serveDaemon(peerState, {
+        port: 0,
+        env: peerEnv,
+        publishEndpoint: false,
+        onEndpoint: (info) => {
+          peerEndpoint = info;
+          peerService.setDaemonPort(info.port);
+        },
+        apiHandler: createDaemonApiHandler(peerService),
+      });
+      cleanups.push(() => closePeer());
+      const peerClient = new DaemonClient({
+        stateDir: peerState,
+        env: peerEnv,
+        endpoint: peerEndpoint,
+        autoStart: false,
+      });
+      const peerJoinA = await peerClient.swarms.hubJoin({
+        url: hubA.url,
+        owner: initA.owner,
+        name: "ColdPeer",
+        alias: "hub-a",
+      });
+      await hubA.engine.reviewJoinRequest(initA.owner, {
+        requestId: peerJoinA.requestId,
+        decision: "approve",
+      });
+      await peerClient.swarms.hubConnect({
+        url: hubA.url,
+        owner: initA.owner,
+        alias: "hub-a",
+      });
+
+      // Import Content Bundles A and C in writer's local store and bind A at local:notes/a
+      const writerStore = await writerService.getStore();
+      const cidA = (
+        await content(writerStore, { payload: "cross-swarm-payload-A" })
+      ).root;
+      const cidC = (
+        await content(writerStore, { payload: "mutated-payload-C" })
+      ).root;
+      await writerClient.swarms.fsSet({
+        swarm: "local",
+        path: "notes/a",
+        cid: cidA,
+      });
+
+      // 1. local -> Hub A
+      const localToHub = (await writerClient.swarms.fsSet({
+        swarm: "hub-a",
+        path: "notes/from-local",
+        source: "ipab://local/notes/a",
+      })) as { cid: string };
+      expect(localToHub.cid).toBe(cidA);
+
+      // 2. Hub A -> Hub B
+      const hubToHub = (await writerClient.swarms.fsSet({
+        swarm: "hub-b",
+        path: "notes/from-huba",
+        source: "ipab://hub-a/notes/from-local",
+      })) as { cid: string };
+      expect(hubToHub.cid).toBe(cidA);
+
+      // 3. Cold Hub A -> peer's local Swarm (verify A is not initially in peer's local store)
+      const peerStore = await peerService.getStore();
+      await expect(peerStore.block.get(cidA)).rejects.toThrow();
+
+      const hubToLocal = (await peerClient.swarms.fsSet({
+        swarm: "local",
+        path: "notes/cold-copy",
+        source: "ipab://hub-a/notes/from-local",
+      })) as { cid: string };
+      expect(hubToLocal.cid).toBe(cidA);
+
+      // 4. Failed transfer (missing source path) must not bind destination
+      await expect(
+        peerClient.swarms.fsSet({
+          swarm: "local",
+          path: "notes/should-not-exist",
+          source: "ipab://hub-a/notes/missing-source",
+        }),
+      ).rejects.toThrow();
+      await expect(
+        peerClient.swarms.fsStat({
+          swarm: "local",
+          path: "notes/should-not-exist",
+        }),
+      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
+
+      // 5. Mutate & remove Hub A source, run GC on peer, export peer local copy -> exact A bytes
+      await writerClient.swarms.fsSet({
+        swarm: "hub-a",
+        path: "notes/from-local",
+        cid: cidC,
+        replace: true,
+      });
+      await writerClient.swarms.fsRm({
+        swarm: "hub-a",
+        path: "notes/from-local",
+      });
+      await peerClient.store.gc();
+
+      const exportDest = join(root, "peer-exported-copy");
+      await peerClient.store.export({
+        target: "ipab://local/notes/cold-copy",
+        destination: exportDest,
+      });
+      expect(
+        JSON.parse(await readFile(join(exportDest, "data.json"), "utf8")),
+      ).toEqual({ payload: "cross-swarm-payload-A" });
+    }, 60_000);
+
+    it("hides dot entries unless --all across online and primed-offline Remote Hub fs ls (BUG-011)", async () => {
+      const { initialized, hub, service, client } = await setupDaemonAndHub({
+        publishEndpoint: false,
+      });
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "DotListUser",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const bundleCid = (await content(store, { ok: "hub-dot" })).root;
+      const hiddenDirCid = await importFiles(store, {
+        "vis.txt": "visible",
+        ".dot.txt": "secret",
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/a",
+        cid: bundleCid,
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/.secret",
+        cid: hiddenDirCid,
+      });
+
+      const checkMatrix = async () => {
+        const bundleDefault = (await client.swarms.fsLs({
+          swarm: "team",
+          path: "notes/a",
+        })) as { entries: Array<{ name: string }> };
+        expect(bundleDefault.entries.map((e) => e.name)).toEqual(["data.json"]);
+
+        const bundleAll = (await client.swarms.fsLs({
+          swarm: "team",
+          path: "notes/a",
+          all: true,
+        })) as { entries: Array<{ name: string }> };
+        expect(bundleAll.entries.map((e) => e.name)).toEqual([
+          ".bundle-type.yaml",
+          ".bundle.yaml",
+          "data.json",
+        ]);
+
+        const recDefault = (await client.swarms.fsLs({
+          swarm: "team",
+          path: "notes",
+          recursive: true,
+        })) as { entries: Array<{ path: string }> };
+        expect(recDefault.entries.map((e) => e.path)).toEqual([
+          "notes/a",
+          "notes/a/data.json",
+        ]);
+
+        const recAll = (await client.swarms.fsLs({
+          swarm: "team",
+          path: "notes",
+          recursive: true,
+          all: true,
+        })) as { entries: Array<{ path: string }> };
+        expect(recAll.entries.map((e) => e.path)).toEqual([
+          "notes/.secret",
+          "notes/.secret/.dot.txt",
+          "notes/.secret/vis.txt",
+          "notes/a",
+          "notes/a/.bundle-type.yaml",
+          "notes/a/.bundle.yaml",
+          "notes/a/data.json",
+        ]);
+
+        const explicitHidden = (await client.swarms.fsLs({
+          swarm: "team",
+          path: "notes/.secret",
+        })) as { entries: Array<{ name: string }> };
+        expect(explicitHidden.entries.map((e) => e.name)).toEqual(["vis.txt"]);
+      };
+
+      // Online matrix
+      await checkMatrix();
+
+      // Prime offline cache via swarm sync, stop Hub, verify exact offline parity
+      await client.swarms.sync({ swarm: "team" });
+      await hub.close();
+      await checkMatrix();
     }, 30_000);
   },
 );

@@ -448,7 +448,16 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       });
       expect(recLs.code, recLs.err).toBe(0);
       expect(recLs.out).toContain("docs/readme\t");
-      expect(recLs.out).toContain("apps/demo/.bundle.yaml\t");
+      expect(recLs.out).toContain("apps/demo/data.json\t");
+      expect(recLs.out).not.toContain("apps/demo/.bundle.yaml\t");
+
+      const recAllLs = await cli(
+        work.stateDir,
+        ["fs", "ls", "--recursive", "--all"],
+        { env: work.env },
+      );
+      expect(recAllLs.code, recAllLs.err).toBe(0);
+      expect(recAllLs.out).toContain("apps/demo/.bundle.yaml\t");
 
       const jsonLs = await cli(work.stateDir, ["fs", "ls", "docs", "--json"], {
         env: work.env,

@@ -87,7 +87,6 @@ export type BindingRequest =
       swarm: string;
       schema: string;
       app: string;
-      appLocalFallbackPath?: string | undefined;
       argv?: string[];
       replace?: boolean;
     } & ({ swarms?: never } | { swarms: [string, ...string[]] }))
@@ -1175,7 +1174,6 @@ export class DaemonClient {
       params: {
         swarm: string;
         app: string;
-        appLocalFallbackPath?: string | undefined;
         refresh?: boolean | undefined;
       },
       options?: DaemonRequestOptions,

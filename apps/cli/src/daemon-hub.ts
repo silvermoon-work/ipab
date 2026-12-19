@@ -12,6 +12,7 @@ import {
   normalizeHubUrl,
   verifyHubAuthority,
   type HubAuthority,
+  type HubFsMutationOp,
   type HubHead,
   type HubMemberSummary,
   type HubSnapshot,
@@ -23,6 +24,10 @@ import {
 import { IpfsStore } from "@ipab/ipfs-store";
 import { appSchemaCid } from "./app-definition.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
+import {
+  type VerifiedHubCatalogSession,
+  type VerifiedHubWriteSession,
+} from "./daemon-service/hub-catalog.js";
 import {
   listHubHealthObservations,
   recordDiagnosticEvent,
@@ -273,6 +278,8 @@ export async function copyReachableBlocks(
     readonly prefetchBlocks?: HubBlockClient["prefetchBlocks"];
     readonly hardlinkFromDir?: string;
     readonly targetDataDir?: string;
+    readonly stageSession?: string;
+    readonly onReferencedRoot?: (cid: string) => void;
   },
 ): Promise<number> {
   if (options?.prefetchBlocks) {
@@ -291,10 +298,12 @@ export async function copyReachableBlocks(
   const visited = new Set<string>();
   let copied = 0;
   const canHardlink = Boolean(
+    !options?.stageSession &&
     options?.hardlinkFromDir &&
     options.targetDataDir &&
     options.hardlinkFromDir !== options.targetDataDir,
   );
+  options?.onReferencedRoot?.(rootCid.toV1().toString());
 
   const visit = async (cidInput: CID): Promise<void> => {
     signal?.throwIfAborted();
@@ -307,16 +316,24 @@ export async function copyReachableBlocks(
       key,
       signal ? { signal } : undefined,
     );
-    let linked = false;
-    if (canHardlink) {
-      linked = await tryHardlinkBlock(
-        options!.hardlinkFromDir!,
-        options!.targetDataDir!,
-        key,
+    if (options?.stageSession) {
+      await targetStore.stageBlocks(
+        options.stageSession,
+        [{ cid, bytes }],
+        signal ? { signal } : {},
       );
-    }
-    if (!linked) {
-      await targetStore.put(cid, bytes, signal ? { signal } : undefined);
+    } else {
+      let linked = false;
+      if (canHardlink) {
+        linked = await tryHardlinkBlock(
+          options!.hardlinkFromDir!,
+          options!.targetDataDir!,
+          key,
+        );
+      }
+      if (!linked) {
+        await targetStore.put(cid, bytes, signal ? { signal } : undefined);
+      }
     }
     copied += 1;
 
@@ -331,6 +348,7 @@ export async function copyReachableBlocks(
         node,
         signal,
       )) {
+        options?.onReferencedRoot?.(refCid.toV1().toString());
         await visit(refCid);
       }
     } else if (cid.code === dagCbor.code) {
@@ -1546,6 +1564,34 @@ export class DaemonHubManager {
           // Best-effort legacy .ipab/meta prefetch.
         }
       }
+      // Best-effort prefetch of catalog directory nodes (templates, skills/global, skills/types)
+      // so offline catalog reads remain consistent immediately after swarm sync.
+      try {
+        const meta = await this.readHubSwarmMetaFromStore(
+          store,
+          rootCidV1,
+          signal,
+        );
+        if (meta) {
+          const catalogDirs = [
+            meta.templatePath,
+            meta.skillPath,
+            meta.skillPath ? `${meta.skillPath}/global` : undefined,
+            meta.skillPath ? `${meta.skillPath}/types` : undefined,
+          ].filter((p): p is string => Boolean(p));
+          for (const dirPath of catalogDirs) {
+            const dirCid = await resolveUnixfsPath(store, rootCidV1, dirPath);
+            if (dirCid) {
+              await blockClient.prefetchBlocks(
+                [dirCid.toV1()],
+                signal ? { signal } : undefined,
+              );
+            }
+          }
+        }
+      } catch {
+        // Best-effort catalog directory prefetch.
+      }
     } finally {
       await store.close();
     }
@@ -1865,12 +1911,13 @@ export class DaemonHubManager {
                   dirCid,
                 );
                 const childEntries = [...links.entries()]
-                  .filter(
-                    ([name]) =>
-                      prefix !== "" ||
-                      Boolean(params.all) ||
-                      !ROOT_METADATA_FILES.has(name),
-                  )
+                  .filter(([name]) => {
+                    if (params.all) return true;
+                    if (name.startsWith(".")) return false;
+                    if (prefix === "" && ROOT_METADATA_FILES.has(name))
+                      return false;
+                    return true;
+                  })
                   .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
                 for (const [name, link] of childEntries) {
                   const entryPath = prefix ? `${prefix}/${name}` : name;
@@ -2572,7 +2619,13 @@ export class DaemonHubManager {
     entryOrRef: HubSwarmEntry | string,
     cid: string | CID,
     targetStore: IpfsStore,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly stageSession?: string;
+      readonly owner?: {
+        retain(roots: string[], signal?: AbortSignal): Promise<void>;
+      };
+    },
   ): Promise<{ readonly cid: string; readonly copiedBlocks: number }> {
     const entry =
       typeof entryOrRef === "string"
@@ -2581,11 +2634,16 @@ export class DaemonHubManager {
     const rootCid =
       typeof cid === "string" ? CID.parse(cid).toV1() : cid.toV1();
     const targetDataDir = targetStore.configuration.dataDir;
+    const referencedRoots = new Set<string>([rootCid.toString()]);
+    const onReferencedRoot = (refCid: string) => {
+      referencedRoots.add(refCid);
+    };
     try {
       const client = await this.createClient(entry, "daemon-hub");
       const { store: hubStore, blockClient } = client.createHubStore();
+      let copiedBlocks: number;
       try {
-        const copiedBlocks = await copyReachableBlocks(
+        copiedBlocks = await copyReachableBlocks(
           hubStore,
           targetStore,
           rootCid,
@@ -2595,14 +2653,17 @@ export class DaemonHubManager {
               blockClient.prefetchBlocks(cids, opts),
             hardlinkFromDir: this.cacheDir,
             targetDataDir,
+            ...(options?.stageSession
+              ? { stageSession: options.stageSession }
+              : {}),
+            onReferencedRoot,
           },
         );
-        return { cid: rootCid.toString(), copiedBlocks };
       } catch (cause) {
         if (isHubUnavailable(cause)) {
           const offlineStore = new IpfsStore({ dataDir: this.cacheDir });
           try {
-            const copiedBlocks = await copyReachableBlocks(
+            copiedBlocks = await copyReachableBlocks(
               offlineStore,
               targetStore,
               rootCid,
@@ -2610,19 +2671,28 @@ export class DaemonHubManager {
               {
                 hardlinkFromDir: this.cacheDir,
                 targetDataDir,
+                ...(options?.stageSession
+                  ? { stageSession: options.stageSession }
+                  : {}),
+                onReferencedRoot,
               },
             );
-            return { cid: rootCid.toString(), copiedBlocks };
           } catch {
             // Fall through to original HUB_UNAVAILABLE.
+            throw cause;
           } finally {
             await offlineStore.close();
           }
+        } else {
+          throw cause;
         }
-        throw cause;
       } finally {
         await hubStore.close();
       }
+      if (options?.owner) {
+        await options.owner.retain([...referencedRoots], options.signal);
+      }
+      return { cid: rootCid.toString(), copiedBlocks };
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -3392,6 +3462,236 @@ export class DaemonHubManager {
         await sessionStore.close().catch(() => {});
         throw error;
       }
+    } catch (cause) {
+      if (cause instanceof HostError) throw cause;
+      wrapHubError(cause);
+    }
+  }
+
+  private async readVerifiedCatalogPathsFromStore(
+    store: IpfsStore,
+    fsRootCid: CID,
+    signal?: AbortSignal,
+  ): Promise<ResolvedSwarmRootPaths> {
+    const entryBytes = await this.readUnixfsFileFromStore(
+      store,
+      fsRootCid,
+      "entry.json",
+      signal,
+    );
+    if (entryBytes) {
+      let parsedEntry: unknown;
+      try {
+        parsedEntry = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
+        );
+      } catch (cause) {
+        throw new HostError(
+          `Hub Swarm root metadata (entry.json) is malformed: ${cause instanceof Error ? cause.message : String(cause)}`,
+          1,
+          "INVALID_SWARM_META",
+          "hub",
+        );
+      }
+      try {
+        return resolveSwarmRootPaths(parseSwarmRootState(parsedEntry));
+      } catch (cause) {
+        throw new HostError(
+          `Hub Swarm root metadata (entry.json) is invalid: ${cause instanceof Error ? cause.message : String(cause)}`,
+          1,
+          "INVALID_SWARM_META",
+          "hub",
+        );
+      }
+    }
+    const metaBytes = await this.readUnixfsFileFromStore(
+      store,
+      fsRootCid,
+      ".ipab/meta",
+      signal,
+    );
+    if (metaBytes) {
+      const parsed = this.parseLegacyDotIpabMeta(metaBytes);
+      if (parsed) {
+        return {
+          appPath: parsed.appPath ?? DEFAULT_SWARM_APP_PATH,
+          bindingPath:
+            parsed.bindingPath ??
+            parsed.registryPath ??
+            DEFAULT_SWARM_BINDING_PATH,
+          skillPath: parsed.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
+          templatePath: parsed.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,
+        };
+      }
+      throw new HostError(
+        "Hub Swarm legacy metadata (.ipab/meta) is malformed.",
+        1,
+        "INVALID_SWARM_META",
+        "hub",
+      );
+    }
+    throw new HostError(
+      "Hub Swarm root metadata is missing from verified fsRoot.",
+      1,
+      "INVALID_SWARM_META",
+      "hub",
+    );
+  }
+
+  async withVerifiedCatalogSession<T>(
+    ref: string,
+    options: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+    action: (session: VerifiedHubCatalogSession) => Promise<T>,
+  ): Promise<T> {
+    const entry = await this.requireEntry(ref);
+    const { refresh, signal } = options;
+    try {
+      // --no-refresh: use primed verified offline snapshot without advancing HEAD.
+      // Only bootstrap via network when no primed snapshot exists yet (cold).
+      if (refresh === false) {
+        const offline = await this.openOfflineVerifiedState(entry, signal);
+        if (offline) {
+          try {
+            const paths = await this.readVerifiedCatalogPathsFromStore(
+              offline.store,
+              offline.fsRootCid,
+              signal,
+            );
+            return await action({
+              entry,
+              store: offline.store,
+              fsRootCid: offline.fsRootCid,
+              paths,
+              headCid: offline.headCid,
+              seq: offline.seq,
+              source: "offline-cache",
+            });
+          } finally {
+            await offline.store.close();
+          }
+        }
+      }
+
+      const client = await this.createClient(entry, "daemon-hub");
+      try {
+        const verified =
+          refresh === true
+            ? await client.fetchVerifiedInfo(signal ? { signal } : undefined)
+            : await this.fetchVerifiedInfoCoalesced(entry, client, signal);
+        const fsRootCid = verified.snapshot.fsRootCid.toV1();
+        const { store, blockClient } = client.createHubStore();
+        try {
+          const paths = await this.readVerifiedCatalogPathsFromStore(
+            store,
+            fsRootCid,
+            signal,
+          );
+          return await action({
+            entry,
+            store,
+            fsRootCid,
+            paths,
+            headCid: verified.info.headCid,
+            seq: verified.info.seq,
+            source: "network",
+            prefetchBlocks: (cids, opts) =>
+              blockClient.prefetchBlocks(cids, opts),
+          });
+        } finally {
+          await store.close();
+        }
+      } catch (cause) {
+        if (refresh !== true && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(entry, signal);
+          if (offline) {
+            try {
+              this.recordOfflineFallbackObservation(
+                entry,
+                "catalog.read",
+                offline,
+                cause,
+              );
+              const paths = await this.readVerifiedCatalogPathsFromStore(
+                offline.store,
+                offline.fsRootCid,
+                signal,
+              );
+              return await action({
+                entry,
+                store: offline.store,
+                fsRootCid: offline.fsRootCid,
+                paths,
+                headCid: offline.headCid,
+                seq: offline.seq,
+                source: "offline-cache",
+              });
+            } finally {
+              await offline.store.close();
+            }
+          }
+        }
+        throw cause;
+      }
+    } catch (cause) {
+      if (cause instanceof HostError) throw cause;
+      wrapHubError(cause);
+    }
+  }
+
+  async withVerifiedHubWriteSession<T>(
+    ref: string,
+    signal: AbortSignal | undefined,
+    action: (session: VerifiedHubWriteSession) => Promise<T>,
+  ): Promise<T> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const verified = await client.fetchVerifiedInfo(
+          signal ? { signal } : undefined,
+        );
+        const fsRootCid = verified.snapshot.fsRootCid.toV1();
+        const { store, blockClient } = client.createHubStore();
+        try {
+          const paths = await this.readVerifiedCatalogPathsFromStore(
+            store,
+            fsRootCid,
+            signal,
+          );
+          return await action({
+            entry,
+            store,
+            fsRootCid,
+            paths,
+            headCid: verified.info.headCid,
+            seq: verified.info.seq,
+            source: "network",
+            prefetchBlocks: (cids, opts) =>
+              blockClient.prefetchBlocks(cids, opts),
+            uploadDag: async (sourceStore, rootCid, uploadSignal) => {
+              await client.uploadDag(
+                sourceStore,
+                rootCid,
+                uploadSignal ? { signal: uploadSignal } : undefined,
+              );
+            },
+            mutateFs: (ops: readonly HubFsMutationOp[], idempotencyKey) =>
+              client.mutateFs(ops, idempotencyKey),
+            refreshAfterMutation: async (refreshSignal) => {
+              const latest = await client.fetchVerifiedInfo(
+                refreshSignal ? { signal: refreshSignal } : undefined,
+              );
+              await this.prefetchFsRootForOffline(
+                client,
+                latest.snapshot.fsRootCid.toV1(),
+                refreshSignal,
+              );
+            },
+          });
+        } finally {
+          await store.close();
+        }
+      });
     } catch (cause) {
       if (cause instanceof HostError) throw cause;
       wrapHubError(cause);

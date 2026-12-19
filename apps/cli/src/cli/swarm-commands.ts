@@ -1,4 +1,4 @@
-import { configKey, isLocalSwarm, parseValue } from "../config.js";
+import { configKey, isLocalSwarm } from "../config.js";
 import { HostError, syntax } from "../host-error.js";
 import type {
   inspectSwarmStatus,
@@ -578,7 +578,6 @@ export async function runSwarmCommand(
     case "config set": {
       const key = configKey(first!);
       const rawInput = second!;
-      parseValue(key, rawInput, true);
       const updated = await client.host.setConfig(key, rawInput, {
         fromString: true,
       });

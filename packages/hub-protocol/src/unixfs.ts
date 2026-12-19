@@ -60,22 +60,15 @@ interface BundleHelpers {
   encodeSchema: typeof encodeSchema;
   parseBundleManifest: typeof parseBundleManifest;
   parseBundleType: typeof parseBundleType;
-  artifactSchemaCid: string;
 }
 
 let bundleHelpersPromise: Promise<BundleHelpers> | undefined;
 
 async function loadBundleHelpers(): Promise<BundleHelpers> {
-  bundleHelpersPromise ??= Promise.all([
-    import("@ipab/bundle"),
-    import("@ipab/bundle/swarm-state/contract"),
-  ]).then(async ([bundle, contract]) => ({
+  bundleHelpersPromise ??= import("@ipab/bundle").then((bundle) => ({
     encodeSchema: bundle.encodeSchema,
     parseBundleManifest: bundle.parseBundleManifest,
     parseBundleType: bundle.parseBundleType,
-    artifactSchemaCid: (
-      await bundle.encodeSchema(contract.artifactType)
-    ).cid.toString(),
   }));
   return bundleHelpersPromise;
 }
@@ -941,7 +934,6 @@ async function readUnixfsFileBounded(
 /**
  * Extracts additional CID references stored as JSON string fields inside known
  * IPAB Content Bundles:
- * - Artifact Version Bundles (`entry.json`: `value`, optional `previous`)
  * - App Bundles (`app` entry JSON: `source.cid`)
  *
  * Returns an empty array for non-directory nodes, non-bundle directories,
@@ -969,12 +961,8 @@ export async function extractBundleReferencedCids(
       : await resolveUnixfsPath(store, dirCid, ".bundle.yaml");
   if (!manifestCid) return [];
 
-  const {
-    encodeSchema,
-    parseBundleManifest,
-    parseBundleType,
-    artifactSchemaCid,
-  } = await loadBundleHelpers();
+  const { encodeSchema, parseBundleManifest, parseBundleType } =
+    await loadBundleHelpers();
 
   let manifest: BundleManifest;
   try {
@@ -1005,9 +993,7 @@ export async function extractBundleReferencedCids(
     return [];
   }
 
-  const isArtifact = schemaKey === artifactSchemaCid;
-  const isApp = schemaKey === APP_SCHEMA_CID;
-  if (!isArtifact && !isApp) return [];
+  if (schemaKey !== APP_SCHEMA_CID) return [];
 
   let entryData: unknown;
   try {
@@ -1031,19 +1017,14 @@ export async function extractBundleReferencedCids(
   }
   const record = entryData as Record<string, unknown>;
   const rawCids: string[] = [];
-  if (isArtifact) {
-    if (typeof record.value === "string") rawCids.push(record.value);
-    if (typeof record.previous === "string") rawCids.push(record.previous);
-  } else if (isApp) {
-    const source = record.source;
-    if (
-      source &&
-      typeof source === "object" &&
-      !Array.isArray(source) &&
-      typeof (source as Record<string, unknown>).cid === "string"
-    ) {
-      rawCids.push((source as { cid: string }).cid);
-    }
+  const source = record.source;
+  if (
+    source &&
+    typeof source === "object" &&
+    !Array.isArray(source) &&
+    typeof (source as Record<string, unknown>).cid === "string"
+  ) {
+    rawCids.push((source as { cid: string }).cid);
   }
 
   const refs: CID[] = [];

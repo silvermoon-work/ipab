@@ -1,53 +1,6 @@
 import { isSafeRelativePath } from "./safe-path.js";
 import type { BundleType } from "./types.js";
 
-const artifactCidField = {
-  type: "string",
-  minLength: 1,
-  maxLength: 128,
-} as const;
-export const RFC3339_TIMESTAMP_PATTERN =
-  "^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$";
-export const ARTIFACT_SCHEMA_CID =
-  "bafyreiblyd2d7j67bvqkp6lj55xd4c64zbs5otzwh2chjc4mvdmlxpcrny";
-export const LEGACY_V0_ARTIFACT_SCHEMA_CID =
-  "bafyreifjw4rlz37d5zlamblaegtnla4x2vxh6xzso2mhdiuejovax5ni7e";
-export const legacyV0ArtifactType: BundleType = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    additionalProperties: false,
-    required: ["value", "timestamp"],
-    properties: {
-      value: artifactCidField,
-      previous: artifactCidField,
-      timestamp: { type: "string", format: "date-time" },
-    },
-  },
-};
-export const artifactType: BundleType = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    additionalProperties: false,
-    required: ["value", "timestamp"],
-    properties: {
-      value: artifactCidField,
-      previous: artifactCidField,
-      timestamp: {
-        type: "string",
-        format: "date-time",
-        pattern: RFC3339_TIMESTAMP_PATTERN,
-      },
-    },
-  },
-};
-export interface Artifact {
-  value: string;
-  previous?: string;
-  timestamp: string;
-}
-
 export const DEFAULT_SWARM_APP_PATH = "ipab/apps";
 export const DEFAULT_SWARM_BINDING_PATH = "ipab/bindings";
 export const DEFAULT_SWARM_SKILL_PATH = "ipab/skills";

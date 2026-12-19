@@ -1446,9 +1446,7 @@ describe(
         "Bundle manifest metadata",
       );
       expect(byName.get("fs_stat")?.description).toContain("expectedCid");
-      expect(byName.get("bundle_inspect")?.description).toContain(
-        "fs_stat.cid",
-      );
+      expect(byName.get("bundle_inspect")?.description).toContain("fs_cat");
       expect(byName.get("swarm_rm")).toBeDefined();
       expect(byName.get("history_list")).toBeDefined();
       expect(byName.get("binding_resolve")).toBeDefined();

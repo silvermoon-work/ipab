@@ -719,18 +719,6 @@ describe(
             kind: "fs",
             path: "/a",
             cid: sample.root,
-            wrapArtifact: true,
-          })
-        ).status,
-      ).toBe(400);
-
-      expect(
-        (
-          await reqJson(env.baseUrl, "POST", "/v1/swarms/fs/set", {
-            swarm: "local",
-            kind: "fs",
-            path: "/a",
-            cid: sample.root,
             expect: sample.root,
             replace: true,
           })
@@ -2119,6 +2107,19 @@ describe(
           await rm(cfgDir, { recursive: true, force: true });
         }
 
+        // Removed POST /v1/publish route returns 404
+        expect(
+          (
+            await reqJson(env.baseUrl, "POST", "/v1/publish", {
+              swarm: "local",
+              name: "docs/conflict-pub",
+              target: pinnedBundle.root,
+              expect: pinnedBundle.root,
+              replace: true,
+            })
+          ).status,
+        ).toBe(404);
+
         // Surgical HTTP route edge cases: empty IDs, missing builtin, missing stat.cid, since filter, expect+replace, validator
         for (const [method, path, body] of [
           ["GET", "/v1/sessions/", undefined],
@@ -2129,17 +2130,6 @@ describe(
             "POST",
             "/v1/swarms/fs/cat",
             { target: "ipab://local/no-such-path-xyz" },
-          ],
-          [
-            "POST",
-            "/v1/publish",
-            {
-              swarm: "local",
-              name: "docs/conflict-pub",
-              target: pinnedBundle.root,
-              expect: pinnedBundle.root,
-              replace: true,
-            },
           ],
           [
             "POST",

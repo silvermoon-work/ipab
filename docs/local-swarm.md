@@ -2,14 +2,13 @@
 
 ## 当前 CLI 写入语义
 
-`fs set PATH CID` 是原始绑定；互斥的 `fs set PATH --source SOURCE` 显式
-准备有效 Bundle 并直接绑定 `result.cid`。`fs publish NAME SOURCE [--expect E]`
-总是新 Artifact（包括 App／Meta），准确旧 target E 原样成为 previous，
-payload 相同也迭代。
+`fs set PATH CID` 直接绑定已有 CID；互斥的 `fs set PATH --source SOURCE` 显式
+准备本地路径、CAR 或来源 URI 并直接绑定目标 CID。覆盖已有路径须显式提供当前精确
+CID 的 `--expect OLD_CID` 或 `--replace`（二者互斥，CAS 冲突返回退出码 3）。
 准备、stage 和路径提交由一次受保护 Daemon 操作完成，durable ownership
-接管后才释放临时归属。local HEAD owner 保护当前原生树；publication owner
-另保护准确 previous 历史／App source 字符串依赖。内容保留由 UnixFS 树与
-GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
+接管后才释放临时归属。local HEAD owner 保护当前原生树及 App `source.cid`
+真实依赖；内核不再自动包装或保留 Artifact `previous` 版本链。内容保留由 UnixFS
+树与 GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
 `fs rm` 不释放其他 owners 或 GC，不触及已有数据／远程协议／用户 daemon。
 
 ### 本机状态初始化与私有写入
@@ -23,7 +22,7 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
 
 ## 1. 背景与目标
 
-当前使用 IPAB 的核心能力（`fs publish`、`fs rm`、`fs search`、`binding`、`open`、`template`、`skill`）无需先接入外部服务，开箱即用。
+当前使用 IPAB 的核心能力（`fs set`、`fs rm`、`fs search`、`binding`、`open`、`template`、`skill`）无需先接入外部服务，开箱即用。
 
 本方案引入**设备级全局唯一内置的 `local` Swarm**（一等公民单机 Swarm），目标：
 
@@ -131,7 +130,7 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
 
 - **触发时机**：首次对 `local`
   Swarm 执行需要读取或写入其内容/HEAD 的操作时触发（如
-  `fs publish`、`fs ls/stat/cat/get/set/rm`、`fs search`、`binding`、`open`、`template`、`skill`、`swarm status`）。
+  `fs ls/stat/cat/get/set/rm`、`fs search`、`binding`、`open`、`template`、`skill`、`swarm status`）。
 - **禁止触发的场景**：
   - `ipab doctor`（严格只读，绝不创建数据库或写入 `local_swarm`）
   - `ipab swarm list`（即使尚未初始化，也直接列出内置 `local`
@@ -240,7 +239,7 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
    - `ipab swarm list` 显示 `local` 且标记为默认和本地内置；
    - `ipab template list` 自动懒初始化并列出内置模板；
    - `ipab skill list` 列出内置 `ipab/skills/global/ipab`；
-   - `ipab fs publish` / `ipab fs get ipab:///...` / `ipab fs rm` 完整闭环；
+   - `ipab fs set` / `ipab fs get ipab:///...` / `ipab fs rm` 完整闭环；
    - `ipab fs ls` / `ipab fs stat` / `ipab fs set` /
      `ipab fs rm`（含根元数据保护与空父目录自动裁剪）在 `local`
      Swarm 下零网络请求直接通过 SQLite CAS 提交；

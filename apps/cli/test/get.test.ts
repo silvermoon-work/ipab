@@ -14,7 +14,7 @@ import { IpfsStore, type IpfsStoreOptions } from "@ipab/ipfs-store";
 import type * as StoreModule from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { jsonBundle, artifactType } from "../src/swarm.js";
+import { jsonBundle } from "../src/swarm.js";
 import { exportFsTarget } from "../src/fs-export.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import * as authoring from "../src/authoring.js";
@@ -107,25 +107,20 @@ describe(
           targetCid: payload,
           cid: payload,
           kind: "bundle",
-          unwrapped: false,
           raw: false,
           destination: downloaded.destination,
         });
         await readFile(join(downloaded.destination, "entry.json"));
       },
     );
-    it("exports raw Artifacts to explicit directories containing spaces", async () => {
-      const payload = await jsonBundle(store, noteType, {});
-      const artifact = await jsonBundle(store, artifactType, {
-        value: payload,
-        timestamp: new Date().toISOString(),
-      });
+    it("exports Bundles to explicit directories containing spaces", async () => {
+      const payload = await jsonBundle(store, noteType, { value: "hello" });
       const directory = join(work, "raw get");
       const result = await cli(stateDir, [
         "fs",
         "get",
         "--raw",
-        artifact,
+        payload,
         "-o",
         directory,
       ]);
@@ -133,7 +128,7 @@ describe(
       expect(result.out).toContain(directory);
       expect(
         JSON.parse(await readFile(join(directory, "entry.json"), "utf8")),
-      ).toMatchObject({ value: payload });
+      ).toMatchObject({ value: "hello" });
     });
     it("reports failures without stdout and removes a failed temporary export", async () => {
       for (const reference of [

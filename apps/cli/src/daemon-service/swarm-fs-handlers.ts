@@ -19,11 +19,7 @@ import {
 import { HostError, message, syntax } from "../errors.js";
 import { Ownership } from "../history.js";
 import type { HubSwarmEntry } from "../hub-store.js";
-import {
-  formalName,
-  formatNameReference,
-  parseNameReference,
-} from "../name-reference.js";
+import { formatNameReference, parseNameReference } from "../name-reference.js";
 import {
   hubSearchIndexKey,
   indexV7UnixfsSwarm,
@@ -33,7 +29,6 @@ import {
 import { manageSkills } from "../skills.js";
 import { createAssociation, exactCid, type State } from "../state.js";
 import {
-  artifactValue,
   bindPublicationSource,
   removeSwarmAssociation,
   removeSwarmSkill,
@@ -386,7 +381,6 @@ export class DaemonSwarmFsHandlers {
                 ctx.store,
                 hubStat.cid,
                 {
-                  unwrapArtifact: true,
                   ...(signal ? { signal } : {}),
                 },
               );
@@ -409,12 +403,8 @@ export class DaemonSwarmFsHandlers {
                     offset,
                     limit,
                     raw,
-                    ...(bundleEntry.kind === "bundle"
-                      ? {
-                          entryFile: bundleEntry.entryFile,
-                          title: bundleEntry.title,
-                        }
-                      : {}),
+                    entryFile: bundleEntry.entryFile,
+                    title: bundleEntry.title,
                   };
                 }
               }
@@ -454,7 +444,6 @@ export class DaemonSwarmFsHandlers {
       if (stat.kind === "directory") {
         if (unwrapBundleEntry && stat.isBundle && stat.cid) {
           const bundleEntry = await inspectBundleEntry(ctx.store, stat.cid, {
-            unwrapArtifact: true,
             ...(signal ? { signal } : {}),
           });
           if (bundleEntry?.entryCid) {
@@ -466,7 +455,7 @@ export class DaemonSwarmFsHandlers {
             const meta = inspectBlockMetadata(entryCidObj, blockBytes);
             if (meta.kind === "directory") {
               throw new HostError(
-                `Bundle entry "${bundleEntry.kind === "bundle" ? bundleEntry.entryFile : bundleEntry.entryCid}" is a directory. Use "ipab fs ls ${resolved.displayTarget}" to list entries.`,
+                `Bundle entry "${bundleEntry.entryFile}" is a directory. Use "ipab fs ls ${resolved.displayTarget}" to list entries.`,
                 1,
                 "IS_DIRECTORY",
                 "state",
@@ -491,12 +480,8 @@ export class DaemonSwarmFsHandlers {
               offset,
               limit,
               raw,
-              ...(bundleEntry.kind === "bundle"
-                ? {
-                    entryFile: bundleEntry.entryFile,
-                    title: bundleEntry.title,
-                  }
-                : {}),
+              entryFile: bundleEntry.entryFile,
+              title: bundleEntry.title,
             };
           }
         }
@@ -821,7 +806,7 @@ export class DaemonSwarmFsHandlers {
                     },
                   },
                 );
-                contentCid = await artifactValue(store, root);
+                contentCid = root;
                 const bundle = await openBundle(CID.parse(contentCid), {
                   resolveCid: (key) => store.block.get(key.toString()),
                 });
@@ -912,9 +897,7 @@ export class DaemonSwarmFsHandlers {
           },
         );
         if (hubStat.kind === "directory" && hubStat.isBundle && hubStat.cid) {
-          const bundleMeta = await inspectBundleEntry(ctx.store, hubStat.cid, {
-            unwrapArtifact: true,
-          });
+          const bundleMeta = await inspectBundleEntry(ctx.store, hubStat.cid);
           if (bundleMeta?.kind === "bundle") {
             return {
               ...hubStat,
@@ -941,9 +924,7 @@ export class DaemonSwarmFsHandlers {
         statResult.isBundle &&
         statResult.cid
       ) {
-        const bundleMeta = await inspectBundleEntry(ctx.store, statResult.cid, {
-          unwrapArtifact: true,
-        });
+        const bundleMeta = await inspectBundleEntry(ctx.store, statResult.cid);
         if (bundleMeta?.kind === "bundle") {
           return {
             ...statResult,
@@ -1123,13 +1104,11 @@ export class DaemonSwarmFsHandlers {
         "--snapshot was removed. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
       );
     const kind = body.kind === undefined ? "fs" : requireString(body, "kind");
-    if (!["fs", "publish", "template", "register", "skill"].includes(kind))
+    if (!["fs", "template", "register", "skill"].includes(kind))
       syntax(`Unknown binding kind "${kind}".`);
     if (kind === "fs") {
       if (Object.hasOwn(body, "cid") === Object.hasOwn(body, "source"))
         syntax("fs set requires exactly one cid or source.");
-      if (optionalBoolean(body, "wrapArtifact"))
-        syntax("Raw FS does not wrap Artifacts; use publish for a version.");
       normalizeSwarmFsPath(requireString(body, "path"));
       if (Object.hasOwn(body, "source")) requireString(body, "source");
       else exactCid(requireString(body, "cid"));
@@ -1138,51 +1117,11 @@ export class DaemonSwarmFsHandlers {
       if (expect !== undefined && optionalBoolean(body, "replace"))
         syntax("Options expect and replace are mutually exclusive.");
     }
-    if (kind === "publish") {
-      if (
-        [
-          "replace",
-          "cid",
-          "path",
-          "wrapArtifact",
-          "validator",
-          "versioned",
-        ].some((field) => Object.hasOwn(body, field))
-      )
-        syntax(
-          "Publish accepts name, source and an exact expect baseline; raw/replacement/version flags are not supported.",
-        );
-      formalName(requireString(body, "name"));
-      requireString(body, "source");
-      const expect = optionalString(body, "expect");
-      if (expect !== undefined) exactCid(expect);
-    }
     const swarm = requireSwarmParam(body);
     const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);
 
     if (resolvedSwarmTarget.kind === "hub") {
       const hubAlias = resolvedSwarmTarget.entry.alias;
-      if (kind === "publish") {
-        const rawName = requireString(body, "name");
-        const named = parseNameReference(rawName);
-        const targetPath = named ? named.name : rawName;
-        const rawSource = requireString(body, "source");
-        const source = await this.resolvePublishSourceUri(
-          rawSource,
-          swarm,
-          diagnostic,
-          signal,
-        );
-        const expect = optionalString(body, "expect");
-        const sourceStore = await this.ctx.getStore();
-        return await this.ctx.hubManager.publish(hubAlias, {
-          path: targetPath,
-          source,
-          ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
-          sourceStore,
-          signal,
-        });
-      }
       if (kind === "fs") {
         const path = requireString(body, "path");
         const expect = optionalString(body, "expect");
@@ -1374,29 +1313,6 @@ export class DaemonSwarmFsHandlers {
     }
 
     const url = resolvedSwarmTarget.url;
-
-    if (kind === "publish") {
-      const name = requireString(body, "name");
-      const rawSource = requireString(body, "source");
-      const source = await this.resolvePublishSourceUri(
-        rawSource,
-        url,
-        diagnostic,
-        signal,
-      );
-      const expect = optionalString(body, "expect");
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(async (ctx) => {
-          return bindPublicationSource(ctx, source, {
-            swarm: url,
-            name,
-            kind: "publish",
-            ...(expect !== undefined ? { expect } : {}),
-            signal,
-          });
-        }, diagnostic),
-      );
-    }
 
     if (kind === "template") {
       const name = requireString(body, "name");

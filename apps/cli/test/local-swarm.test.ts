@@ -41,7 +41,6 @@ import {
   LOCAL_SWARM_HOLD_OWNER,
   inspectSwarmStatus,
   localSwarmHoldOwner,
-  publish,
   searchNames,
   swarmHeader,
   syncSwarmTemplates,
@@ -305,7 +304,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         "ipab/skills/ipab",
       );
 
-      // 4. fs publish / fs get / update cycle (and pin is removed with exit 2)
+      // 4. fs set / fs get / update cycle (and pin is removed with exit 2)
       const note = await content(work.store, "local-note-v1", {
         title: "Local Hello",
         description: "Single-machine local swarm note",
@@ -317,11 +316,12 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const published = await cli(
         work.stateDir,
-        ["fs", "publish", "notes/hello", note.root, "--json"],
+        ["fs", "set", "notes/hello", note.root, "--json"],
         { env },
       );
       expect(published.code, published.err).toBe(0);
-      const artifactCid = (JSON.parse(published.out) as { cid: string }).cid;
+      const boundCid = (JSON.parse(published.out) as { cid: string }).cid;
+      expect(boundCid).toBe(note.root);
 
       const getDir = join(work.root, "out-get");
       const fetched = await cli(
@@ -332,7 +332,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       expect(fetched.code, fetched.err).toBe(0);
       expect(JSON.parse(fetched.out)).toMatchObject({
         cid: note.root,
-        targetCid: artifactCid,
+        targetCid: note.root,
         destination: getDir,
       });
 
@@ -348,19 +348,19 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         work.stateDir,
         [
           "fs",
-          "publish",
+          "set",
           "notes/hello",
           noteV2.root,
           "--expect",
-          artifactCid,
+          boundCid,
           "--json",
         ],
         { env },
       );
       expect(republished.code, republished.err).toBe(0);
-      const artifactCidV2 = (JSON.parse(republished.out) as { cid: string })
-        .cid;
-      expect(artifactCidV2).not.toBe(artifactCid);
+      const boundCidV2 = (JSON.parse(republished.out) as { cid: string }).cid;
+      expect(boundCidV2).toBe(noteV2.root);
+      expect(boundCidV2).not.toBe(boundCid);
 
       // 6. fs search and fs search --all-swarms both hit local Swarm content
       for (const args of [
@@ -451,11 +451,11 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       const removed = await unpublish(localContext(work.store), {
         swarm: LOCAL_SWARM_URL,
         name: "notes/hello",
-        expect: artifactCidV2,
+        expect: boundCidV2,
       });
       expect(removed).toEqual({
         name: "notes/hello",
-        targetCid: artifactCidV2,
+        targetCid: boundCidV2,
       });
 
       // Zero network requests and zero HOME identity created throughout the entire workflow
@@ -540,12 +540,12 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         },
       );
 
-      const [cidA, cidB] = await Promise.all([
-        publish(ctx, a.root, { swarm: LOCAL_SWARM_URL, name: "concurrent/a" }),
-        publish(ctx, b.root, { swarm: LOCAL_SWARM_URL, name: "concurrent/b" }),
+      const [resA, resB] = await Promise.all([
+        setSwarmFsPath(ctx, LOCAL_SWARM_URL, "concurrent/a", a.root),
+        setSwarmFsPath(ctx, LOCAL_SWARM_URL, "concurrent/b", b.root),
       ]);
-      expect(cidA).toBeTruthy();
-      expect(cidB).toBeTruthy();
+      expect(resA.cid).toBeTruthy();
+      expect(resB.cid).toBeTruthy();
       expect(injected).toBe(true);
 
       const searched = await searchNames(
@@ -830,7 +830,7 @@ describe(
         });
         const published = await cli(
           work.stateDir,
-          ["fs", "publish", "notes/hello", note.root, "--json"],
+          ["fs", "set", "notes/hello", note.root, "--json"],
           { env },
         );
         expect(published.code, published.err).toBe(0);
@@ -955,14 +955,13 @@ describe(
           title: "Run Output",
           description: "Stored under runs",
         });
-        await publish(ctxA, diagNote.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "diagrams/flow",
-        });
-        await publish(ctxA, runNote.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "runs/r1",
-        });
+        await setSwarmFsPath(
+          ctxA,
+          LOCAL_SWARM_URL,
+          "diagrams/flow",
+          diagNote.root,
+        );
+        await setSwarmFsPath(ctxA, LOCAL_SWARM_URL, "runs/r1", runNote.root);
 
         // Mirror daemon-registry holding a direct (non-recursive) pin on stateA's head_cid
         const headA = stateA.localSwarmHead()!.headCid;
@@ -974,10 +973,7 @@ describe(
           title: "Other State Note",
           description: "From stateDirB",
         });
-        await publish(ctxB, noteB.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "notes/b",
-        });
+        await setSwarmFsPath(ctxB, LOCAL_SWARM_URL, "notes/b", noteB.root);
 
         // GC must NOT delete stateDirA's diagrams/ or runs/ subtrees
         await work.store.gc();
@@ -987,10 +983,12 @@ describe(
           description: "Must succeed without missing_block deadlock",
         });
         await expect(
-          publish(ctxA, extraNote.root, {
-            swarm: LOCAL_SWARM_URL,
-            name: "uml-preview/order-checkout",
-          }),
+          setSwarmFsPath(
+            ctxA,
+            LOCAL_SWARM_URL,
+            "uml-preview/order-checkout",
+            extraNote.root,
+          ),
         ).resolves.toBeTruthy();
       } finally {
         stateA.close();
@@ -1021,18 +1019,14 @@ describe(
           description: "Will lose directory block",
         });
 
-        await publish(ctx, keepNote.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "apps/keep",
-        });
-        await publish(ctx, diagNote.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "diagrams/order-checkout",
-        });
-        await publish(ctx, runNote.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "runs/run-1",
-        });
+        await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "apps/keep", keepNote.root);
+        await setSwarmFsPath(
+          ctx,
+          LOCAL_SWARM_URL,
+          "diagrams/order-checkout",
+          diagNote.root,
+        );
+        await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-1", runNote.root);
 
         // Corrupt local blockstore by deleting the top-level /diagrams and /runs directory blocks
         const headCid = state.localSwarmHead()!.headCid;
@@ -1055,10 +1049,12 @@ describe(
           description: "Fails before repair",
         });
         await expect(
-          publish(ctx, nextNote.root, {
-            swarm: LOCAL_SWARM_URL,
-            name: "uml-preview/order-checkout",
-          }),
+          setSwarmFsPath(
+            ctx,
+            LOCAL_SWARM_URL,
+            "uml-preview/order-checkout",
+            nextNote.root,
+          ),
         ).rejects.toThrow(/missing_block|Retention hints are unfinished/i);
         await expect(
           unpublish(ctx, {
@@ -1128,10 +1124,12 @@ describe(
           description: "Write succeeds after doctor repair",
         });
         await expect(
-          publish(reopenedCtx, afterFixNote.root, {
-            swarm: LOCAL_SWARM_URL,
-            name: "uml-preview/order-checkout",
-          }),
+          setSwarmFsPath(
+            reopenedCtx,
+            LOCAL_SWARM_URL,
+            "uml-preview/order-checkout",
+            afterFixNote.root,
+          ),
         ).resolves.toBeTruthy();
 
         const appsSearch = await searchNames(
@@ -1276,10 +1274,7 @@ describe(
           title: "v0",
           description: "seed",
         });
-        await publish(ctx, note0.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "notes/v0",
-        });
+        await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "notes/v0", note0.root);
 
         const note1 = await content(work.store, "arch008-v1", {
           title: "v1",
@@ -1313,17 +1308,18 @@ describe(
             return originalReconcile(owner, roots, options);
           });
 
-        const writerA = publish(ctx, note1.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "notes/a",
-        });
+        const writerA = setSwarmFsPath(
+          ctx,
+          LOCAL_SWARM_URL,
+          "notes/a",
+          note1.root,
+        );
         await writerAReachedReconcile;
 
         // Writer B now advances HEAD to H2 and reconciles H2
-        const writerBResult = await publish(ctx, note2.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "notes/b",
-        });
+        const writerBResult = (
+          await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "notes/b", note2.root)
+        ).cid;
         const headH2 = state.localSwarmHead()!.headCid;
 
         // Resume Writer A — its stale H1 reconcile must NOT overwrite H2!
@@ -1368,13 +1364,17 @@ describe(
           description: "cas retry payload",
         });
 
-        // Initial publish
-        const artifactA = await publish(ctx, noteA.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "docs/ephemeral",
-        });
+        // Initial set
+        const boundA = (
+          await setSwarmFsPath(
+            ctx,
+            LOCAL_SWARM_URL,
+            "docs/ephemeral",
+            noteA.root,
+          )
+        ).cid;
 
-        // Force one CAS conflict on the next publish so commitSwarmPaths retries
+        // Force one CAS conflict on the next write so commitSwarmPaths retries
         const origCas = state.compareAndSwapLocalSwarmHead.bind(state);
         let forcedConflict = false;
         const casSpy = vi
@@ -1387,11 +1387,15 @@ describe(
             return origCas(expected, next);
           });
 
-        const artifactB = await publish(ctx, noteB.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "docs/ephemeral",
-          expect: artifactA,
-        });
+        const boundB = (
+          await setSwarmFsPath(
+            ctx,
+            LOCAL_SWARM_URL,
+            "docs/ephemeral",
+            noteB.root,
+            { expect: boundA },
+          )
+        ).cid;
         casSpy.mockRestore();
         expect(forcedConflict).toBe(true);
 
@@ -1402,7 +1406,7 @@ describe(
         await unpublish(ctx, {
           swarm: LOCAL_SWARM_URL,
           name: "docs/ephemeral",
-          expect: artifactB,
+          expect: boundB,
         });
 
         const retentionDb = new DatabaseSync(
@@ -1435,8 +1439,8 @@ describe(
           dataDir: work.store.configuration.dataDir,
         });
         try {
-          await expect(freshStore.block.get(artifactA)).rejects.toThrow();
-          await expect(freshStore.block.get(artifactB)).rejects.toThrow();
+          await expect(freshStore.block.get(boundA)).rejects.toThrow();
+          await expect(freshStore.block.get(boundB)).rejects.toThrow();
           await expect(freshStore.block.get(noteA.root)).rejects.toThrow();
           await expect(freshStore.block.get(noteB.root)).rejects.toThrow();
         } finally {
@@ -1521,10 +1525,7 @@ describe(
           title: "Bump",
           description: "advance HEAD",
         });
-        await publish(ctx, note.root, {
-          swarm: LOCAL_SWARM_URL,
-          name: "notes/bump",
-        });
+        await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "notes/bump", note.root);
         const header2 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
         const head2 = header2.head.root;
         expect(head2).not.toBe(head1);

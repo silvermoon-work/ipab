@@ -9,6 +9,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import type { IpfsClient } from "./gateway.js";
 import { abortError, ContentError } from "./errors.js";
 import { isVerifiedClient, markVerifiedClient } from "./verified.js";
+import { composeSignals } from "./signals.js";
 
 export interface ContentLimits {
   bytes: number;
@@ -100,60 +101,61 @@ export async function acquireBlock(
   )
     throw new RangeError("Invalid acquisition timeout.");
   const timeout = new AbortController();
-  const signal = AbortSignal.any([
-    timeout.signal,
-    ...(options.signal ? [options.signal] : []),
-  ]);
-  signal.throwIfAborted();
-  // Unlike AbortSignal.timeout(), this deadline must keep an otherwise idle
-  // process alive while an injected source has no active I/O handles.
-  const timer = setTimeout(() => {
-    timeout.abort(
-      new DOMException(
-        `Content acquisition timed out for block ${cid.toString()}.`,
-        "TimeoutError",
-      ),
-    );
-  }, timeoutMs);
-  let abort = () => {};
+  const { signal, dispose } = composeSignals(timeout.signal, options.signal);
   try {
-    const bytes = await Promise.race([
-      Promise.resolve().then(() => {
-        signal.throwIfAborted();
-        return client.block.get(cid.toString(), { signal });
-      }),
-      new Promise<never>((_, reject) => {
-        abort = () => {
-          reject(abortError(signal));
-        };
-        signal.addEventListener("abort", abort, { once: true });
-        if (signal.aborted) abort();
-      }),
-    ]).catch((cause: unknown) => {
-      if (signal.aborted) throw abortError(signal);
-      if (cause instanceof ContentError) throw cause;
-      throw new ContentError(
-        "acquisition_failed",
-        `Could not acquire block ${cid.toString()}: ${String(cause)}`,
-        { cause },
-      );
-    });
     signal.throwIfAborted();
-    if (!(bytes instanceof Uint8Array))
-      throw new Error("Content source must return bytes.");
-    if (bytes.byteLength > (options.blockBytes ?? 2 * 1024 * 1024))
-      throw new ContentError(
-        "capacity_exceeded",
-        "Content block capacity exceeded.",
+    // Unlike AbortSignal.timeout(), this deadline must keep an otherwise idle
+    // process alive while an injected source has no active I/O handles.
+    const timer = setTimeout(() => {
+      timeout.abort(
+        new DOMException(
+          `Content acquisition timed out for block ${cid.toString()}.`,
+          "TimeoutError",
+        ),
       );
-    if (isVerifiedClient(client)) return bytes;
-    const snapshot = Uint8Array.from(bytes);
-    await verifyBlock(cid, snapshot);
-    signal.throwIfAborted();
-    return snapshot;
+    }, timeoutMs);
+    let abort = () => {};
+    try {
+      const bytes = await Promise.race([
+        Promise.resolve().then(() => {
+          signal.throwIfAborted();
+          return client.block.get(cid.toString(), { signal });
+        }),
+        new Promise<never>((_, reject) => {
+          abort = () => {
+            reject(abortError(signal));
+          };
+          signal.addEventListener("abort", abort, { once: true });
+          if (signal.aborted) abort();
+        }),
+      ]).catch((cause: unknown) => {
+        if (signal.aborted) throw abortError(signal);
+        if (cause instanceof ContentError) throw cause;
+        throw new ContentError(
+          "acquisition_failed",
+          `Could not acquire block ${cid.toString()}: ${String(cause)}`,
+          { cause },
+        );
+      });
+      signal.throwIfAborted();
+      if (!(bytes instanceof Uint8Array))
+        throw new Error("Content source must return bytes.");
+      if (bytes.byteLength > (options.blockBytes ?? 2 * 1024 * 1024))
+        throw new ContentError(
+          "capacity_exceeded",
+          "Content block capacity exceeded.",
+        );
+      if (isVerifiedClient(client)) return bytes;
+      const snapshot = Uint8Array.from(bytes);
+      await verifyBlock(cid, snapshot);
+      signal.throwIfAborted();
+      return snapshot;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
   } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", abort);
+    dispose();
   }
 }
 

@@ -46,9 +46,11 @@ rules; it does not override them.
 - Protect secrets, dependency directories, generated output, coverage and caches
   with gitignore without ignoring required source, configuration, workflows or
   lockfiles.
-- Keep this entire AGENTS.md identical to the supplied standard. Put
-  project-specific additions only in docs/agent-project.md; preserve existing
-  custom guidance there before restoring this file.
+- Keep this entire AGENTS.md identical to the supplied standard, except for
+  explicitly authorized repository policy updates (such as the release-branch
+  delivery rule below). Put project-specific additions only in
+  docs/agent-project.md; preserve existing custom guidance there before
+  restoring this file.
 
 ## Conditional npm delivery
 
@@ -64,10 +66,13 @@ applications or aggregate roots.
 - Publish only an explicitly authorized exact version and commit. Stable x.y.z
   uses latest; x.y.z-rc.n uses rc, starting at rc.0 and increasing continuously
   for that target version.
-- Verify unique tag/package mapping, main ancestry and existing successful
-  exact-SHA main-push CI including every required matrix and aggregate check.
-  Missing or uncertain evidence blocks publication; do not rerun release-local
-  full CI as a substitute.
+- Verify unique tag/package mapping, and either main ancestry with existing
+  successful exact-SHA main-push CI or project-declared release/* branch
+  ancestry with existing successful exact-SHA required release CI and validation
+  workflows (as explicitly documented in docs/agent-project.md and enforced by
+  the repository's publish gate), including every required matrix and aggregate
+  check. Missing or uncertain evidence blocks publication; do not rerun
+  release-local full CI as a substitute.
 - Reject private packages, placeholder identities, existing versions and
   unavailable internal runtime/peer dependency versions. Registry failures are
   not proof that a version is absent.

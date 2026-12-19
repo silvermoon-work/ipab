@@ -1,8 +1,9 @@
 # Project Guidelines
 
 本文件补充 [AGENTS.md](../AGENTS.md) 的 IPAB 核心仓项目约定（`AGENTS.md`
-保持与标准文件完全一致，不直接修改）。早期已退役架构（Scope / Variable / Pivot
-/ 托管 Kubo P2P / 旧 5–10 包与历史 RC 流水账）已归档于
+仅接受获批的整版标准文件或获明确授权的标准例外，其余项目特定差异仅在本文件中
+维护）。早期已退役架构（Scope / Variable / Pivot / 托管 Kubo P2P
+/ 旧 5–10 包与历史 RC 流水账）已归档于
 [`docs/archive/`](archive/README.md)。
 
 ## 2026-12-17 更新：System Console 回归普通 App 与统一裸 `<name>` 解析
@@ -119,9 +120,9 @@
     Ajv2020 校验 meta-schema、TypeBox Check 解释执行数据校验；可选卡片预览与
     Safe Static SVG 遵循显式引用与安全白名单边界。详见
     [packages/bundle/README.md](../packages/bundle/README.md)。
-  - `fs publish` 为有效 Content Bundle 建立版本化 Artifact，`fs set` 执行原始
-    直接路径绑定；内容保留由 UnixFS 树与 GC Roots 统一保障，显式 `ipab store gc`
-    仅回收未引用块，绝不自动 GC。
+  - `fs set` 执行统一直接路径绑定（支持 `--source` 导入本地内容与 `--expect` CAS
+    / `--replace`），内核不实现或特判 Artifact 版本链包装；内容保留由 UnixFS 树
+    与 GC Roots 统一保障，显式 `ipab store gc` 仅回收未引用块，绝不自动 GC。
   - `skill sync` 仅扫描 `<skillPath>/global/*`，经显式授权调用固定官方
     `skills@1.9.1` 全局安装（禁用 telemetry/audits/lifecycle hooks），不覆盖
     非 IPAB 托管内容或本地编辑（除非显式 `--replace`）。
@@ -161,8 +162,9 @@
 ## 5. 脚手架与 `AGENTS.md` 标准边界
 
 为消除对脚本形态与测试分层的歧义，本仓与通用标准 [AGENTS.md](../AGENTS.md)
-的以下两项**项目特定差异**在此显式登记（标准 `AGENTS.md` 原文完整保留，不修改
-标准文件，亦不宣称下列差异等同于标准条款已满足）：
+的以下两项**项目特定差异**在此显式登记（`AGENTS.md`
+仅接受获批的整版标准文件或获明确授权的标准例外，其余项目特定差异均仅记于本文，
+且不宣称下列差异等同于标准条款已满足）：
 
 1. **直接工具命令而非全量同名包装脚本**：
    - 根编排使用固定 `npm-run-all2@8.0.4`（`run-s`/`run-p`，兼容 Node 22.20，

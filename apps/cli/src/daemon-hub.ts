@@ -44,7 +44,6 @@ import {
   type HubFsListEntry,
   type HubFsListResult,
   type HubFsStatResult,
-  type HubUploadDagResult,
   type VerifiedHubInfo,
 } from "./hub-client.js";
 import {
@@ -60,7 +59,6 @@ import {
 import { accountIdentity } from "./identity.js";
 import { bytes as readStreamBytes } from "./space.js";
 import { createAssociation, exactCid, type Association } from "./state.js";
-import { artifactValue } from "./swarm.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
@@ -2220,21 +2218,7 @@ export class DaemonHubManager {
               if (classified.kind === "directory") {
                 let resolvedEntryCid: CID | undefined;
                 try {
-                  let bundleRoot = targetCid;
-                  if (!raw) {
-                    try {
-                      const unwrapped = await artifactValue(
-                        offline.store,
-                        targetCid.toString(),
-                      );
-                      const unwrappedCid = CID.parse(unwrapped).toV1();
-                      if (!unwrappedCid.equals(targetCid)) {
-                        bundleRoot = unwrappedCid;
-                      }
-                    } catch {
-                      // Not an Artifact bundle; inspect targetCid directly.
-                    }
-                  }
+                  const bundleRoot = targetCid;
                   const bundle = await openBundle(bundleRoot, {
                     resolveCid: (cid, req) =>
                       offline.store.block.get(cid.toString(), {
@@ -2421,104 +2405,6 @@ export class DaemonHubManager {
           ...(params.expect !== undefined ? { expect: params.expect } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
-        return {
-          ...result,
-          swarm: entry.url,
-          alias: entry.alias,
-        };
-      });
-    } catch (cause) {
-      wrapHubError(cause);
-    }
-  }
-
-  async publish(
-    ref: string,
-    params: {
-      readonly path: string;
-      readonly source: string;
-      readonly expect?: string | null;
-      readonly sourceStore?: IpfsStore;
-      readonly signal?: AbortSignal;
-    },
-  ): Promise<{
-    readonly path: string;
-    readonly cid: string;
-    readonly contentCid: string;
-    readonly expectedCid: string | null;
-    readonly seq: number;
-    readonly headCid: string;
-    readonly upload: HubUploadDagResult;
-    readonly swarm: string;
-    readonly alias: string;
-  }> {
-    const entry = await this.requireEntry(ref);
-    try {
-      return await this.mutex.run(this.writeLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        const result = await client.publishSource(params.path, params.source, {
-          ...(params.expect !== undefined ? { expect: params.expect } : {}),
-          ...(params.sourceStore ? { sourceStore: params.sourceStore } : {}),
-          ...(params.signal ? { signal: params.signal } : {}),
-        });
-        return {
-          ...result,
-          swarm: entry.url,
-          alias: entry.alias,
-        };
-      });
-    } catch (cause) {
-      wrapHubError(cause);
-    }
-  }
-
-  async publishArtifact(
-    ref: string,
-    params: {
-      readonly path: string;
-      readonly contentCid: string;
-      readonly artifactCid: string;
-      readonly expect: string;
-      readonly sourceStore: IpfsStore;
-      readonly signal?: AbortSignal;
-    },
-  ): Promise<{
-    readonly path: string;
-    readonly cid: string;
-    readonly changed: boolean;
-    readonly seq: number;
-    readonly headCid: string;
-    readonly swarm: string;
-    readonly alias: string;
-  }> {
-    const entry = await this.requireEntry(ref);
-    try {
-      return await this.mutex.run(this.writeLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        const contentCidV1 = CID.parse(params.contentCid).toV1().toString();
-        const artifactCidV1 = CID.parse(params.artifactCid).toV1().toString();
-        await client.fetchVerifiedInfo(
-          params.signal ? { signal: params.signal } : undefined,
-        );
-        await client.uploadDag(
-          params.sourceStore,
-          contentCidV1,
-          params.signal ? { signal: params.signal } : undefined,
-        );
-        await client.uploadDag(
-          params.sourceStore,
-          artifactCidV1,
-          params.signal ? { signal: params.signal } : undefined,
-        );
-        const result = await client.setPathCid(
-          params.path,
-          { cid: artifactCidV1 },
-          {
-            expect: params.expect,
-            sourceStore: params.sourceStore,
-            ...(params.signal ? { signal: params.signal } : {}),
-          },
-        );
         return {
           ...result,
           swarm: entry.url,

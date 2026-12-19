@@ -15,19 +15,19 @@ Command-scoped options `--swarm URL_OR_ALIAS` and `--json` are placed after the
 subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
 `APP` so all subsequent arguments pass through verbatim):
 
-- **Layer 1 — Shared Filesystem (`fs`)**:
-  `fs ls|stat|cat|get|search|set|publish|rm`
+- **Layer 1 — Shared Filesystem (`fs`)**: `fs ls|stat|cat|get|search|set|rm`
   - `fs cat TARGET [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]`
     streams file or raw IPLD block bytes to stdout (rejects `--json`, protects
     terminals from binary output unless `--raw` is passed).
   - `fs get TARGET [-o DIRECTORY] [--raw]` exports any Swarm path, ordinary
-    UnixFS file/directory (such as `runs/.../output`), Bundle/Artifact,
-    `ipfs://` CID, or `builtin://schema/<name>` locally.
-  - `fs publish NAME SOURCE [--expect OLD_TARGET_CID]` publishes versioned
-    Artifacts; `fs set PATH (CID | --source SOURCE) [--expect | --replace]`
-    binds raw UnixFS paths directly.
+    UnixFS file/directory (such as `runs/.../output`), Bundle, `ipfs://` CID, or
+    `builtin://schema/<name>` locally.
+  - `fs set PATH (CID | --source SOURCE) [--expect OLD_CID | --replace]` binds
+    CIDs or imports/binds local paths, CARs, or source URIs directly with
+    path-level CAS (`--expect` and `--replace` are mutually exclusive; conflicts
+    exit 3).
   - Content retention is handled by UnixFS trees and GC Roots (`local` tree,
-    session output mounts, Artifact history, and Swarm caches); run
+    session output mounts, App `source.cid` dependencies, and Swarm caches); run
     `ipab store gc` to reclaim unreferenced blocks.
 - **Layer 2 — Processes & Sessions (`open`, `exec`, `session`, `mcp`)**:
   - `ipab open CONTENT [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]`

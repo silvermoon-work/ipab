@@ -28,7 +28,7 @@ import type { Ownership, StoreFactory } from "../history.js";
 import type { ContextHandler, ContextServer } from "../ipc.js";
 import type { OutputSpace } from "../space.js";
 import type { RunRecord, State } from "../state.js";
-import { artifactValue, type InProcessKeyedMutex } from "../swarm.js";
+import type { InProcessKeyedMutex } from "../swarm.js";
 import { inspectBlockMetadata, readCatStream } from "../swarm-fs-core.js";
 import type { createConsoleGrant } from "../system-console.js";
 import { resolveUnixfsPath } from "../unixfs-tree.js";
@@ -828,21 +828,13 @@ export type DaemonCardPreviewBatchItem =
       readonly error: { readonly code: string; readonly message: string };
     };
 
-export type ResolvedBundleEntry =
-  | {
-      readonly kind: "bundle";
-      readonly title: string;
-      readonly entryFile: string;
-      readonly contentCid: string;
-      readonly entryCid: string | null;
-      readonly unwrapped: boolean;
-    }
-  | {
-      readonly kind: "direct-file";
-      readonly contentCid: string;
-      readonly entryCid: string;
-      readonly unwrapped: true;
-    };
+export type ResolvedBundleEntry = {
+  readonly kind: "bundle";
+  readonly title: string;
+  readonly entryFile: string;
+  readonly contentCid: string;
+  readonly entryCid: string | null;
+};
 
 export async function readSmallUnixfsFile(
   store: IpfsStore,
@@ -877,26 +869,13 @@ export async function readSmallUnixfsFile(
 export async function inspectBundleEntry(
   store: IpfsStore,
   targetCid: string,
-  options: { unwrapArtifact: boolean; signal?: AbortSignal },
+  options: { signal?: AbortSignal } = {},
 ): Promise<ResolvedBundleEntry | null> {
   let currentCid: CID;
   try {
     currentCid = CID.parse(targetCid).toV1();
   } catch {
     return null;
-  }
-  let unwrapped = false;
-  if (options.unwrapArtifact) {
-    try {
-      const value = await artifactValue(store, currentCid.toString());
-      const resolvedCid = CID.parse(value).toV1();
-      if (!resolvedCid.equals(currentCid)) {
-        currentCid = resolvedCid;
-        unwrapped = true;
-      }
-    } catch {
-      // Not an IPAB Artifact pointer wrapper; inspect currentCid directly.
-    }
   }
   try {
     const manifestCid = await resolveUnixfsPath(
@@ -905,21 +884,6 @@ export async function inspectBundleEntry(
       ".bundle.yaml",
     );
     if (!manifestCid) {
-      if (unwrapped) {
-        const blockBytes = await store.block.get(
-          currentCid.toString(),
-          options.signal ? { signal: options.signal } : undefined,
-        );
-        const meta = inspectBlockMetadata(currentCid, blockBytes);
-        if (meta.kind === "file" || meta.kind === "raw") {
-          return {
-            kind: "direct-file",
-            contentCid: currentCid.toString(),
-            entryCid: currentCid.toString(),
-            unwrapped: true,
-          };
-        }
-      }
       return null;
     }
     const manifestBytes = await readSmallUnixfsFile(
@@ -937,7 +901,6 @@ export async function inspectBundleEntry(
       entryFile: manifest.entry,
       contentCid: currentCid.toString(),
       entryCid: entryCid ? entryCid.toV1().toString() : null,
-      unwrapped,
     };
   } catch {
     return null;

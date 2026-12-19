@@ -49,7 +49,7 @@ export const DAEMON_MCP_INSTRUCTIONS = [
   "Use session_view only later to re-attach an existing session's UI (for example after the user closed the panel or returned in a later turn) or to switch to a specific ui:// viewUri.",
   "Prefer the default embedded MCP Apps UI (openBrowser: false) unless the user explicitly asks to open an external browser.",
   "Interact with an active session's domain tools via session_call (inspect schemas with session_inspect if needed), and close gracefully via session_close.",
-  "File system & CAS rule: use fs_stat.cid (the bound path target CID) as expectCid in fs_set/fs_rm; fs_get unwraps published Artifacts to their inner Content Bundle CID. fs_search searches Swarm paths and Bundle manifest metadata (title/description), not full-text file bodies.",
+  "File system & CAS rule: use fs_stat.cid (the bound path target CID) as expectCid in fs_set/fs_rm. fs_search searches Swarm paths and Bundle manifest metadata (title/description), not full-text file bodies.",
 ].join("\n");
 
 export interface DaemonMcpBackend {
@@ -659,7 +659,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "bundle_inspect",
     description:
-      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI or CID. Note: bundle_inspect unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not bundle_inspect.cid, for expectedCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI or CID. For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {

@@ -67,7 +67,7 @@ export interface DaemonSwarmFsStatRequestDto {
 }
 
 export interface DaemonSwarmFsSetRequestDto {
-  readonly kind?: "fs" | "publish" | "template" | "register" | "skill";
+  readonly kind?: "fs" | "template" | "register" | "skill";
   readonly swarm: string;
   readonly path?: string;
   readonly name?: string;
@@ -112,7 +112,6 @@ export const DAEMON_API_ROUTES = Object.freeze({
   storeInspect: "/v1/store/inspect",
   storeGc: "/v1/store/gc",
   storeUsage: "/v1/store/usage",
-  publish: "/v1/publish",
   get: "/v1/get",
   swarmsList: "/v1/swarms",
   swarmsFsLs: "/v1/swarms/fs/ls",

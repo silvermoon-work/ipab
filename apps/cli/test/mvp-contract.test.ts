@@ -95,7 +95,7 @@ describe(
         "profile set",
         "swarm status",
         "fs get",
-        "fs publish",
+        "fs set",
       ])
         expect(help(path)).toContain("Examples:");
       expect(() => parse(["--owner-key", "key", "swarm", "status"])).toThrow(

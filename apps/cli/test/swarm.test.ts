@@ -19,8 +19,6 @@ import {
   readSnapshot,
   jsonBundle,
   typedJson,
-  artifactType,
-  artifactValue,
   frozenPublicationClosure,
   swarmMeta,
 } from "../src/swarm.js";
@@ -130,17 +128,29 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       await store.close();
     }
   });
-  it("preserves complete Bundle type checking for Artifact records and original content targets", async () => {
+  it("preserves complete Bundle type checking for typed JSON bundles", async () => {
     const store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("missing")) },
     });
     try {
+      const sampleType = {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["value", "timestamp"],
+          properties: {
+            value: { type: "string" },
+            timestamp: { type: "string" },
+          },
+        },
+      } as const;
       const value = {
         value: "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq",
         timestamp: new Date().toISOString(),
       };
-      const root = await jsonBundle(store, artifactType, value);
-      expect(await typedJson(store, root, artifactType)).toEqual(value);
+      const root = await jsonBundle(store, sampleType, value);
+      expect(await typedJson(store, root, sampleType)).toEqual(value);
       await expect(
         typedJson(store, root, { contentType: "application/json" }),
       ).rejects.toThrow("exact Bundle type");
@@ -149,7 +159,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     }
   });
 
-  it("validates Swarm Meta bundles and rejects Artifact-wrapped or missing Meta", async () => {
+  it("validates Swarm Meta bundles and rejects mismatched or missing Meta", async () => {
     const store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("missing")) },
     });
@@ -185,13 +195,14 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
             snapshot: { v: 1, names: { ipab: CID.parse(metaRoot) } },
           }),
         ).toEqual(meta);
-        const artifact = await jsonBundle(store, artifactType, {
-          value: metaRoot,
-          timestamp: "2026-12-11T00:00:00Z",
-        });
+        const wrongBundle = await jsonBundle(
+          store,
+          { contentType: "application/json" },
+          { value: metaRoot },
+        );
         await expect(
           swarmMeta(context, {
-            snapshot: { v: 1, names: { ipab: CID.parse(artifact) } },
+            snapshot: { v: 1, names: { ipab: CID.parse(wrongBundle) } },
           }),
         ).rejects.toThrow("direct typed Meta");
       }
@@ -207,7 +218,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
   });
 
   it(
-    "retains frozen history and transitive App/Artifact dependencies while ordinary resolution follows only the current value",
+    "retains frozen publication closure and transitive App source dependencies",
     { tags: ["release-e2e"] },
     async () => {
       const work = await fixture();
@@ -230,17 +241,6 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
           }),
           "resources/app.cjs": "process.exitCode = 0;",
         });
-        const previous = await content(store, { previous: true });
-        const oldArtifact = await jsonBundle(store, artifactType, {
-          value: previous.root,
-          timestamp: "2026-12-10T00:00:00Z",
-        });
-        const artifact = await jsonBundle(store, artifactType, {
-          value: current,
-          previous: oldArtifact,
-          timestamp: "2026-12-11T00:00:00Z",
-        });
-        expect(await artifactValue(store, artifact)).toBe(current);
         const emptyRoot = await jsonBundle(store, swarmRootType, {
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
@@ -250,20 +250,11 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         const { newRootCid } = await applyUnixfsMutations(
           store,
           CID.parse(emptyRoot),
-          [{ op: "set", path: "apps/current", targetCid: CID.parse(artifact) }],
+          [{ op: "set", path: "apps/current", targetCid: CID.parse(current) }],
         );
         expect(
           await frozenPublicationClosure(store, newRootCid.toString()),
-        ).toEqual([
-          newRootCid.toString(),
-          ...[
-            artifact,
-            oldArtifact,
-            current,
-            previous.root,
-            source.root,
-          ].sort(),
-        ]);
+        ).toEqual([newRootCid.toString(), ...[current, source.root].sort()]);
       } finally {
         await work.cleanup();
       }
@@ -351,20 +342,14 @@ describe(
           { title: "not-an-app" },
           { type: "object", properties: { title: { type: "string" } } },
         );
-        const artifact = await jsonBundle(work.store, artifactType, {
-          value: appA,
-          timestamp: new Date().toISOString(),
-        });
 
-        // UT-APPSTORE-02: reject Artifact & non-app bundles with INVALID_APP_BUNDLE (exitCode 2)
-        for (const badCid of [artifact, nonApp.root]) {
-          await expect(
-            setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "bad", cid: badCid }),
-          ).rejects.toMatchObject({
-            code: "INVALID_APP_BUNDLE",
-            exitCode: 2,
-          });
-        }
+        // UT-APPSTORE-02: reject non-app bundles with INVALID_APP_BUNDLE (exitCode 2)
+        await expect(
+          setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "bad", cid: nonApp.root }),
+        ).rejects.toMatchObject({
+          code: "INVALID_APP_BUNDLE",
+          exitCode: 2,
+        });
 
         // UT-APPSTORE-03: first set, idempotency, conflict without replace, replace, expect CAS, mutual exclusion
         const first = await setSwarmApp(ctx, LOCAL_SWARM_URL, {

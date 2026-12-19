@@ -43,7 +43,8 @@ Agent 把我说的“我的项目规划”对应到个人命名域内的正式�
 
 两边按 **Name → CID** 找到各自看到的版本。名称是持续跟进内容的入口，
 所有内容与版本节点都使用 CID 引用，不另设 AID。
-名称可以直接指向普通 Bundle，也可以指向记录版本关系的 Artifact Bundle。
+在当前直接绑定内核中，名称直接指向内容 Artifact Bundle；若上层协议需要显式
+版本关系，也可由上层应用以普通 Artifact Bundle 承载。
 
 一次讨论或操作以确定的 CID 为准，不会中途悄悄切换版本。如果版本信息尚未更新，
 或内容无法获取，Agent 应明确说明，而不是把旧内容当成最新内容。
@@ -70,12 +71,10 @@ Agent 根据内容类型发现适用的 App Bundle，读取结构、审视结果
 Agent 以明确的旧版本为基线，通过适用的应用操作工作副本。
 多轮编辑的工作状态与已发布版本分开，不让每次中间修改都成为共享的最新版。
 
-我确认修改后，Agent 为新内容生成新 CID，以特殊的 Artifact Bundle 记录本次内容、
-前次发布和时间，再更新原 Name 的指向。其 entry 为
-`{ value: cid, previous?: cid, timestamp }`：
-value 指向本次内容 Bundle，previous 指向上一次 Artifact
-Bundle，首版省略 previous。
-版本链内所有节点使用同一种类型，不把普通内容 Bundle 当作特殊链尾。
+我确认修改后，Agent 为新内容生成新 CID 并通过显式 CAS 更新原 Name 的指向。
+在愿景与上层版本协议中，也可选择以专用的版本 Artifact Bundle 记录本次内容、
+前次版本和时间（如 `{ value: cid, previous?: cid, timestamp }`，由上层协议
+而非当前 0.2.0 核心内核自动维护或解包）。
 旧 CID 仍指向旧内容，不会被编辑改写；同时修改同一对象时，
 冲突应被识别，而不是静默覆盖另一份成果。
 

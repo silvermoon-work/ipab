@@ -15,7 +15,8 @@ Artifact，按内容寻址（CID）自校验，通过 **MCP Apps** 或本地 **W
 ## 为什么选择 IPAB
 
 - **同一个名字，可验证的版本**：`Name` 负责可读发现，`CID`
-  负责精确校验与不可变版本链，告别反复传文件与猜版本。
+  负责精确内容寻址与不可变校验，配合 `--expect`
+  乐观锁更新，告别反复传文件与猜版本。
 - **人机同屏的 Artifact 协作**：内置常驻 Daemon 与标准 MCP
   Server（`ipab mcp`），原生支持
   **MCP Apps** 交互界面，并在无 MCP Apps 宿主时无损回退到本地 Web UI 或纯文本。
@@ -50,8 +51,8 @@ ipab doctor --fix --yes
 无需任何外部服务，首次命令自动拉起本机 Daemon：
 
 ```sh
-# 发布一份内容到本机工作台并查看
-ipab fs publish notes/welcome ./README.md
+# 写入一份内容到本机工作台并查看
+ipab fs set notes/welcome --source ./README.md
 ipab fs ls --recursive
 ipab fs stat notes/welcome
 
@@ -126,7 +127,7 @@ ipab swarm status
 
 | 层级                  | 命令                                                                                                            | 职责                                                                                       |
 | --------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| **L1 共享文件系统**   | `ipab fs`                                                                                                       | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                               |
+| **L1 共享文件系统**   | `ipab fs`                                                                                                       | `ls`、`stat`、`cat`、`get`、`search`、`set`、`rm`                                          |
 | **L2 进程与会话**     | `ipab open` / `exec` / `session` / `mcp`                                                                        | 按类型打开 Artifact、运行 App、管理托管 Session、接入 MCP 宿主                             |
 | **L3 共享域管理**     | `ipab swarm`                                                                                                    | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member`、`request`、`authority` |
 | **L4 扩展与本机运维** | `ipab app` / `binding` / `template` / `skill` / `bundle` / `store` / `profile` / `config` / `doctor` / `daemon` | 应用目录发现、类型绑定、项目模板、Agent Skill 同步、Bundle 打包校验与本机存储/Daemon 运维  |
@@ -134,12 +135,12 @@ ipab swarm status
 ### 常用工作流示例
 
 ```sh
-# 读写、检索与路径级乐观锁发布（重名或 CAS 冲突返回退出码 3）
+# 读写、检索与路径级乐观锁写入（重名或 CAS 冲突返回退出码 3）
 ipab fs ls --swarm work
 ipab fs stat ipab://work/notes/readme
 ipab fs get ipab://work/notes/readme -o ./readme
 ipab fs search "roadmap" --all-swarms --json
-ipab fs publish notes/readme ./NEXT.md --expect OLD_TARGET_CID --swarm work
+ipab fs set notes/readme --source ./NEXT.md --expect OLD_CID --swarm work
 ipab fs set apps/reader --source ./app.car --swarm work
 
 # 绑定 Schema -> App，按内容类型打开并管理托管 Session（sessionId 直接沿用 Run UUID）
@@ -177,7 +178,8 @@ ipab profile set --name "Alice (Work)" --swarm work
   无目标 URI 时落盘本机 Store 并推进 `confirmedCid`），优雅退出统一使用
   **`ipab session close`**，未确认草稿不会泄漏为最终 `outputCid`；本地运行产出
   自动挂载至 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，也可通过
-  `ipab fs publish` 直接从本地 CID 或 `ipab://local/...` URI 共享至远端 Hub。
+  `ipab fs set <path> <CID>` 或 `ipab fs set <path> --source ipab://local/...`
+  直接共享至远端 Hub。
 - 普通 Open App [嵌入子会话](docs/open-app.md#embedding-child-sessions)
   默认开放受限 `scoped-app` 路径，无需声明顶层 `capabilities`、配置白名单或因
   App 升级重启 Daemon；运行时严格限制为 `kind: "target"`（可读 CID 或已授权

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { CID } from "multiformats/cid";
 import type { GatewayClient, IpfsClient } from "./gateway.js";
 import { acquireBlock, verifyBlock } from "./dag.js";
+import { composeSignals } from "./signals.js";
 import { abortError, ContentError } from "./errors.js";
 import { markVerifiedClient } from "./verified.js";
 
@@ -304,68 +305,72 @@ export class SharedContent implements GatewayClient {
     options: { signal?: AbortSignal },
     verified: boolean,
   ): Promise<void> {
-    const signal = AbortSignal.any([
+    const { signal, dispose } = composeSignals(
       this.lifetime.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
-    signal.throwIfAborted();
-    if (bytes.byteLength > this.blockBytes)
-      throw new ContentError(
-        "capacity_exceeded",
-        "Content block capacity exceeded.",
-      );
-    const snapshot = verified ? bytes : Uint8Array.from(bytes);
-    if (!verified) await verifyBlock(cid, snapshot);
-    signal.throwIfAborted();
-    const directory = await this.ensureBlocksDir();
-    let existing = false;
-    let corruptExisting = false;
+      options.signal,
+    );
     try {
-      await this.local(cid);
-      existing = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        // Not present yet.
-      } else if (isCorruptLocalBlock(error)) {
-        corruptExisting = true;
-      } else {
-        throw error;
-      }
-    }
-    signal.throwIfAborted();
-    if (existing) return;
-    const temporary = join(directory, `.pending-${randomUUID()}`);
-    const destination = join(directory, cid.toV1().toString());
-    let owned = false;
-    try {
-      const file = await open(temporary, "wx", 0o600);
-      owned = true;
-      try {
-        await file.writeFile(snapshot);
-        await file.sync();
-      } finally {
-        await file.close();
-      }
       signal.throwIfAborted();
-      if (corruptExisting) {
-        await this.replaceCorruptBlock(directory, temporary, destination);
-        owned = false;
-      } else {
-        try {
-          await link(temporary, destination);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          try {
-            await this.local(cid);
-          } catch (verifyError) {
-            if (!isCorruptLocalBlock(verifyError)) throw verifyError;
-            await this.replaceCorruptBlock(directory, temporary, destination);
-            owned = false;
-          }
+      if (bytes.byteLength > this.blockBytes)
+        throw new ContentError(
+          "capacity_exceeded",
+          "Content block capacity exceeded.",
+        );
+      const snapshot = verified ? bytes : Uint8Array.from(bytes);
+      if (!verified) await verifyBlock(cid, snapshot);
+      signal.throwIfAborted();
+      const directory = await this.ensureBlocksDir();
+      let existing = false;
+      let corruptExisting = false;
+      try {
+        await this.local(cid);
+        existing = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          // Not present yet.
+        } else if (isCorruptLocalBlock(error)) {
+          corruptExisting = true;
+        } else {
+          throw error;
         }
       }
+      signal.throwIfAborted();
+      if (existing) return;
+      const temporary = join(directory, `.pending-${randomUUID()}`);
+      const destination = join(directory, cid.toV1().toString());
+      let owned = false;
+      try {
+        const file = await open(temporary, "wx", 0o600);
+        owned = true;
+        try {
+          await file.writeFile(snapshot);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        signal.throwIfAborted();
+        if (corruptExisting) {
+          await this.replaceCorruptBlock(directory, temporary, destination);
+          owned = false;
+        } else {
+          try {
+            await link(temporary, destination);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            try {
+              await this.local(cid);
+            } catch (verifyError) {
+              if (!isCorruptLocalBlock(verifyError)) throw verifyError;
+              await this.replaceCorruptBlock(directory, temporary, destination);
+              owned = false;
+            }
+          }
+        }
+      } finally {
+        if (owned) await rm(temporary, { force: true });
+      }
     } finally {
-      if (owned) await rm(temporary, { force: true });
+      dispose();
     }
   }
   readonly block = {
@@ -379,59 +384,63 @@ export class SharedContent implements GatewayClient {
     options: { signal?: AbortSignal } = {},
     source = this.source,
   ): Promise<Uint8Array> {
-    const signal = AbortSignal.any([
+    const { signal, dispose } = composeSignals(
       this.lifetime.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
-    signal.throwIfAborted();
-    const cid = CID.parse(value),
-      key = cid.toV1().toString();
-    const pending = this.pendingMapFor(source);
-    let operation = pending.get(key);
-    if (!operation) {
-      operation = (async () => {
-        try {
-          return await this.local(cid);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-        if (!source)
-          throw new ContentError(
-            "missing_block",
-            `Missing local content block: ${cid.toString()}; configure a content gateway or import complete content.`,
-          );
-        const bytes = await acquireBlock(source, cid, {
-          signal: this.lifetime.signal,
-          blockBytes: this.blockBytes,
-        });
-        await this.putVerified(cid, bytes, { signal: this.lifetime.signal });
-        return Uint8Array.from(bytes);
-      })();
-      pending.set(key, operation);
-      this.activeReads.add(operation);
-      void operation
-        .finally(() => {
-          pending.delete(key);
-          this.activeReads.delete(operation!);
-        })
-        .catch(() => {});
-    }
-    let abort = () => {};
+      options.signal,
+    );
     try {
-      const bytes = await Promise.race([
-        operation,
-        new Promise<never>((_, reject) => {
-          abort = () => {
-            reject(abortError(signal));
-          };
-          signal.addEventListener("abort", abort, { once: true });
-          if (signal.aborted) abort();
-        }),
-      ]);
       signal.throwIfAborted();
-      return Uint8Array.from(bytes);
+      const cid = CID.parse(value),
+        key = cid.toV1().toString();
+      const pending = this.pendingMapFor(source);
+      let operation = pending.get(key);
+      if (!operation) {
+        operation = (async () => {
+          try {
+            return await this.local(cid);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          if (!source)
+            throw new ContentError(
+              "missing_block",
+              `Missing local content block: ${cid.toString()}; configure a content gateway or import complete content.`,
+            );
+          const bytes = await acquireBlock(source, cid, {
+            signal: this.lifetime.signal,
+            blockBytes: this.blockBytes,
+          });
+          await this.putVerified(cid, bytes, { signal: this.lifetime.signal });
+          return Uint8Array.from(bytes);
+        })();
+        pending.set(key, operation);
+        this.activeReads.add(operation);
+        void operation
+          .finally(() => {
+            pending.delete(key);
+            this.activeReads.delete(operation!);
+          })
+          .catch(() => {});
+      }
+      let abort = () => {};
+      try {
+        const bytes = await Promise.race([
+          operation,
+          new Promise<never>((_, reject) => {
+            abort = () => {
+              reject(abortError(signal));
+            };
+            signal.addEventListener("abort", abort, { once: true });
+            if (signal.aborted) abort();
+          }),
+        ]);
+        signal.throwIfAborted();
+        return Uint8Array.from(bytes);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
     } finally {
-      signal.removeEventListener("abort", abort);
+      dispose();
     }
   }
   close(): Promise<void> {

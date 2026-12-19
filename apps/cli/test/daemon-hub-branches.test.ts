@@ -386,14 +386,13 @@ describe(
       // Prepare files: a published bundle, a raw file, a single-entry bundle, a raw dag-cbor block, and a legacy .ipab/meta
       const noteFile = join(root, "hello.txt");
       await writeFile(noteFile, "hello offline world!");
-      const pubRes = await manager.publish("work", {
+      const pubRes = await manager.fsSet("work", {
         path: "docs/published-hello",
         source: noteFile,
         expect: null,
         sourceStore: localStore,
       });
-      expect(pubRes.cid).not.toBe(pubRes.contentCid);
-      expect(pubRes.contentCid).toBeTruthy();
+      expect(pubRes.cid).toBeTruthy();
 
       // Raw file block at docs/hello.txt
       const rawFileBytes = new TextEncoder().encode("hello offline world!");
@@ -725,7 +724,7 @@ describe(
       });
     });
 
-    it("covers publishArtifact, setBinding/removeBinding/listBindings/resolveBinding, setApp/removeApp/listApps/resolveAppByName, and listTypeSkills error & edge paths", async () => {
+    it("covers fsSet CAS, setBinding/removeBinding/listBindings/resolveBinding, setApp/removeApp/listApps/resolveAppByName, and listTypeSkills error & edge paths", async () => {
       const { root, manager, joinAndConnect } = await setupHubManager({
         withDiagnostic: true,
       });
@@ -761,7 +760,7 @@ describe(
       const nonAppCid = (await content(localStore, { kind: "not-an-app" }))
         .root;
 
-      // publishArtifact: first publish content, then publishArtifact with matching expect, then CAS conflict
+      // fsSet: first write content, then update with matching expect, then CAS conflict
       const baseRes = await manager.fsSet("work", {
         path: "docs/art",
         cid: nonAppCid,
@@ -769,20 +768,18 @@ describe(
       });
       const art2Cid = (await content(localStore, { kind: "updated-art", v: 2 }))
         .root;
-      const pubArt = await manager.publishArtifact("work", {
+      const pubArt = await manager.fsSet("work", {
         path: "docs/art",
-        contentCid: art2Cid,
-        artifactCid: art2Cid,
+        cid: art2Cid,
         expect: baseRes.cid,
         sourceStore: localStore,
       });
       expect(pubArt.cid).toBe(art2Cid);
       // Stale expect -> PATH_CONFLICT (exitCode 3)
       await expect(
-        manager.publishArtifact("work", {
+        manager.fsSet("work", {
           path: "docs/art",
-          contentCid: nonAppCid,
-          artifactCid: nonAppCid,
+          cid: nonAppCid,
           expect: baseRes.cid,
           sourceStore: localStore,
         }),
@@ -1314,17 +1311,17 @@ describe(
       cleanups.push(() => localStore.close());
       const controller = new AbortController();
 
-      // publish without sourceStore
+      // fsSet with source without sourceStore
       const plainFile = join(root, "plain.txt");
       await writeFile(plainFile, "plain-publish");
-      const pubNoStore = await manager.publish("work", {
+      const pubNoStore = await manager.fsSet("work", {
         path: "docs/plain",
         source: plainFile,
         signal: controller.signal,
       });
       expect(pubNoStore.cid).toBeTruthy();
 
-      // publishArtifact with AbortSignal
+      // fsSet with AbortSignal + expect CAS
       const artA = (await content(localStore, { v: "a" })).root;
       const artB = (await content(localStore, { v: "b" })).root;
       const base = await manager.fsSet("work", {
@@ -1333,10 +1330,9 @@ describe(
         sourceStore: localStore,
         signal: controller.signal,
       });
-      await manager.publishArtifact("work", {
+      await manager.fsSet("work", {
         path: "docs/art-sig",
-        contentCid: artB,
-        artifactCid: artB,
+        cid: artB,
         expect: base.cid,
         sourceStore: localStore,
         signal: controller.signal,

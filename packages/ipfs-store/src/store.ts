@@ -8,11 +8,14 @@ import type {
 } from "@silvermoon-work/ipfs-access";
 import type { ExportContentOptions, UnixFSEntry } from "ipfs-unixfs-exporter";
 import {
-  createIpfsGatewayClient,
+  createHintOnlyGatewayClient,
   withGatewayHints,
-  type GatewayClient,
   type IpfsClient,
 } from "./gateway.js";
+import {
+  GatewayGenerationManager,
+  type PreparedGatewayChange,
+} from "./gateway-generation.js";
 import { contentStore, openContent, prepareContent } from "./content.js";
 import {
   ContentBlocks,
@@ -41,6 +44,7 @@ import {
   type StoreConfiguration,
 } from "./configuration.js";
 export type { IpfsStoreOptions, StoreConfiguration } from "./configuration.js";
+export type { PreparedGatewayChange } from "./gateway-generation.js";
 export type {
   RetentionCoordinationEvent,
   RetentionOptions,
@@ -105,14 +109,22 @@ export type UnixfsNode = Extract<
   { type: "file" | "raw" | "directory" }
 >;
 
+const HINT_SCOPE_KEY: IpfsClient = {
+  block: {
+    get: () => Promise.reject(new Error("Missing local content block.")),
+  },
+};
+
 /** Verified IPFS/UnixFS content only. Configuration and source ownership belong to the host. */
 export class IpfsStore implements IpfsClient, IpfsAccess {
-  readonly configuration: StoreConfiguration;
+  private baseConfiguration: StoreConfiguration;
   readonly limits: Readonly<ContentLimits>;
   private readonly lifetime = new AbortController();
   private readonly retainedBlocks = new Map<string, Uint8Array>();
   private readonly retentionBudget: { bytes: number; limit: number };
-  private readonly gateway: GatewayClient | undefined;
+  private gatewayManager: GatewayGenerationManager | undefined;
+  private ownsGatewayManager = true;
+  private customSource = false;
   private backend: SharedContent | ContentBlocks;
   private retention?: Retention;
   private retentionStore?: IpfsStore;
@@ -123,8 +135,8 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   private upstream?: AbortSignal;
   private upstreamDispose: () => void = () => {};
   constructor(options: IpfsStoreOptions) {
-    this.configuration = validateConfiguration(options);
-    const config = this.configuration;
+    this.baseConfiguration = validateConfiguration(options);
+    const config = this.baseConfiguration;
     this.limits = Object.freeze({ ...defaultContentLimits, ...config.limits });
     for (const [key, value] of Object.entries(this.limits))
       if (
@@ -134,15 +146,23 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       )
         throw new Error("Invalid IPFS content capacity.");
     this.retentionBudget = { bytes: 0, limit: this.limits.bytes };
-    this.gateway = config.gateway
-      ? createIpfsGatewayClient(config.gateway, { allowPath: true })
-      : undefined;
-    this.source = this.gateway;
+    this.gatewayManager = new GatewayGenerationManager(config.gateway);
     this.backend = new SharedContent(
       config.dataDir,
-      this.source,
+      undefined,
       this.limits.blockBytes,
+      this.gatewayManager,
     );
+  }
+  get configuration(): StoreConfiguration {
+    const base: StoreConfiguration = { ...this.baseConfiguration };
+    delete base.gateway;
+    const gateway = this.gatewayManager?.gateway;
+    if (gateway !== undefined) {
+      base.gateway =
+        typeof gateway === "string" ? gateway : Object.freeze([...gateway]);
+    }
+    return base;
   }
   /** Adapt a caller-owned CAR or block port without reading configuration or owning its close. */
   static fromClient(
@@ -166,7 +186,10 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       : { bytes: 256 * 1024 * 1024, blocks: 16_384, ...limits };
     const store = new IpfsStore({ dataDir: dataDir ?? ".", limits: effective });
     store.source = client;
+    store.customSource = true;
     store.coordinated = false;
+    store.gatewayManager = undefined;
+    store.ownsGatewayManager = false;
     store.backend = dataDir
       ? new SharedContent(dataDir, client, store.limits.blockBytes)
       : new ContentBlocks(client, store.limits);
@@ -178,6 +201,30 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   get supportsRetention(): boolean {
     return this.coordinated;
   }
+  /**
+   * Prepare a live upstream Gateway change on an owning coordinated local Store.
+   * Validates and allocates any lazy GatewayClient without network I/O; commit()
+   * publishes synchronously for the next miss while in-flight reads drain cleanly.
+   */
+  prepareGatewayChange(
+    next: StoreConfiguration["gateway"],
+  ): PreparedGatewayChange {
+    this.throwIfAborted();
+    if (
+      !this.coordinated ||
+      !this.ownsBackend ||
+      this.customSource ||
+      !this.ownsGatewayManager ||
+      !this.gatewayManager ||
+      !(this.backend instanceof SharedContent)
+    ) {
+      throw new ContentError(
+        "read_only",
+        "Only an owning coordinated local Store can reconfigure its content gateway.",
+      );
+    }
+    return this.gatewayManager.prepareChange(next);
+  }
   /** Explicit host read-through port; publication and retention always stay local. */
   withLocalSource(source: IpfsClient): IpfsStore {
     if (!this.supportsRetention)
@@ -185,12 +232,34 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
         "read_only",
         "Only coordinated local stores accept a local source.",
       );
-    const store = new IpfsStore(this.configuration);
+    const store = new IpfsStore({
+      dataDir: this.baseConfiguration.dataDir,
+      ...(this.baseConfiguration.coordinationDir !== undefined
+        ? { coordinationDir: this.baseConfiguration.coordinationDir }
+        : {}),
+      ...(this.baseConfiguration.singleProcessCoordination !== undefined
+        ? {
+            singleProcessCoordination:
+              this.baseConfiguration.singleProcessCoordination,
+          }
+        : {}),
+      ...(this.baseConfiguration.onCoordinationEvent
+        ? { onCoordinationEvent: this.baseConfiguration.onCoordinationEvent }
+        : {}),
+      ...(this.baseConfiguration.onSqlEvent
+        ? { onSqlEvent: this.baseConfiguration.onSqlEvent }
+        : {}),
+      limits: this.limits,
+    });
+    store.customSource = true;
     store.source = source;
+    store.gatewayManager = this.gatewayManager;
+    store.ownsGatewayManager = false;
     store.backend = new SharedContent(
-      this.configuration.dataDir,
+      this.baseConfiguration.dataDir,
       source,
       this.limits.blockBytes,
+      this.gatewayManager,
     );
     store.retentionStore = this.retentionStore ?? this;
     return store;
@@ -203,14 +272,15 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     const reader = new IpfsStore({ dataDir: ".", limits: effective });
     reader.backend = this.backend;
     reader.source = this.source;
+    reader.customSource = this.customSource;
+    reader.gatewayManager = this.gatewayManager;
+    reader.ownsGatewayManager = false;
     reader.ownsBackend = false;
     const upstreamComposed = this.composeSignal({});
     reader.upstream = upstreamComposed.signal;
     reader.upstreamDispose = upstreamComposed.dispose;
     reader.coordinated = this.coordinated;
-    Object.defineProperty(reader, "configuration", {
-      value: this.configuration,
-    });
+    reader.baseConfiguration = this.baseConfiguration;
     reader.retentionStore = this;
     return reader;
   }
@@ -232,15 +302,45 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   }
   private client(options: IpfsReadOptions): IpfsClient {
     if (!options.hints?.length || !options.allowGateway) return this.backend;
-    const source = withGatewayHints(
-      this.source ?? {
+    const hints = options.hints;
+    const allowGateway = options.allowGateway;
+    if (
+      this.backend instanceof SharedContent &&
+      this.gatewayManager &&
+      !this.customSource
+    ) {
+      const backend = this.backend;
+      const manager = this.gatewayManager;
+      const hintScopeKey: IpfsClient = {
         block: {
-          get: () => Promise.reject(new Error("Missing local content block.")),
+          get: () => HINT_SCOPE_KEY.block.get(""),
         },
-      },
-      options.hints,
-      options.allowGateway,
-    );
+      };
+      return markVerifiedClient({
+        block: {
+          get: (cid, request) =>
+            backend.readBlock(cid, request, hintScopeKey, {
+              generation: manager.generation,
+              acquire: () => {
+                const lease = manager.acquireLease();
+                const hinted = lease.client
+                  ? withGatewayHints(lease.client, hints, allowGateway)
+                  : createHintOnlyGatewayClient(hints, allowGateway);
+                return {
+                  generation: lease.generation,
+                  client: hinted,
+                  release: () => {
+                    lease.release();
+                  },
+                };
+              },
+            }),
+        },
+      });
+    }
+    const source = this.source
+      ? withGatewayHints(this.source, hints, allowGateway)
+      : createHintOnlyGatewayClient(hints, allowGateway);
     return markVerifiedClient({
       block: {
         get: async (cid, request) => {
@@ -1267,11 +1367,35 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     this.closing ??= (async () => {
       this.upstreamDispose();
       this.lifetime.abort(new Error("IPFS store is closed."));
-      if (this.ownsBackend) await this.backend.close();
-      if (this.ownsBackend) await this.retention?.close();
-      await this.gateway?.close();
+      let closeError: unknown;
+      if (this.ownsBackend) {
+        try {
+          await this.backend.close();
+        } catch (error) {
+          closeError ??= error;
+        }
+      }
+      if (this.ownsBackend) {
+        try {
+          await this.retention?.close();
+        } catch (error) {
+          closeError ??= error;
+        }
+      }
+      if (this.ownsGatewayManager) {
+        try {
+          await this.gatewayManager?.close();
+        } catch (error) {
+          closeError ??= error;
+        }
+      }
       this.retainedBlocks.clear();
       this.retentionBudget.bytes = 0;
+      if (closeError !== undefined) {
+        throw closeError instanceof Error
+          ? closeError
+          : new Error("IPFS store cleanup failed.", { cause: closeError });
+      }
     })();
     return this.closing;
   }

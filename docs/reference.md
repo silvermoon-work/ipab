@@ -259,8 +259,11 @@ ipab store gc
 ```
 
 IPAB 始终使用本地 `@ipab/ipfs-store`，**无需安装 Kubo**。`store.gateway`
-为可选只读上游 HTTP Gateway，本地缺块时校验拉取并缓存。内容保留由 UnixFS 树与 GC
-Roots（`local`
+为可选只读上游 HTTP Gateway，本地缺块时校验拉取并缓存；通过
+`ipab config set store.gateway <URL>` 或 `ipab config reset store.gateway`
+修改后**免重启生效于下一次本地缺块读取**（不触发探测请求，在途读取优雅排干，
+已缓存内容离线继续可用，且保持 `IPAB_STORE_GATEWAY` > 用户配置 > 公共配置
+优先级）。内容保留由 UnixFS 树与 GC Roots（`local`
 树、Session 输出挂载、App `source.cid`
 依赖、Swarm 同步缓存）统一保障；`store gc`
 执行 mark-and-sweep 回收未引用块，不自动触发。
@@ -963,7 +966,9 @@ ipab daemon run      # 前台运行（不支持 --json）
 读写及保留使用本地 `@ipab/ipfs-store`；Content Bundle 校验使用本地
 `@ipab/bundle`。
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
-`ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
+`ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取；在运行中
+Daemon 内修改或重置后**免重启即刻生效于下一次本地缺块**（受环境变量遮蔽时仅保存
+用户配置不切换活跃源，重置回退至公共配置或无上游源）。
 
 | 配置键                                | 默认      | 值域／环境变量                                                                                                                                                                                |
 | ------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -983,7 +988,7 @@ ipab daemon run      # 前台运行（不支持 --json）
 | `session.reclaimRetainedOnCritical`   | `false`   | 极端内存压力且无普通可回收候选时是否允许回收 `background_retained` 会话；`IPAB_SESSION_RECLAIM_RETAINED_ON_CRITICAL`                                                                          |
 | `swarm.default`                       | `local`   | 默认 Swarm 选择器（`local`、已注册别名、规范 URL 或 `default`，持久化为规范 URL；如 `ipab config set swarm.default local` 保存用户覆盖，`ipab config reset swarm.default` 移除覆盖）          |
 | `swarm.syncInterval`                  | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                                                                             |
-| `store.gateway`                       | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                                                                                   |
+| `store.gateway`                       | `null`    | 只读 HTTP(S) Gateway URL 或 `default`（修改／重置后免重启生效于下一次本地缺块，不发起网络探测）；`IPAB_STORE_GATEWAY`                                                                         |
 | `history.enabled`                     | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                                                                          |
 | `history.limit`                       | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                                                                            |
 | `output.retention`                    | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                                                                       |

@@ -9,6 +9,7 @@ export {
   type ImportBlocksOptions,
   type UnixfsNode,
   type StoreConfiguration,
+  type PreparedGatewayChange,
   type StoreUsage,
   type ObserveRetentionOptions,
   type StoreRetentionOwnerRow,

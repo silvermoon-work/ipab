@@ -12,6 +12,10 @@ import {
 import { join } from "node:path";
 import { CID } from "multiformats/cid";
 import type { GatewayClient, IpfsClient } from "./gateway.js";
+import type {
+  GatewayGenerationProvider,
+  GatewaySourceLease,
+} from "./gateway-generation.js";
 import { acquireBlock, verifyBlock } from "./dag.js";
 import { composeSignals } from "./signals.js";
 import { abortError, ContentError } from "./errors.js";
@@ -55,6 +59,7 @@ export class SharedContent implements GatewayClient {
     readonly directory: string,
     private readonly source?: IpfsClient,
     private readonly blockBytes = 2 * 1024 * 1024,
+    private readonly generationProvider?: GatewayGenerationProvider,
   ) {
     markVerifiedClient(this);
   }
@@ -383,6 +388,10 @@ export class SharedContent implements GatewayClient {
     value: string,
     options: { signal?: AbortSignal } = {},
     source = this.source,
+    sourceLease?: {
+      readonly generation: number;
+      acquire(): GatewaySourceLease;
+    },
   ): Promise<Uint8Array> {
     const { signal, dispose } = composeSignals(
       this.lifetime.signal,
@@ -392,32 +401,53 @@ export class SharedContent implements GatewayClient {
       signal.throwIfAborted();
       const cid = CID.parse(value),
         key = cid.toV1().toString();
+      const provider =
+        source === undefined && sourceLease === undefined
+          ? this.generationProvider
+          : undefined;
+      const generation = sourceLease
+        ? sourceLease.generation
+        : (this.generationProvider?.generation ?? 0);
       const pending = this.pendingMapFor(source);
-      let operation = pending.get(key);
+      const pendingKey = `${String(generation)}:${key}`;
+      let operation = pending.get(pendingKey);
       if (!operation) {
+        const lease = sourceLease
+          ? sourceLease.acquire()
+          : provider
+            ? provider.acquireLease()
+            : undefined;
+        const effectiveSource = lease ? lease.client : source;
         operation = (async () => {
           try {
-            return await this.local(cid);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            try {
+              return await this.local(cid);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+                throw error;
+            }
+            if (!effectiveSource)
+              throw new ContentError(
+                "missing_block",
+                `Missing local content block: ${cid.toString()}; configure a content gateway or import complete content.`,
+              );
+            const bytes = await acquireBlock(effectiveSource, cid, {
+              signal: this.lifetime.signal,
+              blockBytes: this.blockBytes,
+            });
+            await this.putVerified(cid, bytes, {
+              signal: this.lifetime.signal,
+            });
+            return Uint8Array.from(bytes);
+          } finally {
+            lease?.release();
           }
-          if (!source)
-            throw new ContentError(
-              "missing_block",
-              `Missing local content block: ${cid.toString()}; configure a content gateway or import complete content.`,
-            );
-          const bytes = await acquireBlock(source, cid, {
-            signal: this.lifetime.signal,
-            blockBytes: this.blockBytes,
-          });
-          await this.putVerified(cid, bytes, { signal: this.lifetime.signal });
-          return Uint8Array.from(bytes);
         })();
-        pending.set(key, operation);
+        pending.set(pendingKey, operation);
         this.activeReads.add(operation);
         void operation
           .finally(() => {
-            pending.delete(key);
+            pending.delete(pendingKey);
             this.activeReads.delete(operation!);
           })
           .catch(() => {});

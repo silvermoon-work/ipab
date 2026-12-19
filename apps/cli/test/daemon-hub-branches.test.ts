@@ -724,7 +724,7 @@ describe(
       });
     });
 
-    it("covers publishArtifact, setBinding/removeBinding/listBindings/resolveBinding, setApp/removeApp/listApps/resolveAppByName, and listTypeSkills error & edge paths", async () => {
+    it("covers fsSet CAS, setBinding/removeBinding/listBindings/resolveBinding, setApp/removeApp/listApps/resolveAppByName, and listTypeSkills error & edge paths", async () => {
       const { root, manager, joinAndConnect } = await setupHubManager({
         withDiagnostic: true,
       });
@@ -760,7 +760,7 @@ describe(
       const nonAppCid = (await content(localStore, { kind: "not-an-app" }))
         .root;
 
-      // publishArtifact: first publish content, then publishArtifact with matching expect, then CAS conflict
+      // fsSet: first write content, then update with matching expect, then CAS conflict
       const baseRes = await manager.fsSet("work", {
         path: "docs/art",
         cid: nonAppCid,

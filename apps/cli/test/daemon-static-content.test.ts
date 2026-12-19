@@ -1769,6 +1769,41 @@ describe(
 
       // Open channel normally and test raw JSON-RPC messages
       const sent: JsonRpcMessage[] = [];
+      const replyWaiters = new Map<
+        string | number,
+        Array<(msg: JsonRpcMessage) => void>
+      >();
+      const waitForReply = (
+        id: string | number,
+        timeoutMs = 5_000,
+      ): Promise<JsonRpcMessage> => {
+        const existing = sent.find((m) => m.id === id);
+        if (existing) {
+          return Promise.resolve(existing);
+        }
+        return new Promise<JsonRpcMessage>((resolve, reject) => {
+          const onReply = (msg: JsonRpcMessage) => {
+            clearTimeout(timer);
+            resolve(msg);
+          };
+          const timer = setTimeout(() => {
+            const list = replyWaiters.get(id);
+            if (list) {
+              const remaining = list.filter((fn) => fn !== onReply);
+              if (remaining.length === 0) replyWaiters.delete(id);
+              else replyWaiters.set(id, remaining);
+            }
+            reject(
+              new Error(
+                `Timed out waiting for JSON-RPC reply id=${String(id)}`,
+              ),
+            );
+          }, timeoutMs);
+          const list = replyWaiters.get(id);
+          if (list) list.push(onReply);
+          else replyWaiters.set(id, [onReply]);
+        });
+      };
       let onMsg: ((msg: JsonRpcMessage) => void) | undefined;
       let closed = false;
       const endpoint: KernelChannelEndpoint = {
@@ -1779,6 +1814,15 @@ describe(
         },
         send(msg) {
           sent.push(msg);
+          if (typeof msg.id === "string" || typeof msg.id === "number") {
+            const list = replyWaiters.get(msg.id);
+            if (list) {
+              replyWaiters.delete(msg.id);
+              for (const resolve of list) {
+                resolve(msg);
+              }
+            }
+          }
           return Promise.resolve();
         },
         onMessage(fn) {
@@ -1800,8 +1844,6 @@ describe(
         signal: new AbortController().signal,
       });
 
-      const flush = () => new Promise<void>((r) => setTimeout(r, 15));
-
       // Missing method with string id -> -32600; missing method with no id -> ignored
       onMsg!({ jsonrpc: "2.0", id: "str-1" });
       onMsg!({ jsonrpc: "2.0" });
@@ -1815,10 +1857,16 @@ describe(
         method: "static.unregister",
         params: ["not-a-record"],
       });
+      await Promise.all([
+        waitForReply("str-1"),
+        waitForReply("str-2"),
+        waitForReply(10),
+      ]);
+
       // static.list with port unavailable -> STATIC_HOST_UNAVAILABLE
       currentPort = null;
       onMsg!({ jsonrpc: "2.0", id: 11, method: "static.list" });
-      await flush();
+      await waitForReply(11);
       currentPort = port;
 
       // Notification static.list (id: null) succeeds without sending a reply
@@ -1834,7 +1882,7 @@ describe(
         method: "static.register",
         params: { cid: fileCid, fileName: "a.png" },
       });
-      await flush();
+      await waitForReply(12);
       retainBehavior = "string";
       onMsg!({
         jsonrpc: "2.0",
@@ -1842,7 +1890,7 @@ describe(
         method: "static.register",
         params: { cid: fileCid, fileName: "b.png" },
       });
-      await flush();
+      await waitForReply(13);
 
       expect(sent.find((m) => m.id === "str-1")?.error).toMatchObject({
         code: -32600,

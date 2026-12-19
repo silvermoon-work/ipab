@@ -8,6 +8,7 @@ import {
   rm,
   stat,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import {
@@ -1116,16 +1117,15 @@ describe(
       }
     });
 
-    it("rejects idempotencyKey reuse with different ops (409 IDEMPOTENCY_KEY_CONFLICT) and isolates member quotas (ARCH-006)", async () => {
+    it("rejects idempotencyKey reuse with different ops (409 IDEMPOTENCY_KEY_CONFLICT) (ARCH-006)", async () => {
       const dir = await makeTempDir();
-      const hubDir = join(dir, "hub-idem");
+      const hubDir = join(dir, "hub-idem-conflict");
       const owner = await createIdentity();
       const alice = await createIdentity();
-      const bob = await createIdentity();
 
       const init = await initHub({
         hubDir,
-        name: "Idem Hub",
+        name: "Idem Conflict Hub",
         ownerIdentity: owner,
       });
       const server = await startHubServer({
@@ -1138,11 +1138,6 @@ describe(
         await server.engine.mutateMember(owner.publicKey, {
           op: "set",
           publicKey: alice.publicKey,
-          permissions: ["write"],
-        });
-        await server.engine.mutateMember(owner.publicKey, {
-          op: "set",
-          publicKey: bob.publicKey,
           permissions: ["write"],
         });
 
@@ -1211,36 +1206,150 @@ describe(
           error: { code: string };
         };
         expect(conflictErr.error.code).toBe("IDEMPOTENCY_KEY_CONFLICT");
+      } finally {
+        await server.close();
+      }
+    });
 
-        // Per-member quota isolation: Bob flooding 140 keys does NOT evict Alice's key
+    it("isolates member idempotency quotas across flood mutations (ARCH-006)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-idem-quota");
+      const owner = await createIdentity();
+      const alice = await createIdentity();
+      const bob = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Idem Quota Hub",
+        ownerIdentity: owner,
+      });
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+
+      try {
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: alice.publicKey,
+          permissions: ["write"],
+        });
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: bob.publicKey,
+          permissions: ["write"],
+        });
+
+        const aliceBlock = await rawBlock("alice-payload");
+        const bobBlock = await rawBlock("bob-flood-shared");
+        await server.engine.putBlocksCar(
+          alice.publicKey,
+          encodeBlocksToCar([aliceBlock]),
+        );
+        await server.engine.putBlocksCar(
+          bob.publicKey,
+          encodeBlocksToCar([bobBlock]),
+        );
+
+        const aliceOps = [
+          {
+            op: "set" as const,
+            path: "docs/a.txt",
+            expectedCid: null,
+            targetCid: aliceBlock.cid.toString(),
+          },
+        ];
+        const aliceRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: aliceOps },
+        });
+        expect(aliceRes.status).toBe(200);
+        const aliceReceipt = (await aliceRes.json()) as {
+          seq: number;
+          headCid: string;
+        };
+
+        // Per-member quota isolation: Bob flooding 140 keys (> 128 per-member cap)
+        // reuses a pre-uploaded block across distinct paths.
+        const bobCid = bobBlock.cid.toString();
+        let lastBobReceipt: { seq: number; headCid: string } | undefined;
         for (let i = 0; i < 140; i++) {
-          const blk = await rawBlock(`bob-flood-${i}`);
-          await server.engine.putBlocksCar(
-            bob.publicKey,
-            encodeBlocksToCar([blk]),
-          );
-          await server.engine.mutateFs(bob.publicKey, {
+          lastBobReceipt = await server.engine.mutateFs(bob.publicKey, {
             idempotencyKey: `bob-flood-${i}`,
             ops: [
               {
                 op: "set",
                 path: `flood/f-${i}.txt`,
                 expectedCid: null,
-                targetCid: blk.cid.toString(),
+                targetCid: bobCid,
               },
             ],
           });
         }
+
+        // Alice's key survives Bob's flood
         const aliceReplayAfterFlood = await signedFetch({
           url: server.url,
           method: "POST",
           path: "/v1/fs/mutate",
           swarmId: init.swarmId,
           identity: alice,
-          body: { idempotencyKey: "k-shared", ops: firstOps },
+          body: { idempotencyKey: "k-shared", ops: aliceOps },
         });
         expect(aliceReplayAfterFlood.status).toBe(200);
-        expect(await aliceReplayAfterFlood.json()).toEqual(firstReceipt);
+        expect(await aliceReplayAfterFlood.json()).toEqual(aliceReceipt);
+
+        // Bob's oldest key (bob-flood-0) was evicted by his own per-member quota
+        const bobOldestReplay = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: bob,
+          body: {
+            idempotencyKey: "bob-flood-0",
+            ops: [
+              {
+                op: "set",
+                path: "flood/f-0.txt",
+                expectedCid: null,
+                targetCid: bobCid,
+              },
+            ],
+          },
+        });
+        expect(bobOldestReplay.status).toBe(409);
+        const bobOldestErr = (await bobOldestReplay.json()) as {
+          error: { code: string };
+        };
+        expect(bobOldestErr.error.code).toBe("PATH_CONFLICT");
+
+        // Bob's newest key (bob-flood-139) is still retained
+        const bobNewestReplay = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: bob,
+          body: {
+            idempotencyKey: "bob-flood-139",
+            ops: [
+              {
+                op: "set",
+                path: "flood/f-139.txt",
+                expectedCid: null,
+                targetCid: bobCid,
+              },
+            ],
+          },
+        });
+        expect(bobNewestReplay.status).toBe(200);
+        expect(await bobNewestReplay.json()).toEqual(lastBobReceipt);
       } finally {
         await server.close();
       }
@@ -2878,6 +2987,97 @@ describe(
         hangingReq.destroy();
       } finally {
         await quotaServer.close();
+      }
+    });
+
+    it("recovers stale state lock files, clears pending join requests on direct mutateMember, and serves getBlocksCar", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-lock-and-blocks");
+      const owner = await createIdentity();
+      const applicant = await createIdentity();
+      await initHub({
+        hubDir,
+        name: "Lock Recovery Hub",
+        ownerIdentity: owner,
+      });
+
+      const engine = await HubEngine.open({ hubDir });
+      try {
+        const lockPath = join(hubDir, "hub-state.json.lock");
+
+        // 1. Stale lock held by dead PID is reclaimed automatically
+        await writeFile(
+          lockPath,
+          JSON.stringify({ pid: 999_999_999, createdAt: Date.now() }),
+          "utf8",
+        );
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["read"],
+        });
+
+        // 2. Stale lock with non-positive PID is reclaimed via isProcessAlive guard
+        await writeFile(
+          lockPath,
+          JSON.stringify({ pid: -1, createdAt: Date.now() }),
+          "utf8",
+        );
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["write"],
+        });
+
+        // 3. Stale lock older than LOCK_STALE_MS is reclaimed via mtime check
+        await writeFile(
+          lockPath,
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60_000 }),
+          "utf8",
+        );
+        const staleTime = new Date(Date.now() - 60_000);
+        await utimes(lockPath, staleTime, staleTime);
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["read"],
+        });
+
+        // 4. Mid-write corrupt lock file retries via sleepMs until released
+        await writeFile(lockPath, "{", "utf8");
+        setTimeout(() => {
+          void unlink(lockPath).catch(() => {});
+        }, 25);
+        await engine.mutateMember(owner.publicKey, {
+          op: "remove",
+          publicKey: applicant.publicKey,
+        });
+
+        // 5. Direct mutateMember(set) removes matching pending join request
+        await engine.createJoinRequest(applicant.publicKey, "127.0.0.1", {
+          name: "Applicant",
+        });
+        expect(
+          (await engine.listJoinRequests(owner.publicKey)).requests,
+        ).toHaveLength(1);
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["read"],
+        });
+        expect(
+          (await engine.listJoinRequests(owner.publicKey)).requests,
+        ).toHaveLength(0);
+
+        // 6. Direct engine.getBlocksCar returns a valid CAR containing requested blocks
+        const blk = await rawBlock("direct-car-block");
+        await engine.putBlocksCar(owner.publicKey, encodeBlocksToCar([blk]));
+        const carBytes = await engine.getBlocksCar(owner.publicKey, {
+          cids: [blk.cid.toString()],
+        });
+        expect(carBytes.byteLength).toBeGreaterThan(0);
+      } finally {
+        await engine.close();
       }
     });
   },

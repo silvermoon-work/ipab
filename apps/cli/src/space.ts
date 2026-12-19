@@ -244,6 +244,7 @@ export class ValidatedAppCache {
 export interface DeriveBundleOptions {
   readonly signal?: AbortSignal;
   readonly previewPath?: string;
+  readonly removals?: readonly string[];
 }
 
 function pathsConflict(left: string, right: string): boolean {
@@ -289,16 +290,75 @@ export async function deriveBundle(
     signalOrOptions instanceof AbortSignal
       ? undefined
       : signalOrOptions?.previewPath;
+  const rawRemovals =
+    signalOrOptions instanceof AbortSignal
+      ? undefined
+      : signalOrOptions?.removals;
   signal?.throwIfAborted();
   const replacementRecord = object(replacements, "Bundle replacements");
   const changes = Object.entries(replacementRecord);
-  if (changes.length > MAX_PATHS)
+  const removed = new Set<string>();
+  const removalList: string[] = [];
+  if (rawRemovals !== undefined) {
+    if (!Array.isArray(rawRemovals))
+      throw new HostError(
+        "Bundle derivation removals must be an array of strings.",
+      );
+    if (changes.length + rawRemovals.length > MAX_PATHS)
+      throw new HostError("Bundle derivation path limit exceeded.");
+    for (let i = 0; i < rawRemovals.length; i += 1) {
+      const rawPath: unknown = rawRemovals[i];
+      if (typeof rawPath !== "string")
+        throw new HostError(
+          "Bundle derivation removals must be an array of strings.",
+        );
+      relativePath(rawPath);
+      safePath(rawPath);
+      if (removed.has(rawPath))
+        throw new HostError(`Duplicate Bundle removal path "${rawPath}".`);
+      removed.add(rawPath);
+      removalList.push(rawPath);
+    }
+  } else if (changes.length > MAX_PATHS) {
     throw new HostError("Bundle replacement path limit exceeded.");
+  }
+  const replacementLower = new Map<string, string>();
+  const replacementAncestors = new Map<string, string>();
   for (const [path, value] of changes) {
     relativePath(path);
     safePath(path);
     if (!(value instanceof Uint8Array))
       throw new HostError("Bundle replacements must contain byte arrays.");
+    const lower = path.toLowerCase();
+    replacementLower.set(lower, path);
+    const parts = lower.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      const ancestor = parts.slice(0, i).join("/");
+      if (!replacementAncestors.has(ancestor)) {
+        replacementAncestors.set(ancestor, path);
+      }
+    }
+  }
+  for (const removalPath of removalList) {
+    const lower = removalPath.toLowerCase();
+    const directConflict =
+      replacementLower.get(lower) ?? replacementAncestors.get(lower);
+    if (directConflict !== undefined) {
+      throw new HostError(
+        `Bundle removal path "${removalPath}" conflicts with replacement path "${directConflict}".`,
+      );
+    }
+    const parts = lower.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      const ancestorConflict = replacementLower.get(
+        parts.slice(0, i).join("/"),
+      );
+      if (ancestorConflict !== undefined) {
+        throw new HostError(
+          `Bundle removal path "${removalPath}" conflicts with replacement path "${ancestorConflict}".`,
+        );
+      }
+    }
   }
   const input = CID.parse(inputCid).toV1().toString();
   const original = await validatedBundle(input, store, owner, signal);
@@ -312,6 +372,27 @@ export async function deriveBundle(
       throw new HostError(
         "Bundle replacements cannot modify .bundle.yaml or the type definition (must preserve the input's exact type CID).",
       );
+    }
+  }
+  if (removalList.length > 0) {
+    const originalFiles = new Set(original.files);
+    for (const path of removalList) {
+      for (const reserved of [
+        ".bundle.yaml",
+        original.manifest.type,
+        original.manifest.entry,
+      ]) {
+        if (pathsConflict(path, reserved)) {
+          throw new HostError(
+            `Bundle removals cannot delete protected path "${reserved}".`,
+          );
+        }
+      }
+      if (!originalFiles.has(path)) {
+        throw new HostError(
+          `Bundle removal path "${path}" does not exist as a file in the input Bundle.`,
+        );
+      }
     }
   }
 
@@ -375,7 +456,7 @@ export async function deriveBundle(
     }
     for (const path of original.files) {
       signal?.throwIfAborted();
-      if (replaced.has(path)) continue;
+      if (replaced.has(path) || removed.has(path)) continue;
       const file = await store.read(
         `${input}/${path}`,
         signal ? { signal } : {},

@@ -1710,7 +1710,7 @@ function missingSkillPathError(snapshot: Snapshot): HostError {
   return new HostError(
     snapshot.stateBundle
       ? "This Swarm uses the earlier exact State Bundle type without skillPath. There is no in-place root-configuration migration command. Create a new seeded Swarm and explicitly republish reviewed Names. Publishing a user Name ipab never overrides root configuration; upgrades never rewrite it."
-      : "This Swarm uses the legacy exact Meta type without skillPath. Publish now creates an Artifact and cannot migrate direct Meta; create a new seeded Swarm and explicitly transfer reviewed paths. Existing Meta is never overwritten automatically.",
+      : "This Swarm uses the legacy exact Meta type without skillPath. Create a new seeded Swarm and explicitly transfer reviewed paths; existing Meta is never overwritten automatically.",
   );
 }
 

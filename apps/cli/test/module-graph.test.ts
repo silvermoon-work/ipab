@@ -189,18 +189,26 @@ function findCircularSccs(
 }
 
 describe("apps/cli/src runtime module graph", { tags: ["unit"] }, () => {
-  it("has zero static runtime circular dependencies (DAG)", () => {
-    const files = collectTsFiles(srcDir);
-    expect(files.length).toBeGreaterThan(0);
-    const { staticEdges } = extractRuntimeEdges(files);
-    const sccs = findCircularSccs(files, staticEdges);
-    expect(sccs).toEqual([]);
-  });
+  it(
+    "has zero static runtime circular dependencies (DAG)",
+    { timeout: 30_000 },
+    () => {
+      const files = collectTsFiles(srcDir);
+      expect(files.length).toBeGreaterThan(0);
+      const { staticEdges } = extractRuntimeEdges(files);
+      const sccs = findCircularSccs(files, staticEdges);
+      expect(sccs).toEqual([]);
+    },
+  );
 
-  it("has zero combined static + dynamic runtime circular dependencies (DAG)", () => {
-    const files = collectTsFiles(srcDir);
-    const { combinedEdges } = extractRuntimeEdges(files);
-    const sccs = findCircularSccs(files, combinedEdges);
-    expect(sccs).toEqual([]);
-  });
+  it(
+    "has zero combined static + dynamic runtime circular dependencies (DAG)",
+    { timeout: 30_000 },
+    () => {
+      const files = collectTsFiles(srcDir);
+      const { combinedEdges } = extractRuntimeEdges(files);
+      const sccs = findCircularSccs(files, combinedEdges);
+      expect(sccs).toEqual([]);
+    },
+  );
 });

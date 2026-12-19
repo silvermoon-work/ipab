@@ -11,7 +11,7 @@ IPAB CLI 将所有能力收敛为
 
 | 层级                                           | 顶层入口                                                                                          | 叶子命令                                                                                                                                                                                                                                                                                                           |
 | :--------------------------------------------- | :------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 共享文件系统**                            | `fs`                                                                                              | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                                                                                                                                                                                                                                                       |
+| **L1 共享文件系统**                            | `fs`                                                                                              | `ls`、`stat`、`cat`、`get`、`search`、`set`、`rm`                                                                                                                                                                                                                                                                  |
 | **L2 进程与会话**                              | `open`、`exec`、`session`、`mcp`                                                                  | `session list\|show\|note get\|set\|clear\|history\|view\|call\|close\|kill\|rm`                                                                                                                                                                                                                                   |
 | **L3 共享域**                                  | `swarm`                                                                                           | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list\|set\|rm`、`request list\|approve\|reject`、`authority update`                                                                                                                                                                              |
 | **L4 应用、绑定、模板、Skill、打包与本机运维** | `app`、`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon` | `app list\|inspect\|set\|rm`、`binding list\|inspect\|resolve\|set\|rm`、`template list\|show\|publish\|rm\|render`、`skill list\|resolve\|set\|rm\|sync`、`bundle build\|assemble\|inspect\|import`、`store usage\|gc`、`profile show\|set`、`config get\|set\|reset`、`daemon start\|stop\|restart\|run\|status` |
@@ -247,7 +247,8 @@ ipab store gc
 IPAB 始终使用本地 `@ipab/ipfs-store`，**无需安装 Kubo**。`store.gateway`
 为可选只读上游 HTTP Gateway，本地缺块时校验拉取并缓存。内容保留由 UnixFS 树与 GC
 Roots（`local`
-树、Session 输出挂载、Artifact 版本历史、Swarm 同步缓存）统一保障；`store gc`
+树、Session 输出挂载、App `source.cid`
+依赖、Swarm 同步缓存）统一保障；`store gc`
 执行 mark-and-sweep 回收未引用块，不自动触发。
 
 ## App 开发（上层 Node profile）
@@ -630,7 +631,7 @@ App 身份。不加载 JS 配置、不执行 hooks。
 
 ```powershell
 pnpm run build
-ipab fs publish apps/hello .\dist\app.car
+ipab fs set apps/hello --source .\dist\app.car
 ```
 
 启用时生成独立 Content Bundle CAR：默认 `dist/app.source.car`，显式输出

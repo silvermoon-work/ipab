@@ -98,19 +98,14 @@ canonical CID strings and the v6 URL. For CJS bundlers,
 `SwarmState` interface without asynchronous schema initialization; callers can
 encode descriptors with the ordinary `encodeSchema` API.
 
-JSON CID strings are not native DAG links. Creation CARs and frozen recovery
-closures explicitly include all Name, Artifact/history and App/source
-dependencies reachable from that root. Ordinary Names and registry writes
-provide/retain the new publication and State plus only this operation's content
-and declared dependencies, not every current Name target. Existing Name CID
-strings are copied without fetching their content; unavailable unrelated content
-does not block publication or CAS retries. New candidate targets are retained
-explicitly; current Artifact payload protection still uses the ordinary content
-pin, without a hidden duplicate current-payload owner. Explicit replacement
-preserves the existing Artifact history rules. Pinning a State Bundle explicitly
-includes its current Name dependency closure. Legacy v2/v3/v4 States keep their
-original native DAG links and recursive retention/provision behavior; no
-implicit State migration occurs.
+JSON CID strings are not native DAG links. In the current direct-binding model,
+Swarm paths directly target their Bundle CID, and App `source.cid` dependencies
+are explicitly retained/verified. Ordinary Names and registry writes
+provide/retain the new target and its declared dependencies (such as App
+`source.cid`), not every unrelated Name target. Legacy Artifact JSON wrappers
+are treated as ordinary Bundles with no automatic `value`/`previous` traversal
+or retention. Legacy v2/v3/v4 States keep their original native DAG links and
+recursive retention/provision behavior; no implicit State migration occurs.
 
 ## Legacy exact Meta Bundle type
 
@@ -197,16 +192,15 @@ subdirectories without changing `registryPath` or the Swarm Root Schema:
 - `${skillPath}/global/<skill-name>`: global general-purpose Skills synchronized
   to local Agents by `skill sync` and the daemon. New Swarms and the built-in
   `local` Swarm seed `ipab/skills/global/ipab` as a direct Skill Bundle CID.
-  Reads unwrap Artifact wrappers for compatibility, validate the exact
-  repository Skill type CID and root `SKILL.md` (including `name` and
-  `description`), and require unique frontmatter `name` identities within a
-  Swarm.
+  Reads validate the exact repository Skill type CID and root `SKILL.md`
+  (including `name` and `description`), and require unique frontmatter `name`
+  identities within a Swarm.
 - `${skillPath}/types/<schemaCid>`: 1:1 Bundle-type Skill associations keyed by
   canonical schema CIDv1 (`exactCid(leaf, true) === leaf`). Entries **must**
-  directly reference an exact Skill type Bundle CID (Artifact wrappers are
-  rejected). The daemon validates and retains `types/*` in the local Store under
-  an independent owner (`daemon-type-skills:<hash>`) and never installs them
-  into global Agent directories.
+  directly reference an exact Skill type Bundle CID. The daemon validates and
+  retains `types/*` in the local Store under an independent owner
+  (`daemon-type-skills:<hash>`) and never installs them into global Agent
+  directories.
 
 Missing `global/` or `types/` subdirectories are treated as empty without error.
 Legacy flat entries directly under `${skillPath}/` are silently ignored when
@@ -219,10 +213,10 @@ first sync and should migrate manually (clear the old install directory or pass
 `skill list` shows both Global Skills (with local installation status) and Type
 Skills (`TYPE CID`, `SKILL NAME`, `SKILL CID`), and adds `typeSkills` and
 `description` to `--json`. `skill resolve SCHEMA_OR_CONTENT` resolves an exact
-schema CID, content Bundle CID (unwrapping Artifacts), Swarm URI (URI Swarm
-takes precedence over `--swarm` and default Swarm), or local `.car`/Bundle
-directory, returning the associated Skill's identity, CID and description (or
-exiting with code `1` / `SKILL_NOT_FOUND` when unassociated).
+schema CID, content Bundle CID, Swarm URI (URI Swarm takes precedence over
+`--swarm` and default Swarm), or local `.car`/Bundle directory, returning the
+associated Skill's identity, CID and description (or exiting with code `1` /
+`SKILL_NOT_FOUND` when unassociated).
 `skill set SKILL [--global] [--schema SCHEMA]... [--replace]` and
 `skill rm [NAME] [--schema SCHEMA]...` commit all requested targets atomically
 in a single HEAD CAS; `skill set` writes direct Skill Bundle CIDs, returns exit
@@ -302,11 +296,10 @@ subject to the normal safe Name rules and the complete 256-character path limit.
 `publish` accepts an exact Template Bundle CID, a self-contained single-root CAR
 or a directory with an explicit `.bundle.yaml`. It validates the exact template
 type and parameter declaration semantics, never accepts a URI, and never runs
-builds, hooks or dependency installation. Like ordinary template publication, it
-creates an Artifact wrapper, not a direct template link. Replacing an occupied
-Name requires its exact old **target CID** (the Artifact CID when wrapped), not
-the unwrapped Template CID. Adding with `--expect` also requires that exact
-existing target; it is not an upsert bypass.
+builds, hooks or dependency installation. It writes the Template Bundle CID
+directly to the path. Replacing an occupied Name requires its exact old target
+CID via `--expect` (or explicit `--replace` where supported). Adding with
+`--expect` also requires that exact existing target; it is not an upsert bypass.
 
 `rm` requires `--expect` and reports a missing Name explicitly. It removes only
 that Name, never garbage-collects or deletes content, publication history or App
@@ -354,14 +347,14 @@ using the same Names publication/CAS machinery and HEAD write permissions. There
 is no second authoritative registration index. `--replace` is required for a
 different existing App; equal bindings are idempotent.
 
-`fs publish NAME SOURCE` creates an Artifact for every valid Content Bundle,
-including App and Meta. Iteration uses `--expect EXACT_OLD_TARGET_CID`; that
-exact Artifact or direct Bundle becomes `previous`, with no synthetic baseline.
-For direct binding use `fs set NAME --source SOURCE` or `fs set NAME CID`.
-App/Meta Publish emits an explicit stderr migration diagnostic. Registry and
-Type Skill bindings remain direct; Template set remains versioned. Legacy direct
-Meta cannot be maintained through Artifact Publish: create a new v7 Swarm and
-transfer reviewed paths explicitly.
+`fs set NAME CID` directly binds an existing CID, and
+`fs set NAME --source SOURCE` imports/prepares a local path, CAR, or source URI
+and binds the resulting CID directly. Updating an occupied path uses
+`--expect OLD_CID` (exact current CID at that path) or explicit `--replace`
+(mutually exclusive; CAS mismatch exits with code `3`). Registry, Template, and
+Skill bindings are all direct CID bindings; the kernel does not wrap paths in
+Artifact version chains. Legacy direct Meta is not overwritten automatically:
+create a new seeded Swarm and transfer reviewed paths explicitly.
 
 Open resolves Meta and the registry Name from the same verified snapshot, using
 the content URI's Swarm, then explicit `--swarm`, then the saved default. It
@@ -398,14 +391,12 @@ that old type. Readers explicitly recognize both known exact types for template
 and registry operations. Skills operations on the old type fail with an explicit
 migration message; there is no hardcoded skillPath fallback.
 
-To migrate a legacy v2/v3/v4 Names-only Swarm, export/review its current `ipab`
-Meta and record the exact Name target CID. Create an ordinary Meta Bundle using
-the complete new type above, preserve its existing templatePath and
-registryPath, and choose skillPath explicitly. Build it normally, then
-compare-and-swap it:
+To migrate a legacy v2/v3/v4 Names-only Swarm (distinct from Swarm Root
+configuration on current UnixFS Swarms, which is never overridden by writing a
+user Name `ipab`), create a new seeded Swarm and explicitly transfer reviewed
+paths, then configure Skills on the new Swarm:
 
 ```sh
-ipab fs publish ipab ./reviewed-meta --expect EXACT_OLD_META_TARGET_CID --swarm work
 ipab skill set ./reviewed-skill --global --swarm work
 ipab skill list --refresh --swarm work
 ```

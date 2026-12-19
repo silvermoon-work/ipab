@@ -20,6 +20,9 @@ import {
 } from "../src/config.js";
 import { HostError, message, object } from "../src/errors.js";
 import { exactCid, State, createAssociation } from "../src/state.js";
+import { DaemonService } from "../src/daemon-api.js";
+import { SessionRegistry } from "../src/daemon-session-registry.js";
+import { DaemonTelemetry } from "../src/daemon-telemetry.js";
 import { appSchemaCid } from "../src/space.js";
 import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
@@ -818,7 +821,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "--json",
     ]);
     expect(result.code).toBe(1);
-    expect(result.out).toBe("");
+    expect(JSON.parse(result.out) as unknown).toMatchObject({
+      error: expect.stringContaining("second write failed") as unknown,
+      code: "REGISTRY_FAILED",
+      exitCode: 1,
+      phase: "publication",
+    });
     expect(result.err).toContain(`failed for ${second}`);
     expect(result.err).toContain(`Completed Swarms: ${first}`);
     expect(result.err).toContain("not atomic");
@@ -957,7 +965,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     expect(fallbackLocal.code, fallbackLocal.err).toBe(0);
     expect(search.mock.lastCall?.[2]).toEqual([
-      { cid: LOCAL_SWARM_URL, alias: "local" },
+      { cid: LOCAL_SWARM_URL, alias: "local", local: true },
     ]);
     search.mockResolvedValue({ matches: [], swarms: [] });
     expect(
@@ -1001,7 +1009,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         ]);
         expect(result.code).not.toBe(0);
         expect(result.err).toContain(diagnostic);
-        expect(result.out).toBe("");
+        expect(JSON.parse(result.out) as unknown).toMatchObject({
+          error: expect.stringContaining(diagnostic) as unknown,
+          code: expect.any(String) as unknown,
+          exitCode: result.code,
+          phase: expect.any(String) as unknown,
+        });
       }
       expect(fetcher).not.toHaveBeenCalled();
     } finally {
@@ -1193,6 +1206,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(JSON.parse(collected.out) as unknown).toEqual({
       removedBlocks: 1,
       reclaimedBytes: orphan.length,
+      hubCache: {
+        removedBlocks: 0,
+        reclaimedBytes: 0,
+        retainedBlocks: 0,
+        retainedBytes: 0,
+      },
     });
     expect((await cli(work.stateDir, ["store", "gc"])).out).toBe(
       "Removed 0 blocks; reclaimed 0 bytes.",
@@ -2007,6 +2026,222 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect(result.out).toBe("");
     },
   );
+
+  it.each([false, true])(
+    "preserves initialization errors and caller resources (ownsState=%s)",
+    async (ownsState) => {
+      const state = ownsState ? undefined : new State(work.stateDir);
+      const failure = new Error("Registry initialization failed");
+      vi.spyOn(SessionRegistry.prototype, "init").mockRejectedValueOnce(
+        failure,
+      );
+      const closed = vi.spyOn(State.prototype, "close");
+      const storeClosed = vi.spyOn(work.store, "close");
+      try {
+        await expect(
+          DaemonService.create({
+            stateDir: work.stateDir,
+            ...(state ? { state } : {}),
+            store: work.store,
+          }),
+        ).rejects.toBe(failure);
+        expect(closed).toHaveBeenCalledTimes(ownsState ? 1 : 0);
+        expect(storeClosed).not.toHaveBeenCalled();
+        if (state) expect(state.db.prepare("SELECT 1").get()).toBeDefined();
+      } finally {
+        state?.close();
+      }
+    },
+  );
+
+  it("preserves the initialization error even when owned State cleanup fails", async () => {
+    const failure = new Error("Registry initialization failed");
+    const cleanupFailure = new Error("State cleanup failed");
+    const telemetry = new DaemonTelemetry({ env: {} });
+    const reported = vi.spyOn(telemetry, "recordCoordination");
+    const original = Object.getOwnPropertyDescriptor(State.prototype, "close")!
+      .value as State["close"];
+    vi.spyOn(SessionRegistry.prototype, "init").mockRejectedValueOnce(failure);
+    vi.spyOn(State.prototype, "close").mockImplementationOnce(function (
+      this: State,
+    ) {
+      original.call(this);
+      throw cleanupFailure;
+    });
+    await expect(
+      DaemonService.create({
+        stateDir: work.stateDir,
+        store: work.store,
+        telemetry,
+      }),
+    ).rejects.toBe(failure);
+    expect(reported).toHaveBeenCalledWith({
+      op: "daemon.startup.cleanup",
+      phase: "prepare",
+      durationMs: 0,
+      error: cleanupFailure.message,
+    });
+  });
+
+  it.each(["normal", "non-configurable", "throwing getter"])(
+    "reports failed cleanup without inspecting or replacing %s initialization cause",
+    async (kind) => {
+      const failure = new Error("Registry initialization failed");
+      const cleanupFailure = new Error("State cleanup failed");
+      const causeGetter = vi.fn(() => {
+        throw new Error("Cause getter must not run");
+      });
+      Object.defineProperty(
+        failure,
+        "cause",
+        kind === "throwing getter"
+          ? { get: causeGetter, configurable: true }
+          : {
+              value: new Error("Existing cause"),
+              configurable: kind === "normal",
+            },
+      );
+      const descriptor = Object.getOwnPropertyDescriptor(failure, "cause");
+      const telemetry = new DaemonTelemetry({ env: {} });
+      const reported = vi.spyOn(telemetry, "recordCoordination");
+      const original = Object.getOwnPropertyDescriptor(
+        State.prototype,
+        "close",
+      )!.value as State["close"];
+      vi.spyOn(SessionRegistry.prototype, "init").mockRejectedValueOnce(
+        failure,
+      );
+      const closed = vi
+        .spyOn(State.prototype, "close")
+        .mockImplementationOnce(function (this: State) {
+          original.call(this);
+          throw cleanupFailure;
+        });
+      const storeClosed = vi.spyOn(work.store, "close");
+      await expect(
+        DaemonService.create({
+          stateDir: work.stateDir,
+          store: work.store,
+          telemetry,
+        }),
+      ).rejects.toBe(failure);
+      expect(Object.getOwnPropertyDescriptor(failure, "cause")).toEqual(
+        descriptor,
+      );
+      expect(causeGetter).not.toHaveBeenCalled();
+      expect(closed).toHaveBeenCalledTimes(1);
+      expect(storeClosed).not.toHaveBeenCalled();
+      expect(reported).toHaveBeenCalledWith({
+        op: "daemon.startup.cleanup",
+        phase: "prepare",
+        durationMs: 0,
+        error: cleanupFailure.message,
+      });
+    },
+  );
+
+  it.each(["enqueue", "flush"])(
+    "preserves initialization and releases owned State when cleanup diagnostics %s fails",
+    async (stage) => {
+      const failure = new Error("Registry initialization failed");
+      const cleanupFailure = new Error("State cleanup failed");
+      const diagnosticFailure = new Error("Telemetry failed");
+      const telemetry = new DaemonTelemetry({ env: {} });
+      if (stage === "enqueue") {
+        vi.spyOn(telemetry, "recordCoordination").mockImplementationOnce(() => {
+          throw diagnosticFailure;
+        });
+      } else {
+        vi.spyOn(telemetry, "flush")
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(diagnosticFailure);
+      }
+      const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+      const original = Object.getOwnPropertyDescriptor(
+        State.prototype,
+        "close",
+      )!.value as State["close"];
+      vi.spyOn(SessionRegistry.prototype, "init").mockRejectedValueOnce(
+        failure,
+      );
+      const closed = vi
+        .spyOn(State.prototype, "close")
+        .mockImplementationOnce(function (this: State) {
+          original.call(this);
+          throw cleanupFailure;
+        });
+      const storeClosed = vi.spyOn(work.store, "close");
+      await expect(
+        DaemonService.create({
+          stateDir: work.stateDir,
+          store: work.store,
+          telemetry,
+        }),
+      ).rejects.toBe(failure);
+      expect(closed).toHaveBeenCalledTimes(1);
+      expect(storeClosed).not.toHaveBeenCalled();
+      expect(stderr).toHaveBeenCalledWith(
+        "Error: Daemon startup cleanup failed: State cleanup failed. Cleanup diagnostics failed: Telemetry failed",
+      );
+    },
+  );
+
+  it("reports cleanup failure before service construction without replacing the error", async () => {
+    const failure = new Error("Construction failed");
+    const telemetry = new DaemonTelemetry({ env: {} });
+    const reported = vi.spyOn(telemetry, "recordCoordination");
+    const original = Object.getOwnPropertyDescriptor(State.prototype, "close")!
+      .value as State["close"];
+    const closed = vi
+      .spyOn(State.prototype, "close")
+      .mockImplementationOnce(function (this: State) {
+        original.call(this);
+        throw new Error("State cleanup failed");
+      });
+    const storeClosed = vi.spyOn(work.store, "close");
+    await expect(
+      DaemonService.create({
+        stateDir: work.stateDir,
+        store: work.store,
+        telemetry,
+        get diagnostic(): (text: string) => void {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(storeClosed).not.toHaveBeenCalled();
+    expect(reported).toHaveBeenCalledWith({
+      op: "daemon.startup.cleanup",
+      phase: "prepare",
+      durationMs: 0,
+      error: "State cleanup failed",
+    });
+  });
+
+  it("leaves caller resources open when construction inputs fail", async () => {
+    const state = new State(work.stateDir);
+    const failure = new Error("Construction failed");
+    const closed = vi.spyOn(state, "close");
+    const storeClosed = vi.spyOn(work.store, "close");
+    try {
+      await expect(
+        DaemonService.create({
+          stateDir: work.stateDir,
+          state,
+          store: work.store,
+          get diagnostic(): (text: string) => void {
+            throw failure;
+          },
+        }),
+      ).rejects.toBe(failure);
+      expect(closed).not.toHaveBeenCalled();
+      expect(storeClosed).not.toHaveBeenCalled();
+      expect(state.db.prepare("SELECT 1").get()).toBeDefined();
+    } finally {
+      state.close();
+    }
+  });
 
   it("typed config helpers reject unsupported/secret values without disclosing them", async () => {
     for (const url of [

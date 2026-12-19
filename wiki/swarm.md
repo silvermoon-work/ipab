@@ -50,7 +50,7 @@ Artifact Bundle，承载根配置与挂载在其下的 `ipab/apps/*`、`ipab/bin
 - **并发与离线可预期**：发布与路径写入始终使用显式 CAS（`--expect`），冲突返回
   退出码 `3` 且不静默覆盖；网络不可达时只读操作可回退到本地已验证缓存。
 - **保留与垃圾回收分离**：内容持久性由 UnixFS 树与 GC Roots（`local` 树、
-  Session 输出挂载、Artifact 版本历史、Swarm 同步缓存）保障，客户端通过
+  Session 输出挂载、App `source.cid` 依赖、Swarm 同步缓存）保障，客户端通过
   `ipab store gc` 显式回收未引用块，Hub 按保留历史窗口（`IPAB_HUB_MAX_HISTORY`）
   管理快照历史。
 

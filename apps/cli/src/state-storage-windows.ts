@@ -166,6 +166,30 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $dirsRaw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[3]))
     $action = $parts[4]
     $managed = $parts[5] -eq '1'
+    if ($action -eq 'normalize-owner') {
+      if (!$elevatedAdmin) {
+        [Console]::Out.WriteLine('OK' + [char]9 + '0' + [char]9)
+        [Console]::Out.Flush()
+        continue
+      }
+      $attrs = [IO.File]::GetAttributes($root)
+      if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw 'Path must be a regular file or directory' }
+      $isDir = [bool]($attrs -band [IO.FileAttributes]::Directory)
+      if ($isDir -ne $managed) { throw 'Path type mismatch' }
+      $acl = if ($isDir) { [IO.Directory]::GetAccessControl($root) } else { [IO.File]::GetAccessControl($root) }
+      $curOwner = $acl.GetOwner($sidType).Value
+      if ($curOwner -eq 'S-1-5-32-544') {
+        $ownerOnly = if ($isDir) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+        $ownerOnly.SetOwner($sid)
+        if ($isDir) { [IO.Directory]::SetAccessControl($root, $ownerOnly) }
+        else { [IO.File]::SetAccessControl($root, $ownerOnly) }
+      } elseif ($curOwner -ne $sid.Value) {
+        throw 'Path must belong to the current OS account'
+      }
+      [Console]::Out.WriteLine('OK' + [char]9 + '1' + [char]9)
+      [Console]::Out.Flush()
+      continue
+    }
     $repair = $action -eq 'prepare'
     $allowedDirs = @($dirsRaw.Split('|',[StringSplitOptions]::RemoveEmptyEntries))
     $ctx = @{
@@ -510,6 +534,35 @@ function sendWorkerRequest(systemRoot: string, frame: string): string {
 
 function encodeBase64(value: string): string {
   return Buffer.from(value, "utf8").toString("base64");
+}
+
+let elevatedWindowsAdmin: boolean | null = null;
+
+export function normalizeElevatedWindowsOwner(
+  path: string,
+  directory = false,
+): void {
+  if (process.platform !== "win32" || elevatedWindowsAdmin === false) return;
+  const systemRoot = resolveWindowsSystemRoot(process.env);
+  const frame = [
+    encodeBase64(systemRoot),
+    encodeBase64(path),
+    "",
+    "",
+    "normalize-owner",
+    directory ? "1" : "0",
+  ].join("\t");
+  const line = sendWorkerRequest(systemRoot, frame);
+  if (line.startsWith("ERR\t")) {
+    const message = Buffer.from(line.slice(4), "base64").toString("utf8");
+    throw new Error(message || "Windows owner normalization failed");
+  }
+  if (!line.startsWith("OK\t")) {
+    closeWindowsStateWorker();
+    throw new Error(`Unexpected Windows state ACL worker response: ${line}`);
+  }
+  const [, elevatedFlag = "0"] = line.split("\t");
+  elevatedWindowsAdmin = elevatedFlag === "1";
 }
 
 export function windowsStateAccess(

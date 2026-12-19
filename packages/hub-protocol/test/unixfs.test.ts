@@ -7,7 +7,7 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { openBundle } from "@ipab/bundle";
+import { openBundle, type BundleType } from "@ipab/bundle";
 import { parseSwarmRootState, swarmRootType } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { HubError } from "../src/index.js";
@@ -27,6 +27,7 @@ import {
   listUnixfsDirectoryLinks,
   normalizeSwarmFsPath,
   resolveUnixfsPath,
+  validateSafeRelativePath,
   walkUnixfsNames,
   walkUnixfsTree,
 } from "../src/unixfs.js";
@@ -744,6 +745,607 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
       ).toBe(true);
       expect((await walkUnixfsTree(store, missingCid)).skippedSubtrees).toBe(1);
       expect((await walkUnixfsTree(store, pbFileCid)).entries).toEqual([]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("validates strict relative paths and normalizes undefined/dot root paths", () => {
+    expect(validateSafeRelativePath("docs/a.md")).toBe("docs/a.md");
+    expect(() => validateSafeRelativePath("")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("abcd", { maxLength: 3 })).toThrow(
+      HubError,
+    );
+    expect(() => validateSafeRelativePath("a:b")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("a/\uD800")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("/leading")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("a/./b")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("a/../b")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("a/b.")).toThrow(HubError);
+    expect(() => validateSafeRelativePath("a/b ")).toThrow(HubError);
+    expect(() =>
+      validateSafeRelativePath("", {
+        onError: (msg) => {
+          throw new TypeError(`rel:${msg}`);
+        },
+      }),
+    ).toThrow(TypeError);
+
+    expect(normalizeSwarmFsPath(undefined, { allowRoot: true })).toEqual({
+      path: "",
+      segments: [],
+      isRoot: true,
+    });
+    expect(normalizeSwarmFsPath(".", { allowRoot: true })).toEqual({
+      path: "",
+      segments: [],
+      isRoot: true,
+    });
+    expect(() => normalizeSwarmFsPath(undefined)).toThrow(HubError);
+    expect(() => normalizeSwarmFsPath(".")).toThrow(HubError);
+  });
+
+  it("handles HAMT guard rails, unnamed/sizeless links, ancestor checks, and multi-dir mutation edge cases", async () => {
+    const store = await createTempStore();
+    try {
+      const fileCid = await putRaw(store, "payload");
+      const filePbBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "file",
+            data: new Uint8Array([9, 8]),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      const filePbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(filePbBytes),
+      );
+      await store.put(filePbCid, filePbBytes);
+
+      // encodeUnixfsDirectory / decodeUnixfsDirectory with omitted Name/Tsize
+      const encodedNoSize = await encodeUnixfsDirectory([{ Hash: fileCid }]);
+      expect(encodedNoSize.tsize).toBe(encodedNoSize.bytes.byteLength);
+      const rawUnnamedDir = dagPb.encode({
+        Data: new UnixFS({ type: "directory" }).marshal(),
+        Links: [{ Hash: fileCid }, { Name: "named", Hash: fileCid }],
+      });
+      const decodedUnnamed = decodeUnixfsDirectory(rawUnnamedDir);
+      expect([...decodedUnnamed.links.keys()]).toEqual(["named"]);
+      expect(decodedUnnamed.links.get("named")?.Tsize).toBeUndefined();
+
+      // Default HAMT fanout (undefined -> 256) and >65536 fanout rejection
+      const defaultFanoutHamt = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "hamt-sharded-directory",
+            hashType: 0x22n,
+            data: new Uint8Array(1),
+          }).marshal(),
+          Links: [
+            { Hash: fileCid },
+            { Name: "0", Hash: fileCid },
+            { Name: "0Aitem", Hash: fileCid },
+          ],
+        }),
+      );
+      const defaultHamtCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(defaultFanoutHamt),
+      );
+      await store.put(defaultHamtCid, defaultFanoutHamt);
+      const defaultHamtEntries = await listUnixfsDirectory(
+        store,
+        defaultHamtCid,
+      );
+      expect([...defaultHamtEntries.keys()]).toEqual(["item"]);
+
+      const hugeFanoutHamt = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "hamt-sharded-directory",
+            fanout: 70000n,
+            hashType: 0x22n,
+            data: new Uint8Array(1),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      expect(() => decodeUnixfsDirectory(hugeFanoutHamt)).toThrow(
+        expect.objectContaining({ code: "INVALID_REQUEST", status: 400 }),
+      );
+
+      // HAMT shard cycle detection (via two shards sharing a repeated visited sub-shard)
+      const hamtData = new UnixFS({
+        type: "hamt-sharded-directory",
+        fanout: 256n,
+        hashType: 0x22n,
+        data: new Uint8Array(32),
+      }).marshal();
+      const leafShardBytes = dagPb.encode(
+        dagPb.prepare({ Data: hamtData, Links: [] }),
+      );
+      const leafShardCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(leafShardBytes),
+      );
+      await store.put(leafShardCid, leafShardBytes);
+      const dupShardBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: hamtData,
+          Links: [
+            { Name: "01", Hash: leafShardCid },
+            { Name: "02", Hash: leafShardCid },
+          ],
+        }),
+      );
+      const dupShardCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(dupShardBytes),
+      );
+      await store.put(dupShardCid, dupShardBytes);
+      await expect(listUnixfsDirectory(store, dupShardCid)).rejects.toThrow(
+        /cycle/i,
+      );
+
+      // HAMT max depth (>16) detection
+      let deepCid = leafShardCid;
+      for (let i = 0; i < 17; i++) {
+        const bytes = dagPb.encode(
+          dagPb.prepare({
+            Data: hamtData,
+            Links: [{ Name: "0A", Hash: deepCid }],
+          }),
+        );
+        deepCid = CID.createV1(dagPb.code, await sha256.digest(bytes));
+        await store.put(deepCid, bytes);
+      }
+      await expect(listUnixfsDirectory(store, deepCid)).rejects.toThrow(
+        /maximum shard depth/i,
+      );
+
+      // findNonDirectoryAncestor edge cases
+      const subDir = await encodeUnixfsDirectory([
+        { Name: "file.txt", Hash: fileCid, Tsize: 7 },
+        { Name: "pb.txt", Hash: filePbCid, Tsize: filePbBytes.byteLength },
+      ]);
+      await store.put(subDir.cid, subDir.bytes);
+      const flatRoot = await encodeUnixfsDirectory([
+        { Name: "dir", Hash: subDir.cid, Tsize: subDir.tsize },
+      ]);
+      await store.put(flatRoot.cid, flatRoot.bytes);
+
+      expect(
+        await findNonDirectoryAncestor(store, flatRoot.cid, "single"),
+      ).toBeUndefined();
+      expect(await findNonDirectoryAncestor(store, fileCid, "a/b")).toEqual({
+        ancestorPath: "",
+        cid: fileCid,
+      });
+      expect(await findNonDirectoryAncestor(store, filePbCid, "a/b")).toEqual({
+        ancestorPath: "",
+        cid: filePbCid,
+      });
+      expect(
+        await findNonDirectoryAncestor(store, flatRoot.cid, "missing/b"),
+      ).toBeUndefined();
+      expect(
+        await findNonDirectoryAncestor(store, flatRoot.cid, "dir/pb.txt/child"),
+      ).toEqual({ ancestorPath: "dir/pb.txt", cid: filePbCid });
+      expect(
+        await findNonDirectoryAncestor(store, flatRoot.cid, "dir/new/child"),
+      ).toBeUndefined();
+
+      // applyUnixfsMutations: non-dir root delete (404), corrupt dagPb root set (400), shared parent reuse, nested prune, emptying root
+      await expect(
+        applyUnixfsMutations(store, fileCid, [{ op: "delete", path: "a" }]),
+      ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
+      await expect(
+        applyUnixfsMutations(store, filePbCid, [
+          { op: "set", path: "a", targetCid: fileCid },
+        ]),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+      // targetCid is dag-pb node with link lacking Tsize (covers nodeTsize Tsize ?? 0)
+      const noTsizeDirCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(rawUnnamedDir),
+      );
+      await store.put(noTsizeDirCid, rawUnnamedDir);
+
+      const batch1 = await applyUnixfsMutations(store, flatRoot.cid, [
+        { op: "set", path: "z/b/2.txt", targetCid: fileCid },
+        { op: "set", path: "a/deep/1.txt", targetCid: noTsizeDirCid },
+        { op: "set", path: "a/deep/2.txt", targetCid: fileCid },
+      ]);
+      expect(batch1.changed).toBe(true);
+
+      // Delete both siblings in same batch (reuses loaded parent node + prunes both `deep` and `a`)
+      const batch2 = await applyUnixfsMutations(store, batch1.newRootCid, [
+        { op: "delete", path: "a/deep/1.txt" },
+        { op: "delete", path: "a/deep/2.txt" },
+      ]);
+      expect(
+        await resolveUnixfsPath(store, batch2.newRootCid, "a"),
+      ).toBeUndefined();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("extracts App source.cid refs only and handles malformed/non-matching bundles gracefully", async () => {
+    const store = await createTempStore();
+    try {
+      const targetCid = await putRaw(store, "app-source");
+
+      // Non-directory / missing Data / invalid UnixFS / plain dir without manifest -> []
+      const noDataNode = dagPb.prepare({ Links: [] });
+      const noDataCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(dagPb.encode(noDataNode)),
+      );
+      expect(
+        await extractBundleReferencedCids(store, noDataCid, noDataNode),
+      ).toEqual([]);
+
+      const badDataNode = dagPb.prepare({
+        Data: new Uint8Array([0xff, 0xff]),
+        Links: [],
+      });
+      expect(
+        await extractBundleReferencedCids(store, noDataCid, badDataNode),
+      ).toEqual([]);
+
+      const fileNode = dagPb.prepare({
+        Data: new UnixFS({
+          type: "file",
+          data: new Uint8Array([1]),
+        }).marshal(),
+        Links: [],
+      });
+      expect(
+        await extractBundleReferencedCids(store, noDataCid, fileNode),
+      ).toEqual([]);
+
+      const plainDir = await encodeUnixfsDirectory([
+        { Name: "readme.md", Hash: targetCid, Tsize: 10 },
+      ]);
+      await store.put(plainDir.cid, plainDir.bytes);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          plainDir.cid,
+          dagPb.decode(plainDir.bytes),
+        ),
+      ).toEqual([]);
+
+      // Unparseable manifest and directory-as-manifest -> []
+      const badManifestDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: plainDir.cid, Tsize: plainDir.tsize },
+      ]);
+      await store.put(badManifestDir.cid, badManifestDir.bytes);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          badManifestDir.cid,
+          dagPb.decode(badManifestDir.bytes),
+        ),
+      ).toEqual([]);
+
+      // Oversized metadata file -> []
+      const hugeBytes = new Uint8Array(256 * 1024 + 16);
+      const hugeCid = CID.createV1(
+        rawCodec.code,
+        await sha256.digest(hugeBytes),
+      );
+      await store.put(hugeCid, hugeBytes);
+      const hugeManifestDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: hugeCid, Tsize: hugeBytes.byteLength },
+      ]);
+      await store.put(hugeManifestDir.cid, hugeManifestDir.bytes);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          hugeManifestDir.cid,
+          dagPb.decode(hugeManifestDir.bytes),
+        ),
+      ).toEqual([]);
+
+      // Non-artifact / non-app bundle schema -> []
+      const rootBundleCidStr = await createJsonBundle(store, swarmRootType, {
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+        templatePath: "ipab/templates",
+        skillPath: "ipab/skills",
+      });
+      const rootBundleCid = CID.parse(rootBundleCidStr);
+      const rootBundleBytes = await store.block.get(rootBundleCidStr);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          rootBundleCid,
+          dagPb.decode(rootBundleBytes),
+          new AbortController().signal,
+        ),
+      ).toEqual([]);
+
+      // Missing type file -> []
+      const validManifestCid = await putRaw(
+        store,
+        JSON.stringify({
+          title: "Missing Type",
+          entry: "entry.json",
+          type: ".bundle-type.yaml",
+        }),
+      );
+      const missingTypeDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: validManifestCid, Tsize: 80 },
+      ]);
+      await store.put(missingTypeDir.cid, missingTypeDir.bytes);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          missingTypeDir.cid,
+          dagPb.decode(missingTypeDir.bytes),
+        ),
+      ).toEqual([]);
+
+      // App bundle extracts source.cid
+      const appBundleType: BundleType = {
+        contentType: "application/json",
+        schema: {
+          $id: "urn:ipab:node-app.v1",
+          type: "object",
+          additionalProperties: false,
+          required: ["name", "version", "entry"],
+          properties: {
+            name: { type: "string" },
+            version: { type: "string" },
+            description: { type: "string" },
+            entry: { type: "string" },
+            source: {
+              type: "object",
+              additionalProperties: false,
+              required: ["cid"],
+              properties: { cid: { type: "string" } },
+            },
+            supportedSchemas: { type: "string" },
+            author: {
+              type: "object",
+              additionalProperties: false,
+              required: ["name"],
+              properties: {
+                name: { type: "string" },
+                email: { type: "string" },
+              },
+            },
+            license: { type: "string" },
+            icon: { type: "string" },
+            i18n: {
+              type: "object",
+              additionalProperties: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  name: { type: "string" },
+                  description: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+      };
+      const appCidStr = await createJsonBundle(store, appBundleType, {
+        name: "demo",
+        version: "1.0.0",
+        entry: "index.js",
+        source: { cid: targetCid.toString() },
+      });
+      const appCid = CID.parse(appCidStr);
+      const appBytes = await store.block.get(appCidStr);
+      const appRefs = await extractBundleReferencedCids(
+        store,
+        appCid,
+        dagPb.decode(appBytes),
+      );
+      expect(appRefs.map((c) => c.toString())).toEqual([targetCid.toString()]);
+
+      // Ordinary / legacy wrapper JSON bundles are opaque (value/previous ignored even if duplicate or invalid)
+      const legacyWrapperType: BundleType = {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["value", "timestamp"],
+          properties: {
+            value: { type: "string", minLength: 1, maxLength: 128 },
+            previous: { type: "string", minLength: 1, maxLength: 128 },
+            timestamp: { type: "string", format: "date-time" },
+          },
+        },
+      };
+      const dupWrapperCidStr = await createJsonBundle(
+        store,
+        legacyWrapperType,
+        {
+          value: targetCid.toString(),
+          previous: targetCid.toString(),
+          timestamp: "2026-12-17T00:00:00.000Z",
+        },
+      );
+      const dupWrapperCid = CID.parse(dupWrapperCidStr);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          dupWrapperCid,
+          dagPb.decode(await store.block.get(dupWrapperCidStr)),
+        ),
+      ).toEqual([]);
+
+      const badCidWrapperStr = await createJsonBundle(
+        store,
+        legacyWrapperType,
+        {
+          value: "not-a-valid-cid",
+          previous: "also-not-a-cid",
+          timestamp: "2026-12-17T00:00:00.000Z",
+        },
+      );
+      const badCidWrapper = CID.parse(badCidWrapperStr);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          badCidWrapper,
+          dagPb.decode(await store.block.get(badCidWrapperStr)),
+        ),
+      ).toEqual([]);
+
+      // App bundle edge cases: non-object entry, missing/non-object source, missing/non-string cid -> []
+      const arrayEntryCidStr = await createJsonBundle(store, appBundleType, [
+        "not-an-object",
+      ]);
+      const arrayEntryCid = CID.parse(arrayEntryCidStr);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          arrayEntryCid,
+          dagPb.decode(await store.block.get(arrayEntryCidStr)),
+        ),
+      ).toEqual([]);
+
+      for (const entryPayload of [
+        { name: "demo", version: "1.0.0", entry: "index.js" },
+        { name: "demo", version: "1.0.0", entry: "index.js", source: null },
+        {
+          name: "demo",
+          version: "1.0.0",
+          entry: "index.js",
+          source: ["not-an-object"],
+        },
+        { name: "demo", version: "1.0.0", entry: "index.js", source: {} },
+        {
+          name: "demo",
+          version: "1.0.0",
+          entry: "index.js",
+          source: { cid: 123 },
+        },
+      ]) {
+        const edgeAppStr = await createJsonBundle(
+          store,
+          appBundleType,
+          entryPayload,
+        );
+        const edgeAppCid = CID.parse(edgeAppStr);
+        expect(
+          await extractBundleReferencedCids(
+            store,
+            edgeAppCid,
+            dagPb.decode(await store.block.get(edgeAppStr)),
+          ),
+        ).toEqual([]);
+      }
+
+      // App bundle with invalid source.cid throws 400 INVALID_REQUEST
+      const badSourceAppStr = await createJsonBundle(store, appBundleType, {
+        name: "demo",
+        version: "1.0.0",
+        entry: "index.js",
+        source: { cid: "not-a-valid-cid" },
+      });
+      const badSourceAppCid = CID.parse(badSourceAppStr);
+      await expect(
+        extractBundleReferencedCids(
+          store,
+          badSourceAppCid,
+          dagPb.decode(await store.block.get(badSourceAppStr)),
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+      // Missing entry.json on exact App type returns []
+      const appTypeCid = await putRaw(store, JSON.stringify(appBundleType));
+      const missingEntryDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: validManifestCid, Tsize: 80 },
+        { Name: ".bundle-type.yaml", Hash: appTypeCid, Tsize: 200 },
+      ]);
+      await store.put(missingEntryDir.cid, missingEntryDir.bytes);
+      expect(
+        await extractBundleReferencedCids(
+          store,
+          missingEntryDir.cid,
+          dagPb.decode(missingEntryDir.bytes),
+        ),
+      ).toEqual([]);
+
+      // walkUnixfsTree / walkUnixfsNames extra classification & maxNodes branches
+      const corruptPbBytes = new Uint8Array([0xff, 0xff]);
+      const corruptPbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(corruptPbBytes),
+      );
+      await store.put(corruptPbCid, corruptPbBytes);
+
+      const badUnixfsPbBytes = dagPb.encode(
+        dagPb.prepare({ Data: new Uint8Array([0xff, 0xff]), Links: [] }),
+      );
+      const badUnixfsPbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(badUnixfsPbBytes),
+      );
+      await store.put(badUnixfsPbCid, badUnixfsPbBytes);
+
+      const symlinkPbBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "symlink",
+            data: new TextEncoder().encode("target"),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      const symlinkPbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(symlinkPbBytes),
+      );
+      await store.put(symlinkPbCid, symlinkPbBytes);
+
+      const rawUnixfsPbBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "raw",
+            data: new TextEncoder().encode("raw-pb"),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      const rawUnixfsPbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(rawUnixfsPbBytes),
+      );
+      await store.put(rawUnixfsPbCid, rawUnixfsPbBytes);
+
+      const mixedRoot = await encodeUnixfsDirectory([
+        { Name: "bad-unixfs", Hash: badUnixfsPbCid, Tsize: 4 },
+        { Name: "corrupt-pb", Hash: corruptPbCid, Tsize: 2 },
+        { Name: "raw-pb", Hash: rawUnixfsPbCid, Tsize: 10 },
+        { Name: "symlink", Hash: symlinkPbCid, Tsize: 10 },
+      ]);
+      await store.put(mixedRoot.cid, mixedRoot.bytes);
+
+      const treeNoPrefix = await walkUnixfsTree(store, mixedRoot.cid);
+      expect(treeNoPrefix.entries.map((e) => [e.path, e.kind])).toEqual([
+        ["bad-unixfs", "other"],
+        ["corrupt-pb", "other"],
+        ["raw-pb", "file"],
+        ["symlink", "other"],
+      ]);
+      expect(
+        (await walkUnixfsTree(store, mixedRoot.cid, { maxNodes: 0 })).truncated,
+      ).toBe(true);
+      expect(
+        (await walkUnixfsNames(store, mixedRoot.cid, { maxNodes: 0 }))
+          .truncated,
+      ).toBe(true);
     } finally {
       await store.close();
     }

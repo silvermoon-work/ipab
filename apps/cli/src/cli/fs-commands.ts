@@ -32,7 +32,7 @@ export async function runFsCommand(
   } = ctx;
 
   switch (parsed.path) {
-    // ---- fs ls / stat / cat / get / search / set / publish / rm ----
+    // ---- fs ls / stat / cat / get / search / set / rm ----
     case "fs ls": {
       const parsedTarget = parseFsReadTarget(first, {
         allowRoot: true,

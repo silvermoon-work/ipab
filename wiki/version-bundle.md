@@ -66,9 +66,11 @@ schema:
 - **单向不可变**：每个节点及其指向的 `value` 与 `previous` 均通过精确 CID 锚定，
   发布新版本只会创建新的 Version Bundle 并把新节点的 `previous` 指向旧节点，不
   会改写任何历史版本。
-- **默认展开为目标内容**：当一个 Swarm Name 指向 Version Bundle 时，读取、打开
-  或运行操作会按 `value` 自动解包到实际的目标 Artifact Bundle（受最大深度与环
-  检测保护，当前实现上限 64 层）；若需要直接检查版本节点本身，可按原始模式查看。
+- **上层协议而非当前内核自动解包**：在 0.2.0 起直接绑定内核中，Swarm Name
+  直接指向目标 Bundle CID，内核**不再**自动生成、解包或遍历 Version Bundle
+  链；遗留 Version Bundle 仅作为普通 Bundle 读取。若上层应用/协议采用本模型，
+  其展开与版本链维护由上层协议自行负责（历史 0.1.x 内核曾支持按 `value`
+  自动解包，上限 64 层）。
 
 ```text
 Swarm Name ──▶ Version Bundle (v2)

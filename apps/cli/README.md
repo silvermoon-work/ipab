@@ -15,19 +15,19 @@ Command-scoped options `--swarm URL_OR_ALIAS` and `--json` are placed after the
 subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
 `APP` so all subsequent arguments pass through verbatim):
 
-- **Layer 1 — Shared Filesystem (`fs`)**:
-  `fs ls|stat|cat|get|search|set|publish|rm`
+- **Layer 1 — Shared Filesystem (`fs`)**: `fs ls|stat|cat|get|search|set|rm`
   - `fs cat TARGET [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]`
     streams file or raw IPLD block bytes to stdout (rejects `--json`, protects
     terminals from binary output unless `--raw` is passed).
   - `fs get TARGET [-o DIRECTORY] [--raw]` exports any Swarm path, ordinary
-    UnixFS file/directory (such as `runs/.../output`), Bundle/Artifact,
-    `ipfs://` CID, or `builtin://schema/<name>` locally.
-  - `fs publish NAME SOURCE [--expect OLD_TARGET_CID]` publishes versioned
-    Artifacts; `fs set PATH (CID | --source SOURCE) [--expect | --replace]`
-    binds raw UnixFS paths directly.
+    UnixFS file/directory (such as `runs/.../output`), Bundle, `ipfs://` CID, or
+    `builtin://schema/<name>` locally.
+  - `fs set PATH (CID | --source SOURCE) [--expect OLD_CID | --replace]` binds
+    CIDs or imports/binds local paths, CARs, or source URIs directly with
+    path-level CAS (`--expect` and `--replace` are mutually exclusive; conflicts
+    exit 3).
   - Content retention is handled by UnixFS trees and GC Roots (`local` tree,
-    session output mounts, Artifact history, and Swarm caches); run
+    session output mounts, App `source.cid` dependencies, and Swarm caches); run
     `ipab store gc` to reclaim unreferenced blocks.
 - **Layer 2 — Processes & Sessions (`open`, `exec`, `session`, `mcp`)**:
   - `ipab open CONTENT [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]`
@@ -117,15 +117,17 @@ host validates the actual input Bundle and its exact type against the App's
 `supportedSchemas`. An optional `supportedTypes` array must have no duplicates
 and match the App declaration's entire set, not just the input type.
 `deriveBundle` accepts safe relative file paths and byte-array replacements,
+plus optional `previewPath` and `removals` (explicit file paths to delete),
 keeps every untouched file's exact UnixFS CID, validates the resulting Bundle,
-and rejects type changes. Replacements can add files but do not delete files;
-they are limited to 4096 replacement paths per call, without a cumulative
-content-byte ceiling. Bundle validation retains parsing, per-block and depth
-protections but has no default total byte or file-count limit. Ordinary App
-outputs likewise have no cumulative byte or file-count ceiling. Replacement
-arrays still need to fit in the caller's memory; large generated outputs should
-use chunked output writes. Bytes travel over the existing advanced IPC
-serialization, not stdout or a JSON result directory.
+and rejects type changes. Replacements can add or overwrite files and `removals`
+can delete existing non-protected files; combined replacement and removal paths
+are limited to 4096 paths per call, without a cumulative content-byte ceiling.
+Bundle validation retains parsing, per-block and depth protections but has no
+default total byte or file-count limit. Ordinary App outputs likewise have no
+cumulative byte or file-count ceiling. Replacement arrays still need to fit in
+the caller's memory; large generated outputs should use chunked output writes.
+Bytes travel over the existing advanced IPC serialization, not stdout or a JSON
+result directory.
 
 Checkpoints are protected against GC by the execution owner until execution
 ends. Each derivation stages under its own recoverable temporary import owner,

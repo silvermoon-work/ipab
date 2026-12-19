@@ -13,7 +13,7 @@ IPAB 将**服务端**与**客户端**拆分为两个独立包：
   API 服务端，部署在服务器、NAS 或常开主机上，永不挂载 Web
   UI，也不包含 MCP/esbuild/React 等客户端依赖。
 - **`@ipab/cli`（命令：`ipab`）**：安装在每台协作设备上的客户端与 Owner 远程管理工具（包含
-  `ipab swarm`、`ipab fs publish` / `fs get`、`ipab swarm request` / `member` /
+  `ipab swarm`、`ipab fs set` / `fs get`、`ipab swarm request` / `member` /
   `authority`）。
 
 Node.js 版本要求：`>= 22.20.0`。
@@ -213,7 +213,7 @@ ipab swarm connect https://hub.example.com --owner-key <OWNER_PUBKEY> --alias te
 ipab swarm use team
 
 # 4. 跨设备读写与迭代
-ipab fs publish notes/hello ./hello.md
+ipab fs set notes/hello --source ./hello.md
 ipab fs get ipab://team/notes/hello
 ```
 

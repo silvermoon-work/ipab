@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { test, type TestContext } from "vitest";
+import { test, vi, type TestContext } from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
@@ -290,5 +290,128 @@ test(
       assert.throws(() =>
         createIpfsGatewayClient("https://example.test", options),
       );
+  },
+);
+
+test(
+  "GatewayReadError formats without cid and withGatewayHints wraps non-gateway primary clients without duplicate hints",
+  { tags: ["mock"] },
+  async (t) => {
+    const genericError = new GatewayReadError(
+      [{ source: "https://a.test/", outcome: "timeout" }],
+      false,
+    );
+    assert.equal(genericError.cid, undefined);
+    assert.match(genericError.message, /IPFS Gateway acquisition failed: /);
+
+    const hintServer = await source(t, "hint", []);
+    let primaryCalls = 0;
+    const primary = {
+      block: {
+        get: () => {
+          primaryCalls++;
+          return Promise.reject(new Error("primary unavailable"));
+        },
+      },
+    };
+    const wrapped = withGatewayHints(
+      primary,
+      [hintServer.url, `${hintServer.url}/`],
+      (url) => url.origin === hintServer.url,
+    );
+    assert.deepEqual(await wrapped.block.get(cid), bytes);
+    assert.equal(primaryCalls, 1);
+
+    // Policy rejection skips hint source without network access.
+    const blocked = withGatewayHints(primary, [hintServer.url], () => false);
+    await assert.rejects(blocked.block.get(cid), GatewayReadError);
+  },
+);
+
+test(
+  "allowPath gateway rejects bad HTTP status, non-byte chunks, oversized blocks, and surfaces reader cleanup failures on close",
+  { tags: ["mock"] },
+  async (t) => {
+    t.onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const client = createIpfsGatewayClient("https://example.test/prefix", {
+      allowPath: true,
+      timeoutMs: 2000,
+      attemptTimeoutMs: 1000,
+    });
+
+    // 1. Non-OK HTTP status and null body.
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce({
+        ok: true,
+        body: null,
+      } as unknown as Response);
+    await assert.rejects(client.block.get(cid), GatewayReadError);
+    await assert.rejects(client.block.get(cid), GatewayReadError);
+
+    // 2. Non-Uint8Array chunk from stream.
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      body: {
+        getReader: () => {
+          let readOnce = false;
+          return {
+            read: () => {
+              if (readOnce)
+                return Promise.resolve({ done: true, value: undefined });
+              readOnce = true;
+              return Promise.resolve({ done: false, value: "not-bytes" });
+            },
+            cancel: () => Promise.resolve(),
+            releaseLock: () => {},
+          };
+        },
+      },
+    } as unknown as Response);
+    await assert.rejects(client.block.get(cid), GatewayReadError);
+
+    // 3. Oversized block (> 2 MiB).
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      body: {
+        getReader: () => {
+          let readOnce = false;
+          return {
+            read: () => {
+              if (readOnce)
+                return Promise.resolve({ done: true, value: undefined });
+              readOnce = true;
+              return Promise.resolve({
+                done: false,
+                value: new Uint8Array(2 * 1024 * 1024 + 1),
+              });
+            },
+            cancel: () => Promise.resolve(),
+            releaseLock: () => {},
+          };
+        },
+      },
+    } as unknown as Response);
+    await assert.rejects(client.block.get(cid), GatewayReadError);
+
+    // 4. Reader cancel failure records GatewayCleanupError and rejects close().
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: () => Promise.resolve({ done: true, value: undefined }),
+          cancel: () => Promise.reject(new Error("cancel failed")),
+          releaseLock: () => {},
+        }),
+      },
+    } as unknown as Response);
+    await assert.rejects(client.block.get(cid), GatewayReadError);
+    await assert.rejects(client.close(), (error: unknown) => {
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors.length, 1);
+      return true;
+    });
   },
 );

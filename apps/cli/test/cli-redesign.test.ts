@@ -606,7 +606,7 @@ describe(
       await work.cleanup();
     });
 
-    it("I09–I12: fs get exports plain UnixFS dir/file, Artifact unwrap vs --raw, builtin://console, and enforces safety", async () => {
+    it("I09–I12: fs get exports plain UnixFS dir/file, direct Bundle vs --raw, installed Console, and enforces safety", async () => {
       // 1. Plain UnixFS directory (e.g. runs/.../output)
       const dirCid = await importFiles(work.store, {
         "report.txt": "hello output",
@@ -630,13 +630,14 @@ describe(
         "--json",
       ]);
       expect(gotDir.code, gotDir.err).toBe(0);
-      expect(JSON.parse(gotDir.out)).toMatchObject({
+      const gotDirJson = JSON.parse(gotDir.out) as Record<string, unknown>;
+      expect(gotDirJson).toMatchObject({
         kind: "directory",
-        unwrapped: false,
         raw: false,
         destination: dirOut,
         filesWritten: 2,
       });
+      expect(gotDirJson).not.toHaveProperty("unwrapped");
       expect(await readFile(join(dirOut, "report.txt"), "utf8")).toBe(
         "hello output",
       );
@@ -715,36 +716,41 @@ describe(
       ]);
       expect(symReject.code).toBe(1);
 
-      // 5. I10: Artifact default unwrap vs --raw
+      // 5. I10: Direct Bundle default export vs --raw
       const note = await content(work.store, { text: "payload-v1" });
       const pub = await cli(work.stateDir, [
         "fs",
-        "publish",
+        "set",
         "docs/article",
         note.root,
         "--json",
       ]);
       expect(pub.code, pub.err).toBe(0);
-      const artCid = (JSON.parse(pub.out) as { cid: string }).cid;
+      const boundCid = (JSON.parse(pub.out) as { cid: string }).cid;
+      expect(boundCid).toBe(note.root);
 
-      const unwrapDir = join(work.root, "art-unwrap");
-      const gotUnwrap = await cli(work.stateDir, [
+      const exportDir = join(work.root, "bundle-export");
+      const gotDefault = await cli(work.stateDir, [
         "fs",
         "get",
         "docs/article",
         "-o",
-        unwrapDir,
+        exportDir,
         "--json",
       ]);
-      expect(gotUnwrap.code, gotUnwrap.err).toBe(0);
-      expect(JSON.parse(gotUnwrap.out)).toMatchObject({
-        targetCid: artCid,
+      expect(gotDefault.code, gotDefault.err).toBe(0);
+      const gotDefaultJson = JSON.parse(gotDefault.out) as Record<
+        string,
+        unknown
+      >;
+      expect(gotDefaultJson).toMatchObject({
+        targetCid: note.root,
         cid: note.root,
-        unwrapped: true,
         raw: false,
       });
+      expect(gotDefaultJson).not.toHaveProperty("unwrapped");
 
-      const rawDir = join(work.root, "art-raw");
+      const rawDir = join(work.root, "bundle-raw");
       const gotRaw = await cli(work.stateDir, [
         "fs",
         "get",
@@ -755,12 +761,13 @@ describe(
         "--json",
       ]);
       expect(gotRaw.code, gotRaw.err).toBe(0);
-      expect(JSON.parse(gotRaw.out)).toMatchObject({
-        targetCid: artCid,
-        cid: artCid,
-        unwrapped: false,
+      const gotRawJson = JSON.parse(gotRaw.out) as Record<string, unknown>;
+      expect(gotRawJson).toMatchObject({
+        targetCid: note.root,
+        cid: note.root,
         raw: true,
       });
+      expect(gotRawJson).not.toHaveProperty("unwrapped");
 
       // 6. I12: Export installed Console via ipab://local/ipab/apps/console and reject builtin://console
       const consoleCid = await consoleFixtureApp(work.store);
@@ -811,7 +818,7 @@ describe(
       expect(gotIpfs.code, gotIpfs.err).toBe(0);
     });
 
-    it("I34: preserves published Artifacts across store gc and releases inactive holds", async () => {
+    it("I34: preserves directly bound Bundles across store gc and releases inactive holds", async () => {
       // Seed an inactive hold and confirm store gc reconciles it cleanly
       const initial = new State(work.stateDir);
       initial.saveHold({
@@ -835,16 +842,17 @@ describe(
         reopened.close();
       }
 
-      // I34: Publish Artifact to local Swarm (without pin), run store gc, verify payload is intact
+      // I34: Bind Bundle to local Swarm (without pin), run store gc, verify payload is intact
       const note = await content(work.store, { important: "must-survive-gc" });
       const pub = await cli(work.stateDir, [
         "fs",
-        "publish",
+        "set",
         "important/doc",
         note.root,
         "--json",
       ]);
       expect(pub.code, pub.err).toBe(0);
+      expect((JSON.parse(pub.out) as { cid: string }).cid).toBe(note.root);
 
       const gc = await cli(work.stateDir, ["store", "gc", "--json"]);
       expect(gc.code, gc.err).toBe(0);

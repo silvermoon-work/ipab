@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -13,6 +14,7 @@ import {
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import * as protectedFiles from "@ipab/hub-protocol/node/protected-files";
 import * as files from "node:fs/promises";
+import * as stateStorageWindows from "../src/state-storage-windows.js";
 
 vi.mock("node:fs/promises", async (original) => ({
   ...(await original<typeof files>()),
@@ -36,11 +38,15 @@ it(
     const protect = vi
       .spyOn(protectedFiles, "protectAccountOnly")
       .mockResolvedValue();
+    const normalizeOwner = vi
+      .spyOn(stateStorageWindows, "normalizeElevatedWindowsOwner")
+      .mockImplementation(() => {});
     vi.stubGlobal("process", { ...process, platform: "win32" });
     try {
       await expect(secureNew(file, false, { inherit: true })).rejects.toThrow(
         "directory ACL invalid",
       );
+      expect(normalizeOwner).not.toHaveBeenCalled();
       await Promise.all([
         secureNew(file, false, { inherit: true }),
         secureNew(file, false, { inherit: true }),
@@ -48,6 +54,7 @@ it(
       await secureNew(file, false, { inherit: true });
       expect(check).toHaveBeenCalledTimes(2);
       expect(protect).not.toHaveBeenCalled();
+      expect(normalizeOwner).toHaveBeenCalledWith(file, false);
       await rename(directory, join(root, "old"));
       await mkdir(directory);
       await writeFile(file, "");
@@ -68,13 +75,22 @@ it(
       const childDir = join(managedParent, "child");
       await mkdir(childDir);
       const checksBefore = check.mock.calls.length;
+      normalizeOwner.mockImplementationOnce(() => {
+        throw new Error("Path must belong to the current OS account");
+      });
+      await expect(
+        secureNew(childDir, true, { inherit: true }),
+      ).rejects.toThrow("Path must belong to the current OS account");
+      expect(await isVerifiedPrivateDirectory(childDir)).toBe(false);
       await secureNew(childDir, true, { inherit: true });
       expect(check).toHaveBeenCalledTimes(checksBefore);
+      expect(normalizeOwner).toHaveBeenLastCalledWith(childDir, true);
       expect(await isVerifiedPrivateDirectory(childDir)).toBe(true);
       const nestedFile = join(childDir, "nested");
       await writeFile(nestedFile, "");
       await secureNew(nestedFile, false, { inherit: true });
       expect(check).toHaveBeenCalledTimes(checksBefore);
+      expect(normalizeOwner).toHaveBeenLastCalledWith(nestedFile, false);
 
       // Sync recording caches an externally verified directory and invalidates on replacement or removal.
       const syncedDir = join(root, "synced-dir");
@@ -99,6 +115,7 @@ it(
       vi.unstubAllGlobals();
       check.mockRestore();
       protect.mockRestore();
+      normalizeOwner.mockRestore();
       await rm(root, { recursive: true, force: true });
     }
   },
@@ -233,6 +250,150 @@ it(
       ).rejects.toThrow("regular");
     } finally {
       await rm(home, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
+    }
+  },
+);
+
+it(
+  "handles normalizeElevatedWindowsOwner platform, caching, and fail-closed worker branches",
+  { tags: ["mock"] },
+  async () => {
+    const frames: string[] = [];
+    const responses: string[] = [];
+    const terminated = vi.fn<() => Promise<number>>().mockResolvedValue(0);
+
+    vi.resetModules();
+    vi.doMock("node:worker_threads", () => ({
+      Worker: class FakeWorker {
+        unref() {}
+        on() {}
+        terminate() {
+          return terminated();
+        }
+        postMessage(msg: { frame: string; sab: SharedArrayBuffer }) {
+          frames.push(msg.frame);
+          const reply = responses.shift() ?? "OK\t0\t";
+          const ctrl = new Int32Array(msg.sab, 0, 2);
+          const bytes = Buffer.from(reply, "utf8");
+          new Uint8Array(msg.sab, 8).set(bytes);
+          Atomics.store(ctrl, 1, bytes.length);
+          Atomics.store(ctrl, 0, 1);
+        }
+      },
+    }));
+
+    const mod = await import("../src/state-storage-windows.js");
+    const originalProcess = process;
+    let platform: NodeJS.Platform = "linux";
+    vi.stubGlobal(
+      "process",
+      new Proxy(originalProcess, {
+        get(target, property, receiver) {
+          if (property === "platform") return platform;
+          const value: unknown = Reflect.get(target, property, receiver);
+          return typeof value === "function"
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        },
+      }),
+    );
+    try {
+      // Non-Windows platforms return immediately without spawning a worker.
+      platform = "linux";
+      mod.normalizeElevatedWindowsOwner("C:\\private\\file.json", false);
+      expect(frames).toHaveLength(0);
+
+      // Elevated Windows responses do not cache non-elevated status.
+      platform = "win32";
+      responses.push("OK\t1\t", "OK\t1\t");
+      mod.normalizeElevatedWindowsOwner("C:\\private\\file.json", false);
+      mod.normalizeElevatedWindowsOwner("C:\\private\\dir", true);
+      expect(frames).toHaveLength(2);
+      expect(frames[0]?.split("\t").slice(4)).toEqual(["normalize-owner", "0"]);
+      expect(frames[1]?.split("\t").slice(4)).toEqual(["normalize-owner", "1"]);
+
+      // Worker ERR frames fail closed without caching non-elevated status.
+      const foreignErr = Buffer.from(
+        "Path must belong to the current OS account",
+        "utf8",
+      ).toString("base64");
+      responses.push(`ERR\t${foreignErr}`, "ERR\t");
+      expect(() => {
+        mod.normalizeElevatedWindowsOwner("C:\\private\\foreign.json");
+      }).toThrow("Path must belong to the current OS account");
+      expect(() => {
+        mod.normalizeElevatedWindowsOwner("C:\\private\\empty-err.json");
+      }).toThrow("Windows owner normalization failed");
+      expect(frames).toHaveLength(4);
+
+      // Unexpected protocol responses close the worker and fail closed without caching.
+      responses.push("UNEXPECTED");
+      expect(() => {
+        mod.normalizeElevatedWindowsOwner("C:\\private\\bad-proto.json");
+      }).toThrow("Unexpected Windows state ACL worker response: UNEXPECTED");
+      expect(terminated).toHaveBeenCalled();
+      expect(frames).toHaveLength(5);
+
+      // Non-elevated response caches false so subsequent calls skip worker IPC.
+      responses.push("OK\t0\t");
+      mod.normalizeElevatedWindowsOwner("C:\\private\\first.json");
+      mod.normalizeElevatedWindowsOwner("C:\\private\\second.json");
+      expect(frames).toHaveLength(6);
+    } finally {
+      mod.closeWindowsStateWorker();
+      vi.unstubAllGlobals();
+      vi.doUnmock("node:worker_threads");
+      vi.resetModules();
+    }
+  },
+);
+
+it.skipIf(process.platform !== "win32")(
+  "preserves inherited DACL (AreAccessRulesProtected=False) on real Windows owner normalization",
+  { tags: ["release-e2e"] },
+  async () => {
+    const base = resolve(".test-work");
+    await mkdir(base, { recursive: true });
+    const root = await mkdtemp(join(base, "win-owner-smoke-"));
+    const dir = join(root, "private");
+    const file = join(dir, "probe.json");
+    try {
+      await mkdir(dir);
+      await protectedFiles.protectAccountOnly(dir);
+      await writeFile(file, '{"ok":true}', { mode: 0o600 });
+      stateStorageWindows.normalizeElevatedWindowsOwner(file, false);
+      const output = execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          Buffer.from(
+            "$ErrorActionPreference='Stop'; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; $acl=[IO.File]::GetAccessControl($env:PROBE_FILE); Write-Output (($acl.GetOwner([Security.Principal.SecurityIdentifier]) -eq $sid).ToString() + '|' + $acl.AreAccessRulesProtected.ToString())",
+            "utf16le",
+          ).toString("base64"),
+        ],
+        {
+          windowsHide: true,
+          encoding: "utf8",
+          env: {
+            ...Object.fromEntries(
+              Object.entries(process.env).filter(
+                ([k]) => k.toLowerCase() !== "psmodulepath",
+              ),
+            ),
+            PROBE_FILE: file,
+          },
+        },
+      ).trim();
+      expect(output).toBe("True|False");
+    } finally {
+      await rm(root, {
         recursive: true,
         force: true,
         maxRetries: 5,

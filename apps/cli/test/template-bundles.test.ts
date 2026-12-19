@@ -216,7 +216,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       JSON.parse(String(defaultWeb.files.get("package.json"))),
     ).toMatchObject({
       dependencies: { "@ipab/web-app-sdk": "0.1.0-rc.2" },
-      devDependencies: { "@ipab/cli": "0.1.0" },
+      devDependencies: { "@ipab/cli": "0.2.0-rc.0" },
     });
     const framework = object(
       JSON.parse(

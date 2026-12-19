@@ -1406,21 +1406,21 @@ describe(
   "TC-07: Operator retention override & idleTimeoutMs coordination (TC-19 intact)",
   { tags: ["unit", "mock"] },
   () => {
-    it("pauses idleTimeoutMs while retained, resumes on release/expiry, and preserves TC-19 non-force-kill backoff", async () => {
-      const stateDir = await makeTempDir("tc07");
+    async function setupIdleRejectionRegistry(prefix: string, pid: number) {
+      const stateDir = await makeTempDir(prefix);
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       vi.setSystemTime(new Date("2026-12-17T10:00:00.000Z"));
 
       const apps = new Map<number, ControlledApp>();
       let idleRequests = 0;
-      let resolveFirstIdle!: () => void;
-      const firstIdleDone = new Promise<void>((r) => {
-        resolveFirstIdle = r;
-      });
-      let resolveSecondIdle!: () => void;
-      const secondIdleDone = new Promise<void>((r) => {
-        resolveSecondIdle = r;
-      });
+      let rejectedDiagnostics = 0;
+      const rejectionResolvers = new Map<number, () => void>();
+      const waitForRejection = (count: number) =>
+        rejectedDiagnostics >= count
+          ? Promise.resolve()
+          : new Promise<void>((r) => {
+              rejectionResolvers.set(count, r);
+            });
 
       const reg = new SessionRegistry({
         stateDir,
@@ -1428,16 +1428,24 @@ describe(
         shutdownNegotiationTimeoutMs: 500,
         graceMs: 500,
         runHost: createPreservingRunHost(),
-        isProcessAlive: (pid) => apps.get(pid)?.alive ?? false,
+        isProcessAlive: (p) => apps.get(p)?.alive ?? false,
+        onDiagnostic: (text) => {
+          if (text.includes("Idle timeout shutdown rejected by app")) {
+            rejectedDiagnostics += 1;
+            const resolve = rejectionResolvers.get(rejectedDiagnostics);
+            if (resolve) {
+              rejectionResolvers.delete(rejectedDiagnostics);
+              resolve();
+            }
+          }
+        },
         startManagedApp: (prepared) => {
           const ctrl = createControlledApp({
-            pid: 65001,
+            pid,
             appCid: prepared.appCid,
             onShutdown: (params) => {
               if (params.reason === "idle_timeout") {
                 idleRequests += 1;
-                if (idleRequests === 1) resolveFirstIdle();
-                if (idleRequests === 2) resolveSecondIdle();
               }
               return Promise.resolve({
                 version: 1,
@@ -1467,6 +1475,23 @@ describe(
       await reg.detachBrowserClient(s.sessionId, "b-1");
       expect(reg.getSessionDetail(s.sessionId)!.status).toBe("detached");
 
+      return {
+        reg,
+        session: s,
+        apps,
+        getIdleRequests: () => idleRequests,
+        waitForRejection,
+      };
+    }
+
+    it("TC-07: pauses idleTimeoutMs while retained and resumes on release/expiry", async () => {
+      const {
+        reg,
+        session: s,
+        getIdleRequests,
+        waitForRejection,
+      } = await setupIdleRejectionRegistry("tc07", 65001);
+
       // At t=+30s grant app retention, then operator overrides it
       await vi.advanceTimersByTimeAsync(30_000);
       reg.setSessionRetention(s.sessionId, {
@@ -1484,7 +1509,7 @@ describe(
 
       // Advance 90s (total 120s > 60s idleTimeoutMs) -> ZERO idle_timeout requests
       await vi.advanceTimersByTimeAsync(90_000);
-      expect(idleRequests).toBe(0);
+      expect(getIdleRequests()).toBe(0);
 
       // Operator releases -> re-arms full idleTimeoutMs (60s from release!)
       const rel = reg.releaseSessionRetention(s.sessionId, {
@@ -1493,33 +1518,13 @@ describe(
       expect(rel.released).toBe(true);
       expect(rel.lifecycleTier).toBe("background_reclaimable");
 
-      // Wait full idleTimeoutMs -> fires idle_timeout (rejected, NOT force killed!)
+      // Wait full idleTimeoutMs -> fires idle_timeout
+      const firstRejected = waitForRejection(1);
       await vi.advanceTimersByTimeAsync(60_001);
-      await firstIdleDone;
-      // Allow rejected shutdown's async persist & restoreRunningStatus() to finish arming the backoff timer
-      for (let i = 0; i < 200; i++) {
-        if (reg.getSessionDetail(s.sessionId)!.status === "detached") break;
-        await new Promise<void>((r) => setImmediate(r));
-      }
+      await firstRejected;
       expect(reg.getSessionDetail(s.sessionId)!.status).toBe("detached");
-      expect(idleRequests).toBe(1);
-      expect(apps.get(65001)!.killCalls).toEqual([]);
-      expect(apps.get(65001)!.alive).toBe(true);
+      expect(getIdleRequests()).toBe(1);
 
-      // Wait 30s (< 60s backoff) -> no tight retry
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(idleRequests).toBe(1);
-
-      // Wait another 30s -> 2nd idle_timeout retry
-      await vi.advanceTimersByTimeAsync(30_001);
-      await secondIdleDone;
-      expect(idleRequests).toBe(2);
-
-      // Allow rejected shutdown's restoreRunningStatus() to finish before disconnecting
-      for (let i = 0; i < 200; i++) {
-        if (reg.getSessionDetail(s.sessionId)!.status === "detached") break;
-        await new Promise<void>((r) => setImmediate(r));
-      }
       // Terminal & disconnected sessions reject retention
       await reg.disconnectSession(s.sessionId, "disconnected");
       expect(() =>
@@ -1528,6 +1533,38 @@ describe(
           owner: "operator",
         }),
       ).toThrow(/disconnected/i);
+    });
+
+    it("TC-19: preserves non-force-kill retry/backoff when shutdown is rejected", async () => {
+      const {
+        reg,
+        session: s,
+        apps,
+        getIdleRequests,
+        waitForRejection,
+      } = await setupIdleRejectionRegistry("tc19", 65002);
+
+      // Wait full idleTimeoutMs -> fires idle_timeout (rejected, NOT force killed!)
+      const firstRejected = waitForRejection(1);
+      await vi.advanceTimersByTimeAsync(60_001);
+      await firstRejected;
+      expect(reg.getSessionDetail(s.sessionId)!.status).toBe("detached");
+      expect(getIdleRequests()).toBe(1);
+      expect(apps.get(65002)!.killCalls).toEqual([]);
+      expect(apps.get(65002)!.alive).toBe(true);
+
+      // Wait 30s (< 60s backoff) -> no tight retry
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(getIdleRequests()).toBe(1);
+
+      // Wait another 30s -> 2nd idle_timeout retry
+      const secondRejected = waitForRejection(2);
+      await vi.advanceTimersByTimeAsync(30_001);
+      await secondRejected;
+      expect(reg.getSessionDetail(s.sessionId)!.status).toBe("detached");
+      expect(getIdleRequests()).toBe(2);
+      expect(apps.get(65002)!.killCalls).toEqual([]);
+      expect(apps.get(65002)!.alive).toBe(true);
     });
   },
 );

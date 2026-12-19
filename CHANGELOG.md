@@ -13,9 +13,63 @@ and this project adheres to
 - Align all seven core package versions and four template CLI dependency
   defaults on `main` at `0.2.0-rc.0`. npm publication remains exclusive to
   dedicated `release/*` branches.
+- Remove `fs publish`, `POST /v1/publish`, Artifact wrapper exports, implicit
+  Artifact unwrapping, and version-chain traversal/retention in favor of direct
+  `fs set` CID binding and CAS (`--expect` / `--replace`). Legacy wrapper
+  Bundles are treated as ordinary Bundles with no automatic migration; blocks
+  referenced only via JSON `value`/`previous` strings are no longer protected by
+  GC, so back up or explicitly re-bind needed payloads before running
+  `ipab store gc`.
 
 ### Fixed
 
+- Ensure composed `AbortSignal` listeners in `@ipab/ipfs-store` are cleaned up
+  without leaking and allow queued `observeRetention` calls to cancel promptly.
+
+## [0.2.0-rc.0] - 2026-12-18
+
+### Breaking Changes
+
+- System Console is a normal installed App; `builtin://` references are reserved
+  for kernel schemas. Console privileges require an exact configured App CID.
+- Retired Bundle pointer, open and data subpath exports are removed. Data
+  utilities remain available from the Bundle root; shared cryptography and
+  protected-file helpers are provided by Hub Protocol.
+- SwarmRoot uses the current four-field contract and asynchronously initialized
+  schema identity. App ABI handshakes require the exact supported ABI version.
+
+### Added
+
+- Session resource-pressure management, background retention and reclamation,
+  opt-in singleton Apps and scoped child-session embedding.
+- Consistent bare App-name resolution across CLI and MCP entry points, local and
+  remote Artifact publication, and indexed Swarm content search.
+
+### Changed
+
+- Freeze all seven core packages and four template CLI defaults at `0.2.0-rc.0`,
+  retaining the independently published SDK version mapping.
+- Require successful exact-SHA CI and full release validation on dedicated
+  `release/*` branches before npm Trusted Publishing; manual publication remains
+  dry-run only, including the pnpm v12 lifecycle environment.
+
+### Fixed
+
+- Release owned Daemon resources on initialization failure without closing
+  caller-provided State or Store. Preserve the original error even when cleanup
+  or diagnostic reporting fails, and report secondary failures explicitly.
+- Recognize split legacy SQLite schema B-trees and WAL pages through bounded,
+  read-only inspection without opening SQLite or weakening storage permissions.
+- Use verified account-only parent ACL inheritance for Windows atomic private
+  writes, normalizing newly created elevated `BUILTIN\Administrators` file
+  owners to the current user SID without sealing inherited DACLs, while
+  retaining POSIX per-file protection and fail-closed validation.
+- Reject impossible Artifact calendar dates while retaining the encoded schema
+  identity, supported timezone offsets and fractional-second precision.
+- Include the verified 0.1.1 CLI, template and documentation backports.
+- Batch SQLite initialization and reuse Windows ACL workers; normalize only
+  newly created elevated-account state files and use a module-free Windows
+  memory probe. Stabilize fake-timer persistence and Windows test cleanup.
 - Console filesystem lists, details and search results display the current
   Artifact content's title and preview instead of version-wrapper metadata,
   while preserving the Artifact CID and history. Untitled content uses the path

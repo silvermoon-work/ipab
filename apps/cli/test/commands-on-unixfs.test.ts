@@ -1438,7 +1438,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         "team/node",
       ]);
 
-      // 2. Exact selector lookup unpacks artifactValue
+      // 2. Exact selector lookup resolves direct template targetCid
       swarmHeaderSpy.mockResolvedValueOnce(
         makeFakeHeader(v7Snap, v7Root, "network"),
       );

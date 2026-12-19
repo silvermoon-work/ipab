@@ -12,6 +12,9 @@ import type {
   SchemaBlock,
 } from "./types.js";
 
+const RFC3339_TIMESTAMP_PATTERN =
+  "^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$";
+
 export const schemaBlockBytes = 1024 * 1024;
 export const schemaDialect = "https://json-schema.org/draft/2020-12/schema";
 const meta = new Ajv2020({ strict: false, validateFormats: false });
@@ -448,6 +451,14 @@ export interface ValidationContext {
   charge(this: void): void;
   depth: number;
 }
+function validTimestampCalendar(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const date = /^(\d{4})-(\d{2})-(\d{2})[Tt]/u.exec(value);
+  if (!date) return false;
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(Number(date[1]), Number(date[2]), 0);
+  return Number(date[3]) <= calendar.getUTCDate();
+}
 export function validateValue(
   definitions: SchemaDefinitions,
   value: unknown,
@@ -467,9 +478,23 @@ export function validateValue(
       ? [...(value as unknown[])]
       : { ...value };
     const isSchema = schemas.has(value);
+    const timestampSchema =
+      isSchema && Reflect.get(target, "pattern") === RFC3339_TIMESTAMP_PATTERN;
+    // Refine the existing timestamp pattern without changing its encoded CID.
+    if (timestampSchema)
+      Object.assign(target, {
+        "~refine": [
+          {
+            check: validTimestampCalendar,
+            error: () => "Timestamp must contain a valid calendar date.",
+          },
+        ],
+      });
     const proxy = new Proxy(target, {
       get(target, key, receiver): unknown {
         context.charge();
+        if (timestampSchema && key === "~refine")
+          return Reflect.get(target, key, receiver);
         if (isSchema && typeof key === "string" && annotations.has(key))
           return undefined;
         return track(Reflect.get(target, key, receiver));

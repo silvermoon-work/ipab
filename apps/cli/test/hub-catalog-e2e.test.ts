@@ -48,6 +48,7 @@ async function buildDisposableSkillCar(
         [".bundle.yaml", enc.encode(JSON.stringify(manifest))],
         [".bundle-type.yaml", enc.encode(JSON.stringify(skillType))],
         ["SKILL.md", enc.encode(skillMd)],
+        ["references/GUIDE.md", enc.encode(`# Guide\n\n${body}\n`)],
       ]),
     ),
   );
@@ -583,7 +584,52 @@ describe(
           resolvedFrom: "uri",
         });
 
-        // ---- 3. Offline primed reads vs forced --refresh outage ----
+        // Hub Skill dry-run sync (online): must NOT fail with "IPFS store is closed.",
+        // must fingerprint nested bundle files (SKILL.md + references/GUIDE.md), and must preserve zero HOME writes.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const dryRunSync = await peer.cli([
+            "skill",
+            "sync",
+            "--swarm",
+            "work",
+            "--dry-run",
+            "--json",
+          ]);
+          expect(dryRunSync.code, dryRunSync.err).toBe(0);
+          const dryRunJson = JSON.parse(dryRunSync.out) as {
+            dryRun: boolean;
+            ok: boolean;
+            results: unknown[];
+            items: Array<{
+              identity: string;
+              cid: string;
+              agents: Array<{
+                status: string;
+                changes?: {
+                  added: string[];
+                  updated: string[];
+                  removed: string[];
+                };
+              }>;
+            }>;
+          };
+          expect(dryRunJson.dryRun).toBe(true);
+          expect(dryRunJson.ok).toBe(true);
+          expect(dryRunJson.results).toEqual([]);
+          expect(dryRunJson.items).toHaveLength(1);
+          expect(dryRunJson.items[0]?.identity).toBe("qa-remote-skill");
+          expect(dryRunJson.items[0]?.cid).toBe(skillV2.cid);
+          expect(dryRunJson.items[0]?.agents[0]?.status).toBe("not installed");
+          expect(dryRunJson.items[0]?.agents[0]?.changes?.added).toEqual(
+            expect.arrayContaining(["SKILL.md", "references/GUIDE.md"]),
+          );
+          await expect(
+            access(join(peer.home, ".ipab", "skills")),
+          ).rejects.toThrow();
+          await expect(access(join(peer.home, ".agents"))).rejects.toThrow();
+        }
+
+        // ---- 3. Offline primed reads & offline dry-run sync vs forced --refresh outage ----
         await hub.close();
 
         const offlineTpl = await peer.cli([
@@ -617,6 +663,34 @@ describe(
             }
           ).items[0]?.cid,
         ).toBe(skillV2.cid);
+
+        const offlineDryRunSync = await peer.cli([
+          "skill",
+          "sync",
+          "--swarm",
+          "work",
+          "--dry-run",
+          "--json",
+        ]);
+        expect(offlineDryRunSync.code, offlineDryRunSync.err).toBe(0);
+        const offlineDryRunJson = JSON.parse(offlineDryRunSync.out) as {
+          dryRun: boolean;
+          ok: boolean;
+          items: Array<{
+            identity: string;
+            agents: Array<{ changes?: { added: string[] } }>;
+          }>;
+        };
+        expect(offlineDryRunJson.dryRun).toBe(true);
+        expect(offlineDryRunJson.ok).toBe(true);
+        expect(offlineDryRunJson.items[0]?.identity).toBe("qa-remote-skill");
+        expect(offlineDryRunJson.items[0]?.agents[0]?.changes?.added).toEqual(
+          expect.arrayContaining(["SKILL.md", "references/GUIDE.md"]),
+        );
+        await expect(
+          access(join(peer.home, ".ipab", "skills")),
+        ).rejects.toThrow();
+        await expect(access(join(peer.home, ".agents"))).rejects.toThrow();
 
         const forcedOfflineFail = await peer.cli([
           "template",

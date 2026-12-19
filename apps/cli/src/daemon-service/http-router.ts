@@ -41,7 +41,11 @@ import type {
   SetSessionNoteResult,
 } from "../session-note.js";
 import { getBundle, readBundleFiles } from "../get.js";
-import { manageSkills, syncDaemonSkills } from "../skills.js";
+import {
+  expectedFilesFromEntries,
+  manageSkills,
+  syncDaemonSkills,
+} from "../skills.js";
 import { listHubGlobalSkills } from "./hub-catalog.js";
 import type { RunRecord, State } from "../state.js";
 import {
@@ -1341,11 +1345,14 @@ export class DaemonHttpRouter {
                       { ...(refresh !== undefined ? { refresh } : {}) },
                       (session) => listHubGlobalSkills(session, names),
                     ),
-                  readFiles: (skill) =>
+                  expectedFiles: (skill) =>
                     this.ctx.hubManager.withVerifiedCatalogSession(
                       hubEntry.alias,
                       { ...(refresh !== undefined ? { refresh } : {}) },
-                      (session) => readBundleFiles(session.store, skill.cid),
+                      async (session) =>
+                        expectedFilesFromEntries(
+                          await readBundleFiles(session.store, skill.cid),
+                        ),
                     ),
                   stageSkill: async (skill, destination) => {
                     await this.ctx.hubManager.bridgeCidToStore(

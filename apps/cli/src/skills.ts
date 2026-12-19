@@ -599,11 +599,7 @@ export function parseSkillsLedger(value: unknown): Ledger {
 }
 export interface SkillDiscoveryAdapter {
   readonly discover: () => Promise<SharedSkill[]>;
-  readonly readFiles?: (
-    skill: SharedSkill,
-  ) => Promise<
-    ReadonlyMap<string, string | Uint8Array | AsyncIterable<Uint8Array>>
-  >;
+  readonly expectedFiles?: (skill: SharedSkill) => Promise<Fingerprint>;
   readonly stageSkill?: (
     skill: SharedSkill,
     destination: string,
@@ -1179,10 +1175,8 @@ export async function manageSkills(
         ...(options.sync
           ? {
               expectedFilesFor: async (skill) =>
-                options.discovery?.readFiles
-                  ? expectedFilesFromEntries(
-                      await options.discovery.readFiles(skill),
-                    )
+                options.discovery?.expectedFiles
+                  ? options.discovery.expectedFiles(skill)
                   : "bundledSkill" in context
                     ? expectedFilesFromEntries(context.bundledSkill.files)
                     : expectedFilesFromEntries(

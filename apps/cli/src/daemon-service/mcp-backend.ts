@@ -29,7 +29,7 @@ import type {
   SetSessionNoteResult,
 } from "../session-note.js";
 import { getBundle, readBundleFiles } from "../get.js";
-import { manageSkills } from "../skills.js";
+import { expectedFilesFromEntries, manageSkills } from "../skills.js";
 import {
   listHubGlobalSkills,
   listHubTemplates,
@@ -1794,11 +1794,14 @@ export class DaemonMcpBackendFactory {
                     { refresh: true },
                     (session) => listHubGlobalSkills(session, []),
                   ),
-                readFiles: (skill) =>
+                expectedFiles: (skill) =>
                   this.ctx.hubManager.withVerifiedCatalogSession(
                     hubEntry.alias,
                     {},
-                    (session) => readBundleFiles(session.store, skill.cid),
+                    async (session) =>
+                      expectedFilesFromEntries(
+                        await readBundleFiles(session.store, skill.cid),
+                      ),
                   ),
                 stageSkill: async (skill, destination) => {
                   await this.ctx.hubManager.bridgeCidToStore(

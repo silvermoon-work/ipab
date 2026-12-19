@@ -25,6 +25,11 @@ import {
   type VerifiedHubCatalogSession,
   type VerifiedHubWriteSession,
 } from "../src/daemon-service/hub-catalog.js";
+import {
+  expectedFilesFromEntries,
+  manageSkills,
+  type SkillsPort,
+} from "../src/skills.js";
 import { HostError } from "../src/errors.js";
 import type { State } from "../src/state.js";
 
@@ -457,6 +462,91 @@ describe(
         }),
       ).rejects.toMatchObject({ code: "SKILL_NOT_FOUND" });
       expect(mutateFs).not.toHaveBeenCalled();
+    });
+
+    it("computes Hub skill dry-run fingerprints inside the scoped store lifetime before closing (BUG-003 Round 2)", async () => {
+      const skillCid = await makeRawCid("scoped-skill-cid");
+      let storeOpen = false;
+      const withScopedStore = async <T>(
+        action: (readFileBytes: () => AsyncIterable<Uint8Array>) => Promise<T>,
+      ): Promise<T> => {
+        storeOpen = true;
+        try {
+          const stream = (): AsyncIterable<Uint8Array> => ({
+            async *[Symbol.asyncIterator]() {
+              await Promise.resolve();
+              if (!storeOpen) {
+                throw new Error("IPFS store is closed.");
+              }
+              yield new TextEncoder().encode("# Skill\n");
+            },
+          });
+          return await action(stream);
+        } finally {
+          storeOpen = false;
+        }
+      };
+
+      const port: SkillsPort = {
+        home: "D:\\nonexistent-bug003-mock-home",
+        catalog: () =>
+          Promise.resolve({
+            supported: [
+              {
+                id: "universal",
+                name: "Universal",
+                universal: true,
+                globalSkillsDir:
+                  "D:\\nonexistent-bug003-mock-home\\.agents\\skills",
+                projectSkillsDir: ".agents/skills",
+              },
+            ],
+            detected: [],
+          }),
+        install: vi.fn(),
+      };
+
+      const result = await manageSkills(
+        {
+          env: {},
+          store: {} as IpfsStore,
+          stateDir: "D:\\nonexistent-bug003-mock-state",
+        },
+        "https://work.example",
+        {
+          sync: true,
+          names: [],
+          agents: [],
+          overrideExisting: false,
+          dryRun: true,
+          yes: false,
+          tty: false,
+          confirm: () => Promise.resolve(false),
+          preview: () => {},
+          discovery: {
+            discover: () =>
+              Promise.resolve([
+                {
+                  name: "ipab/skills/global/qa-verify",
+                  cid: skillCid,
+                  identity: "qa-verify",
+                  description: "Scoped test skill",
+                },
+              ]),
+            expectedFiles: () =>
+              withScopedStore((stream) =>
+                expectedFilesFromEntries(new Map([["SKILL.md", stream()]])),
+              ),
+          },
+        },
+        port,
+      );
+
+      expect(storeOpen).toBe(false);
+      expect(result.dryRun).toBe(true);
+      expect(result.ok).toBe(true);
+      expect(result.items[0]?.agents[0]?.changes?.added).toEqual(["SKILL.md"]);
+      expect(port.install).not.toHaveBeenCalled();
     });
   },
 );

@@ -57,10 +57,49 @@ const BASIC_AUTH_PATTERN =
   /\b(Basic\s+)(?!\[REDACTED\])[A-Za-z0-9+/=._~:-]{4,}/gi;
 const NPM_AUTH_PATTERN =
   /((?:^|[\s,:;])_auth(?:Token)?\s*=\s*)(?!\[REDACTED\])[^\s,;"'&}#]+/gi;
-const URL_TOKEN_PARAM_PATTERN =
-  /([?&#](?:[A-Za-z0-9_.-]*(?:token|auth|secret|pass(?:word|wd)?|key|sig(?:nature)?|cred(?:ential)?|jwt))=)(?!\[REDACTED\])([^&#\s"'<>]+)/gi;
+const EXTRA_CREDENTIAL_KEY_NAME =
+  "(?:[A-Za-z0-9_.-]*(?:secret|token|password|passwd|passphrase|credentials?|cookie)|[A-Za-z0-9_.-]*(?:api|access|secret|private|signing|auth|client|master|encryption)[_-]?key|proxy[_-]?authorization)";
+const EXTRA_JSON_CREDENTIAL_KV_PATTERN = new RegExp(
+  `("${EXTRA_CREDENTIAL_KEY_NAME}"\\s*:\\s*")(?!(?:(?:Bearer|Basic)\\s+)?\\[(?:REDACTED|redacted)\\])((?:\\\\.|[^"\\\\])+)(")`,
+  "gi",
+);
+const EXTRA_CREDENTIAL_KV_PATTERN = new RegExp(
+  `((?:(?<![A-Za-z0-9_.-])|--?)${EXTRA_CREDENTIAL_KEY_NAME}\\s*[:=]\\s*)(?!(?:Bearer|Basic)\\s+)(?!"\\[(?:REDACTED|redacted)\\]")(?:'(?!\\[(?:REDACTED|redacted)\\])(?:\\\\.|[^'\\\\])*'|"(?!\\[(?:REDACTED|redacted)\\])(?:\\\\.|[^"\\\\])*"|(?!\\[(?:REDACTED|redacted)\\])[^\\s,;"'&}#]+)`,
+  "gi",
+);
+const CLI_FLAG_CREDENTIAL_PATTERN =
+  /((?<![A-Za-z0-9_.-])--[A-Za-z0-9_-]*(?:secret|token|password|passwd|passphrase|credentials?|api[_-]?key)\s+)(?!-)(?!\[(?:REDACTED|redacted)\])(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s"'&}#]+)/gi;
+const URL_PARAM_SEGMENT_PATTERN = /([?&#;])([^?&#;\s"'<>]+)=([^&#;\s"'<>]*)/g;
+const SENSITIVE_URL_PARAM_KEY_PATTERN =
+  /(?:^|[_.\s-])(?:secret|token|password|passwd|pass|passphrase|credentials?|cookie|auth|key|sig(?:nature)?|jwt|bearer|sas)(?:$|[_.\s-])|(?:secret|token|password|passwd|passphrase|credentials?|cookie|auth|key|signature|jwt)$/i;
 const KNOWN_TOKEN_PREFIX_PATTERN =
   /\b(?:npm_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g;
+
+function decodeParamKey(rawKey: string): string {
+  let current = rawKey.replace(/\+/g, " ");
+  for (let pass = 0; pass < 2; pass++) {
+    const decoded = current.replace(
+      /%([0-9a-fA-F]{2})/g,
+      (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return current;
+}
+
+function redactUrlParams(text: string): string {
+  return text.replace(
+    URL_PARAM_SEGMENT_PATTERN,
+    (full, delim: string, rawKey: string, rawValue: string) => {
+      if (!rawValue) return full;
+      const decodedKey = decodeParamKey(rawKey);
+      return SENSITIVE_URL_PARAM_KEY_PATTERN.test(decodedKey)
+        ? `${delim}${rawKey}=[REDACTED]`
+        : full;
+    },
+  );
+}
 
 function stripControlCharacters(text: string): string {
   let out = "";
@@ -118,13 +157,17 @@ export function sanitizeInstallerStderr(
 ): string {
   const cleaned = stripControlCharacters(stderr);
   if (!cleaned) return "";
-  const preRedacted = cleaned.replace(BASIC_AUTH_PATTERN, "$1[REDACTED]");
+  const preRedacted = redactUrlParams(
+    cleaned.replace(BASIC_AUTH_PATTERN, "$1[REDACTED]"),
+  );
   const redacted = redactText(preRedacted, [], {
     placeholder: "[REDACTED]",
     redactLongLines: false,
   })
+    .replace(EXTRA_JSON_CREDENTIAL_KV_PATTERN, "$1[REDACTED]$3")
+    .replace(EXTRA_CREDENTIAL_KV_PATTERN, "$1[REDACTED]")
+    .replace(CLI_FLAG_CREDENTIAL_PATTERN, "$1[REDACTED]")
     .replace(NPM_AUTH_PATTERN, "$1[REDACTED]")
-    .replace(URL_TOKEN_PARAM_PATTERN, "$1[REDACTED]")
     .replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
   return redacted.length > maxChars
     ? redacted.slice(-maxChars).trimStart()

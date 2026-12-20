@@ -899,7 +899,7 @@ describe(
               universal: false,
             },
           ];
-          let failSecond = true;
+          let failMode: "oauth" | "encoded-url" | null = "oauth";
           const calls: string[] = [];
           const faultPort: SkillsPort = {
             home,
@@ -910,11 +910,20 @@ describe(
               }),
             install: async (src, identity, id) => {
               calls.push(id);
-              if (id === "qa-second" && failSecond) {
+              if (id === "qa-second" && failMode === "oauth") {
                 return {
                   code: 1,
                   stdout: "",
-                  stderr: "QA partial failure after first agent",
+                  stderr:
+                    "QA partial failure after first agent client_secret=QA_OAUTH_CLIENT_SECRET",
+                };
+              }
+              if (id === "qa-second" && failMode === "encoded-url") {
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr:
+                    "QA partial failure after first agent HTTPS://example.test/pkg?%74oken=QA_ENCODED_QUERY_SECRET&keep=ok#access%5Ftoken=QA_ENCODED_FRAGMENT_SECRET",
                 };
               }
               const info = supportedAgents.find((a) => a.id === id)!;
@@ -970,10 +979,39 @@ describe(
             "QA partial failure after first agent",
           );
           expect(first.results[1]?.error).not.toContain(
+            "QA_OAUTH_CLIENT_SECRET",
+          );
+          expect(first.results[1]?.error).not.toContain(
             "Unexpected end of JSON input",
           );
 
-          failSecond = false;
+          failMode = "encoded-url";
+          const secondFail = await manageSkills(
+            {
+              stateDir,
+              env: { ...process.env, HOME: home, USERPROFILE: home },
+              store,
+            },
+            LOCAL_SWARM_URL,
+            syncOpts,
+            faultPort,
+          );
+          expect(secondFail.ok).toBe(false);
+          expect(
+            secondFail.results.map((entry) => [entry.agent, entry.status]),
+          ).toEqual([["qa-second", "failed"]]);
+          expect(secondFail.results[0]?.error).toContain("exit 1");
+          expect(secondFail.results[0]?.error).toContain(
+            "QA partial failure after first agent",
+          );
+          expect(secondFail.results[0]?.error).not.toContain(
+            "QA_ENCODED_QUERY_SECRET",
+          );
+          expect(secondFail.results[0]?.error).not.toContain(
+            "QA_ENCODED_FRAGMENT_SECRET",
+          );
+
+          failMode = null;
           const retry = await manageSkills(
             {
               stateDir,
@@ -988,7 +1026,12 @@ describe(
           expect(
             retry.results.map((entry) => [entry.agent, entry.status]),
           ).toEqual([["qa-second", "installed"]]);
-          expect(calls).toEqual(["qa-first", "qa-second", "qa-second"]);
+          expect(calls).toEqual([
+            "qa-first",
+            "qa-second",
+            "qa-second",
+            "qa-second",
+          ]);
         } finally {
           await store.close();
         }

@@ -34,6 +34,7 @@ import {
 } from "@ipab/bundle-builder";
 import { CarBlockIterator } from "@ipld/car";
 import { stringify } from "yaml";
+import { message as formatErrorMessage } from "../src/errors.js";
 import type { SwarmContext, SharedSkill } from "../src/swarm.js";
 import {
   inspectSkillBundle,
@@ -1079,6 +1080,56 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       ]);
       expect(port.install).toHaveBeenCalledTimes(2);
     });
+
+    it("redacts OAuth client_secret and percent-encoded uppercase HTTPS URL tokens through manageSkills projection", async () => {
+      const baseInstall = port.install;
+      const cases = [
+        {
+          label: "persisted-oauth-secret",
+          stderr:
+            "QA partial failure after first agent client_secret=QA_OAUTH_CLIENT_SECRET",
+          leaks: ["QA_OAUTH_CLIENT_SECRET"],
+        },
+        {
+          label: "persisted-encoded-url",
+          stderr:
+            "QA partial failure after first agent HTTPS://example.test/pkg?%74oken=QA_ENCODED_QUERY_SECRET&keep=ok#access%5Ftoken=QA_ENCODED_FRAGMENT_SECRET",
+          leaks: ["QA_ENCODED_QUERY_SECRET", "QA_ENCODED_FRAGMENT_SECRET"],
+        },
+      ] as const;
+
+      for (const vector of cases) {
+        port.install = vi.fn<SkillsPort["install"]>(
+          async (source, identity, agent, env) => {
+            if (agent === "claude-code") {
+              return { code: 1, stdout: "", stderr: vector.stderr };
+            }
+            return baseInstall(source, identity, agent, env);
+          },
+        );
+        const failed = await manageSkills(
+          context,
+          swarm,
+          { ...options, agents: ["github-copilot", "claude-code"] },
+          port,
+        );
+        expect(failed.ok, vector.label).toBe(false);
+        const second = failed.results.find(
+          (entry) => entry.agent === "claude-code",
+        );
+        expect(second?.status, vector.label).toBe("failed");
+        expect(second?.error, vector.label).toContain("exit 1");
+        expect(second?.error, vector.label).toContain(
+          "QA partial failure after first agent",
+        );
+        expect(second?.error, vector.label).toContain(
+          "Pending attribution preserved",
+        );
+        for (const leak of vector.leaks) {
+          expect(second?.error, vector.label).not.toContain(leak);
+        }
+      }
+    });
   });
   it("rejects edits after preview and before the destructive installer boundary", async () => {
     options.yes = false;
@@ -1874,6 +1925,147 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     });
   });
 });
+
+describe(
+  "BUG-034 Round 2: unit redaction for OAuth client_secret and percent-encoded uppercase URL tokens",
+  { tags: ["unit"] },
+  () => {
+    it("redacts OAuth client_secret and sibling credential forms while preserving diagnostic markers", () => {
+      const qaOauth =
+        "QA partial failure after first agent client_secret=QA_OAUTH_CLIENT_SECRET";
+      const sanitizedOauth = sanitizeInstallerStderr(qaOauth);
+      expect(sanitizedOauth).toContain("QA partial failure after first agent");
+      expect(sanitizedOauth).toContain("client_secret=[REDACTED]");
+      expect(sanitizedOauth).not.toContain("QA_OAUTH_CLIENT_SECRET");
+
+      const siblings = [
+        'client_secret="QUOTED_OAUTH_SECRET"',
+        "client-secret=KEBAB_OAUTH_SECRET",
+        "clientSecret=CAMEL_OAUTH_SECRET",
+        "--client-secret SPACE_FLAG_SECRET",
+        "--api-key SPACE_API_KEY_SECRET",
+        '{"client_secret":"JSON_OAUTH_SECRET","clientSecret":"JSON_CAMEL_SECRET"}',
+        "proxy_password=PROXY_PW_SECRET",
+        "aws_secret_access_key=AWS_KEY_SECRET",
+        "x-api-key: HEADER_API_KEY_SECRET",
+        "session_cookie=COOKIE_SECRET",
+        "client_credential=CRED_SECRET",
+        "keep=ok code=E404",
+      ].join(" ");
+      const sanitizedSiblings = sanitizeInstallerStderr(siblings);
+      expect(sanitizedSiblings).toContain("keep=ok code=E404");
+      for (const secret of [
+        "QUOTED_OAUTH_SECRET",
+        "KEBAB_OAUTH_SECRET",
+        "CAMEL_OAUTH_SECRET",
+        "SPACE_FLAG_SECRET",
+        "SPACE_API_KEY_SECRET",
+        "JSON_OAUTH_SECRET",
+        "JSON_CAMEL_SECRET",
+        "PROXY_PW_SECRET",
+        "AWS_KEY_SECRET",
+        "HEADER_API_KEY_SECRET",
+        "COOKIE_SECRET",
+        "CRED_SECRET",
+      ]) {
+        expect(sanitizedSiblings).not.toContain(secret);
+      }
+    });
+
+    it("redacts percent-encoded query/fragment token parameters across case-insensitive URL schemes", () => {
+      const qaEncoded =
+        "QA partial failure after first agent HTTPS://example.test/pkg?%74oken=QA_ENCODED_QUERY_SECRET&keep=ok#access%5Ftoken=QA_ENCODED_FRAGMENT_SECRET";
+      const sanitized = sanitizeInstallerStderr(qaEncoded);
+      expect(sanitized).toContain("QA partial failure after first agent");
+      expect(sanitized).toContain("keep=ok");
+      expect(sanitized).not.toContain("QA_ENCODED_QUERY_SECRET");
+      expect(sanitized).not.toContain("QA_ENCODED_FRAGMENT_SECRET");
+
+      const moreUrls = [
+        "HTTP://example.test/pkg?%2574oken=DOUBLE_ENCODED_SECRET;client%5fsecret=SEMI_CLIENT_SECRET&empty_token=",
+        "HtTpS://alice:MIXED_USERINFO_SECRET@example.test/app#/cb?access+token=PLUS_TOKEN_SECRET",
+        "/relative/pkg?%74oken=REL_SECRET&keep=yes#client%20secret=FRAG_SPACE_SECRET",
+      ].join(" ");
+      const sanitizedMore = sanitizeInstallerStderr(moreUrls);
+      expect(sanitizedMore).toContain("keep=yes");
+      expect(sanitizedMore).toContain("empty_token=");
+      for (const secret of [
+        "DOUBLE_ENCODED_SECRET",
+        "SEMI_CLIENT_SECRET",
+        "MIXED_USERINFO_SECRET",
+        "PLUS_TOKEN_SECRET",
+        "REL_SECRET",
+        "FRAG_SPACE_SECRET",
+      ]) {
+        expect(sanitizedMore).not.toContain(secret);
+      }
+
+      // Downstream error message() projection also handles uppercase HTTP/HTTPS schemes consistently.
+      const projected = formatErrorMessage(
+        new Error(
+          "Failed HTTPS://example.test/pkg?%74oken=SECRET1#access%5Ftoken=SECRET2 and HTTP://user:pass@example.test/a?k=v",
+        ),
+      );
+      expect(projected).not.toContain("SECRET1");
+      expect(projected).not.toContain("SECRET2");
+      expect(projected).not.toContain("pass");
+      expect(projected).toContain("https://example.test/pkg");
+      expect(projected).toContain("http://example.test/a");
+    });
+
+    it("redacts OAuth client_secret and encoded uppercase URL tokens in verifyInstallerOutcome nonzero errors", async () => {
+      const targetPath = resolve(".test-work", "unit-target", "hello");
+      const targetKey =
+        process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+      const expectedFiles = { "SKILL.md": "a".repeat(64) };
+      const vectors = [
+        {
+          label: "nonzero-oauth-secret",
+          stderr:
+            "QA partial failure after first agent client_secret=QA_OAUTH_CLIENT_SECRET",
+          leaks: ["QA_OAUTH_CLIENT_SECRET"],
+        },
+        {
+          label: "nonzero-encoded-url",
+          stderr:
+            "QA partial failure after first agent HTTPS://example.test/pkg?%74oken=QA_ENCODED_QUERY_SECRET&keep=ok#access%5Ftoken=QA_ENCODED_FRAGMENT_SECRET",
+          leaks: ["QA_ENCODED_QUERY_SECRET", "QA_ENCODED_FRAGMENT_SECRET"],
+        },
+      ] as const;
+
+      for (const vector of vectors) {
+        const readFingerprint = vi.fn(() => Promise.resolve(expectedFiles));
+        let caught: unknown;
+        try {
+          await verifyInstallerOutcome({
+            installed: { code: 7, stdout: "", stderr: vector.stderr },
+            identity: "hello",
+            expectedPathKey: targetKey,
+            expectedAgentName: "qa-second",
+            expectedFiles,
+            readFingerprint,
+          });
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught, vector.label).toBeInstanceOf(Error);
+        const rawMessage = (caught as Error).message;
+        const projectedMessage = formatErrorMessage(caught);
+        for (const text of [rawMessage, projectedMessage]) {
+          expect(text, vector.label).toContain("exit 7");
+          expect(text, vector.label).toContain(
+            "QA partial failure after first agent",
+          );
+          expect(text, vector.label).toContain("Pending attribution preserved");
+          for (const leak of vector.leaks) {
+            expect(text, vector.label).not.toContain(leak);
+          }
+        }
+        expect(readFingerprint).not.toHaveBeenCalled();
+      }
+    });
+  },
+);
 
 describe(
   "BUG-034: persisted SQLite/Store ledger two-agent installer failure and retry recovery",

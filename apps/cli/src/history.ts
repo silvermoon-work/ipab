@@ -222,10 +222,12 @@ export class Ownership {
     return current !== undefined && current.roots.includes(root);
   }
   async retain(roots: string[], signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const current = this.state.hold(this.owner)!;
     const added = roots.filter((root) => !current.roots.includes(root));
     if (!added.length) return;
     await this.store.retain(this.owner, added, signal ? { signal } : {});
+    signal?.throwIfAborted();
     // Read again after await: concurrent requests must not lose each other's references.
     const latest = this.state.hold(this.owner)!;
     this.state.saveHold({

@@ -352,12 +352,20 @@ The Node host `IpabOpenSessionExtension` provides these explicit IPC operations:
   completion, validate input and (when supplied) equality with declared types.
 - `deriveBundle(inputCid, replacements, { previewPath?, removals?, signal? })`:
   save byte replacements and explicit file removals, retain untouched links,
-  validate exact type and retain the result for this run.
+  validate exact type and retain the result for this run. Replacements plus
+  removals share an inclusive combined limit of `4096` paths (`MAX_PATHS`); any
+  exceeding request fails atomically without mutating prior session state or
+  recording derived provenance. Once `cancelOpenSession()` has been invoked for
+  the run, subsequent or in-flight `deriveBundle` calls are terminally rejected
+  with `OPERATION_ABORTED` across both child IPC and direct HTTP run IPC without
+  recording provenance or leaking temporary ownership.
 - `submitBundleResult(cid, { signal? })`: select the authoritative
   `confirmedCid` (which may be `inputCid` if never saved) on graceful `close`.
   It is **not** stdout parsing or output wrapping.
 - `cancelOpenSession()`: explicitly abandon successful completion on abort or
-  fatal error.
+  fatal error, and terminally cancel any further or in-flight `deriveBundle`
+  work on the shared run `OutputSpace` (without cancelling read, shutdown, or
+  cleanup RPCs).
 - `getOpenTarget()` / `saveOpenTarget({ cid, expectCid })` (optional): inspect
   and perform atomic CAS write-back strictly to the opened writable Swarm URI.
 - `saveOpenDraft({ baseCid, draftCid, revision })` / `getOpenDraft()` /

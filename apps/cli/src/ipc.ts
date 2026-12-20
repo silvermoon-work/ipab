@@ -824,6 +824,8 @@ export class ContextHandler {
       return bytes;
     }
     if (operation === "deriveBundle") {
+      const deriveSignal = this.output.deriveSignal(signal);
+      deriveSignal.throwIfAborted();
       const data = object(args, "Bundle derivation request");
       if (typeof data.inputCid !== "string")
         throw new HostError("Bundle derivation requires an exact input CID.");
@@ -847,38 +849,45 @@ export class ContextHandler {
         removals = data.removals as readonly string[];
       }
       const deriveOptions: DeriveBundleOptions = {
-        signal,
+        signal: deriveSignal,
         ...(data.previewPath !== undefined
           ? { previewPath: data.previewPath }
           : {}),
         ...(removals !== undefined ? { removals } : {}),
       };
-      if (this.ensureCidAvailable) {
-        let canonicalInput: string | undefined;
-        try {
-          canonicalInput = CID.parse(data.inputCid).toV1().toString();
-        } catch {
-          // Let deriveBundleWithSchema validate and report invalid CIDs.
+      try {
+        if (this.ensureCidAvailable) {
+          let canonicalInput: string | undefined;
+          try {
+            canonicalInput = CID.parse(data.inputCid).toV1().toString();
+          } catch {
+            // Let deriveBundleWithSchema validate and report invalid CIDs.
+          }
+          if (canonicalInput) {
+            await this.ensureCidInStore(canonicalInput, deriveSignal);
+          }
         }
-        if (canonicalInput) {
-          await this.ensureCidInStore(canonicalInput, signal);
-        }
+        deriveSignal.throwIfAborted();
+        const t0 = beginShutdownSpan();
+        const derived = await deriveBundleWithSchema(
+          data.inputCid,
+          data.replacements,
+          this.store,
+          this.owner,
+          deriveOptions,
+        );
+        deriveSignal.throwIfAborted();
+        endShutdownSpan(t0, {
+          operation: "ipc",
+          phase: "deriveBundle",
+          ok: true,
+        });
+        this.onDerivedBundle?.(derived.cid, derived.schemaKey);
+        return derived.cid;
+      } catch (error) {
+        if (deriveSignal.aborted) deriveSignal.throwIfAborted();
+        throw error;
       }
-      const t0 = beginShutdownSpan();
-      const derived = await deriveBundleWithSchema(
-        data.inputCid,
-        data.replacements,
-        this.store,
-        this.owner,
-        deriveOptions,
-      );
-      endShutdownSpan(t0, {
-        operation: "ipc",
-        phase: "deriveBundle",
-        ok: true,
-      });
-      this.onDerivedBundle?.(derived.cid, derived.schemaKey);
-      return derived.cid;
     }
     if (
       ["beginOpenSession", "submitBundleResult", "cancelOpenSession"].includes(

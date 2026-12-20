@@ -335,12 +335,10 @@ async function operation(
   };
   const join = (base: string, path: string) =>
     base ? `${base}/${safePath(path)}` : safePath(path);
-  const read = async (path: string): Promise<UnixfsNode> => {
-    const node = await openContent(
-      source,
-      path ? `${cid.toString()}/${path}` : cid.toString(),
-      access,
-    );
+  const assertUnixfsNode = (
+    node: Awaited<ReturnType<typeof openContent>>,
+    path: string,
+  ): UnixfsNode => {
     if (
       node.type !== "directory" &&
       node.type !== "file" &&
@@ -353,6 +351,20 @@ async function operation(
       );
     return node;
   };
+  const read = async (path: string): Promise<UnixfsNode> =>
+    assertUnixfsNode(
+      await openContent(
+        source,
+        path ? `${cid.toString()}/${path}` : cid.toString(),
+        access,
+      ),
+      path,
+    );
+  const readCid = async (targetCid: CID, path: string): Promise<UnixfsNode> =>
+    assertUnixfsNode(
+      await openContent(source, targetCid.toString(), access),
+      path,
+    );
   const shallow = options.shallow === true;
   const bytesAt = async (path: string, maximum: number) => {
     safePath(path);
@@ -374,7 +386,11 @@ async function operation(
       );
     return bytes;
   };
-  const index = async (path: string, depth: number): Promise<void> => {
+  const index = async (
+    path: string,
+    node: UnixfsNode,
+    depth: number,
+  ): Promise<void> => {
     options.signal?.throwIfAborted();
     if (depth > limits.depth)
       throw new ContentBundleError(
@@ -382,7 +398,6 @@ async function operation(
         "Tree depth exceeded.",
         path,
       );
-    const node = await read(path);
     if (node.type === "directory") {
       if (directories.has(path))
         throw new ContentBundleError(
@@ -408,7 +423,13 @@ async function operation(
             childPath,
           );
         seenLower.add(lower);
-        await index(childPath, depth + 1);
+        if (depth + 1 > limits.depth)
+          throw new ContentBundleError(
+            "LIMIT_EXCEEDED",
+            "Tree depth exceeded.",
+            childPath,
+          );
+        await index(childPath, await readCid(child.cid, childPath), depth + 1);
       }
     } else {
       if (!path || files.has(path))
@@ -437,7 +458,7 @@ async function operation(
         );
     } else {
       await prepareContent(source, cid.toString(), access);
-      await index("", 0);
+      await index("", await read(""), 0);
     }
     const manifest = parseBundleManifest(
       await bytesAt(".bundle.yaml", limits.manifestBytes),

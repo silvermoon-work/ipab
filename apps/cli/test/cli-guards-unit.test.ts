@@ -515,7 +515,44 @@ describe(
         deriveBundle(sourceCid, manyReplacements, store, owner, {
           removals: manyRemovals,
         }),
-      ).rejects.toThrow("path limit exceeded");
+      ).rejects.toThrow("Bundle derivation path limit exceeded.");
+
+      // Exact inclusive MAX_PATHS combined count passes the path-limit guard
+      // (reaching downstream missing-file validation rather than rejecting on path limit).
+      const exactReplacements: Record<string, Uint8Array> = {};
+      for (let i = 0; i < half; i += 1) {
+        exactReplacements[`r${i}.txt`] = new Uint8Array();
+      }
+      await expect(
+        deriveBundle(sourceCid, exactReplacements, store, owner, {
+          removals: manyRemovals,
+        }),
+      ).rejects.toThrow("does not exist as a file in the input Bundle.");
+
+      // OutputSpace.claim rejects duplicate, ancestor, and descendant overlaps in O(depth).
+      const overlapSpace = new OutputSpace(store, owner, "claim-overlap");
+      await overlapSpace.write(
+        "nested/dir/leaf.txt",
+        ReadableStream.from([utf8.encode("ok")]),
+      );
+      await expect(
+        overlapSpace.write(
+          "nested/dir/leaf.txt",
+          ReadableStream.from([utf8.encode("dup")]),
+        ),
+      ).rejects.toThrow("Output paths must be unique and cannot overlap.");
+      await expect(
+        overlapSpace.write(
+          "nested/dir",
+          ReadableStream.from([utf8.encode("ancestor")]),
+        ),
+      ).rejects.toThrow("Output paths must be unique and cannot overlap.");
+      await expect(
+        overlapSpace.write(
+          "nested/dir/leaf.txt/child.txt",
+          ReadableStream.from([utf8.encode("descendant")]),
+        ),
+      ).rejects.toThrow("Output paths must be unique and cannot overlap.");
 
       // IPC ContextServer + createContext: invalid removals do not trigger onDerivedBundle,
       // and subsequent valid derivation with removals succeeds.

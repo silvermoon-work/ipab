@@ -37,6 +37,7 @@ import {
   type ManagedDaemonAppExit,
   type SessionRunHost,
 } from "../src/daemon-session-registry.js";
+import { DEFAULT_DOWNSTREAM_TIMEOUT_MS } from "../src/session-registry/types.js";
 import { MCP_APPS_MIME_TYPE } from "../src/daemon-mcp-shell.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
@@ -1366,6 +1367,100 @@ describe(
       await expect(
         noViewReg.fetchViewHtml(sNoView.sessionId),
       ).rejects.toMatchObject({ code: "VIEW_NOT_FOUND" });
+    });
+
+    it("enforces DEFAULT_DOWNSTREAM_TIMEOUT_MS for delayed success vs silent tool and unchanged resource deadlines", async () => {
+      const stateDir = await makeTempDir("downstream-deadlines");
+      const observedToolTimeouts: Array<number | undefined> = [];
+      const observedResourceTimeouts: Array<number | undefined> = [];
+
+      const delayedClient: DownstreamMcpClient = {
+        listTools: () =>
+          Promise.resolve({
+            tools: [
+              {
+                name: "delayed_ok",
+                description: "Completes before deadline",
+                inputSchema: { type: "object" },
+              },
+              {
+                name: "silent_hang",
+                description: "Never responds",
+                inputSchema: { type: "object" },
+              },
+            ],
+          }),
+        listResources: () =>
+          Promise.resolve({
+            resources: [
+              {
+                uri: FAKE_VIEW_URI,
+                name: "view",
+                mimeType: MCP_APPS_MIME_TYPE,
+              },
+            ],
+          }),
+        callTool: (params, options) => {
+          observedToolTimeouts.push(options?.timeoutMs);
+          if (params.name === "delayed_ok") {
+            return new Promise<CallToolResult>((resolveCall) => {
+              setTimeout(() => {
+                resolveCall({
+                  content: [{ type: "text", text: "completed-in-budget" }],
+                  structuredContent: { ok: true },
+                });
+              }, DEFAULT_DOWNSTREAM_TIMEOUT_MS - 500);
+            });
+          }
+          return new Promise<CallToolResult>(() => {});
+        },
+        readResource: (_params, options) => {
+          observedResourceTimeouts.push(options?.timeoutMs);
+          return new Promise<ReadResourceResult>(() => {});
+        },
+        close: () => Promise.resolve(),
+      };
+
+      const reg = new SessionRegistry({
+        stateDir,
+        createDownstreamClient: () => Promise.resolve(delayedClient),
+      });
+      const registered = await reg.registerCliSession({
+        mode: "open",
+        mcpUrl: "http://127.0.0.1:1/mcp",
+      });
+      // Populate live catalog before switching to fake timers.
+      await reg.inspectSession(registered.sessionId);
+
+      vi.useFakeTimers();
+      try {
+        // 1. Delayed tool completing just under 30s succeeds cleanly.
+        const okPromise = reg.callTool(registered.sessionId, "delayed_ok", {});
+        await vi.advanceTimersByTimeAsync(DEFAULT_DOWNSTREAM_TIMEOUT_MS - 500);
+        const okRes = await okPromise;
+        expect(okRes.result.structuredContent).toEqual({ ok: true });
+        expect(observedToolTimeouts[0]).toBe(DEFAULT_DOWNSTREAM_TIMEOUT_MS);
+
+        // 2. Silent tool hits DEFAULT_DOWNSTREAM_TIMEOUT_MS (30s) deadline.
+        const hangPromise = reg.callTool(
+          registered.sessionId,
+          "silent_hang",
+          {},
+        );
+        const hangExpect = expect(hangPromise).rejects.toThrow("timed out");
+        await vi.advanceTimersByTimeAsync(DEFAULT_DOWNSTREAM_TIMEOUT_MS + 10);
+        await hangExpect;
+        expect(observedToolTimeouts[1]).toBe(DEFAULT_DOWNSTREAM_TIMEOUT_MS);
+
+        // 3. Resource read retains the exact unchanged DEFAULT_DOWNSTREAM_TIMEOUT_MS deadline.
+        const resPromise = reg.fetchViewHtml(registered.sessionId);
+        const resExpect = expect(resPromise).rejects.toThrow("timed out");
+        await vi.advanceTimersByTimeAsync(DEFAULT_DOWNSTREAM_TIMEOUT_MS + 10);
+        await resExpect;
+        expect(observedResourceTimeouts[0]).toBe(DEFAULT_DOWNSTREAM_TIMEOUT_MS);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   },
 );

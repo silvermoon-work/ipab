@@ -666,6 +666,25 @@ describe(
         >[1]),
       ).rejects.toMatchObject({ code: "OPTIONS_INVALID" });
     });
+    it("indexes wide nested directories linearly without re-resolving parent directories per child", async () => {
+      const extra: Record<string, Uint8Array> = {};
+      for (let i = 0; i < 256; i += 1) {
+        extra[`resources/items/${String(i).padStart(4, "0")}.txt`] =
+          new Uint8Array([120]);
+      }
+      const f = await fixture({}, {}, extra);
+      f.calls.length = 0;
+      const opened = await openBundle(f.root, f);
+      expect(opened.files).toHaveLength(259);
+      // Root directory must not be re-resolved once per child file (256+ times).
+      const rootKey = f.root.toString();
+      const rootCalls = f.calls.filter((c) => c === rootKey).length;
+      expect(rootCalls).toBeLessThan(10);
+      // Enforce depth limit on the direct-CID indexing path as well.
+      await expect(
+        openBundle(f.root, { ...f, limits: { depth: 2 } }),
+      ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+    });
     it("rejects case-insensitive sibling path collisions in root and nested directories (ARCH-028)", async () => {
       const rootCollision = await fixture(
         { type: "object" },

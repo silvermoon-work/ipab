@@ -3,7 +3,7 @@ import { UnixFS } from "ipfs-unixfs";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import type { IpfsStore } from "@ipab/ipfs-store";
+import type { IpfsStore, StagedBlock } from "@ipab/ipfs-store";
 import {
   normalizeBundleManifest,
   openBundle,
@@ -29,6 +29,147 @@ export {
   visibleOutputCid,
 } from "./space-path.js";
 export const MAX_PATHS = 4096;
+export const DERIVE_STAGE_BATCH_MAX_BLOCKS = 128;
+export const DERIVE_STAGE_BATCH_MAX_BYTES = 4 * 1024 * 1024;
+
+export interface DeriveStageBatchOptions {
+  readonly maxBlocks?: number;
+  readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
+}
+
+export type DeriveStageSink = (
+  blocks: readonly StagedBlock[],
+  options: { readonly signal?: AbortSignal },
+) => Promise<void>;
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let i = 0; i < left.byteLength; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Bounded per-derivation block batcher keyed by canonical CID.
+ * Snapshots emitted importer blocks, verifies byte identity before coalescing,
+ * and flushes via stageBlocks when count or byte budgets are reached.
+ */
+export class DeriveStageBatcher {
+  private readonly pending = new Map<string, StagedBlock>();
+  private pendingBytes = 0;
+  private failed = false;
+  private readonly maxBlocks: number;
+  private readonly maxBytes: number;
+  private readonly signal: AbortSignal | undefined;
+
+  constructor(
+    private readonly stageBlocks: DeriveStageSink,
+    options: DeriveStageBatchOptions = {},
+  ) {
+    this.maxBlocks = options.maxBlocks ?? DERIVE_STAGE_BATCH_MAX_BLOCKS;
+    this.maxBytes = options.maxBytes ?? DERIVE_STAGE_BATCH_MAX_BYTES;
+    this.signal = options.signal;
+  }
+
+  get queuedBlocks(): number {
+    return this.pending.size;
+  }
+
+  get queuedBytes(): number {
+    return this.pendingBytes;
+  }
+
+  async enqueue(cid: CID, rawBytes: Uint8Array): Promise<void> {
+    this.signal?.throwIfAborted();
+    if (this.failed) {
+      throw new HostError(
+        "Bundle derivation staging batch has already failed.",
+        1,
+        "OPERATION_FAILED",
+        "execution",
+      );
+    }
+    const canonicalCid = cid.toV1();
+    const key = canonicalCid.toString();
+    const snapshot = Uint8Array.from(rawBytes);
+
+    const existing = this.pending.get(key);
+    if (existing !== undefined) {
+      if (!bytesEqual(existing.bytes, snapshot)) {
+        this.failed = true;
+        throw new HostError(
+          `Inconsistent bytes detected for staged block "${key}".`,
+          1,
+          "OPERATION_FAILED",
+          "validation",
+        );
+      }
+      return;
+    }
+
+    if (snapshot.byteLength > this.maxBytes) {
+      if (this.pending.size > 0) {
+        await this.flush();
+      }
+      this.signal?.throwIfAborted();
+      try {
+        await this.stageBlocks(
+          [{ cid: canonicalCid, bytes: snapshot }],
+          this.signal ? { signal: this.signal } : {},
+        );
+        this.signal?.throwIfAborted();
+      } catch (error) {
+        this.failed = true;
+        throw error;
+      }
+      return;
+    }
+
+    if (
+      this.pending.size > 0 &&
+      (this.pending.size >= this.maxBlocks ||
+        this.pendingBytes + snapshot.byteLength > this.maxBytes)
+    ) {
+      await this.flush();
+    }
+
+    this.signal?.throwIfAborted();
+    this.pending.set(key, { cid: canonicalCid, bytes: snapshot });
+    this.pendingBytes += snapshot.byteLength;
+
+    if (
+      this.pending.size >= this.maxBlocks ||
+      this.pendingBytes >= this.maxBytes
+    ) {
+      await this.flush();
+    }
+  }
+
+  async flush(): Promise<void> {
+    this.signal?.throwIfAborted();
+    if (this.failed) {
+      throw new HostError(
+        "Bundle derivation staging batch has already failed.",
+        1,
+        "OPERATION_FAILED",
+        "execution",
+      );
+    }
+    if (this.pending.size === 0) return;
+    const batch = [...this.pending.values()];
+    try {
+      await this.stageBlocks(batch, this.signal ? { signal: this.signal } : {});
+      this.signal?.throwIfAborted();
+    } catch (error) {
+      this.failed = true;
+      throw error;
+    }
+    this.pending.clear();
+    this.pendingBytes = 0;
+  }
+}
 
 export async function bytes(
   stream: ReadableStream<Uint8Array> | NodeReadableStream<Uint8Array>,
@@ -385,7 +526,14 @@ export async function deriveBundleWithSchema(
     }
   }
   const input = CID.parse(inputCid).toV1().toString();
-  const original = await validatedBundle(input, store, owner, signal);
+  let original: ContentBundle | ShallowContentBundle;
+  try {
+    original = await validatedBundle(input, store, owner, signal);
+    signal?.throwIfAborted();
+  } catch (error) {
+    if (signal?.aborted) signal.throwIfAborted();
+    throw error;
+  }
   if (original.shallow)
     throw new HostError("Cannot derive from a shallow Swarm root bundle.");
   for (const [path] of changes) {
@@ -464,6 +612,7 @@ export async function deriveBundleWithSchema(
     });
   }
 
+  signal?.throwIfAborted();
   const id = randomUUID();
   const session = `ipab-derive:${owner.state.identity}:${id}`;
   const temporary = await Ownership.create(
@@ -473,6 +622,7 @@ export async function deriveBundleWithSchema(
     session,
   );
   try {
+    signal?.throwIfAborted();
     const output = new OutputSpace(store, temporary, session, signal);
     const replaced = new Set(changes.map(([path]) => path));
     if (updatedManifestBytes !== undefined) {
@@ -493,19 +643,12 @@ export async function deriveBundleWithSchema(
     if (updatedManifestBytes !== undefined) {
       writes.push([".bundle.yaml", updatedManifestBytes]);
     }
-    for (const [path, content] of writes) {
-      const chunks = async function* () {
-        for (let offset = 0; offset < content.length; offset += CHUNK_BYTES) {
-          signal?.throwIfAborted();
-          yield await Promise.resolve(
-            content.subarray(offset, offset + CHUNK_BYTES),
-          );
-        }
-      };
-      await output.write(path, chunks(), signal);
-    }
+    await output.writeDerived(writes, signal);
+    signal?.throwIfAborted();
     const result = await output.finalize();
+    signal?.throwIfAborted();
     const derived = await validatedBundle(result, store, temporary, signal);
+    signal?.throwIfAborted();
     if (derived.schemaKey !== original.schemaKey)
       throw new HostError(
         "Derived Bundle must preserve the input's exact type CID.",
@@ -513,6 +656,9 @@ export async function deriveBundleWithSchema(
     await owner.retain([result], signal);
     signal?.throwIfAborted();
     return { cid: result, schemaKey: derived.schemaKey };
+  } catch (error) {
+    if (signal?.aborted) signal.throwIfAborted();
+    throw error;
   } finally {
     await temporary.release();
   }
@@ -533,7 +679,9 @@ export class OutputSpace {
   readonly session: string;
   private readonly entries = new Map<string, Entry>();
   private readonly claimed = new Set<string>();
+  private readonly claimedAncestors = new Set<string>();
   private readonly pending = new Set<string>();
+  private readonly openCancellation = new AbortController();
   private fault: Error | undefined;
   private bundleMode = false;
   private bundleSchema: string | undefined;
@@ -548,21 +696,34 @@ export class OutputSpace {
   ) {
     this.session = session;
   }
+  get openCancellationSignal(): AbortSignal {
+    return this.openCancellation.signal;
+  }
+  deriveSignal(signal?: AbortSignal): AbortSignal {
+    return signal
+      ? AbortSignal.any([this.openCancellation.signal, signal])
+      : this.openCancellation.signal;
+  }
   private claim(path: string): void {
     if (this.bundleMode)
       throw new HostError(
         "Explicit Bundle results cannot be mixed with output Space writes.",
       );
     relativePath(path);
-    for (const previous of this.claimed) {
-      if (
-        previous === path ||
-        previous.startsWith(`${path}/`) ||
-        path.startsWith(`${previous}/`)
-      )
+    if (this.claimed.has(path) || this.claimedAncestors.has(path))
+      throw new HostError("Output paths must be unique and cannot overlap.");
+    const parts = path.split("/");
+    const ancestors: string[] = [];
+    for (let i = 1; i < parts.length; i += 1) {
+      const ancestor = parts.slice(0, i).join("/");
+      if (this.claimed.has(ancestor))
         throw new HostError("Output paths must be unique and cannot overlap.");
+      ancestors.push(ancestor);
     }
     this.claimed.add(path);
+    for (const ancestor of ancestors) {
+      this.claimedAncestors.add(ancestor);
+    }
     this.pending.add(path);
   }
   fail(error: unknown): void {
@@ -651,6 +812,16 @@ export class OutputSpace {
         "execution",
       ),
     );
+    if (!this.openCancellation.signal.aborted) {
+      this.openCancellation.abort(
+        new HostError(
+          "Open session cancelled; bundle derivation is no longer permitted.",
+          1,
+          "OPERATION_ABORTED",
+          "execution",
+        ),
+      );
+    }
   }
   discardBundleResult(): void {
     this.submittedBundle = undefined;
@@ -686,6 +857,50 @@ export class OutputSpace {
       this.selectingBundle = false;
     }
   }
+  private async importCheckedFile(
+    path: string,
+    content: AsyncIterable<Uint8Array>,
+    putBlock: (cid: CID, block: Uint8Array) => Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<Entry> {
+    signal?.throwIfAborted();
+    this.claim(path);
+    const checked = async function* () {
+      for await (const part of content) {
+        signal?.throwIfAborted();
+        if (!(part instanceof Uint8Array) || part.length > CHUNK_BYTES)
+          throw new HostError(
+            "Output chunks must be byte arrays of at most 65536 bytes.",
+          );
+        yield part;
+      }
+    };
+    let result: Entry | undefined;
+    for await (const item of importer(
+      [{ path: "file", content: checked() }],
+      {
+        put: async (cid, block) => {
+          signal?.throwIfAborted();
+          const content =
+            block instanceof Uint8Array
+              ? block
+              : await bytes(
+                  NodeReadableStream.from(block),
+                  this.store.limits.blockBytes,
+                );
+          await putBlock(cid, content);
+          return cid;
+        },
+      },
+      { cidVersion: 1, rawLeaves: true, wrapWithDirectory: false },
+    )) {
+      result = { cid: item.cid, size: item.size };
+    }
+    if (!result) throw new HostError("Output file import produced no root.");
+    this.entries.set(path, result);
+    this.pending.delete(path);
+    return result;
+  }
   async write(
     path: string,
     content: AsyncIterable<Uint8Array>,
@@ -695,45 +910,65 @@ export class OutputSpace {
       ? AbortSignal.any([this.signal, ...(signal ? [signal] : [])])
       : signal;
     try {
-      this.claim(path);
-      const checked = async function* () {
-        for await (const part of content) {
-          if (!(part instanceof Uint8Array) || part.length > CHUNK_BYTES)
-            throw new HostError(
-              "Output chunks must be byte arrays of at most 65536 bytes.",
-            );
-          yield part;
-        }
-      };
-      let result: Entry | undefined;
-      for await (const item of importer(
-        [{ path: "file", content: checked() }],
-        {
-          put: async (cid, block) => {
-            const content =
-              block instanceof Uint8Array
-                ? block
-                : await bytes(
-                    NodeReadableStream.from(block),
-                    this.store.limits.blockBytes,
-                  );
-            await this.store.stageBlock(
-              this.session,
-              cid,
-              content,
-              signal ? { signal } : {},
-            );
-            return cid;
-          },
-        },
-        { cidVersion: 1, rawLeaves: true, wrapWithDirectory: false },
-      )) {
-        result = { cid: item.cid, size: item.size };
-      }
-      if (!result) throw new HostError("Output file import produced no root.");
-      this.entries.set(path, result);
-      this.pending.delete(path);
+      const result = await this.importCheckedFile(
+        path,
+        content,
+        (cid, block) =>
+          this.store.stageBlock(
+            this.session,
+            cid,
+            block,
+            signal ? { signal } : {},
+          ),
+        signal,
+      );
       return result.cid.toString();
+    } catch (error) {
+      this.fail(error);
+      throw error;
+    }
+  }
+  /** Internal derive-only multi-write using bounded deduplicated batch staging. */
+  async writeDerived(
+    writes: readonly (readonly [string, Uint8Array])[],
+    signal?: AbortSignal,
+    batchOptions?: Pick<DeriveStageBatchOptions, "maxBlocks" | "maxBytes">,
+  ): Promise<void> {
+    const effectiveSignal = this.signal
+      ? AbortSignal.any([this.signal, ...(signal ? [signal] : [])])
+      : signal;
+    const batcher = new DeriveStageBatcher(
+      (blocks, options) =>
+        this.store.stageBlocks(this.session, blocks, options),
+      {
+        ...(batchOptions?.maxBlocks !== undefined
+          ? { maxBlocks: batchOptions.maxBlocks }
+          : {}),
+        ...(batchOptions?.maxBytes !== undefined
+          ? { maxBytes: batchOptions.maxBytes }
+          : {}),
+        ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+      },
+    );
+    try {
+      for (const [path, content] of writes) {
+        effectiveSignal?.throwIfAborted();
+        const chunks = async function* () {
+          for (let offset = 0; offset < content.length; offset += CHUNK_BYTES) {
+            effectiveSignal?.throwIfAborted();
+            yield await Promise.resolve(
+              content.subarray(offset, offset + CHUNK_BYTES),
+            );
+          }
+        };
+        await this.importCheckedFile(
+          path,
+          chunks(),
+          (cid, block) => batcher.enqueue(cid, block),
+          effectiveSignal,
+        );
+      }
+      await batcher.flush();
     } catch (error) {
       this.fail(error);
       throw error;

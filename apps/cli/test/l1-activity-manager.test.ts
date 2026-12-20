@@ -118,29 +118,6 @@ function createMockActivityKernel(
   return { client, started, stopped, killed, notified };
 }
 
-function grantForAllNewActivities(
-  store: L1Store,
-  appCid = "bafyapp1",
-  argv: readonly string[] = [],
-) {
-  // Wrap createActivity to auto-issue a matching active launch grant for unit/mock tests.
-  const origCreate = store.createActivity.bind(store);
-  store.createActivity = (input) => {
-    const act = origCreate(input);
-    store.createLaunchGrant({
-      ownerKind: "activity",
-      ownerId: act.activityId,
-      deviceId: "dev-1",
-      appCid: input.appCid || appCid,
-      argv,
-      contractVersion: "1",
-      approvedEpoch: "1",
-      approvedBarrier: "bar-1",
-    });
-    return act;
-  };
-}
-
 describe(
   "l1-activity-manager instance keys, coalescing, leases, LRU eviction, and single 5s exit",
   { tags: ["mock"] },
@@ -192,7 +169,6 @@ describe(
         workbenchRunId: "wb-1",
         kernelBoot: "boot-1",
       });
-      grantForAllNewActivities(store);
 
       const mock = createMockActivityKernel({ startDelayMs: 30 });
       const mgr = new L1ActivityManager({
@@ -274,7 +250,6 @@ describe(
         workbenchRunId: "wb-1",
         kernelBoot: "boot-1",
       });
-      grantForAllNewActivities(store);
 
       const mock = createMockActivityKernel();
       const mgr = new L1ActivityManager({
@@ -367,9 +342,8 @@ describe(
       }
     });
 
-    it("handles trust denial, trust unavailable, and missing activity/attachment error paths", async () => {
+    it("handles trust denial, trust unavailable, resume re-grant, mid-stop revocation, and missing activity/attachment error paths", async () => {
       const store = new L1Store(":memory:");
-      grantForAllNewActivities(store);
 
       const deniedMock = createMockActivityKernel({ trusted: false });
       const mgrDenied = new L1ActivityManager({
@@ -380,9 +354,11 @@ describe(
       });
 
       try {
+        // Untrusted open rejects BEFORE creating activity so zero orphan rows remain
         await expect(
           mgrDenied.open({ appCid: "bafyapp1", forceNew: true }),
         ).rejects.toMatchObject({ code: "TRUST_DENIED" });
+        expect(store.listActivities()).toHaveLength(0);
 
         const unavailMock = createMockActivityKernel({
           trustError: new KernelApiError({
@@ -401,6 +377,26 @@ describe(
         await expect(
           mgrUnavail.open({ appCid: "bafyapp1", forceNew: true }),
         ).rejects.toMatchObject({ code: "TRUST_UNAVAILABLE" });
+        expect(store.listActivities()).toHaveLength(0);
+
+        // Non-unavailable KernelApiError rethrows directly
+        const badTrustMock = createMockActivityKernel({
+          trustError: new KernelApiError({
+            code: "protocol.invalidRequest",
+            message: "bad cid",
+            httpStatus: 400,
+            detail: null,
+          }),
+        });
+        const mgrBadTrust = new L1ActivityManager({
+          store,
+          client: badTrustMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+        await expect(
+          mgrBadTrust.open({ appCid: "bafyapp1", forceNew: true }),
+        ).rejects.toThrow(KernelApiError);
 
         expect(() => mgrDenied.inspect("missing")).toThrow(
           ActivityManagerError,
@@ -452,13 +448,33 @@ describe(
         expect(() => mgrReq.attach(opened.activityId, "   ")).toThrow(
           ActivityManagerError,
         );
+        // ISS-013: attaching to a stopped/exited activity must reject with ACTIVITY_NOT_RUNNING
+        // and must NOT mutate lifecycle to 'active' or create an attachment
+        expect(() => mgrReq.attach(opened.activityId, "p-extra")).toThrow(
+          expect.objectContaining({ code: "ACTIVITY_NOT_RUNNING" }),
+        );
+        expect(mgrReq.inspect(opened.activityId).activity.lifecycle).toBe(
+          "stopped",
+        );
+        expect(mgrReq.inspect(opened.activityId).activity.processState).toBe(
+          "exited",
+        );
+        expect(mgrReq.inspect(opened.activityId).attachments).toHaveLength(0);
+
+        // ISS-013: attaching to a blocked_trust activity must also reject with ACTIVITY_NOT_RUNNING
+        store.updateActivity(opened.activityId, { lifecycle: "blocked_trust" });
+        expect(() => mgrReq.attach(opened.activityId, "p-blocked")).toThrow(
+          expect.objectContaining({ code: "ACTIVITY_NOT_RUNNING" }),
+        );
+        expect(mgrReq.inspect(opened.activityId).activity.lifecycle).toBe(
+          "blocked_trust",
+        );
 
         // Idle TTL eviction when detached >= backgroundIdleTtlMs even if count <= maxBackground
         let nowMs = Date.parse("2026-12-20T00:00:00.000Z");
         const idleStore = new L1Store(":memory:", {
           now: () => new Date(nowMs).toISOString(),
         });
-        grantForAllNewActivities(idleStore);
         const idleMock = createMockActivityKernel();
         const mgrIdle = new L1ActivityManager({
           store: idleStore,
@@ -486,6 +502,16 @@ describe(
             singleton: true,
             participantId: "p-s1",
           });
+          // Detaching last participant moves running activity to lifecycle='idle'; re-attaching succeeds
+          mgrIdle.detach(s1.attachmentId);
+          expect(mgrIdle.inspect(s1.activityId).activity.lifecycle).toBe(
+            "idle",
+          );
+          const reattached = mgrIdle.attach(s1.activityId, "p-s1-reattach");
+          expect(reattached.activityId).toBe(s1.activityId);
+          expect(mgrIdle.inspect(s1.activityId).activity.lifecycle).toBe(
+            "active",
+          );
           const s2 = await mgrIdle.open({
             appCid: "bafyapp1",
             singleton: true,
@@ -602,6 +628,110 @@ describe(
             raceAct.activityId,
           );
           idleStore.listActiveAttachments = origListAtt;
+
+          // Resume after revocation + re-approval with new barrier re-issues launch_grant
+          const revTarget = "/docs/reapprove.md";
+          const revOpened = await mgrIdle.open({
+            appCid: "bafyapp1",
+            targetId: revTarget,
+            participantId: "p-rev",
+          });
+          await mgrIdle.suspend(revOpened.activityId);
+          // Revoke old grant & mark blocked_trust
+          const oldGrant = idleStore.getActiveLaunchGrant(
+            "activity",
+            revOpened.activityId,
+          )!;
+          idleStore.revokeLaunchGrant(oldGrant.grantId, "trust_revoked");
+          idleStore.updateActivity(revOpened.activityId, {
+            lifecycle: "blocked_trust",
+          });
+
+          // Attempting resume while still untrusted keeps blocked_trust
+          const untrustedResumeMgr = new L1ActivityManager({
+            store: idleStore,
+            client: createMockActivityKernel({ trusted: false }).client,
+            workspaceHash: "ws1",
+            deviceId: "dev-1",
+          });
+          await expect(
+            untrustedResumeMgr.open({
+              appCid: "bafyapp1",
+              targetId: revTarget,
+            }),
+          ).rejects.toMatchObject({ code: "TRUST_DENIED" });
+          expect(idleStore.getActivity(revOpened.activityId)?.lifecycle).toBe(
+            "blocked_trust",
+          );
+
+          // After re-approval with new barrier, explicit open re-grants and resumes with runGeneration=2
+          const newBarrierMock = createMockActivityKernel();
+          newBarrierMock.client.trust.evaluate = vi.fn(() =>
+            Promise.resolve({ trusted: true, epoch: "1", barrier: "bar-2" }),
+          );
+          const resumedNewBarrier = await new L1ActivityManager({
+            store: idleStore,
+            client: newBarrierMock.client,
+            workspaceHash: "ws1",
+            deviceId: "dev-1",
+          }).open({
+            appCid: "bafyapp1",
+            targetId: revTarget,
+          });
+          expect(resumedNewBarrier.disposition).toBe("resumed");
+          expect(resumedNewBarrier.activityId).toBe(revOpened.activityId);
+          expect(
+            idleStore.getActiveLaunchGrant("activity", revOpened.activityId)
+              ?.approvedBarrier,
+          ).toBe("bar-2");
+
+          // Mid-stop trust revocation race in suspend(): must preserve blocked_trust
+          const midStore = new L1Store(":memory:");
+          try {
+            const midStopMock = createMockActivityKernel();
+            const midMgr = new L1ActivityManager({
+              store: midStore,
+              client: midStopMock.client,
+              workspaceHash: "ws1",
+              deviceId: "dev-1",
+            });
+            const midOpen = await midMgr.open({
+              appCid: "bafyapp1",
+              forceNew: true,
+            });
+            const midRun = midStore.listRunsByOwner(
+              "activity",
+              midOpen.activityId,
+            )[0]!;
+            midStopMock.client.session.stop = vi.fn(() => {
+              midStore.updateRun(midRun.runId, {
+                status: "blocked_trust",
+                stopIntent: "trust_revoke",
+              });
+              midStore.updateActivity(midOpen.activityId, {
+                lifecycle: "blocked_trust",
+              });
+              return Promise.resolve({
+                cursor: "boot-1:88",
+                process: {
+                  sessionId: midOpen.sessionId!,
+                  appCid: "bafyapp1",
+                  argv: [],
+                  startedAt: "2026-12-20T00:00:00.000Z",
+                  state: {
+                    kind: "exited" as const,
+                    endedAt: "2026-12-20T00:01:00.000Z",
+                    exit: { kind: "killed" as const },
+                  },
+                },
+              });
+            });
+            const afterMidSuspend = await midMgr.suspend(midOpen.activityId);
+            expect(afterMidSuspend.activity.lifecycle).toBe("blocked_trust");
+            expect(midStore.getRun(midRun.runId)?.status).toBe("blocked_trust");
+          } finally {
+            midStore.close();
+          }
         } finally {
           idleStore.close();
         }

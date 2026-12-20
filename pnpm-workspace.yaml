@@ -8,8 +8,8 @@ strictPeerDependencies: true
 
 catalog:
   "@ipab/app-sdk": 0.1.0-rc.1
-  "@ipab/kernel": 0.1.0
-  "@ipab/kernel-client": 0.1.0
+  "@ipab/kernel": 0.3.0
+  "@ipab/kernel-client": 0.3.0
   "@ipab/mcp-apps-sdk": 0.1.0-rc.3
   "@ipab/open-sdk": 0.1.0-rc.6
   "@ipab/web-app-sdk": 0.1.0-rc.2
@@ -58,13 +58,13 @@ minimumReleaseAgeExclude:
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
   - "@ipab/app-sdk@0.1.0-rc.1"
   - "@ipab/bundle@0.1.0-rc.14"
-  - "@ipab/kernel-client@0.1.0"
-  - "@ipab/kernel-darwin-arm64@0.1.0"
-  - "@ipab/kernel-darwin-x64@0.1.0"
-  - "@ipab/kernel-linux-arm64-gnu@0.1.0"
-  - "@ipab/kernel-linux-x64-gnu@0.1.0"
-  - "@ipab/kernel-win32-arm64-msvc@0.1.0"
-  - "@ipab/kernel-win32-x64-msvc@0.1.0"
-  - "@ipab/kernel@0.1.0"
+  - "@ipab/kernel-client@0.3.0"
+  - "@ipab/kernel-darwin-arm64@0.3.0"
+  - "@ipab/kernel-darwin-x64@0.3.0"
+  - "@ipab/kernel-linux-arm64-gnu@0.3.0"
+  - "@ipab/kernel-linux-x64-gnu@0.3.0"
+  - "@ipab/kernel-win32-arm64-msvc@0.3.0"
+  - "@ipab/kernel-win32-x64-msvc@0.3.0"
+  - "@ipab/kernel@0.3.0"
 patchedDependencies:
   "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

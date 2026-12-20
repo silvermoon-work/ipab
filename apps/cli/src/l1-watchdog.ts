@@ -19,6 +19,7 @@ import {
   stopKernelProcess,
   type KernelProcessArgsOptions,
 } from "./kernel-host.js";
+import { parseCursor } from "./l1-reconciler.js";
 
 export type KernelHealthProbeResult =
   | { readonly state: "healthy" }
@@ -49,6 +50,16 @@ export interface L1WatchdogCallbacks {
   ) => void;
   readonly onRestarting?: (attempt: number, backoffMs: number) => void;
   readonly onShutdownFence?: () => void | Promise<void>;
+  readonly onKernelPidChanged?: (
+    pid: number | null,
+    info: KernelInfo | null,
+  ) => void;
+}
+
+export interface PersistedKernelBinding {
+  readonly deviceId: string;
+  readonly kernelBoot: string | null;
+  readonly kernelPid: number | null;
 }
 
 export interface L1WatchdogDeps {
@@ -65,6 +76,7 @@ export interface L1WatchdogDeps {
     child: ChildProcess,
     options?: { timeoutMs?: number; platform?: NodeJS.Platform },
   ) => Promise<void>;
+  readonly killPid?: (pid: number, signal?: NodeJS.Signals | number) => void;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly now?: () => number;
   readonly platform?: NodeJS.Platform;
@@ -74,6 +86,7 @@ export interface L1WatchdogOptions extends KernelProcessArgsOptions {
   readonly binaryPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly expectedDeviceId?: string;
+  readonly persistedKernel?: PersistedKernelBinding | null;
   readonly startupTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly probeIntervalMs?: number;
@@ -204,6 +217,10 @@ export class L1KernelWatchdog {
     child: ChildProcess,
     options?: { timeoutMs?: number; platform?: NodeJS.Platform },
   ) => Promise<void>;
+  private readonly killPid: (
+    pid: number,
+    signal?: NodeJS.Signals | number,
+  ) => void;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly now: () => number;
   private readonly platform: NodeJS.Platform;
@@ -211,6 +228,11 @@ export class L1KernelWatchdog {
   private state: WatchdogLifecycleState = "idle";
   private client: KernelClient | null = null;
   private child: ChildProcess | null = null;
+  private attachedPid: number | null = null;
+  private attachedIdentity: {
+    readonly deviceId: string;
+    readonly boot: string;
+  } | null = null;
   private info: KernelInfo | null = null;
   private endpoint: string | null = null;
   private shutdownFence = false;
@@ -238,6 +260,15 @@ export class L1KernelWatchdog {
     this.deriveEndpointFn =
       options.deps?.deriveEndpoint ?? deriveKernelEndpoint;
     this.stopProcess = options.deps?.stopProcess ?? stopKernelProcess;
+    this.killPid =
+      options.deps?.killPid ??
+      ((pid, signal) => {
+        if (signal !== undefined) {
+          process.kill(pid, signal);
+        } else {
+          process.kill(pid);
+        }
+      });
     this.sleep = options.deps?.sleep ?? defaultSleep;
     this.now = options.deps?.now ?? Date.now;
     this.platform = options.deps?.platform ?? process.platform;
@@ -255,7 +286,7 @@ export class L1KernelWatchdog {
       state: this.state,
       stateDir: this.stateDir,
       endpoint: this.endpoint,
-      pid: this.child?.pid ?? null,
+      pid: this.child?.pid ?? this.attachedPid ?? null,
       info: this.info,
       restartCount: this.restartCount,
       shutdownFence: this.shutdownFence,
@@ -291,6 +322,10 @@ export class L1KernelWatchdog {
     this.info = info;
     this.state = "healthy";
     this.healthySinceMs = this.now();
+    this.options.callbacks?.onKernelPidChanged?.(
+      this.child?.pid ?? this.attachedPid ?? null,
+      info,
+    );
     this.options.callbacks?.onHealthy?.(info);
 
     this.loopAbort = new AbortController();
@@ -321,18 +356,29 @@ export class L1KernelWatchdog {
     }
     this.loopAbort = null;
 
+    const timeoutMs =
+      options.timeoutMs ??
+      this.options.shutdownTimeoutMs ??
+      DEFAULT_SHUTDOWN_TIMEOUT_MS;
+
     if (this.child) {
       const target = this.child;
       this.child = null;
       await this.stopProcess(target, {
-        timeoutMs:
-          options.timeoutMs ??
-          this.options.shutdownTimeoutMs ??
-          DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        timeoutMs,
         platform: this.platform,
       });
+    } else if (this.attachedPid !== null && this.attachedIdentity !== null) {
+      await this.stopAttachedKernel(
+        this.attachedPid,
+        this.attachedIdentity,
+        timeoutMs,
+      );
     }
 
+    this.attachedPid = null;
+    this.attachedIdentity = null;
+    this.options.callbacks?.onKernelPidChanged?.(null, null);
     this.state = "stopped";
   }
 
@@ -352,6 +398,112 @@ export class L1KernelWatchdog {
     return info;
   }
 
+  private inheritAttachedPid(info: KernelInfo): void {
+    this.attachedPid = null;
+    this.attachedIdentity = null;
+    const persisted = this.options.persistedKernel;
+    if (
+      !persisted ||
+      persisted.kernelPid === null ||
+      !Number.isInteger(persisted.kernelPid) ||
+      persisted.kernelPid <= 0 ||
+      !persisted.kernelBoot
+    ) {
+      return;
+    }
+    const boot = parseCursor(info.cursor).boot;
+    if (persisted.deviceId === info.deviceId && persisted.kernelBoot === boot) {
+      this.attachedPid = persisted.kernelPid;
+      this.attachedIdentity = { deviceId: info.deviceId, boot };
+    }
+  }
+
+  private async isKernelEndpointUnreachable(
+    client: KernelClient,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    try {
+      await client.kernel.ping({ signal: AbortSignal.timeout(timeoutMs) });
+      return false;
+    } catch (err) {
+      if (err instanceof KernelApiError && err.code === "kernel.busy") {
+        return false;
+      }
+      return true;
+    }
+  }
+
+  private sendKillSignal(pid: number, signal?: NodeJS.Signals): void {
+    try {
+      this.killPid(pid, signal);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === "ESRCH") {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async stopAttachedKernel(
+    pid: number,
+    expectedIdentity: { readonly deviceId: string; readonly boot: string },
+    timeoutMs: number,
+  ): Promise<void> {
+    const client = this.client!;
+
+    const probeTimeoutMs = Math.min(
+      this.options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+      Math.max(100, timeoutMs),
+    );
+    let inspected: KernelInfo;
+    try {
+      inspected = await client.kernel.inspect({
+        signal: AbortSignal.timeout(probeTimeoutMs),
+      });
+    } catch {
+      // Attached kernel is already unreachable; nothing to terminate.
+      return;
+    }
+
+    const currentBoot = parseCursor(inspected.cursor).boot;
+    if (
+      inspected.deviceId !== expectedIdentity.deviceId ||
+      currentBoot !== expectedIdentity.boot
+    ) {
+      // Endpoint identity changed; refuse to terminate an unverified PID.
+      return;
+    }
+
+    if (this.platform === "win32") {
+      this.sendKillSignal(pid);
+    } else {
+      this.sendKillSignal(pid, "SIGTERM");
+    }
+
+    const pollIntervalMs =
+      this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const waitUntilUnreachable = async (waitMs: number): Promise<boolean> => {
+      const deadline = this.now() + waitMs;
+      for (;;) {
+        if (await this.isKernelEndpointUnreachable(client, probeTimeoutMs)) {
+          return true;
+        }
+        const remaining = deadline - this.now();
+        if (remaining <= 0) {
+          return false;
+        }
+        await this.sleep(Math.min(pollIntervalMs, remaining));
+      }
+    };
+
+    const stopped = await waitUntilUnreachable(timeoutMs);
+    if (!stopped && this.platform !== "win32") {
+      this.sendKillSignal(pid, "SIGKILL");
+      await waitUntilUnreachable(Math.min(timeoutMs, 2_000));
+    }
+  }
+
   private async launchOrAttachKernel(
     signal?: AbortSignal,
   ): Promise<KernelInfo> {
@@ -361,7 +513,9 @@ export class L1KernelWatchdog {
       ...(signal ? { signal } : {}),
     });
     if (initialProbe.state === "healthy") {
-      return this.verifyIdentity(client, signal);
+      const info = await this.verifyIdentity(client, signal);
+      this.inheritAttachedPid(info);
+      return info;
     }
 
     return this.spawnAndWaitForReady(signal);
@@ -370,6 +524,8 @@ export class L1KernelWatchdog {
   private async spawnAndWaitForReady(
     signal?: AbortSignal,
   ): Promise<KernelInfo> {
+    this.attachedPid = null;
+    this.attachedIdentity = null;
     const client = this.client!;
     const env = this.options.env ?? process.env;
     const binaryPath = this.options.binaryPath ?? this.resolveBinary(env);
@@ -381,11 +537,14 @@ export class L1KernelWatchdog {
     });
 
     const child = this.spawnProcess(binaryPath, args, {
-      detached: false,
-      stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
+      stdio: "ignore",
       windowsHide: true,
       env,
     });
+    if (typeof child.unref === "function") {
+      child.unref();
+    }
     this.child = child;
 
     const spawnState: { error: Error | null } = { error: null };
@@ -517,8 +676,12 @@ export class L1KernelWatchdog {
         }
         // Confirmed unresponsive after threshold: ensure old child exits before restart.
         await this.terminateCurrentChild();
+        this.attachedPid = null;
+        this.attachedIdentity = null;
       } else {
         this.child = null;
+        this.attachedPid = null;
+        this.attachedIdentity = null;
         this.options.callbacks?.onExited?.(probe.exitCode, probe.signalCode);
       }
 
@@ -558,6 +721,10 @@ export class L1KernelWatchdog {
         consecutiveDisconnects = 0;
         this.state = "healthy";
         this.healthySinceMs = this.now();
+        this.options.callbacks?.onKernelPidChanged?.(
+          this.child?.pid ?? null,
+          info,
+        );
         this.options.callbacks?.onHealthy?.(info);
       } catch {
         // Failed restart attempt; next loop iteration will retry with higher backoff.

@@ -1,13 +1,25 @@
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { deriveKernelEndpoint } from "../src/kernel-host.js";
+import {
+  createKernelClient,
+  deriveKernelEndpoint,
+} from "../src/kernel-host.js";
 import { acquireWorkbenchLock, deriveL1Endpoint } from "../src/l1-endpoint.js";
 import { L1Reconciler, parseCursor } from "../src/l1-reconciler.js";
 import { getL1StorePath, L1Store } from "../src/l1-store.js";
 import { L1TrustMonitor, verifyLaunchGates } from "../src/l1-trust-monitor.js";
 import { L1KernelWatchdog } from "../src/l1-watchdog.js";
+
+const execFileAsync = promisify(execFile);
+const CLI_MAIN_JS = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../dist/main.js",
+);
 
 const SAMPLE_UNTRUSTED_APP_CID =
   "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
@@ -115,7 +127,6 @@ describe(
             store,
             client,
             deviceId: info.deviceId,
-            fallbackPollIntervalMs: 2_000,
             fullSweepIntervalMs: 30_000,
           });
           const scan = await trustMonitor.scanOnce();
@@ -137,6 +148,345 @@ describe(
           await watchdog.stop().catch(() => {});
           store.close();
           await lock.release().catch(() => {});
+          await rm(stateDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "exits foreground host run with code 0 on host stop, propagates L1 errors in CLI, and keeps post-stop host status read-only (ISS-009, ISS-012, ISS-016)",
+      { timeout: 60_000 },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-l1-cli-host-e2e-"),
+        );
+
+        const runCliProc = async (
+          args: string[],
+        ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              process.execPath,
+              [CLI_MAIN_JS, ...args],
+              { timeout: 20_000 },
+            );
+            return { exitCode: 0, stdout, stderr };
+          } catch (err) {
+            const e = err as {
+              code?: number | string;
+              stdout?: string;
+              stderr?: string;
+            };
+            return {
+              exitCode: typeof e.code === "number" ? e.code : 1,
+              stdout: e.stdout ?? "",
+              stderr: e.stderr ?? "",
+            };
+          }
+        };
+
+        const hostChild = spawn(
+          process.execPath,
+          [
+            CLI_MAIN_JS,
+            "--json",
+            "--state-dir",
+            stateDir,
+            "host",
+            "run",
+            "--init-trust",
+          ],
+          { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+        );
+
+        let hostStdout = "";
+        let hostStderr = "";
+        hostChild.stdout.on("data", (chunk: Buffer) => {
+          hostStdout += chunk.toString("utf8");
+        });
+        hostChild.stderr.on("data", (chunk: Buffer) => {
+          hostStderr += chunk.toString("utf8");
+        });
+
+        const hostExited = new Promise<{
+          code: number | null;
+          signal: NodeJS.Signals | null;
+        }>((resolve) => {
+          hostChild.once("exit", (code, signal) => {
+            resolve({ code, signal });
+          });
+        });
+
+        try {
+          // Wait until foreground host run prints its initial JSON status line
+          const readyDeadline = Date.now() + 20_000;
+          while (!hostStdout.includes("\n") && Date.now() < readyDeadline) {
+            if (hostChild.exitCode !== null) {
+              throw new Error(
+                `host run exited prematurely (${String(hostChild.exitCode)}): ${hostStderr}`,
+              );
+            }
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          expect(hostStdout.trim().length).toBeGreaterThan(0);
+
+          // 1. Live host status succeeds
+          const statusLive = await runCliProc([
+            "--json",
+            "--state-dir",
+            stateDir,
+            "host",
+            "status",
+          ]);
+          expect(statusLive.exitCode).toBe(0);
+          expect(
+            (JSON.parse(statusLive.stdout) as { watchdog: { state: string } })
+              .watchdog.state,
+          ).toBe("healthy");
+
+          // 2. ISS-009: L1 business error propagates with real error code (not OPERATION_FAILED / lock held)
+          const svcErr = await runCliProc([
+            "--json",
+            "--state-dir",
+            stateDir,
+            "service",
+            "start",
+            "does-not-exist",
+          ]);
+          expect(svcErr.exitCode).toBe(1);
+          const svcErrJson = JSON.parse(svcErr.stdout) as {
+            error: { code: string; message: string };
+          };
+          expect(svcErrJson.error.code).toBe("SERVICE_NOT_FOUND");
+
+          // 3. ISS-012: host stop cleanly shuts down foreground host run with exit code 0
+          const stopRes = await runCliProc([
+            "--json",
+            "--state-dir",
+            stateDir,
+            "host",
+            "stop",
+          ]);
+          expect(stopRes.exitCode).toBe(0);
+          expect(JSON.parse(stopRes.stdout)).toEqual({ stopping: true });
+
+          const exitInfo = await hostExited;
+          expect(exitInfo.code).toBe(0);
+          expect(hostStderr).not.toContain("unsettled top-level await");
+
+          // 4. ISS-016: post-stop host status is strictly read-only, exits 1 with HOST_NOT_RUNNING,
+          // and preserves shutdownFence=true without spawning a new host
+          const statusAfterStop = await runCliProc([
+            "--json",
+            "--state-dir",
+            stateDir,
+            "host",
+            "status",
+          ]);
+          expect(statusAfterStop.exitCode).toBe(1);
+          expect(
+            (
+              JSON.parse(statusAfterStop.stdout) as {
+                error: { code: string };
+              }
+            ).error.code,
+          ).toBe("HOST_NOT_RUNNING");
+
+          const store = new L1Store(getL1StorePath(stateDir));
+          expect(store.getWorkspace()?.shutdownFence).toBe(true);
+          store.close();
+        } finally {
+          if (hostChild.exitCode === null && hostChild.signalCode === null) {
+            hostChild.kill();
+            await hostExited;
+          }
+          await rm(stateDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "terminates attached managed L0 with zero residual processes on host stop after L1 crash-restart (ISS-018)",
+      { timeout: 60_000 },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-l1-attach-stop-e2e-"),
+        );
+
+        const runCliProc = async (
+          args: string[],
+        ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              process.execPath,
+              [CLI_MAIN_JS, ...args],
+              { timeout: 20_000 },
+            );
+            return { exitCode: 0, stdout, stderr };
+          } catch (err) {
+            const e = err as {
+              code?: number | string;
+              stdout?: string;
+              stderr?: string;
+            };
+            return {
+              exitCode: typeof e.code === "number" ? e.code : 1,
+              stdout: e.stdout ?? "",
+              stderr: e.stderr ?? "",
+            };
+          }
+        };
+
+        const spawnForegroundHost = () => {
+          const child = spawn(
+            process.execPath,
+            [
+              CLI_MAIN_JS,
+              "--json",
+              "--state-dir",
+              stateDir,
+              "host",
+              "run",
+              "--init-trust",
+            ],
+            { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+          });
+          child.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+          });
+          const exited = new Promise<{
+            code: number | null;
+            signal: NodeJS.Signals | null;
+          }>((resolve) => {
+            child.once("exit", (code, signal) => {
+              resolve({ code, signal });
+            });
+          });
+          const waitReady = async () => {
+            const deadline = Date.now() + 20_000;
+            while (!stdout.includes("\n") && Date.now() < deadline) {
+              if (child.exitCode !== null) {
+                throw new Error(
+                  `host run exited prematurely (${String(child.exitCode)}): ${stderr}`,
+                );
+              }
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            const firstLine = stdout.split("\n")[0]?.trim() ?? "";
+            return JSON.parse(firstLine) as {
+              deviceId: string;
+              kernel: { cursor: string };
+              watchdog: { state: string; pid: number | null };
+            };
+          };
+          return {
+            child,
+            exited,
+            waitReady,
+            getStderr: () => stderr,
+          };
+        };
+
+        const host1 = spawnForegroundHost();
+        let host2: ReturnType<typeof spawnForegroundHost> | null = null;
+        let l0Pid: number | null = null;
+
+        try {
+          const status1 = await host1.waitReady();
+          const boot1 = parseCursor(status1.kernel.cursor).boot;
+          l0Pid = status1.watchdog.pid;
+          expect(l0Pid).toBeTypeOf("number");
+          expect(l0Pid!).toBeGreaterThan(0);
+
+          // 1. Kill ONLY L1 host1 PID (simulate abrupt L1 crash) -> L0 must remain alive
+          if (process.platform === "win32") {
+            host1.child.kill();
+          } else {
+            host1.child.kill("SIGKILL");
+          }
+          await host1.exited;
+          await new Promise((r) => setTimeout(r, 300));
+
+          const directKernel = createKernelClient(stateDir);
+          const inspectedAfterCrash = await directKernel.kernel.inspect({
+            signal: AbortSignal.timeout(3_000),
+          });
+          expect(parseCursor(inspectedAfterCrash.cursor).boot).toBe(boot1);
+          expect(inspectedAfterCrash.deviceId).toBe(status1.deviceId);
+
+          // 2. Restart L1 on same stateDir -> attaches to same L0 boot & inherits managed L0 PID
+          host2 = spawnForegroundHost();
+          const status2 = await host2.waitReady();
+          expect(parseCursor(status2.kernel.cursor).boot).toBe(boot1);
+          expect(status2.watchdog.state).toBe("healthy");
+          expect(status2.watchdog.pid).toBe(l0Pid);
+
+          // 3. Normal host stop -> L1 exits 0 AND attached L0 is terminated with unreachable endpoint
+          const stopRes = await runCliProc([
+            "--json",
+            "--state-dir",
+            stateDir,
+            "host",
+            "stop",
+          ]);
+          expect(stopRes.exitCode).toBe(0);
+          expect(JSON.parse(stopRes.stdout)).toEqual({ stopping: true });
+
+          const host2Exit = await host2.exited;
+          expect(host2Exit.code).toBe(0);
+          expect(host2.getStderr()).not.toContain("unsettled top-level await");
+
+          await expect(
+            directKernel.kernel.ping({ signal: AbortSignal.timeout(1_500) }),
+          ).rejects.toThrow();
+
+          // Confirm original L0 OS PID has exited
+          let pidStillAlive = false;
+          try {
+            process.kill(l0Pid!, 0);
+            pidStillAlive = true;
+          } catch {
+            pidStillAlive = false;
+          }
+          expect(pidStillAlive).toBe(false);
+
+          const store = new L1Store(getL1StorePath(stateDir));
+          try {
+            const ws = store.getWorkspace();
+            expect(ws?.shutdownFence).toBe(true);
+            expect(ws?.kernelPid).toBeNull();
+          } finally {
+            store.close();
+          }
+        } finally {
+          if (
+            host1.child.exitCode === null &&
+            host1.child.signalCode === null
+          ) {
+            host1.child.kill();
+            await host1.exited;
+          }
+          if (
+            host2 &&
+            host2.child.exitCode === null &&
+            host2.child.signalCode === null
+          ) {
+            host2.child.kill();
+            await host2.exited;
+          }
+          if (l0Pid !== null) {
+            try {
+              process.kill(l0Pid, 0);
+              process.kill(l0Pid);
+            } catch {
+              // Already exited.
+            }
+          }
           await rm(stateDir, { recursive: true, force: true });
         }
       },

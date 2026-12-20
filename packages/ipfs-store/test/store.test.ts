@@ -1529,6 +1529,12 @@ test(
     });
 
     // Gateway hints work even when IpfsStore has no default gateway configured.
+    // Lazy loading is covered separately; HTTP deadlines must not include module transforms.
+    await Promise.all([
+      import("@helia/http"),
+      import("@helia/block-brokers"),
+      import("@helia/routers"),
+    ]);
     const remoteBytes = Buffer.from("fetched-via-hint-only");
     const remoteCid = CID.createV1(0x55, await sha256.digest(remoteBytes));
     const server = createServer((_req, res) => {

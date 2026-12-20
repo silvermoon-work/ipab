@@ -1,8 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
   KernelApiError,
+  type Cursor,
   type KernelClient,
   type KernelSseEvent,
+  type TrustChangedEvent,
   type Verdict,
 } from "@ipab/kernel-client";
 import type {
@@ -42,11 +44,7 @@ export interface LaunchGateRequest {
   readonly contractVersion?: string;
 }
 
-export interface TrustChangedTrigger {
-  readonly revision?: string;
-  readonly epoch?: string;
-  readonly generation?: string;
-}
+export type TrustChangedTrigger = Partial<TrustChangedEvent>;
 
 export interface TrustScanSummary {
   readonly evaluatedAppCids: readonly string[];
@@ -56,22 +54,17 @@ export interface TrustScanSummary {
   readonly revokedGrantIds: readonly string[];
 }
 
-export type TrustMonitorMode = "sse" | "fallback_poll";
-
 export interface L1TrustMonitorOptions {
   readonly store: L1Store;
   readonly client: Pick<KernelClient, "trust" | "session" | "subscribeEvents">;
   readonly deviceId: string;
-  readonly fallbackPollIntervalMs?: number;
   readonly fullSweepIntervalMs?: number;
   readonly reconnectDelayMs?: number;
   readonly onTrustUnavailableChanged?: (unavailable: boolean) => void;
   readonly onScanCompleted?: (summary: TrustScanSummary) => void;
-  readonly onModeChanged?: (mode: TrustMonitorMode) => void;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-const DEFAULT_FALLBACK_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_FULL_SWEEP_INTERVAL_MS = 30_000;
 const DEFAULT_RECONNECT_DELAY_MS = 500;
 const ACTIVE_RUN_STATUSES = [
@@ -79,6 +72,7 @@ const ACTIVE_RUN_STATUSES = [
   "starting",
   "running",
   "stopping",
+  "start_unknown",
 ] as const;
 
 function argvEquals(a: readonly string[], b: readonly string[]): boolean {
@@ -185,8 +179,8 @@ export async function verifyLaunchGates(
 
 /**
  * Real-time trust revocation monitor & immediate kill-switch.
- * - Supports `trust.changed` SSE topic with coalesced serial scans by deduplicated `appCid`.
- * - Auto-degrades to `session.stateChanged` + 2s periodic `trust.evaluate` fallback on L0 0.1.0 (`400`).
+ * - Subscribes to strongly-typed `trust.changed` & `session.stateChanged` SSE topics with cursor resume.
+ * - Recovers from `409 events.invalidCursor` gaps and reconnects by resetting cursor and triggering a full scan.
  * - Always retains a 30s full re-verification sweep.
  * - Separates `trust.unavailable` (pauses launches, never kills) from confirmed revocation/staleness (immediate `session.kill`).
  */
@@ -197,7 +191,6 @@ export class L1TrustMonitor {
     "trust" | "session" | "subscribeEvents"
   >;
   private readonly deviceId: string;
-  private readonly fallbackPollIntervalMs: number;
   private readonly fullSweepIntervalMs: number;
   private readonly reconnectDelayMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -205,10 +198,7 @@ export class L1TrustMonitor {
     ((unavailable: boolean) => void) | undefined;
   private readonly onScanCompleted:
     ((summary: TrustScanSummary) => void) | undefined;
-  private readonly onModeChanged:
-    ((mode: TrustMonitorMode) => void) | undefined;
 
-  private mode: TrustMonitorMode = "sse";
   private trustUnavailable = false;
   private abortController: AbortController | null = null;
   private backgroundTasks: Promise<void>[] = [];
@@ -221,8 +211,6 @@ export class L1TrustMonitor {
     this.store = options.store;
     this.client = options.client;
     this.deviceId = options.deviceId;
-    this.fallbackPollIntervalMs =
-      options.fallbackPollIntervalMs ?? DEFAULT_FALLBACK_POLL_INTERVAL_MS;
     this.fullSweepIntervalMs =
       options.fullSweepIntervalMs ?? DEFAULT_FULL_SWEEP_INTERVAL_MS;
     this.reconnectDelayMs =
@@ -230,11 +218,6 @@ export class L1TrustMonitor {
     this.sleep = options.sleep ?? defaultSleep;
     this.onTrustUnavailableChanged = options.onTrustUnavailableChanged;
     this.onScanCompleted = options.onScanCompleted;
-    this.onModeChanged = options.onModeChanged;
-  }
-
-  getMode(): TrustMonitorMode {
-    return this.mode;
   }
 
   isTrustUnavailable(): boolean {
@@ -245,6 +228,7 @@ export class L1TrustMonitor {
     if (this.abortController) return;
     const ac = new AbortController();
     this.abortController = ac;
+    void this.triggerScan();
     this.backgroundTasks = [
       this.runEventLoop(ac.signal),
       this.runFullSweepLoop(ac.signal),
@@ -450,51 +434,41 @@ export class L1TrustMonitor {
     }
   }
 
-  private setMode(mode: TrustMonitorMode): void {
-    if (this.mode !== mode) {
-      this.mode = mode;
-      this.onModeChanged?.(mode);
-    }
-  }
-
   private async runEventLoop(signal: AbortSignal): Promise<void> {
-    let fallbackPollTask: Promise<void> | null = null;
+    let lastCursor: Cursor | undefined;
+    let isReconnect = false;
 
     while (!this.isAborted(signal)) {
-      const topics =
-        this.mode === "sse"
-          ? ["trust.changed", "session.stateChanged"]
-          : ["session.stateChanged"];
-
+      let needsReconnectScan = isReconnect;
       try {
         for await (const ev of this.client.subscribeEvents({
-          topics,
+          topics: ["trust.changed", "session.stateChanged"],
           sessions: ["*"],
+          ...(lastCursor !== undefined ? { lastEventId: lastCursor } : {}),
           signal,
         })) {
           if (this.isAborted(signal)) break;
-          const eventName = (ev as { event: string }).event;
-          if (eventName === "trust.changed") {
-            const payload = (ev as { data?: TrustChangedTrigger }).data;
-            void this.triggerScan(payload);
-          } else {
-            this.handleSessionEvent(ev);
+          if (needsReconnectScan) {
+            needsReconnectScan = false;
+            void this.triggerScan();
           }
+          this.handleSseEvent(ev);
+          lastCursor = ev.id;
         }
       } catch (err) {
         if (this.isAborted(signal)) break;
         if (
-          this.mode === "sse" &&
           err instanceof KernelApiError &&
-          (err.httpStatus === 400 || err.code === "protocol.invalidRequest")
+          err.code === "events.invalidCursor"
         ) {
-          // L0 0.1.0 transitional degradation: switch to session.stateChanged + 2s polling fallback.
-          this.setMode("fallback_poll");
-          fallbackPollTask ??= this.runFallbackPollLoop(signal);
+          lastCursor = undefined;
+          isReconnect = true;
+          void this.triggerScan();
           continue;
         }
       }
 
+      isReconnect = true;
       if (this.isAborted(signal)) break;
       try {
         await this.sleep(this.reconnectDelayMs, signal);
@@ -502,34 +476,18 @@ export class L1TrustMonitor {
         break;
       }
     }
-
-    if (fallbackPollTask) {
-      await Promise.allSettled([fallbackPollTask]);
-    }
   }
 
-  private handleSessionEvent(ev: KernelSseEvent): void {
+  private handleSseEvent(ev: KernelSseEvent): void {
+    if (ev.event === "trust.changed") {
+      void this.triggerScan(ev.data);
+      return;
+    }
     if (
       ev.event === "session.stateChanged" &&
       ev.data.state.kind === "running"
     ) {
       void this.triggerScan();
-    }
-  }
-
-  private async runFallbackPollLoop(signal: AbortSignal): Promise<void> {
-    while (!this.isAborted(signal)) {
-      try {
-        await this.triggerScan();
-      } catch {
-        // Ignore transient poll errors; next tick will retry.
-      }
-      if (this.isAborted(signal)) break;
-      try {
-        await this.sleep(this.fallbackPollIntervalMs, signal);
-      } catch {
-        break;
-      }
     }
   }
 

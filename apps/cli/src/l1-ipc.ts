@@ -197,6 +197,7 @@ export class L1IpcServer {
       server.close(() => {
         resolve();
       });
+      server.closeIdleConnections();
     });
     if (process.platform !== "win32") {
       await unlink(this.endpoint).catch(() => {});
@@ -372,6 +373,13 @@ export class L1IpcClient {
     opts?: L1IpcCallOptions,
   ): Promise<ServiceView> {
     return this.request("POST", "/v1/services/enable", { serviceId }, opts);
+  }
+
+  serviceAuthorize(
+    serviceId: string,
+    opts?: L1IpcCallOptions,
+  ): Promise<ServiceView> {
+    return this.request("POST", "/v1/services/authorize", { serviceId }, opts);
   }
 
   serviceDisable(

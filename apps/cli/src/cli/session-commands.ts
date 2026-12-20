@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { HostError, syntax } from "../host-error.js";
 import { appInspect, bindingResolve } from "../kernel-content.js";
 import { L1Host } from "../l1-host.js";
-import { L1IpcClient } from "../l1-ipc.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import {
   formatOsServiceSpecHuman,
@@ -31,36 +31,103 @@ function parseNonNegInt(raw: unknown, flag: string): number {
   return Number(raw);
 }
 
+function parseOptionalPosInt(raw: unknown, flag: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const val = parseNonNegInt(raw, flag);
+  if (val <= 0) {
+    syntax(`Invalid ${flag}; expected a positive integer.`);
+  }
+  return val;
+}
+
+async function resolveJwsInput(raw: string): Promise<string> {
+  try {
+    const content = await readFile(raw, "utf8");
+    return content.trim();
+  } catch {
+    return raw.trim();
+  }
+}
+
 export async function runSessionCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
-  const { parsed, env, stateDir, emit, withKernel, withL1, first, second } =
-    ctx;
+  const {
+    parsed,
+    env,
+    stateDir,
+    emit,
+    withKernel,
+    withL1,
+    withDirectL1,
+    first,
+    second,
+  } = ctx;
   const cmd = parsed.path;
 
   // ── host ──
   if (cmd === "host run") {
+    const trustRoot =
+      typeof parsed.options["trust-root"] === "string"
+        ? parsed.options["trust-root"]
+        : undefined;
+    const nodeBin =
+      typeof parsed.options["node-bin"] === "string"
+        ? parsed.options["node-bin"]
+        : undefined;
+    const leaseTtlMs = parseOptionalPosInt(
+      parsed.options["lease-ttl-ms"],
+      "--lease-ttl-ms",
+    );
+    const maxBackgroundActivities = parseOptionalPosInt(
+      parsed.options["max-bg-activities"],
+      "--max-bg-activities",
+    );
+    const backgroundIdleTtlMs = parseOptionalPosInt(
+      parsed.options["bg-idle-ttl-ms"],
+      "--bg-idle-ttl-ms",
+    );
+    const maintenanceIntervalMs =
+      parsed.options["maintenance-interval-ms"] !== undefined
+        ? parseNonNegInt(
+            parsed.options["maintenance-interval-ms"],
+            "--maintenance-interval-ms",
+          )
+        : undefined;
+    const activityOptions = {
+      ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+      ...(maxBackgroundActivities !== undefined
+        ? { maxBackgroundActivities }
+        : {}),
+      ...(backgroundIdleTtlMs !== undefined ? { backgroundIdleTtlMs } : {}),
+    };
     const host = new L1Host({
       stateDir,
       env,
       initTrust: Boolean(parsed.options["init-trust"]),
+      ...(trustRoot !== undefined ? { trustRoot } : {}),
+      ...(nodeBin !== undefined ? { nodeBin } : {}),
+      ...(maintenanceIntervalMs !== undefined ? { maintenanceIntervalMs } : {}),
+      ...(Object.keys(activityOptions).length > 0 ? { activityOptions } : {}),
     });
     const status = await host.start();
     emit(status, `L1 host listening on ${status.endpoint}`);
-    await new Promise<void>((resolve) => {
-      const shutdown = () => {
-        process.off("SIGINT", shutdown);
-        process.off("SIGTERM", shutdown);
-        void host.stop().finally(resolve);
-      };
-      process.on("SIGINT", shutdown);
-      process.on("SIGTERM", shutdown);
-    });
+    const onSignal = () => {
+      void host.stop();
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    try {
+      await host.waitForStop();
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
     return 0;
   }
 
   if (cmd === "host status") {
-    const status = await withL1((client) => client.hostStatus());
+    const status = await withDirectL1((client) => client.hostStatus());
     emit(
       status,
       [
@@ -75,8 +142,7 @@ export async function runSessionCommand(
   }
 
   if (cmd === "host stop") {
-    const client = new L1IpcClient({ stateDir });
-    const res = await client.hostShutdown();
+    const res = await withDirectL1((client) => client.hostShutdown());
     emit(res, "L1 host shutdown requested.");
     return 0;
   }
@@ -97,6 +163,14 @@ export async function runSessionCommand(
       typeof parsed.options.account === "string"
         ? parsed.options.account
         : undefined;
+    const trustRoot =
+      typeof parsed.options["trust-root"] === "string"
+        ? parsed.options["trust-root"]
+        : undefined;
+    const nodeBin =
+      typeof parsed.options["node-bin"] === "string"
+        ? parsed.options["node-bin"]
+        : undefined;
     const spec = generateOsServiceSpec({
       stateDir,
       env,
@@ -104,6 +178,8 @@ export async function runSessionCommand(
       ...(platform !== undefined ? { platform } : {}),
       ...(execPath !== undefined ? { execPath } : {}),
       ...(serviceAccount !== undefined ? { serviceAccount } : {}),
+      ...(trustRoot !== undefined ? { trustRoot } : {}),
+      ...(nodeBin !== undefined ? { nodeBin } : {}),
     });
     emit(spec, formatOsServiceSpecHuman(spec));
     return 0;
@@ -172,6 +248,12 @@ export async function runSessionCommand(
   if (cmd === "service enable") {
     const view = await withL1((client) => client.serviceEnable(first!));
     emit(view, `Enabled service ${view.service.serviceId}`);
+    return 0;
+  }
+
+  if (cmd === "service authorize") {
+    const view = await withL1((client) => client.serviceAuthorize(first!));
+    emit(view, `Authorized service ${view.service.serviceId}`);
     return 0;
   }
 
@@ -292,12 +374,38 @@ export async function runSessionCommand(
       typeof parsed.options.participant === "string"
         ? parsed.options.participant
         : `cli-${process.pid}`;
+    const leaseTtlMs = parseOptionalPosInt(
+      parsed.options["lease-ttl-ms"],
+      "--lease-ttl-ms",
+    );
     const att = await withL1((client) =>
-      client.activityAttach({ activityId: first!, participantId }),
+      client.activityAttach({
+        activityId: first!,
+        participantId,
+        ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+      }),
     );
     emit(
       att,
       `Attached ${att.attachmentId} to ${att.activityId} (expires ${att.expiresAt})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session heartbeat") {
+    const leaseTtlMs = parseOptionalPosInt(
+      parsed.options["lease-ttl-ms"],
+      "--lease-ttl-ms",
+    );
+    const att = await withL1((client) =>
+      client.activityHeartbeat({
+        attachmentId: first!,
+        ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+      }),
+    );
+    emit(
+      att,
+      `Renewed ${att.attachmentId} for ${att.activityId} (expires ${att.expiresAt})`,
     );
     return 0;
   }
@@ -326,6 +434,42 @@ export async function runSessionCommand(
       view,
       `Killed activity ${view.activity.activityId} (lifecycle=${view.activity.lifecycle})`,
     );
+    return 0;
+  }
+
+  if (cmd === "session request") {
+    const rawPayload = second!;
+    const data = parsed.options.base64url
+      ? rawPayload
+      : Buffer.from(rawPayload, "utf8").toString("base64url");
+    const timeoutMilliseconds = parseOptionalPosInt(
+      parsed.options.timeout,
+      "--timeout",
+    );
+    const res = await withL1((client) =>
+      client.activityRequest({
+        activityId: first!,
+        payload: { data },
+        ...(timeoutMilliseconds !== undefined ? { timeoutMilliseconds } : {}),
+      }),
+    );
+    const decoded = Buffer.from(res.data, "base64url").toString("utf8");
+    emit({ data: res.data, text: decoded }, decoded);
+    return 0;
+  }
+
+  if (cmd === "session notify") {
+    const rawPayload = second!;
+    const data = parsed.options.base64url
+      ? rawPayload
+      : Buffer.from(rawPayload, "utf8").toString("base64url");
+    await withL1((client) =>
+      client.activityNotify({
+        activityId: first!,
+        payload: { data },
+      }),
+    );
+    emit({ notified: true, activityId: first! }, `Notified ${first!}`);
     return 0;
   }
 
@@ -433,6 +577,10 @@ export async function runSessionCommand(
       typeof parsed.options.participant === "string"
         ? parsed.options.participant
         : `cli-${process.pid}`;
+    const leaseTtlMs = parseOptionalPosInt(
+      parsed.options["lease-ttl-ms"],
+      "--lease-ttl-ms",
+    );
     const res = await withL1((client) =>
       client.activityOpen({
         appCid,
@@ -441,6 +589,7 @@ export async function runSessionCommand(
         singleton: Boolean(parsed.options.singleton),
         forceNew: Boolean(parsed.options["force-new"]),
         participantId,
+        ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
       }),
     );
     emit(
@@ -458,6 +607,10 @@ export async function runSessionCommand(
       typeof parsed.options.participant === "string"
         ? parsed.options.participant
         : `cli-${process.pid}`;
+    const leaseTtlMs = parseOptionalPosInt(
+      parsed.options["lease-ttl-ms"],
+      "--lease-ttl-ms",
+    );
     const res = await withL1((client) =>
       client.activityOpen({
         appCid: app.cid,
@@ -466,6 +619,7 @@ export async function runSessionCommand(
         singleton: Boolean(parsed.options.singleton),
         forceNew: Boolean(parsed.options["force-new"]),
         participantId,
+        ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
       }),
     );
     emit(
@@ -515,6 +669,20 @@ export async function runSessionCommand(
       client.trustList({ appCid: first!, deviceId, after, limit }),
     );
     emit(evidence, JSON.stringify(evidence, null, 2));
+    return 0;
+  }
+
+  if (cmd === "trust install") {
+    const roster = await resolveJwsInput(first!);
+    const authority = await withL1((client) => client.trustInstall({ roster }));
+    emit(authority, JSON.stringify(authority, null, 2));
+    return 0;
+  }
+
+  if (cmd === "trust apply") {
+    const decision = await resolveJwsInput(first!);
+    const res = await withL1((client) => client.trustApply({ decision }));
+    emit(res, `Applied decision (changed=${String(res.changed)})`);
     return 0;
   }
 

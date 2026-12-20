@@ -3,8 +3,9 @@ import type { KernelClient } from "@ipab/kernel-client";
 import { stateLocation } from "./config.js";
 import { HostError, object } from "./host-error.js";
 import { withKernelClient } from "./kernel-content.js";
-import { withL1HostClient } from "./l1-host.js";
-import type { L1IpcClient } from "./l1-ipc.js";
+import type { DeriveL1EndpointDeps } from "./l1-endpoint.js";
+import { isL1TransportUnavailableError, withL1HostClient } from "./l1-host.js";
+import { L1IpcClient, L1IpcError } from "./l1-ipc.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
 import type { CliCommandContext } from "./cli/context.js";
 import { runDirectCommand } from "./cli/direct-commands.js";
@@ -18,6 +19,7 @@ export { help, parse, processIO, type IO, type Parsed };
 export interface RunCliOptions {
   readonly kernelClient?: KernelClient;
   readonly l1Client?: L1IpcClient;
+  readonly l1EndpointDeps?: DeriveL1EndpointDeps;
 }
 
 async function performCli(
@@ -68,7 +70,42 @@ async function performCli(
       if (options.l1Client) {
         return fn(options.l1Client);
       }
-      return withL1HostClient({ stateDir, env }, (client) => fn(client));
+      return withL1HostClient(
+        {
+          stateDir,
+          env,
+          ...(options.l1EndpointDeps
+            ? { endpointDeps: options.l1EndpointDeps }
+            : {}),
+        },
+        (client) => fn(client),
+      );
+    };
+    const withDirectL1 = async <T>(
+      fn: (client: L1IpcClient) => Promise<T>,
+    ): Promise<T> => {
+      const client =
+        options.l1Client ??
+        new L1IpcClient({
+          stateDir,
+          ...(options.l1EndpointDeps
+            ? { endpointDeps: options.l1EndpointDeps }
+            : {}),
+        });
+      try {
+        return await fn(client);
+      } catch (err) {
+        if (isL1TransportUnavailableError(err)) {
+          throw new HostError(
+            `L1 host is not running for state directory "${stateDir}".`,
+            1,
+            "HOST_NOT_RUNNING",
+            "state",
+            { stateDir, endpoint: client.endpoint },
+          );
+        }
+        throw err;
+      }
     };
 
     const ctx: CliCommandContext = {
@@ -79,6 +116,7 @@ async function performCli(
       emit,
       withKernel,
       withL1,
+      withDirectL1,
       first: parsed.positional[0],
       second: parsed.positional[1],
     };
@@ -97,6 +135,22 @@ async function performCli(
 
     throw new HostError(`Unhandled command "${parsed.path}".`);
   } catch (cause) {
+    if (cause instanceof L1IpcError) {
+      if (jsonOutput) {
+        io.out(
+          JSON.stringify({
+            error: {
+              code: cause.code,
+              message: cause.message,
+              ...(cause.details ? { details: cause.details } : {}),
+            },
+          }),
+        );
+      } else {
+        io.err(`Error: ${cause.message}`);
+      }
+      return 1;
+    }
     const hostError =
       cause instanceof HostError
         ? cause
@@ -107,6 +161,7 @@ async function performCli(
           error: {
             code: hostError.code,
             message: hostError.message,
+            ...(hostError.details ? { details: hostError.details } : {}),
           },
         }),
       );

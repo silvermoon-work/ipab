@@ -145,6 +145,10 @@ export async function stopKernelProcess(
   assertPositiveFinite(timeoutMs, "shutdownTimeoutMs");
   const platform = options.platform ?? process.platform;
 
+  if (typeof child.ref === "function") {
+    child.ref();
+  }
+
   const exited = new Promise<void>((resolve) => {
     const onDone = (): void => {
       child.off("exit", onDone);

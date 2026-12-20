@@ -437,10 +437,58 @@ describe(
           approvedBarrier: "b1",
         });
         expect(autoRun.runId.length).toBeGreaterThan(0);
+
+        // kernel_pid persistence & updateWorkspaceState
+        const withPid = store.bindWorkspace({
+          stateHash: "h1",
+          deviceId: "dev-1",
+          workbenchRunId: "wb-3",
+          kernelBoot: "boot-2",
+          kernelPid: 43210,
+        });
+        expect(withPid.workspace.kernelPid).toBe(43210);
+        const clearedPid = store.updateWorkspaceState({ kernelPid: null });
+        expect(clearedPid.kernelPid).toBeNull();
       } finally {
         store.close();
         // Idempotent close
         store.close();
+      }
+    });
+
+    it("migrates legacy workspace table without kernel_pid column transparently (ISS-018)", async () => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-store-mig-"));
+      const dbPath = path.join(dir, "legacy.sqlite");
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE workspace (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          state_hash TEXT NOT NULL,
+          device_id TEXT NOT NULL,
+          workbench_run_id TEXT NOT NULL,
+          kernel_boot TEXT,
+          last_cursor TEXT,
+          trust_pending_revision TEXT,
+          shutdown_fence INTEGER NOT NULL DEFAULT 0 CHECK (shutdown_fence IN (0, 1)),
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO workspace (id, state_hash, device_id, workbench_run_id, kernel_boot, shutdown_fence, updated_at)
+        VALUES (1, 'h-legacy', 'dev-legacy', 'wb-legacy', 'boot-legacy', 0, '2026-12-20T00:00:00.000Z');
+      `);
+      legacyDb.close();
+
+      const store = new L1Store(dbPath);
+      try {
+        const ws = store.getWorkspace();
+        expect(ws?.stateHash).toBe("h-legacy");
+        expect(ws?.kernelBoot).toBe("boot-legacy");
+        expect(ws?.kernelPid).toBeNull();
+        const updated = store.updateWorkspaceState({ kernelPid: 9876 });
+        expect(updated.kernelPid).toBe(9876);
+      } finally {
+        store.close();
+        await rm(dir, { recursive: true, force: true });
       }
     });
   },

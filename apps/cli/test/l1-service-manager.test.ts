@@ -187,13 +187,12 @@ describe(
           ServiceManagerError,
         );
 
-        // enable sets enabled=true without immediately launching
-        const enabled = mgr.enable("indexer");
+        // enable evaluates L0 trust, sets enabled=true, and issues a launch_grant without launching
+        const enabled = await mgr.enable("indexer");
         expect(enabled.service.enabled).toBe(true);
         expect(enabled.service.desired).toBe("stopped");
+        expect(enabled.activeGrant).not.toBeNull();
         expect(mock.startedSessions).toHaveLength(0);
-
-        grantService(store, "indexer", "bafyapp1", ["--watch"]);
 
         // Full boot (new workbenchRunId) starts enabled services
         const boot1 = await mgr.reconcileBoot("wb-1");
@@ -290,7 +289,7 @@ describe(
             startedAt: new Date(nowMs - 5_000).toISOString(),
             endedAt: new Date(nowMs).toISOString(),
           });
-          const view = mgr.handleRunExited(active.runId)!;
+          const view = (await mgr.handleRunExited(active.runId))!;
           if (i < 5) {
             expect(view.runtime.status).toBe("retrying");
             expect(view.runtime.nextRetryAt).not.toBeNull();
@@ -323,7 +322,7 @@ describe(
             startedAt: new Date(nowMs - 130_000).toISOString(),
             endedAt: new Date(nowMs).toISOString(),
           });
-          const view = mgr.handleRunExited(active.runId)!;
+          const view = (await mgr.handleRunExited(active.runId))!;
           if (i < 8) {
             expect(view.runtime.status).toBe("retrying");
             nowMs = Date.parse(view.runtime.nextRetryAt!) + 1;
@@ -344,7 +343,7 @@ describe(
           startedAt: new Date(nowMs - 2_000).toISOString(),
           endedAt: new Date(nowMs).toISOString(),
         });
-        mgr.handleRunExited(runFail.runId);
+        await mgr.handleRunExited(runFail.runId);
         expect(mgr.inspect("worker").runtime.consecutiveFailures).toBe(1);
 
         // Advance past retry due time and let tick() restart it
@@ -447,7 +446,7 @@ describe(
         const run = mgrOk.inspect("svc-ok").activeRun!;
         await mgrOk.shutdownAll();
         expect(store.getRun(run.runId)?.stopIntent).toBe("shutdown");
-        const afterExit = mgrOk.handleRunExited(run.runId);
+        const afterExit = await mgrOk.handleRunExited(run.runId);
         expect(afterExit?.runtime.status).toBe("stopped");
         expect(afterExit?.runtime.consecutiveFailures).toBe(0);
 
@@ -465,9 +464,9 @@ describe(
           exitKind: "code",
           exitCode: 1,
         });
-        expect(mgrOk.handleRunExited(runNever.runId)?.runtime.status).toBe(
-          "stopped",
-        );
+        expect(
+          (await mgrOk.handleRunExited(runNever.runId))?.runtime.status,
+        ).toBe("stopped");
 
         mgrOk.register({
           serviceId: "svc-clean",
@@ -482,17 +481,17 @@ describe(
           exitKind: "code",
           exitCode: 0,
         });
-        expect(mgrOk.handleRunExited(runClean.runId)?.runtime.status).toBe(
-          "stopped",
-        );
+        expect(
+          (await mgrOk.handleRunExited(runClean.runId))?.runtime.status,
+        ).toBe("stopped");
 
         // Stale generation exit and trust_revoke exit never trigger self-healing
         await mgrOk.start("svc-ok");
         const oldRun = mgrOk.inspect("svc-ok").activeRun!;
         await mgrOk.restart("svc-ok");
-        expect(mgrOk.handleRunExited(oldRun.runId)?.runtime.status).toBe(
-          "running",
-        );
+        expect(
+          (await mgrOk.handleRunExited(oldRun.runId))?.runtime.status,
+        ).toBe("running");
 
         // KernelApiError on session.start counts as crash failure
         const rejMock = createMockKernelClient({
@@ -559,7 +558,7 @@ describe(
         expect(() => mgrOk.inspect("does-not-exist")).toThrow(
           ServiceManagerError,
         );
-        expect(mgrOk.handleRunExited("missing-run")).toBeNull();
+        expect(await mgrOk.handleRunExited("missing-run")).toBeNull();
 
         // stopIntent='trust_revoke' calls session.kill and sets blocked_trust
         mgrOk.register({ serviceId: "svc-revoke", appCid: "bafyapp1" });
@@ -571,13 +570,20 @@ describe(
         expect(mgrOk.inspect("svc-revoke").runtime.status).toBe(
           "blocked_trust",
         );
-        expect(mgrOk.handleRunExited(revRun.runId)?.runtime.status).toBe(
-          "blocked_trust",
-        );
+        expect(
+          (await mgrOk.handleRunExited(revRun.runId))?.runtime.status,
+        ).toBe("blocked_trust");
 
         // reconcileBoot skips blocked_trust / already-running and captures start errors
         mgrOk.register({ serviceId: "svc-nogrant", appCid: "bafyapp1" });
-        mgrOk.enable("svc-nogrant");
+        store.upsertService({
+          serviceId: "svc-nogrant",
+          appCid: "bafyapp1",
+          argvTemplate: [],
+          restartPolicy: "on-failure",
+          enabled: true,
+          desired: "stopped",
+        });
         const bootErr = await mgrOk.reconcileBoot("wb-err-boot");
         expect(bootErr.errors["svc-nogrant"]).toBeTruthy();
 
@@ -600,7 +606,9 @@ describe(
           startedAt: "2026-12-20T00:00:00.000Z",
           endedAt: "2026-12-20T00:06:00.000Z",
         });
-        const afterStableExit = mgrOk.handleRunExited(stableExitRun.runId)!;
+        const afterStableExit = (await mgrOk.handleRunExited(
+          stableExitRun.runId,
+        ))!;
         // Reset 3 -> 0 before recording the new failure -> 1
         expect(afterStableExit.runtime.consecutiveFailures).toBe(1);
 
@@ -633,13 +641,13 @@ describe(
           exitCode: null,
           exitSignal: 9,
         });
-        expect(mgrOk.handleRunExited(sigRun.runId)?.runtime.status).toBe(
-          "retrying",
-        );
+        expect(
+          (await mgrOk.handleRunExited(sigRun.runId))?.runtime.status,
+        ).toBe("retrying");
 
         // reconcileBoot skips failed services
         store.updateServiceRuntime("svc-sig", { status: "failed" });
-        mgrOk.enable("svc-sig");
+        await mgrOk.enable("svc-sig");
         const bootSkipFailed = await mgrOk.reconcileBoot("wb-skip-failed");
         expect(bootSkipFailed.started).not.toContain("svc-sig");
 
@@ -657,7 +665,7 @@ describe(
           approvedEpoch: "1",
           approvedBarrier: "bar-1",
         });
-        expect(mgrOk.handleRunExited(actRun.runId)).toBeNull();
+        expect(await mgrOk.handleRunExited(actRun.runId)).toBeNull();
 
         store.upsertService({
           serviceId: "svc-sig",
@@ -668,16 +676,107 @@ describe(
           desired: "stopped",
         });
         store.updateServiceRuntime("svc-sig", { status: "running" });
-        expect(mgrOk.handleRunExited(sigRun.runId)?.runtime.status).toBe(
-          "stopped",
-        );
+        expect(
+          (await mgrOk.handleRunExited(sigRun.runId))?.runtime.status,
+        ).toBe("stopped");
 
         // reconcileBoot with explicit AbortSignal skips already-running services
-        mgrOk.enable("svc-ok");
+        await mgrOk.enable("svc-ok");
         const bootSkip = await mgrOk.reconcileBoot("wb-skip-running", {
           signal: AbortSignal.timeout(5_000),
         });
         expect(bootSkip.started).not.toContain("svc-ok");
+
+        // enable() and authorize() dual-gate error & recovery paths
+        mgrUntrusted.register({
+          serviceId: "svc-deny-en",
+          appCid: "bafyapp1",
+        });
+        await expect(mgrUntrusted.enable("svc-deny-en")).rejects.toMatchObject({
+          code: "TRUST_DENIED",
+        });
+        expect(mgrUntrusted.inspect("svc-deny-en").service.enabled).toBe(false);
+        expect(mgrUntrusted.inspect("svc-deny-en").activeGrant).toBeNull();
+
+        await expect(mgrUnavail.authorize("svc-deny-en")).rejects.toMatchObject(
+          {
+            code: "TRUST_UNAVAILABLE",
+          },
+        );
+
+        // Non-unavailable KernelApiError during evaluateTrustForGrant rethrows
+        const badEvalMock = createMockKernelClient({
+          trustError: new KernelApiError({
+            code: "protocol.invalidRequest",
+            message: "bad cid",
+            httpStatus: 400,
+            detail: null,
+          }),
+        });
+        const mgrBadEval = new L1ServiceManager({
+          store,
+          client: badEvalMock.client,
+          deviceId: "dev-1",
+        });
+        await expect(
+          mgrBadEval.authorize("svc-deny-en", {
+            signal: AbortSignal.timeout(5_000),
+          }),
+        ).rejects.toThrow(KernelApiError);
+
+        // authorize() issues a fresh grant, clears blocked_trust to stopped, keeps enabled=false & failed untouched
+        store.updateServiceRuntime("svc-deny-en", { status: "blocked_trust" });
+        const authed = await mgrOk.authorize("svc-deny-en");
+        expect(authed.service.enabled).toBe(false);
+        expect(authed.runtime.status).toBe("stopped");
+        expect(authed.activeGrant).not.toBeNull();
+
+        // enable() clears blocked_trust to stopped and issues grant
+        store.updateServiceRuntime("svc-deny-en", { status: "blocked_trust" });
+        const reEnabled = await mgrOk.enable("svc-deny-en");
+        expect(reEnabled.service.enabled).toBe(true);
+        expect(reEnabled.runtime.status).toBe("stopped");
+        expect(reEnabled.activeGrant).not.toBeNull();
+
+        // Mid-stop trust revocation race: stop() must NOT overwrite blocked_trust / trust_revoke
+        const midRevokeMock = createMockKernelClient({ sessionPrefix: "mid" });
+        const mgrMid = new L1ServiceManager({
+          store,
+          client: midRevokeMock.client,
+          deviceId: "dev-1",
+        });
+        mgrMid.register({ serviceId: "svc-mid-rev", appCid: "bafyapp1" });
+        await mgrMid.authorize("svc-mid-rev");
+        await mgrMid.start("svc-mid-rev");
+        const midRun = mgrMid.inspect("svc-mid-rev").activeRun!;
+        midRevokeMock.client.session.stop = vi.fn(() => {
+          // Simulate L1TrustMonitor marking run blocked_trust + trust_revoke during 5s stop window
+          store.updateRun(midRun.runId, {
+            status: "blocked_trust",
+            stopIntent: "trust_revoke",
+          });
+          store.updateServiceRuntime("svc-mid-rev", {
+            status: "blocked_trust",
+          });
+          return Promise.resolve({
+            cursor: "boot-1:101",
+            process: {
+              sessionId: midRun.sessionId!,
+              appCid: "bafyapp1",
+              argv: [],
+              startedAt: "2026-12-20T00:00:00.000Z",
+              state: {
+                kind: "exited" as const,
+                endedAt: "2026-12-20T00:01:00.000Z",
+                exit: { kind: "killed" as const },
+              },
+            },
+          });
+        });
+        const afterMidStop = await mgrMid.stop("svc-mid-rev");
+        expect(afterMidStop.runtime.status).toBe("blocked_trust");
+        expect(store.getRun(midRun.runId)?.status).toBe("blocked_trust");
+        expect(store.getRun(midRun.runId)?.stopIntent).toBe("trust_revoke");
 
         // Unexpected synchronous store failure during launch enters reconciling
         const origCreateIntent = store.createRunIntent.bind(store);
@@ -722,6 +821,149 @@ describe(
         store.getServiceRuntime = () => null;
         expect(() => mgrOk.inspect("svc-intent")).toThrow(/runtime/i);
         store.getServiceRuntime = origGetRuntime;
+      } finally {
+        store.close();
+      }
+    });
+
+    it("serializes concurrent reconcileBoot, start, tick, and handleRunExited per serviceId without double launch (ISS-019)", async () => {
+      const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+      const store = new L1Store(":memory:", {
+        now: () => new Date(nowMs).toISOString(),
+      });
+      store.bindWorkspace({
+        stateHash: "h-serial",
+        deviceId: "dev-1",
+        workbenchRunId: "wb-1",
+        kernelBoot: "boot-1",
+      });
+
+      let startCount = 0;
+      let releaseFirstStart!: () => void;
+      let notifyFirstStartEntered!: () => void;
+      const firstStartGate = new Promise<void>((resolve) => {
+        notifyFirstStartEntered = resolve;
+      });
+
+      const delayedClient = {
+        trust: {
+          evaluate: vi.fn(async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            return { trusted: true, epoch: "1", barrier: "bar-1" };
+          }),
+        },
+        session: {
+          start: vi.fn(
+            async (input: { appCid: string; argv?: readonly string[] }) => {
+              startCount += 1;
+              if (startCount === 1) {
+                notifyFirstStartEntered();
+                await new Promise<void>((resolve) => {
+                  releaseFirstStart = resolve;
+                });
+              }
+              return {
+                cursor: `boot-2:${String(startCount)}`,
+                process: {
+                  sessionId: `sess-boot2-${String(startCount)}`,
+                  appCid: input.appCid,
+                  argv: [...(input.argv ?? [])],
+                  startedAt: new Date(nowMs).toISOString(),
+                  state: { kind: "running" as const },
+                },
+              };
+            },
+          ),
+          stop: vi.fn(),
+          kill: vi.fn(),
+        },
+      } as unknown as Pick<KernelClient, "session" | "trust">;
+
+      const mgr = new L1ServiceManager({
+        store,
+        client: delayedClient,
+        deviceId: "dev-1",
+        now: () => nowMs,
+      });
+
+      try {
+        mgr.register({
+          serviceId: "svc-keep",
+          appCid: "bafyapp1",
+          restartPolicy: "on-failure",
+        });
+        grantService(store, "svc-keep");
+
+        // Simulate gen 1 run lost due to kernel boot change
+        store.upsertService({
+          serviceId: "svc-keep",
+          appCid: "bafyapp1",
+          argvTemplate: [],
+          restartPolicy: "on-failure",
+          enabled: true,
+          desired: "running",
+        });
+        store.updateServiceRuntime("svc-keep", {
+          runGeneration: 1,
+          status: "retrying",
+          nextRetryAt: new Date(nowMs - 1_000).toISOString(),
+        });
+        const oldRun = store.createRunIntent({
+          runId: "run-old-boot1",
+          ownerKind: "service",
+          ownerId: "svc-keep",
+          runGeneration: 1,
+          appCid: "bafyapp1",
+          argv: [],
+          approvedEpoch: "1",
+          approvedBarrier: "bar-1",
+          kernelBoot: "boot-1",
+        });
+        store.updateRun(oldRun.runId, {
+          status: "lost",
+          exitAttribution: "kernel_boot_changed",
+        });
+        store.updateWorkspaceState({ kernelBoot: "boot-2" });
+
+        // Fire handleRunExited + two concurrent reconcileBoot("recovery") + tick() + start() simultaneously
+        const pExit = mgr.handleRunExited(oldRun.runId);
+        const pRec1 = mgr.reconcileBoot("wb-1", { modeOverride: "recovery" });
+        const pRec2 = mgr.reconcileBoot("wb-1", { modeOverride: "recovery" });
+        const pTick = mgr.tick();
+        const pStart = mgr.start("svc-keep");
+
+        await firstStartGate;
+        releaseFirstStart();
+
+        const [exitView, rec1, rec2, tickRes, startView] = await Promise.all([
+          pExit,
+          pRec1,
+          pRec2,
+          pTick,
+          pStart,
+        ]);
+
+        expect(exitView?.runtime.status).toBe("stopped");
+        expect(startCount).toBe(1);
+        expect([...rec1.started, ...rec2.started]).toEqual(["svc-keep"]);
+        expect(tickRes.retriedIds).toEqual([]);
+        expect(startView.runtime.runGeneration).toBe(2);
+        expect(startView.runtime.status).toBe("running");
+
+        const runs = store.listRunsByOwner("service", "svc-keep");
+        const boot2Runs = runs.filter((r) => r.kernelBoot === "boot-2");
+        expect(boot2Runs).toHaveLength(1);
+        expect(boot2Runs[0]?.runGeneration).toBe(2);
+        expect(boot2Runs[0]?.status).toBe("running");
+
+        // tick() skips retrying a service that already has an active run
+        store.updateServiceRuntime("svc-keep", {
+          status: "retrying",
+          nextRetryAt: new Date(nowMs - 500).toISOString(),
+        });
+        const skippedTick = await mgr.tick();
+        expect(skippedTick.retriedIds).toEqual([]);
+        expect(startCount).toBe(1);
       } finally {
         store.close();
       }

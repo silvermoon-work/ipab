@@ -281,6 +281,10 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
         "/Users/alice/.ipab",
         "--exec-path",
         "/usr/local/bin/ipab",
+        "--trust-root",
+        "/Users/alice/root.jwk.json",
+        "--node-bin",
+        "/usr/local/bin/node",
         "--init-trust",
         "--json",
       ],
@@ -293,11 +297,16 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
       manager: string;
       runAtLoad: boolean;
       managesIndividualApps: boolean;
+      programArguments: string[];
     };
     expect(darwinJson.platform).toBe("darwin");
     expect(darwinJson.manager).toBe("launchd");
     expect(darwinJson.runAtLoad).toBe(true);
     expect(darwinJson.managesIndividualApps).toBe(false);
+    expect(darwinJson.programArguments).toContain("--trust-root");
+    expect(darwinJson.programArguments).toContain("/Users/alice/root.jwk.json");
+    expect(darwinJson.programArguments).toContain("--node-bin");
+    expect(darwinJson.programArguments).toContain("/usr/local/bin/node");
 
     const linuxMem = createMemoryIo();
     const linuxCode = await runCli(

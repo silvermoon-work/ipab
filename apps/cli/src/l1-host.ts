@@ -11,6 +11,7 @@ import { resolveKernelStateDir } from "./kernel-host.js";
 import {
   ActivityManagerError,
   L1ActivityManager,
+  type L1ActivityManagerOptions,
   type OpenActivityInput,
 } from "./l1-activity-manager.js";
 import {
@@ -40,7 +41,10 @@ import {
   L1StoreError,
   type RunRecord,
 } from "./l1-store.js";
-import { L1TrustMonitor } from "./l1-trust-monitor.js";
+import {
+  L1TrustMonitor,
+  type L1TrustMonitorOptions,
+} from "./l1-trust-monitor.js";
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
@@ -56,6 +60,18 @@ export interface L1HostOptions {
   readonly maintenanceIntervalMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
   readonly endpointDeps?: DeriveL1EndpointDeps;
+  readonly activityOptions?: Partial<
+    Pick<
+      L1ActivityManagerOptions,
+      | "leaseTtlMs"
+      | "maxBackgroundActivities"
+      | "backgroundIdleTtlMs"
+      | "maxConcurrentEvictions"
+    >
+  >;
+  readonly trustMonitorOptions?: Partial<
+    Pick<L1TrustMonitorOptions, "fullSweepIntervalMs" | "reconnectDelayMs">
+  >;
 }
 
 function reqStr(body: Record<string, unknown>, field: string): string {
@@ -125,6 +141,7 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   ACTIVITY_NOT_FOUND: 404,
   ATTACHMENT_NOT_FOUND: 404,
   SINGLETON_FORCE_NEW_REJECTED: 409,
+  ACTIVITY_NOT_RUNNING: 409,
   SESSION_NOT_RUNNING: 409,
   NOT_FOUND: 404,
   CONFLICT: 409,
@@ -190,9 +207,17 @@ export class L1Host {
   private handoffNote: L1HandoffNoteService | null = null;
   private ipcServer: L1IpcServer | null = null;
   private kernelInfo: KernelInfo | null = null;
+  private started = false;
+  private stopped = true;
   private maintenanceTimer: NodeJS.Timeout | null = null;
   private maintenanceInFlight: Promise<void> | null = null;
+  private lastRecoveredBoot: string | null = null;
+  private bootRecoveryInFlight: {
+    readonly boot: string;
+    readonly promise: Promise<void>;
+  } | null = null;
   private stopPromise: Promise<void> | null = null;
+  private stopWaiters: Array<() => void> = [];
 
   constructor(options: L1HostOptions) {
     this.options = options;
@@ -225,6 +250,7 @@ export class L1Host {
       return this.getStatus();
     }
     this.stopPromise = null;
+    this.stopped = false;
 
     const verifyDirectory = this.options.verifyDirectory ?? true;
     const lock = await acquireWorkbenchLock(this.stateDir, {
@@ -242,6 +268,15 @@ export class L1Host {
       );
       this.endpointInfo = endpointInfo;
 
+      const prevWorkspace = store.getWorkspace();
+      const persistedKernel = prevWorkspace
+        ? {
+            deviceId: prevWorkspace.deviceId,
+            kernelBoot: prevWorkspace.kernelBoot,
+            kernelPid: prevWorkspace.kernelPid,
+          }
+        : null;
+
       const watchdog = new L1KernelWatchdog({
         ...compact({
           env: this.options.env,
@@ -250,10 +285,27 @@ export class L1Host {
           nodeBin: this.options.nodeBin,
           binaryPath: this.options.binaryPath,
         }),
+        persistedKernel,
         ...this.options.watchdogOptions,
         stateDir: this.stateDir,
         callbacks: {
           ...this.options.watchdogOptions?.callbacks,
+          onKernelPidChanged: (pid, newInfo) => {
+            this.options.watchdogOptions?.callbacks?.onKernelPidChanged?.(
+              pid,
+              newInfo,
+            );
+            if (store.getWorkspace()) {
+              store.updateWorkspaceState({ kernelPid: pid });
+            }
+          },
+          onHealthy: (newInfo) => {
+            this.options.watchdogOptions?.callbacks?.onHealthy?.(newInfo);
+            if (this.started && !this.stopPromise) {
+              this.kernelInfo = newInfo;
+              void this.handleKernelRecovered(newInfo);
+            }
+          },
           onShutdownFence: async () => {
             this.clearMaintenanceTimer();
             if (store.getWorkspace()) {
@@ -269,32 +321,20 @@ export class L1Host {
       this.kernelInfo = info;
 
       const boot = parseCursor(info.cursor).boot;
+      const bootMode: "full_boot" | "recovery" =
+        prevWorkspace !== null && !prevWorkspace.shutdownFence
+          ? "recovery"
+          : "full_boot";
+
       store.bindWorkspace({
         stateHash: endpointInfo.stateHash,
         deviceId: info.deviceId,
         workbenchRunId: lock.workbenchRunId,
-        kernelBoot: boot,
+        kernelBoot: prevWorkspace?.kernelBoot ?? boot,
+        kernelPid: watchdog.getStatus().pid,
       });
 
       const client = watchdog.getClient();
-
-      const reconciler = new L1Reconciler({
-        store,
-        client,
-        onRunExited: (run) => {
-          this.handleReconciledRunExited(run);
-        },
-      });
-      this.reconciler = reconciler;
-      await reconciler.start();
-
-      const trustMonitor = new L1TrustMonitor({
-        store,
-        client,
-        deviceId: info.deviceId,
-      });
-      this.trustMonitor = trustMonitor;
-      trustMonitor.start();
 
       const serviceManager = new L1ServiceManager({
         store,
@@ -302,17 +342,45 @@ export class L1Host {
         deviceId: info.deviceId,
       });
       this.serviceManager = serviceManager;
-      await serviceManager.reconcileBoot(lock.workbenchRunId, {
-        ...(signal ? { signal } : {}),
-      });
 
       const activityManager = new L1ActivityManager({
+        ...this.options.activityOptions,
         store,
         client,
         workspaceHash: endpointInfo.stateHash,
         deviceId: info.deviceId,
       });
       this.activityManager = activityManager;
+
+      const reconciler = new L1Reconciler({
+        store,
+        client,
+        onRunExited: (run) => {
+          this.handleReconciledRunExited(run);
+        },
+        onReconciled: (summary) => {
+          if (summary.bootChanged && this.started && !this.isStopping()) {
+            void this.scheduleBootRecovery(summary.boot);
+          }
+        },
+      });
+      this.reconciler = reconciler;
+      await reconciler.start();
+
+      const trustMonitor = new L1TrustMonitor({
+        ...this.options.trustMonitorOptions,
+        store,
+        client,
+        deviceId: info.deviceId,
+      });
+      this.trustMonitor = trustMonitor;
+      trustMonitor.start();
+
+      await serviceManager.reconcileBoot(lock.workbenchRunId, {
+        modeOverride: bootMode,
+        ...(signal ? { signal } : {}),
+      });
+      this.lastRecoveredBoot = store.getWorkspace()?.kernelBoot ?? boot;
 
       this.handoffNote = new L1HandoffNoteService(store);
 
@@ -324,6 +392,7 @@ export class L1Host {
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;
+      this.started = true;
 
       const maintenanceIntervalMs =
         this.options.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS;
@@ -364,6 +433,26 @@ export class L1Host {
       trustUnavailable: this.trustMonitor?.isTrustUnavailable() ?? false,
       shutdownFence: workspace?.shutdownFence ?? false,
     };
+  }
+
+  /**
+   * Resolve once this host has completed orderly shutdown (whether initiated via IPC `host stop` or OS signal).
+   */
+  waitForStop(): Promise<void> {
+    if (this.stopped) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.stopWaiters.push(resolve);
+    });
+  }
+
+  private resolveStopWaiters(): void {
+    const waiters = this.stopWaiters;
+    this.stopWaiters = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
   }
 
   /**
@@ -443,7 +532,7 @@ export class L1Host {
     }
     try {
       if (run.ownerKind === "service") {
-        this.serviceManager?.handleRunExited(run.runId);
+        void this.serviceManager?.handleRunExited(run.runId).catch(() => {});
       } else {
         this.activityManager?.handleRunExited(run.runId);
       }
@@ -452,60 +541,148 @@ export class L1Host {
     }
   }
 
-  private async performStop(): Promise<void> {
-    this.clearMaintenanceTimer();
-    if (this.store?.getWorkspace()) {
-      this.store.updateWorkspaceState({ shutdownFence: true });
+  private isStopping(): boolean {
+    return (
+      this.stopPromise !== null ||
+      Boolean(this.store?.getWorkspace()?.shutdownFence)
+    );
+  }
+
+  private async scheduleBootRecovery(boot: string): Promise<void> {
+    if (
+      !this.started ||
+      this.isStopping() ||
+      !this.serviceManager ||
+      !this.lock
+    ) {
+      return;
     }
-    const safeRun = async (fn: () => Promise<void>): Promise<void> => {
-      try {
-        await fn();
-      } catch {
-        // Ignore individual teardown errors so every subsystem still cleans up.
+    if (this.lastRecoveredBoot === boot) {
+      return;
+    }
+    if (this.bootRecoveryInFlight?.boot === boot) {
+      return this.bootRecoveryInFlight.promise;
+    }
+    const previous = this.bootRecoveryInFlight?.promise ?? Promise.resolve();
+    const workbenchRunId = this.lock.workbenchRunId;
+    const svc = this.serviceManager;
+    const run = previous
+      .catch(() => {})
+      .then(async () => {
+        if (
+          !this.started ||
+          this.isStopping() ||
+          this.lastRecoveredBoot === boot
+        ) {
+          return;
+        }
+        await svc.reconcileBoot(workbenchRunId, {
+          modeOverride: "recovery",
+        });
+        this.lastRecoveredBoot = boot;
+      });
+    const entry = { boot, promise: run };
+    this.bootRecoveryInFlight = entry;
+    try {
+      await run;
+    } finally {
+      if (this.bootRecoveryInFlight === entry) {
+        this.bootRecoveryInFlight = null;
       }
-    };
-    if (this.maintenanceInFlight) {
-      const pending = this.maintenanceInFlight;
-      await safeRun(() => pending);
     }
-    if (this.ipcServer) {
-      const target = this.ipcServer;
-      this.ipcServer = null;
-      await safeRun(() => target.stop());
+  }
+
+  private async handleKernelRecovered(newInfo: KernelInfo): Promise<void> {
+    if (this.isStopping()) return;
+    let recoveredBoot = parseCursor(newInfo.cursor).boot;
+    try {
+      const summary = await this.reconciler!.reconcileOnce();
+      recoveredBoot = summary.boot;
+    } catch {
+      // Best-effort reconcile step after kernel restart.
     }
-    if (this.serviceManager) {
-      const target = this.serviceManager;
-      this.serviceManager = null;
-      await safeRun(() => target.shutdownAll());
+    if (this.isStopping()) return;
+    try {
+      await this.scheduleBootRecovery(recoveredBoot);
+    } catch {
+      // Best-effort service recovery step after kernel restart.
     }
-    if (this.activityManager) {
-      const target = this.activityManager;
-      this.activityManager = null;
-      await safeRun(() => target.shutdownAll());
+    if (this.isStopping()) return;
+    try {
+      await this.trustMonitor!.triggerScan();
+    } catch {
+      // Best-effort trust scan after kernel restart.
     }
-    if (this.trustMonitor) {
-      const target = this.trustMonitor;
-      this.trustMonitor = null;
-      await safeRun(() => target.stop());
-    }
-    if (this.reconciler) {
-      const target = this.reconciler;
-      this.reconciler = null;
-      await safeRun(() => target.stop());
-    }
-    if (this.watchdog) {
-      const target = this.watchdog;
-      this.watchdog = null;
-      await safeRun(() => target.stop());
-    }
-    if (this.store) {
-      this.store.close();
-      this.store = null;
-    }
-    if (this.lock) {
-      const target = this.lock;
-      this.lock = null;
-      await safeRun(() => target.release());
+  }
+
+  private async performStop(): Promise<void> {
+    this.started = false;
+    this.clearMaintenanceTimer();
+    // Keep the Node event loop alive until orderly teardown completes and waitForStop() resolves.
+    const shutdownKeepAlive = setInterval(() => {}, 60_000);
+    try {
+      if (this.store?.getWorkspace()) {
+        this.store.updateWorkspaceState({ shutdownFence: true });
+      }
+      const safeRun = async (fn: () => Promise<void>): Promise<void> => {
+        try {
+          await fn();
+        } catch {
+          // Ignore individual teardown errors so every subsystem still cleans up.
+        }
+      };
+      if (this.bootRecoveryInFlight) {
+        const pendingRecovery = this.bootRecoveryInFlight.promise;
+        await safeRun(() => pendingRecovery);
+      }
+      this.lastRecoveredBoot = null;
+      if (this.maintenanceInFlight) {
+        const pending = this.maintenanceInFlight;
+        await safeRun(() => pending);
+      }
+      if (this.ipcServer) {
+        const target = this.ipcServer;
+        this.ipcServer = null;
+        await safeRun(() => target.stop());
+      }
+      if (this.serviceManager) {
+        const target = this.serviceManager;
+        this.serviceManager = null;
+        await safeRun(() => target.shutdownAll());
+      }
+      if (this.activityManager) {
+        const target = this.activityManager;
+        this.activityManager = null;
+        await safeRun(() => target.shutdownAll());
+      }
+      if (this.trustMonitor) {
+        const target = this.trustMonitor;
+        this.trustMonitor = null;
+        await safeRun(() => target.stop());
+      }
+      if (this.reconciler) {
+        const target = this.reconciler;
+        this.reconciler = null;
+        await safeRun(() => target.stop());
+      }
+      if (this.watchdog) {
+        const target = this.watchdog;
+        this.watchdog = null;
+        await safeRun(() => target.stop());
+      }
+      if (this.store) {
+        this.store.close();
+        this.store = null;
+      }
+      if (this.lock) {
+        const target = this.lock;
+        this.lock = null;
+        await safeRun(() => target.release());
+      }
+    } finally {
+      clearInterval(shutdownKeepAlive);
+      this.stopped = true;
+      this.resolveStopWaiters();
     }
   }
 
@@ -557,7 +734,9 @@ export class L1Host {
         case "/v1/services/inspect":
           return svc.inspect(reqStr(body, "serviceId"));
         case "/v1/services/enable":
-          return svc.enable(reqStr(body, "serviceId"));
+          return await svc.enable(reqStr(body, "serviceId"));
+        case "/v1/services/authorize":
+          return await svc.authorize(reqStr(body, "serviceId"));
         case "/v1/services/disable":
           return await svc.disable(reqStr(body, "serviceId"));
         case "/v1/services/start":
@@ -708,8 +887,27 @@ export class L1Host {
 }
 
 /**
+ * Return true only for transport-level connection failures indicating no L1 host is listening
+ * on the target UDS / Windows Named Pipe endpoint (`ENOENT` / `ECONNREFUSED`).
+ * Never returns true for protocol/business errors (`L1IpcError`).
+ */
+export function isL1TransportUnavailableError(err: unknown): boolean {
+  if (err instanceof L1IpcError) return false;
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "ENOENT" || code === "ECONNREFUSED") return true;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && cause !== err) {
+    return isL1TransportUnavailableError(cause);
+  }
+  return false;
+}
+
+/**
  * Connect to an already-running L1 host over UDS / Named Pipe, or start an on-demand in-process L1Host
  * for the duration of `fn` and shut it down cleanly afterward.
+ * Only transport-level connection failures (`ENOENT` / `ECONNREFUSED`) fall back to starting a host;
+ * any business/protocol `L1IpcError` returned by an active host propagates directly.
  */
 export async function withL1HostClient<T>(
   options: L1HostOptions,
@@ -719,11 +917,17 @@ export async function withL1HostClient<T>(
     stateDir: options.stateDir,
     ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
   });
+  let connected = false;
   try {
     await existingClient.hostStatus({ signal: AbortSignal.timeout(1_500) });
+    connected = true;
+  } catch (err) {
+    if (!isL1TransportUnavailableError(err)) {
+      throw err;
+    }
+  }
+  if (connected) {
     return await fn(existingClient);
-  } catch {
-    // No running L1 host reachable; start on-demand in-process L1Host.
   }
 
   const host = new L1Host(options);

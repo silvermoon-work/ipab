@@ -275,35 +275,79 @@ describe(
       }
     });
 
-    it("degrades to fallback_poll when L0 0.1.0 rejects trust.changed topic with 400", async () => {
+    it("tracks SSE cursor across reconnects, recovers from 409 events.invalidCursor, and covers start_unknown runs", async () => {
       const store = new L1Store(":memory:");
       try {
         seedRunningService(store);
-        const evaluate = vi.fn(() =>
-          Promise.resolve({ trusted: true, epoch: "1", barrier: "bar-1" }),
+        // Also seed a start_unknown run for another appCid to verify ACTIVE_RUN_STATUSES coverage
+        store.upsertService({
+          serviceId: "svc-unk",
+          appCid: "bafyunk",
+          argvTemplate: [],
+          restartPolicy: "never",
+          desired: "running",
+        });
+        const unkRun = store.createRunIntent({
+          runId: "run-unk",
+          ownerKind: "service",
+          ownerId: "svc-unk",
+          runGeneration: 1,
+          appCid: "bafyunk",
+          argv: ["--ipab-run-id=run-unk"],
+          approvedEpoch: "1",
+          approvedBarrier: "bar-1",
+        });
+        store.updateRun(unkRun.runId, { status: "start_unknown" });
+
+        const evaluate = vi.fn((req: { appCid: string }) =>
+          Promise.resolve({
+            trusted: req.appCid !== "bafyunk",
+            epoch: "1",
+            barrier: "bar-1",
+          }),
         );
         const kill = vi.fn();
-
-        let modeChangedTo: string | null = null;
-        let pollCompletedResolve: (() => void) | null = null;
-        const pollCompleted = new Promise<void>((resolve) => {
-          pollCompletedResolve = resolve;
+        const receivedLastEventIds: (string | undefined)[] = [];
+        let attempt = 0;
+        let thirdAttemptResolve: (() => void) | null = null;
+        const thirdAttemptReached = new Promise<void>((resolve) => {
+          thirdAttemptResolve = resolve;
         });
 
         const subscribeEvents = vi.fn(async function* (opts: {
           topics: readonly string[];
+          lastEventId?: string;
           signal?: AbortSignal;
         }): AsyncIterable<KernelSseEvent> {
-          yield* [];
-          if (opts.topics.includes("trust.changed")) {
+          attempt += 1;
+          receivedLastEventIds.push(opts.lastEventId);
+          expect(opts.topics).toEqual([
+            "trust.changed",
+            "session.stateChanged",
+          ]);
+          if (attempt === 1) {
+            yield {
+              id: "boot-1:10",
+              event: "events.checkpoint",
+              data: {},
+            };
+            // Drop connection to force reconnect with lastEventId="boot-1:10"
+            return;
+          }
+          if (attempt === 2) {
             throw new KernelApiError({
-              code: "protocol.invalidRequest",
-              message: "unknown topic trust.changed",
-              httpStatus: 400,
+              code: "events.invalidCursor",
+              message: "cursor evicted",
+              httpStatus: 409,
               detail: null,
             });
           }
-          // Stay open in degraded session.stateChanged stream until aborted
+          yield {
+            id: "boot-2:1",
+            event: "events.checkpoint",
+            data: {},
+          };
+          thirdAttemptResolve?.();
           if (opts.signal?.aborted) return;
           await new Promise<void>((resolve) => {
             opts.signal?.addEventListener(
@@ -329,23 +373,23 @@ describe(
           store,
           client,
           deviceId: "dev-1",
-          fallbackPollIntervalMs: 10,
+          reconnectDelayMs: 5,
           fullSweepIntervalMs: 60_000,
-          onModeChanged: (mode) => {
-            modeChangedTo = mode;
-          },
-          onScanCompleted: () => {
-            pollCompletedResolve?.();
-          },
         });
 
         monitor.start();
-        await pollCompleted;
+        await thirdAttemptReached;
         await monitor.stop();
 
-        expect(modeChangedTo).toBe("fallback_poll");
-        expect(monitor.getMode()).toBe("fallback_poll");
-        expect(evaluate).toHaveBeenCalled();
+        expect(receivedLastEventIds.slice(0, 3)).toEqual([
+          undefined,
+          "boot-1:10",
+          undefined,
+        ]);
+        expect(store.getRun("run-unk")?.status).toBe("blocked_trust");
+        expect(store.getServiceRuntime("svc-unk")?.status).toBe(
+          "blocked_trust",
+        );
       } finally {
         store.close();
       }
@@ -413,24 +457,24 @@ describe(
         const subscribeEvents = vi.fn(async function* (opts: {
           signal?: AbortSignal;
         }): AsyncIterable<KernelSseEvent> {
-          // Emit two rapid trust.changed events (coalesced) and a running session.stateChanged
+          // Emit two rapid strongly-typed trust.changed events (coalesced) and a running session.stateChanged
           yield {
             id: "boot-1:1",
-            event: "trust.changed" as unknown as "events.checkpoint",
+            event: "trust.changed",
             data: {
               revision: "10",
               epoch: "2",
               generation: "1",
-            } as unknown as Record<string, never>,
+            },
           };
           yield {
             id: "boot-1:2",
-            event: "trust.changed" as unknown as "events.checkpoint",
+            event: "trust.changed",
             data: {
               revision: "11",
               epoch: "2",
               generation: "1",
-            } as unknown as Record<string, never>,
+            },
           };
           yield {
             id: "boot-1:3",

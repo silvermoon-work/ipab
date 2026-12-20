@@ -14,12 +14,104 @@ import {
   parseCursor,
   parseLaunchMarkers,
   reconcileSnapshot,
+  waitForSessionExit,
 } from "../src/l1-reconciler.js";
 
 describe(
   "l1-reconciler cursor, launch intent, and snapshot/SSE reconciliation",
   { tags: ["mock"] },
   () => {
+    it("waitForSessionExit polls stopping->exited, handles session.notFound, rethrows errors, and respects AbortSignal", async () => {
+      // 1. stopping -> exited
+      let calls = 0;
+      const pollClient = {
+        session: {
+          inspect: vi.fn(() => {
+            calls += 1;
+            return Promise.resolve({
+              cursor: "boot-1:1",
+              process: {
+                sessionId: "s1",
+                appCid: "bafy1",
+                argv: [],
+                startedAt: "2026-12-20T00:00:00.000Z",
+                state:
+                  calls === 1
+                    ? { kind: "stopping" as const }
+                    : {
+                        kind: "exited" as const,
+                        endedAt: "2026-12-20T00:00:01.000Z",
+                        exit: { kind: "code" as const, code: 0 },
+                      },
+              },
+            });
+          }),
+        },
+      } as unknown as Pick<KernelClient, "session">;
+      await waitForSessionExit(pollClient, "s1", { pollMs: 5, maxWaitMs: 500 });
+      expect(calls).toBe(2);
+
+      // 2. session.notFound returns cleanly
+      const nfClient = {
+        session: {
+          inspect: vi.fn(() =>
+            Promise.reject(
+              new KernelApiError({
+                code: "session.notFound",
+                message: "gone",
+                httpStatus: 404,
+                detail: null,
+              }),
+            ),
+          ),
+        },
+      } as unknown as Pick<KernelClient, "session">;
+      await waitForSessionExit(nfClient, "s-nf", { pollMs: 5, maxWaitMs: 500 });
+
+      // 3. Unexpected error rethrows
+      const errClient = {
+        session: {
+          inspect: vi.fn(() => Promise.reject(new Error("pipe broken"))),
+        },
+      } as unknown as Pick<KernelClient, "session">;
+      await expect(
+        waitForSessionExit(errClient, "s-err", { pollMs: 5, maxWaitMs: 500 }),
+      ).rejects.toThrow(/pipe broken/);
+
+      // 4. Pre-aborted and mid-sleep aborted AbortSignal return cleanly
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await waitForSessionExit(pollClient, "s-abort", {
+        signal: preAborted.signal,
+        pollMs: 5,
+      });
+
+      const midAc = new AbortController();
+      const slowClient = {
+        session: {
+          inspect: vi.fn(() => {
+            setTimeout(() => {
+              midAc.abort();
+            }, 5);
+            return Promise.resolve({
+              cursor: "boot-1:2",
+              process: {
+                sessionId: "s-slow",
+                appCid: "bafy1",
+                argv: [],
+                startedAt: "2026-12-20T00:00:00.000Z",
+                state: { kind: "stopping" as const },
+              },
+            });
+          }),
+        },
+      } as unknown as Pick<KernelClient, "session">;
+      await waitForSessionExit(slowClient, "s-slow", {
+        signal: midAc.signal,
+        pollMs: 500,
+        maxWaitMs: 2_000,
+      });
+    });
     it("parses cursors, computes minCursor, and builds/parses non-secret launch markers", () => {
       expect(parseCursor("boot-a:15")).toEqual({
         boot: "boot-a",
@@ -281,6 +373,91 @@ describe(
           "kernel_boot_changed",
         );
         expect(store.getWorkspace()?.kernelBoot).toBe("boot-2");
+
+        // ISS-015: old-boot runs for both services and activities are settled even when workspace.kernelBoot already matches new boot
+        store.upsertService({
+          serviceId: "svc-stale",
+          appCid: "bafyapp1",
+          argvTemplate: [],
+          restartPolicy: "always",
+          enabled: true,
+          desired: "running",
+        });
+        store.updateServiceRuntime("svc-stale", { status: "running" });
+        const staleSvcRun = store.createRunIntent({
+          runId: "run-stale-svc",
+          ownerKind: "service",
+          ownerId: "svc-stale",
+          runGeneration: 1,
+          appCid: "bafyapp1",
+          argv: ["--ipab-run-id=run-stale-svc"],
+          approvedEpoch: "1",
+          approvedBarrier: "b1",
+          kernelBoot: "boot-1",
+        });
+        store.updateRun(staleSvcRun.runId, {
+          kernelBoot: "boot-1",
+          sessionId: "sess-stale-svc",
+          status: "running",
+        });
+
+        store.createActivity({
+          activityId: "act-stale",
+          appCid: "bafyapp1",
+          lifecycle: "active",
+          processState: "running",
+        });
+        const staleActRun = store.createRunIntent({
+          runId: "run-stale-act",
+          ownerKind: "activity",
+          ownerId: "act-stale",
+          runGeneration: 1,
+          appCid: "bafyapp1",
+          argv: ["--ipab-run-id=run-stale-act"],
+          approvedEpoch: "1",
+          approvedBarrier: "b1",
+          kernelBoot: "boot-1",
+        });
+        store.updateRun(staleActRun.runId, {
+          kernelBoot: "boot-1",
+          sessionId: "sess-stale-act",
+          status: "running",
+        });
+
+        store.createActivity({
+          activityId: "act-stale-blocked",
+          appCid: "bafyapp1",
+          lifecycle: "blocked_trust",
+          processState: "running",
+        });
+        const staleBlockedRun = store.createRunIntent({
+          runId: "run-stale-blocked",
+          ownerKind: "activity",
+          ownerId: "act-stale-blocked",
+          runGeneration: 1,
+          appCid: "bafyapp1",
+          argv: ["--ipab-run-id=run-stale-blocked"],
+          approvedEpoch: "1",
+          approvedBarrier: "b1",
+          kernelBoot: "boot-1",
+        });
+        store.updateRun(staleBlockedRun.runId, {
+          kernelBoot: "boot-1",
+          sessionId: "sess-stale-blocked",
+          status: "running",
+        });
+
+        const staleSummary = await reconcileSnapshot(store, boot2Client);
+        expect(staleSummary.bootChanged).toBe(true);
+        expect(store.getRun("run-stale-svc")?.status).toBe("lost");
+        expect(store.getServiceRuntime("svc-stale")?.status).toBe("stopped");
+        expect(store.getRun("run-stale-act")?.status).toBe("lost");
+        expect(store.getActivity("act-stale")?.lifecycle).toBe("stopped");
+        expect(store.getActivity("act-stale")?.processState).toBe("exited");
+        expect(store.getRun("run-stale-blocked")?.status).toBe("lost");
+        expect(store.getActivity("act-stale-blocked")?.lifecycle).toBe(
+          "blocked_trust",
+        );
       } finally {
         store.close();
       }

@@ -1,5 +1,9 @@
-import { KernelApiError, type KernelClient } from "@ipab/kernel-client";
-import { launchWithIntent } from "./l1-reconciler.js";
+import {
+  KernelApiError,
+  type KernelClient,
+  type Verdict,
+} from "@ipab/kernel-client";
+import { launchWithIntent, waitForSessionExit } from "./l1-reconciler.js";
 import type {
   L1Store,
   LaunchGrantRecord,
@@ -121,6 +125,7 @@ export class L1ServiceManager {
 
   private lastWorkbenchRunId: string | null = null;
   private readonly failureWindowMap = new Map<string, number[]>();
+  private readonly serviceLocks = new Map<string, Promise<void>>();
 
   constructor(options: L1ServiceManagerOptions) {
     this.store = options.store;
@@ -128,6 +133,28 @@ export class L1ServiceManager {
     this.deviceId = options.deviceId;
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
+  }
+
+  private async withServiceLock<T>(
+    serviceId: string,
+    fn: () => Promise<T> | T,
+  ): Promise<T> {
+    const prev = this.serviceLocks.get(serviceId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    this.serviceLocks.set(serviceId, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.serviceLocks.get(serviceId) === chained) {
+        this.serviceLocks.delete(serviceId);
+      }
+    }
   }
 
   private requireService(serviceId: string): {
@@ -196,87 +223,210 @@ export class L1ServiceManager {
     return this.buildView(serviceId);
   }
 
-  enable(serviceId: string): ServiceView {
-    const { service } = this.requireService(serviceId);
-    this.store.upsertService({
-      serviceId: service.serviceId,
-      appCid: service.appCid,
-      argvTemplate: service.argvTemplate,
-      restartPolicy: service.restartPolicy,
-      contractVersion: service.contractVersion,
-      enabled: true,
-      desired: service.desired,
+  private async evaluateTrustForGrant(
+    appCid: string,
+    signal?: AbortSignal,
+  ): Promise<Verdict> {
+    let verdict: Verdict;
+    try {
+      verdict = await this.client.trust.evaluate(
+        { appCid, deviceId: this.deviceId },
+        signal ? { signal } : undefined,
+      );
+    } catch (err) {
+      if (
+        !(err instanceof KernelApiError) ||
+        err.code === "trust.unavailable" ||
+        err.code === "kernel.busy"
+      ) {
+        throw new ServiceManagerError(
+          "TRUST_UNAVAILABLE",
+          `Trust evaluation unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          { reason: "trust_unavailable" },
+        );
+      }
+      throw err;
+    }
+    if (!verdict.trusted) {
+      throw new ServiceManagerError(
+        "TRUST_DENIED",
+        `Kernel trust verdict denied app "${appCid}" on device "${this.deviceId}".`,
+        { reason: "untrusted" },
+      );
+    }
+    return verdict;
+  }
+
+  async enable(
+    serviceId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ServiceView> {
+    return this.withServiceLock(serviceId, async () => {
+      const { service, runtime } = this.requireService(serviceId);
+      const verdict = await this.evaluateTrustForGrant(
+        service.appCid,
+        options.signal,
+      );
+      this.store.transaction(() => {
+        this.store.upsertService({
+          serviceId: service.serviceId,
+          appCid: service.appCid,
+          argvTemplate: service.argvTemplate,
+          restartPolicy: service.restartPolicy,
+          contractVersion: service.contractVersion,
+          enabled: true,
+          desired: service.desired,
+        });
+        this.store.createLaunchGrant({
+          ownerKind: "service",
+          ownerId: service.serviceId,
+          deviceId: this.deviceId,
+          appCid: service.appCid,
+          argv: service.argvTemplate,
+          contractVersion: service.contractVersion,
+          approvedEpoch: verdict.epoch,
+          approvedBarrier: verdict.barrier,
+        });
+        if (runtime.status === "blocked_trust") {
+          this.store.updateServiceRuntime(service.serviceId, {
+            status: "stopped",
+            lastError: null,
+          });
+        }
+      });
+      return this.buildView(serviceId);
     });
-    return this.buildView(serviceId);
+  }
+
+  /**
+   * Explicitly authorize a service (issues a fresh `launch_grant` locking current L0 epoch/barrier)
+   * without altering `enabled` or clearing circuit-breaker `failed` state.
+   */
+  async authorize(
+    serviceId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ServiceView> {
+    return this.withServiceLock(serviceId, async () => {
+      const { service, runtime } = this.requireService(serviceId);
+      const verdict = await this.evaluateTrustForGrant(
+        service.appCid,
+        options.signal,
+      );
+      this.store.transaction(() => {
+        this.store.createLaunchGrant({
+          ownerKind: "service",
+          ownerId: service.serviceId,
+          deviceId: this.deviceId,
+          appCid: service.appCid,
+          argv: service.argvTemplate,
+          contractVersion: service.contractVersion,
+          approvedEpoch: verdict.epoch,
+          approvedBarrier: verdict.barrier,
+        });
+        if (runtime.status === "blocked_trust") {
+          this.store.updateServiceRuntime(service.serviceId, {
+            status: "stopped",
+            lastError: null,
+          });
+        }
+      });
+      return this.buildView(serviceId);
+    });
   }
 
   async disable(
     serviceId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
-    const { service } = this.requireService(serviceId);
-    this.store.upsertService({
-      serviceId: service.serviceId,
-      appCid: service.appCid,
-      argvTemplate: service.argvTemplate,
-      restartPolicy: service.restartPolicy,
-      contractVersion: service.contractVersion,
-      enabled: false,
-      desired: "stopped",
+    return this.withServiceLock(serviceId, async () => {
+      const { service } = this.requireService(serviceId);
+      this.store.upsertService({
+        serviceId: service.serviceId,
+        appCid: service.appCid,
+        argvTemplate: service.argvTemplate,
+        restartPolicy: service.restartPolicy,
+        contractVersion: service.contractVersion,
+        enabled: false,
+        desired: "stopped",
+      });
+      await this.stopActiveRun(serviceId, "user_stop", options.signal);
+      return this.buildView(serviceId);
     });
-    await this.stopActiveRun(serviceId, "user_stop", options.signal);
-    return this.buildView(serviceId);
   }
 
   /**
    * Reconcile services at workbench boot or crash-recovery:
-   * - Full boot (`workbenchRunId !== lastWorkbenchRunId`): starts all `enabled` services.
-   * - Recovery (`workbenchRunId === lastWorkbenchRunId`): preserves existing `desired` state (never revives manually stopped services).
+   * - Full boot (`workbenchRunId !== lastWorkbenchRunId` unless overridden): starts all `enabled` services.
+   * - Recovery (`workbenchRunId === lastWorkbenchRunId` or `modeOverride: "recovery"`): preserves existing `desired` state (never revives manually stopped services).
    */
   async reconcileBoot(
     workbenchRunId: string,
-    options: { signal?: AbortSignal } = {},
+    options: {
+      modeOverride?: "full_boot" | "recovery";
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{
     mode: "full_boot" | "recovery";
     started: string[];
     errors: Record<string, string>;
   }> {
     const mode =
-      this.lastWorkbenchRunId !== workbenchRunId ? "full_boot" : "recovery";
+      options.modeOverride ??
+      (this.lastWorkbenchRunId !== workbenchRunId ? "full_boot" : "recovery");
     this.lastWorkbenchRunId = workbenchRunId;
 
     const started: string[] = [];
     const errors: Record<string, string> = {};
 
-    for (const service of this.store.listServices()) {
-      const runtime = this.store.getServiceRuntime(service.serviceId);
-      if (!runtime) continue;
+    for (const listed of this.store.listServices()) {
+      await this.withServiceLock(listed.serviceId, async () => {
+        const service = this.store.getService(listed.serviceId);
+        const runtime = this.store.getServiceRuntime(listed.serviceId);
+        if (!service || !runtime) return;
 
-      const shouldRun =
-        mode === "full_boot" ? service.enabled : service.desired === "running";
-      if (!shouldRun) continue;
-      if (runtime.status === "failed" || runtime.status === "blocked_trust") {
-        continue;
-      }
+        const shouldRun =
+          mode === "full_boot"
+            ? service.enabled
+            : service.desired === "running";
+        if (!shouldRun) return;
+        if (runtime.status === "failed" || runtime.status === "blocked_trust") {
+          return;
+        }
 
-      const activeRun = this.findLatestActiveRun(service.serviceId);
-      if (activeRun && activeRun.status === "running") {
-        continue;
-      }
+        const activeRun = this.findLatestActiveRun(service.serviceId);
+        if (
+          activeRun &&
+          (activeRun.status === "running" ||
+            activeRun.status === "starting" ||
+            activeRun.status === "intent" ||
+            activeRun.status === "start_unknown")
+        ) {
+          return;
+        }
 
-      try {
-        await this.start(service.serviceId, options);
-        started.push(service.serviceId);
-      } catch (err) {
-        errors[service.serviceId] =
-          err instanceof Error ? err.message : String(err);
-      }
+        try {
+          await this.startLocked(service.serviceId, options);
+          started.push(service.serviceId);
+        } catch (err) {
+          errors[service.serviceId] =
+            err instanceof Error ? err.message : String(err);
+        }
+      });
     }
 
     return { mode, started, errors };
   }
 
   async start(
+    serviceId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ServiceView> {
+    return this.withServiceLock(serviceId, () =>
+      this.startLocked(serviceId, options),
+    );
+  }
+
+  private async startLocked(
     serviceId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
@@ -304,7 +454,9 @@ export class L1ServiceManager {
     const activeRun = this.findLatestActiveRun(serviceId);
     if (
       activeRun &&
-      (activeRun.status === "running" || activeRun.status === "starting")
+      (activeRun.status === "running" ||
+        activeRun.status === "starting" ||
+        activeRun.status === "intent")
     ) {
       return this.buildView(serviceId);
     }
@@ -404,32 +556,36 @@ export class L1ServiceManager {
     serviceId: string,
     options: { stopIntent?: StopIntent; signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
-    const { service } = this.requireService(serviceId);
-    const intent = options.stopIntent ?? "user_stop";
+    return this.withServiceLock(serviceId, async () => {
+      const { service } = this.requireService(serviceId);
+      const intent = options.stopIntent ?? "user_stop";
 
-    if (intent !== "shutdown" && service.desired !== "stopped") {
-      this.store.upsertService({
-        serviceId: service.serviceId,
-        appCid: service.appCid,
-        argvTemplate: service.argvTemplate,
-        restartPolicy: service.restartPolicy,
-        contractVersion: service.contractVersion,
-        enabled: service.enabled,
-        desired: "stopped",
-      });
-    }
+      if (intent !== "shutdown" && service.desired !== "stopped") {
+        this.store.upsertService({
+          serviceId: service.serviceId,
+          appCid: service.appCid,
+          argvTemplate: service.argvTemplate,
+          restartPolicy: service.restartPolicy,
+          contractVersion: service.contractVersion,
+          enabled: service.enabled,
+          desired: "stopped",
+        });
+      }
 
-    await this.stopActiveRun(serviceId, intent, options.signal);
-    return this.buildView(serviceId);
+      await this.stopActiveRun(serviceId, intent, options.signal);
+      return this.buildView(serviceId);
+    });
   }
 
   async restart(
     serviceId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
-    this.requireService(serviceId);
-    await this.stopActiveRun(serviceId, "user_stop", options.signal);
-    return this.start(serviceId, options);
+    return this.withServiceLock(serviceId, async () => {
+      this.requireService(serviceId);
+      await this.stopActiveRun(serviceId, "user_stop", options.signal);
+      return this.startLocked(serviceId, options);
+    });
   }
 
   update(serviceId: string, patch: UpdateServiceInput): ServiceView {
@@ -472,17 +628,19 @@ export class L1ServiceManager {
     serviceId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<{ serviceId: string; removed: boolean }> {
-    this.requireService(serviceId);
-    await this.stopActiveRun(serviceId, "user_stop", options.signal);
-    this.store.transaction(() => {
-      const grant = this.store.getActiveLaunchGrant("service", serviceId);
-      if (grant) {
-        this.store.revokeLaunchGrant(grant.grantId, "service_removed");
-      }
-      this.store.deleteService(serviceId);
+    return this.withServiceLock(serviceId, async () => {
+      this.requireService(serviceId);
+      await this.stopActiveRun(serviceId, "user_stop", options.signal);
+      this.store.transaction(() => {
+        const grant = this.store.getActiveLaunchGrant("service", serviceId);
+        if (grant) {
+          this.store.revokeLaunchGrant(grant.grantId, "service_removed");
+        }
+        this.store.deleteService(serviceId);
+      });
+      this.failureWindowMap.delete(serviceId);
+      return { serviceId, removed: true };
     });
-    this.failureWindowMap.delete(serviceId);
-    return { serviceId, removed: true };
   }
 
   resetFailed(serviceId: string): ServiceView {
@@ -514,83 +672,102 @@ export class L1ServiceManager {
    * - Resets consecutive failure count if the run was stable for >= 300s.
    * - Applies backoff & circuit breaker (5 failures in 120s OR 8 consecutive failures -> `failed`).
    */
-  handleRunExited(runId: string): ServiceView | null {
-    const run = this.store.getRun(runId);
-    if (!run || run.ownerKind !== "service") return null;
+  async handleRunExited(runId: string): Promise<ServiceView | null> {
+    const initialRun = this.store.getRun(runId);
+    if (!initialRun || initialRun.ownerKind !== "service") return null;
 
-    const service = this.store.getService(run.ownerId);
-    const runtime = this.store.getServiceRuntime(run.ownerId);
-    if (!service || !runtime) return null;
+    return this.withServiceLock(initialRun.ownerId, () => {
+      const run = this.store.getRun(runId);
+      if (!run || run.ownerKind !== "service") return null;
 
-    // Stale generation exit must never trigger self-healing.
-    if (run.runGeneration < runtime.runGeneration) {
-      return this.buildView(service.serviceId);
-    }
+      const service = this.store.getService(run.ownerId);
+      const runtime = this.store.getServiceRuntime(run.ownerId);
+      if (!service || !runtime) return null;
 
-    // Trust revocation: remain blocked_trust, never restart.
-    if (
-      run.stopIntent === "trust_revoke" ||
-      run.status === "blocked_trust" ||
-      runtime.status === "blocked_trust"
-    ) {
-      this.store.updateServiceRuntime(service.serviceId, {
-        status: "blocked_trust",
-        nextRetryAt: null,
-      });
-      return this.buildView(service.serviceId);
-    }
-
-    // Explicit stop intent or desired=stopped: never self-heal.
-    if (run.stopIntent !== "none" || service.desired !== "running") {
-      this.store.updateServiceRuntime(service.serviceId, {
-        status: "stopped",
-        nextRetryAt: null,
-      });
-      return this.buildView(service.serviceId);
-    }
-
-    // Check if run ran stably for >= 300s before exiting -> reset consecutive failure count.
-    if (run.startedAt) {
-      const startedMs = Date.parse(run.startedAt);
-      const endedMs = run.endedAt ? Date.parse(run.endedAt) : this.now();
-      if (
-        Number.isFinite(startedMs) &&
-        Number.isFinite(endedMs) &&
-        endedMs - startedMs >= SERVICE_STABLE_RUN_RESET_MS
-      ) {
-        this.failureWindowMap.delete(service.serviceId);
-        this.store.updateServiceRuntime(service.serviceId, {
-          consecutiveFailures: 0,
-          failureWindowStartedAt: null,
-        });
+      // Stale generation exit must never trigger self-healing.
+      if (run.runGeneration < runtime.runGeneration) {
+        return this.buildView(service.serviceId);
       }
-    }
 
-    if (service.restartPolicy === "never") {
-      this.store.updateServiceRuntime(service.serviceId, {
-        status: "stopped",
-        nextRetryAt: null,
-      });
+      // Trust revocation: remain blocked_trust, never restart.
+      if (
+        run.stopIntent === "trust_revoke" ||
+        run.status === "blocked_trust" ||
+        runtime.status === "blocked_trust"
+      ) {
+        this.store.updateServiceRuntime(service.serviceId, {
+          status: "blocked_trust",
+          nextRetryAt: null,
+        });
+        return this.buildView(service.serviceId);
+      }
+
+      // Kernel boot change loss is settled to stopped for recovery orchestration, not counted as a crash failure.
+      if (
+        run.status === "lost" &&
+        run.exitAttribution === "kernel_boot_changed"
+      ) {
+        if (runtime.status !== "failed") {
+          this.store.updateServiceRuntime(service.serviceId, {
+            status: "stopped",
+            nextRetryAt: null,
+          });
+        }
+        return this.buildView(service.serviceId);
+      }
+
+      // Explicit stop intent or desired=stopped: never self-heal.
+      if (run.stopIntent !== "none" || service.desired !== "running") {
+        this.store.updateServiceRuntime(service.serviceId, {
+          status: "stopped",
+          nextRetryAt: null,
+        });
+        return this.buildView(service.serviceId);
+      }
+
+      // Check if run ran stably for >= 300s before exiting -> reset consecutive failure count.
+      if (run.startedAt) {
+        const startedMs = Date.parse(run.startedAt);
+        const endedMs = run.endedAt ? Date.parse(run.endedAt) : this.now();
+        if (
+          Number.isFinite(startedMs) &&
+          Number.isFinite(endedMs) &&
+          endedMs - startedMs >= SERVICE_STABLE_RUN_RESET_MS
+        ) {
+          this.failureWindowMap.delete(service.serviceId);
+          this.store.updateServiceRuntime(service.serviceId, {
+            consecutiveFailures: 0,
+            failureWindowStartedAt: null,
+          });
+        }
+      }
+
+      if (service.restartPolicy === "never") {
+        this.store.updateServiceRuntime(service.serviceId, {
+          status: "stopped",
+          nextRetryAt: null,
+        });
+        return this.buildView(service.serviceId);
+      }
+
+      if (
+        service.restartPolicy === "on-failure" &&
+        run.exitKind === "code" &&
+        run.exitCode === 0
+      ) {
+        this.store.updateServiceRuntime(service.serviceId, {
+          status: "stopped",
+          nextRetryAt: null,
+        });
+        return this.buildView(service.serviceId);
+      }
+
+      this.recordCrashFailure(
+        service.serviceId,
+        `Process exited (${run.exitKind ?? "unknown"}${run.exitCode !== null ? `:${String(run.exitCode)}` : ""})`,
+      );
       return this.buildView(service.serviceId);
-    }
-
-    if (
-      service.restartPolicy === "on-failure" &&
-      run.exitKind === "code" &&
-      run.exitCode === 0
-    ) {
-      this.store.updateServiceRuntime(service.serviceId, {
-        status: "stopped",
-        nextRetryAt: null,
-      });
-      return this.buildView(service.serviceId);
-    }
-
-    this.recordCrashFailure(
-      service.serviceId,
-      `Process exited (${run.exitKind ?? "unknown"}${run.exitCode !== null ? `:${String(run.exitCode)}` : ""})`,
-    );
-    return this.buildView(service.serviceId);
+    });
   }
 
   /**
@@ -606,43 +783,55 @@ export class L1ServiceManager {
     const resetStableIds: string[] = [];
     const retriedIds: string[] = [];
 
-    for (const service of this.store.listServices()) {
-      const runtime = this.store.getServiceRuntime(service.serviceId);
-      if (!runtime) continue;
+    for (const listed of this.store.listServices()) {
+      await this.withServiceLock(listed.serviceId, async () => {
+        const service = this.store.getService(listed.serviceId);
+        const runtime = this.store.getServiceRuntime(listed.serviceId);
+        if (!service || !runtime) return;
 
-      if (runtime.status === "running" && runtime.consecutiveFailures > 0) {
-        const activeRun = this.findLatestActiveRun(service.serviceId);
-        if (activeRun?.startedAt) {
-          const startedMs = Date.parse(activeRun.startedAt);
+        if (runtime.status === "running" && runtime.consecutiveFailures > 0) {
+          const activeRun = this.findLatestActiveRun(service.serviceId);
+          if (activeRun?.startedAt) {
+            const startedMs = Date.parse(activeRun.startedAt);
+            if (
+              Number.isFinite(startedMs) &&
+              nowMs - startedMs >= SERVICE_STABLE_RUN_RESET_MS
+            ) {
+              this.failureWindowMap.delete(service.serviceId);
+              this.store.updateServiceRuntime(service.serviceId, {
+                consecutiveFailures: 0,
+                failureWindowStartedAt: null,
+              });
+              resetStableIds.push(service.serviceId);
+            }
+          }
+        }
+
+        if (
+          runtime.status === "retrying" &&
+          service.desired === "running" &&
+          runtime.nextRetryAt !== null
+        ) {
+          const activeRun = this.findLatestActiveRun(service.serviceId);
           if (
-            Number.isFinite(startedMs) &&
-            nowMs - startedMs >= SERVICE_STABLE_RUN_RESET_MS
+            activeRun &&
+            (activeRun.status === "running" ||
+              activeRun.status === "starting" ||
+              activeRun.status === "intent")
           ) {
-            this.failureWindowMap.delete(service.serviceId);
-            this.store.updateServiceRuntime(service.serviceId, {
-              consecutiveFailures: 0,
-              failureWindowStartedAt: null,
-            });
-            resetStableIds.push(service.serviceId);
+            return;
+          }
+          const dueMs = Date.parse(runtime.nextRetryAt);
+          if (Number.isFinite(dueMs) && nowMs >= dueMs) {
+            retriedIds.push(service.serviceId);
+            try {
+              await this.startLocked(service.serviceId, options);
+            } catch {
+              // Error state already persisted by startLocked().
+            }
           }
         }
-      }
-
-      if (
-        runtime.status === "retrying" &&
-        service.desired === "running" &&
-        runtime.nextRetryAt !== null
-      ) {
-        const dueMs = Date.parse(runtime.nextRetryAt);
-        if (Number.isFinite(dueMs) && nowMs >= dueMs) {
-          retriedIds.push(service.serviceId);
-          try {
-            await this.start(service.serviceId, options);
-          } catch {
-            // Error state already persisted by start().
-          }
-        }
-      }
+      });
     }
 
     return { resetStableIds, retriedIds };
@@ -653,7 +842,9 @@ export class L1ServiceManager {
    */
   async shutdownAll(options: { signal?: AbortSignal } = {}): Promise<void> {
     for (const service of this.store.listServices()) {
-      await this.stopActiveRun(service.serviceId, "shutdown", options.signal);
+      await this.withServiceLock(service.serviceId, () =>
+        this.stopActiveRun(service.serviceId, "shutdown", options.signal),
+      );
     }
   }
 
@@ -699,6 +890,32 @@ export class L1ServiceManager {
     });
   }
 
+  private finalizeStoppedRun(
+    serviceId: string,
+    runId: string,
+    stopIntent: StopIntent,
+  ): void {
+    const latestRun = this.store.getRun(runId);
+    const revokedMidStop =
+      stopIntent === "trust_revoke" ||
+      latestRun?.stopIntent === "trust_revoke" ||
+      latestRun?.status === "blocked_trust";
+    const finalStopIntent: StopIntent = revokedMidStop
+      ? "trust_revoke"
+      : stopIntent;
+
+    this.store.updateRun(runId, {
+      status: revokedMidStop ? "blocked_trust" : "exited",
+      stopIntent: finalStopIntent,
+      exitAttribution: finalStopIntent,
+      endedAt: new Date(this.now()).toISOString(),
+    });
+    this.store.updateServiceRuntime(serviceId, {
+      status: revokedMidStop ? "blocked_trust" : "stopped",
+      nextRetryAt: null,
+    });
+  }
+
   private async stopActiveRun(
     serviceId: string,
     stopIntent: StopIntent,
@@ -723,51 +940,33 @@ export class L1ServiceManager {
     });
 
     if (!activeRun.sessionId) {
-      this.store.updateRun(activeRun.runId, {
-        status: "exited",
-        exitAttribution: stopIntent,
-        endedAt: new Date(this.now()).toISOString(),
-      });
-      this.store.updateServiceRuntime(serviceId, {
-        status: stopIntent === "trust_revoke" ? "blocked_trust" : "stopped",
-        nextRetryAt: null,
-      });
+      this.finalizeStoppedRun(serviceId, activeRun.runId, stopIntent);
       return;
     }
 
     try {
       const callOpts = signal ? { signal } : undefined;
-      if (stopIntent === "trust_revoke") {
-        await this.client.session.kill(
-          { sessionId: activeRun.sessionId },
-          callOpts,
-        );
-      } else {
-        await this.client.session.stop(
-          { sessionId: activeRun.sessionId },
-          callOpts,
+      const snap =
+        stopIntent === "trust_revoke"
+          ? await this.client.session.kill(
+              { sessionId: activeRun.sessionId },
+              callOpts,
+            )
+          : await this.client.session.stop(
+              { sessionId: activeRun.sessionId },
+              callOpts,
+            );
+      if (snap.process.state.kind !== "exited") {
+        await waitForSessionExit(
+          this.client,
+          activeRun.sessionId,
+          signal ? { signal } : undefined,
         );
       }
-      this.store.updateRun(activeRun.runId, {
-        status: "exited",
-        exitAttribution: stopIntent,
-        endedAt: new Date(this.now()).toISOString(),
-      });
-      this.store.updateServiceRuntime(serviceId, {
-        status: stopIntent === "trust_revoke" ? "blocked_trust" : "stopped",
-        nextRetryAt: null,
-      });
+      this.finalizeStoppedRun(serviceId, activeRun.runId, stopIntent);
     } catch (err) {
       if (err instanceof KernelApiError && err.code === "session.notFound") {
-        this.store.updateRun(activeRun.runId, {
-          status: "exited",
-          exitAttribution: stopIntent,
-          endedAt: new Date(this.now()).toISOString(),
-        });
-        this.store.updateServiceRuntime(serviceId, {
-          status: stopIntent === "trust_revoke" ? "blocked_trust" : "stopped",
-          nextRetryAt: null,
-        });
+        this.finalizeStoppedRun(serviceId, activeRun.runId, stopIntent);
         return;
       }
       // Transport disconnect / timeout -> reconciling, never counted as crash.

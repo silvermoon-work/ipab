@@ -42,6 +42,9 @@ function createMockL1Client() {
     serviceInspect: vi
       .fn()
       .mockResolvedValue({ service: { serviceId: "svc-1" } }),
+    serviceAuthorize: vi
+      .fn()
+      .mockResolvedValue({ service: { serviceId: "svc-1" } }),
     serviceStart: vi.fn().mockResolvedValue({ runtime: { status: "running" } }),
     serviceStop: vi.fn().mockResolvedValue({ runtime: { status: "stopped" } }),
     activityList: vi.fn().mockResolvedValue({ activities: [{ id: "act-1" }] }),
@@ -112,10 +115,10 @@ describe(
   "l1-mcp control shell tools and stdio runner",
   { tags: ["mock"] },
   () => {
-    it("registers 15 L1 tools without withKernel and 17 tools with withKernel, and executes every tool", async () => {
+    it("registers 16 L1 tools without withKernel and 18 tools with withKernel, and executes every tool", async () => {
       const mockL1 = createMockL1Client();
 
-      // 1. Without withKernel: exactly 15 tools (fs_ls / fs_stat omitted)
+      // 1. Without withKernel: exactly 16 tools (fs_ls / fs_stat omitted)
       const serverNoKernel = createL1McpServer({
         l1Client: mockL1 as unknown as L1IpcClient,
       });
@@ -132,6 +135,7 @@ describe(
         const { tools } = await mcpClient0.listTools();
         expect(tools.map((t) => t.name).sort()).toEqual([
           "host_status",
+          "service_authorize",
           "service_inspect",
           "service_list",
           "service_start",
@@ -152,7 +156,7 @@ describe(
         await serverNoKernel.close();
       }
 
-      // 2. With withKernel: all 17 tools registered and invoked with normal + optional args
+      // 2. With withKernel: all 18 tools registered and invoked with normal + optional args
       const mockKernel = createMockKernelClient();
       const withKernel = <T>(
         fn: (client: KernelClient) => Promise<T>,
@@ -171,7 +175,7 @@ describe(
 
       try {
         const { tools } = await mcpClient.listTools();
-        expect(tools).toHaveLength(17);
+        expect(tools).toHaveLength(18);
 
         // Host
         expect(
@@ -190,6 +194,14 @@ describe(
           parseToolJson(
             await mcpClient.callTool({
               name: "service_inspect",
+              arguments: { serviceId: "svc-1" },
+            }),
+          ),
+        ).toEqual({ service: { serviceId: "svc-1" } });
+        expect(
+          parseToolJson(
+            await mcpClient.callTool({
+              name: "service_authorize",
               arguments: { serviceId: "svc-1" },
             }),
           ),
@@ -494,7 +506,7 @@ describe(
         });
         await mcpClient2.connect(clientT2);
         const { tools } = await mcpClient2.listTools();
-        expect(tools).toHaveLength(15);
+        expect(tools).toHaveLength(16);
         await mcpClient2.close();
         await runPromise2;
         expect(prevCloseSpy).toHaveBeenCalled();

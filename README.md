@@ -8,19 +8,17 @@
 Handoff Note 协同工作。
 
 > **当前 0.3.0 演进线说明**：本分支已完成向 L0
-> `ipab-kernel`（`@ipab/kernel@0.1.0` /
-> `@ipab/kernel-client@0.1.0`）与 L1 本地宿主壳的迁移，彻底剥离
+> `ipab-kernel`（`@ipab/kernel@0.3.0` /
+> `@ipab/kernel-client@0.3.0`）与 L1 本地宿主壳的迁移，彻底剥离
 > `skill`（`skills@1.9.1`）、
 > `template`（`liquidjs`）、`app-authoring`/`prebuild`（`esbuild`），并使
 > `apps/cli`
 > 实现零 `@ipab/ipfs-store` 运行期依赖（`packages/ipfs-store` 仍保留供
 > `@ipab/hub`
-> 服务端使用）。当前 `ipab-kernel@0.1.0` 尚未推送 `trust.changed` 事件（L1 Trust
-> Monitor
-> 以 `trust.changed` 监听 + 2 秒过渡兜底轮询 +
-> 30 秒全量复核保障失信止损），**暂不提前
-> 修改包版本号发版**，待新版 `ipab-kernel` 补齐 `trust.changed`
-> 后再统一对齐发版。
+> 服务端使用）。L1 Trust Monitor 已正式切换至 `@ipab/kernel@0.3.0` 强类型
+> `trust.changed` SSE 实时止损（含游标续传与 `409 events.invalidCursor` 缺口
+> 恢复）+ 30 秒全量复核；**暂不提前修改包版本号发版**，待全量端到端验收闭环后
+> 统一对齐发版。
 
 > 愿景与设计思路见 [Vision](VISION.md)；正式版路线图与生态拆分见
 > [正式版路线图](docs/release-roadmap.md)。
@@ -152,12 +150,9 @@ Nginx）与 Owner 私钥
   `@ipab/bundle-preview-ui`）。SDK 的 App 侧薄运行时依赖并兼容重导出核心
   `@ipab/app-protocol`；CLI／Daemon 生产只依赖协议，不依赖 SDK 实现。
 - [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方
-  Apps（经 GitHub Releases 独立交付 `app.console.car` 等，用户按需作为普通 App
-  安装至 `local` Swarm：`ipab app set console ./app.console.car --swarm local`，
-  可选配置 `ipab config set console.cid <CID>`（或 `IPAB_CONSOLE_CID`）授予精确
-  CID 级本地宿主控制面特权后直接通过 `ipab exec console` 或 MCP
-  `session_exec({ app: "console", openBrowser: false })` 启动；`skills/ipab`
-  直接随核心仓离线打包进 `@ipab/cli`）。
+  App Bundles 独立交付仓库，用户按需作为普通 App 导入并经 L0 Trust 授信后通过
+  `ipab open` / `ipab exec` / `ipab service` 运行（核心仓不内置特权 Web/Console
+  宿主，也不随 `@ipab/cli` 打包 `skills`）。
 - [`silvermoon-work/ipab-testlab`](https://github.com/silvermoon-work/ipab-testlab)：离线
   Docker Testlab 与跨设备集成验收环境。
 

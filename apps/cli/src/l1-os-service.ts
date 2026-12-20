@@ -43,6 +43,8 @@ export interface OsServiceSpecOptions {
   readonly execPath?: string;
   readonly cliEntryPath?: string;
   readonly initTrust?: boolean;
+  readonly trustRoot?: string;
+  readonly nodeBin?: string;
   readonly labelPrefix?: string;
   readonly throttleIntervalSec?: number;
   readonly timeoutStopSec?: number;
@@ -187,6 +189,12 @@ function buildHostProgramArguments(
     args.push(assertSafeValue(options.cliEntryPath, "cliEntryPath"));
   }
   args.push("host", "run", "--state-dir", normalizedStateDir);
+  if (options.trustRoot !== undefined) {
+    args.push("--trust-root", assertSafeValue(options.trustRoot, "trustRoot"));
+  }
+  if (options.nodeBin !== undefined) {
+    args.push("--node-bin", assertSafeValue(options.nodeBin, "nodeBin"));
+  }
   if (options.initTrust) {
     args.push("--init-trust");
   }

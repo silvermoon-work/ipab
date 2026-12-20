@@ -75,8 +75,17 @@ describe(
           const inspected = await client.serviceInspect("e2e-svc");
           expect(inspected.service.serviceId).toBe("e2e-svc");
 
-          const enabled = await client.serviceEnable("e2e-svc");
-          expect(enabled.service.enabled).toBe(true);
+          // Without --trust-root, enable & authorize fail-closed with TRUST_UNAVAILABLE (503)
+          await expect(client.serviceEnable("e2e-svc")).rejects.toMatchObject({
+            code: "TRUST_UNAVAILABLE",
+            statusCode: 503,
+          });
+          await expect(
+            client.serviceAuthorize("e2e-svc"),
+          ).rejects.toMatchObject({
+            code: "TRUST_UNAVAILABLE",
+            statusCode: 503,
+          });
 
           const updated = await client.serviceUpdate("e2e-svc", {
             restartPolicy: "always",
@@ -84,7 +93,7 @@ describe(
           expect(updated.service.restartPolicy).toBe("always");
           expect(updated.service.configRevision).toBeGreaterThan(1);
 
-          // Starting an untrusted service without grant is rejected with TRUST_DENIED (403)
+          // Starting a service without grant is rejected with TRUST_DENIED (403)
           await expect(client.serviceStart("e2e-svc")).rejects.toMatchObject({
             code: "TRUST_DENIED",
             statusCode: 403,
@@ -120,8 +129,8 @@ describe(
           await expect(
             client.activityOpen({ appCid: SAMPLE_APP_CID }),
           ).rejects.toMatchObject({
-            code: "TRUST_DENIED",
-            statusCode: 403,
+            code: "TRUST_UNAVAILABLE",
+            statusCode: 503,
           });
 
           // 3. Activities + Handoff Note CAS + idempotency + clear + append-only history over real L1 IPC
@@ -138,6 +147,37 @@ describe(
           ).toContain("act-e2e-1");
           const actInspect = await client.activityInspect("act-e2e-1");
           expect(actInspect.activity.activityId).toBe("act-e2e-1");
+
+          // ISS-013: attaching to a stopped/absent activity rejects with 409 ACTIVITY_NOT_RUNNING
+          await expect(
+            client.activityAttach({
+              activityId: "act-e2e-1",
+              participantId: "e2e-user",
+              leaseTtlMs: 30_000,
+            }),
+          ).rejects.toMatchObject({
+            code: "ACTIVITY_NOT_RUNNING",
+            statusCode: 409,
+          });
+          expect(
+            (await client.activityInspect("act-e2e-1")).activity.lifecycle,
+          ).toBe("stopped");
+
+          // Transition act-e2e-1 to a running state with an active run to exercise attach/heartbeat/detach
+          const seedRun = host.getStore().createRunIntent({
+            ownerKind: "activity",
+            ownerId: "act-e2e-1",
+            runGeneration: 1,
+            appCid: SAMPLE_APP_CID,
+            argv: [],
+            approvedEpoch: "1",
+            approvedBarrier: "b1",
+          });
+          host.getStore().updateRun(seedRun.runId, { status: "running" });
+          host.getStore().updateActivity("act-e2e-1", {
+            lifecycle: "active",
+            processState: "running",
+          });
 
           const att = await client.activityAttach({
             activityId: "act-e2e-1",

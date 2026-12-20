@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
@@ -12,78 +12,6 @@ import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-
-function readFirstLine(child, timeoutMs = 15_000) {
-  return new Promise((resolve, reject) => {
-    let stdoutBuf = "";
-    let stderrBuf = "";
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(
-        new Error(
-          `Timed out waiting for ipab-hub serve ready output. stderr: ${stderrBuf}`,
-        ),
-      );
-    }, timeoutMs);
-    const onStdout = (chunk) => {
-      stdoutBuf += chunk.toString("utf8");
-      const idx = stdoutBuf.indexOf("\n");
-      if (idx !== -1) {
-        cleanup();
-        resolve(stdoutBuf.slice(0, idx).trim());
-      }
-    };
-    const onStderr = (chunk) => {
-      stderrBuf += chunk.toString("utf8");
-    };
-    const onError = (err) => {
-      cleanup();
-      reject(err);
-    };
-    const onExit = (code, signal) => {
-      cleanup();
-      reject(
-        new Error(
-          `ipab-hub serve exited prematurely (code=${code}, signal=${signal}). stderr: ${stderrBuf}`,
-        ),
-      );
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      child.stdout?.off("data", onStdout);
-      child.stderr?.off("data", onStderr);
-      child.off("error", onError);
-      child.off("exit", onExit);
-    };
-    child.stdout?.on("data", onStdout);
-    child.stderr?.on("data", onStderr);
-    child.once("error", onError);
-    child.once("exit", onExit);
-  });
-}
-
-async function stopChild(child, timeoutMs = 10_000) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore if already exited
-      }
-    }, timeoutMs);
-    child.once("exit", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      clearTimeout(timer);
-      resolve();
-    }
-  });
-}
 
 async function resolveCliEsmExport(
   cliPackageDir,
@@ -127,9 +55,6 @@ assert.deepEqual([...names].sort(), [
   "@ipab/bundle",
   "@ipab/bundle-builder",
   "@ipab/cli",
-  "@ipab/hub",
-  "@ipab/hub-protocol",
-  "@ipab/ipfs-store",
 ]);
 const installedNodeModules = await realpath("node_modules");
 const cliPackageDir = await realpath(join("node_modules", "@ipab/cli"));
@@ -341,108 +266,6 @@ for (const name of names) {
         assert.equal(serviceSpec.managesIndividualApps, false);
       } finally {
         await rm(cliSmokeDir, {
-          recursive: true,
-          force: true,
-          maxRetries: 5,
-          retryDelay: 100,
-        });
-      }
-    }
-    if (name === "@ipab/hub") {
-      const smokeDir = await mkdtemp(
-        join(await realpath(tmpdir()), "ipab-hub-smoke-"),
-      );
-      const smokeHome = join(smokeDir, "home");
-      const hubDir = join(smokeDir, "hub");
-      await mkdir(smokeHome, { recursive: true });
-      const hubEnv = {
-        ...process.env,
-        HOME: smokeHome,
-        USERPROFILE: smokeHome,
-      };
-      for (const key of [
-        "IPAB_HUB_DIR",
-        "IPAB_HUB_LISTEN",
-        "IPAB_HUB_TRUST_PROXY",
-        "IPAB_HUB_JOIN_CODE",
-        "IPAB_HUB_NO_JOIN_REQUESTS",
-        "IPAB_HUB_MAX_HISTORY",
-        "IPAB_HUB_OWNER_KEY_FILE",
-      ]) {
-        delete hubEnv[key];
-      }
-      const binPath = join("node_modules", name, entry);
-      let child;
-      try {
-        const initRes = spawnSync(
-          process.execPath,
-          [binPath, "init", "--dir", hubDir, "--name", "smoke-hub", "--json"],
-          {
-            encoding: "utf8",
-            shell: false,
-            timeout: 30_000,
-            env: hubEnv,
-          },
-        );
-        if (initRes.error) throw initRes.error;
-        assert.equal(initRes.status, 0, initRes.stderr);
-        const initJson = JSON.parse(initRes.stdout);
-        assert.equal(typeof initJson.swarmId, "string");
-        assert.ok(initJson.swarmId.length > 0);
-        assert.equal(typeof initJson.headCid, "string");
-        assert.match(initJson.headCid, /^bafy/);
-        assert.equal(typeof initJson.hubPublicKey, "string");
-        assert.ok(initJson.hubPublicKey.length > 0);
-        assert.equal(typeof initJson.owner, "string");
-        assert.ok(initJson.owner.length > 0);
-
-        child = spawn(
-          process.execPath,
-          [
-            binPath,
-            "serve",
-            "--dir",
-            hubDir,
-            "--listen",
-            "127.0.0.1:0",
-            "--json",
-          ],
-          {
-            shell: false,
-            stdio: ["ignore", "pipe", "pipe"],
-            env: hubEnv,
-          },
-        );
-        const readyLine = await readFirstLine(child);
-        const readyJson = JSON.parse(readyLine);
-        assert.equal(typeof readyJson.url, "string");
-        assert.equal(readyJson.swarmId, initJson.swarmId);
-
-        const { signHubHttpRequest } = await import("@ipab/hub-protocol");
-        const ownerIdentity = JSON.parse(
-          await readFile(
-            join(smokeHome, ".ipab", "identity", "key.json"),
-            "utf8",
-          ),
-        );
-        const authHeader = await signHubHttpRequest({
-          method: "GET",
-          pathAndQuery: "/v1/info",
-          swarmId: initJson.swarmId,
-          bodyBytes: new Uint8Array(),
-          identity: ownerIdentity,
-        });
-        const infoRes = await fetch(`${readyJson.url}/v1/info`, {
-          headers: { authorization: authHeader },
-        });
-        assert.equal(infoRes.status, 200);
-        const infoJson = await infoRes.json();
-        assert.equal(infoJson.swarmId, initJson.swarmId);
-      } finally {
-        if (child) {
-          await stopChild(child);
-        }
-        await rm(smokeDir, {
           recursive: true,
           force: true,
           maxRetries: 5,

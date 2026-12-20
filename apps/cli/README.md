@@ -58,10 +58,12 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
   `swarm list|use|join|connect|rm|status|sync|member list|set|rm|request list|approve|reject|authority update`
   - Built-in single-machine `local` Swarm works out of the box with zero
     external services or Kubo.
-  - Self-hosted Hub Swarm (`@ipab/hub` / `ipab-hub` on the server) supports
-    zero-Kubo cross-device collaboration; Owner administration lives under
-    `ipab swarm member|request|authority` (accepting `--swarm <alias>` or direct
-    `--hub-url URL --owner-key PUBKEY`).
+  - Legacy self-hosted Hub (`@ipab/hub` / `ipab-hub`), `@ipab/hub-protocol`, and
+    `@ipab/ipfs-store` have retired from core repository source and npm delivery
+    and are no longer recommended for new deployments (historical context and
+    existing-deployment migration precautions live in
+    [docs/self-hosted-hub.md](../../docs/self-hosted-hub.md); downstream
+    decoupling and any existing Hub shutdown are tracked separately).
 - **Layer 4 — Apps, Bindings, Templates, Skills, Bundles & Host**:
   - `app list|inspect|set|rm` (Swarm App registry under `ipab/apps/<name>`, with
     `-q|--query` scenario filtering and static discovery hints)

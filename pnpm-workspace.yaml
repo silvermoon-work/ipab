@@ -17,17 +17,10 @@ catalog:
   zod: 4.6.7
   vite: 8.3.8
   "@ipld/dag-pb": 4.2.0
-  "@helia/http": 3.0.4
-  "@helia/unixfs": 8.0.9
-  "@helia/block-brokers": 5.2.4
-  "@helia/routers": 4.0.6
   "@ipld/car": 5.4.6
   "@ipld/dag-cbor": 10.0.2
-  "@silvermoon-work/ipfs-access": 0.1.0
-  "@silvermoon-work/ipfs-payload": 0.1.0
   ajv: 8.20.0
   typebox: 1.4.7
-  blockstore-core: 7.0.1
   ipfs-unixfs-exporter: 16.2.3
   yaml: 2.9.1
   ipfs-unixfs: 13.1.2

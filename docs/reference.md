@@ -72,9 +72,15 @@ ipab doctor
 ipab doctor --fix --yes
 ```
 
-### Swarm 与自托管 Hub 协作（`ipab swarm` / `ipab-hub`）
+### Swarm 与旧自托管 Hub 协作（`ipab swarm` / `ipab-hub`，旧 Hub 已退役）
 
-自托管 Hub 服务端位于独立包 `@ipab/hub`（命令
+> **退役提示（2026-12-20）**：`@ipab/hub`（`ipab-hub`）、`@ipab/hub-protocol`
+> 与 `@ipab/ipfs-store` 已退出主仓源码与 npm 交付，不再推荐用于新安装或新建
+> 部署。以下 `ipab-hub` 与 Hub 管理命令仅保留作历史与存量迁移参考；存量迁移风险
+> 与下线前置条件见 [旧自托管 Hub 退役与迁移说明](self-hosted-hub.md)（主仓退出
+> 不等同于下游脱离或存量服务已下线）。
+
+历史上自托管 Hub 服务端曾位于独立包 `@ipab/hub`（命令
 `ipab-hub`），客户端与 Owner 远程管理统一归入 `ipab swarm`：
 
 - **独立服务端（`@ipab/hub`）**：
@@ -96,7 +102,8 @@ ipab doctor --fix --yes
 Hub 管理子命令（`swarm member`、`swarm request`、`swarm authority`）支持通过
 `--swarm <ALIAS_OR_URL>`（或默认 Swarm）定位，或直连模式同时传入
 `--hub-url <HUB_URL> --owner-key <PUBKEY>`（与 `--swarm`
-互斥）。完整部署与 HTTPS 接入方案见 [自托管 Hub 指南](self-hosted-hub.md)。
+互斥）。历史部署记录与存量迁移注意事项见
+[旧自托管 Hub 退役与迁移说明](self-hosted-hub.md)。
 
 个人账号资料与单域成员资料统一由 `ipab profile show [--swarm SWARM]` 与
 `ipab profile set [--name NAME] [--description TEXT] [--swarm SWARM]`
@@ -244,7 +251,10 @@ ipab store usage
 ipab store gc
 ```
 
-IPAB 始终使用本地 `@ipab/ipfs-store`，**无需安装 Kubo**。`store.gateway`
+IPAB **无需安装 Kubo**。当前 0.3.0 演进线由托管 L0 `ipab-kernel`（Rust
+`ipab-store`）承担本地内容存储，旧 TypeScript 包 `@ipab/ipfs-store` 已退出主仓
+交付；以下 `store.gateway` / `store usage` / `store gc` 描述反映历史 CLI
+Store 行为，保留作对照参考。`store.gateway`
 为可选只读上游 HTTP Gateway，本地缺块时校验拉取并缓存。内容保留由 UnixFS 树与 GC
 Roots（`local`
 树、Session 输出挂载、App `source.cid`
@@ -937,8 +947,10 @@ ipab daemon run      # 前台运行（不支持 --json）
 
 ## Store、配置与结果
 
-读写及保留使用本地 `@ipab/ipfs-store`；Content Bundle 校验使用本地
-`@ipab/bundle`。
+Content Bundle 校验使用离线 `@ipab/bundle`（已解除 `@ipab/ipfs-store` 依赖）；
+当前 0.3.0 演进线由托管 L0 `ipab-kernel`（Rust `ipab-store`）承担本地块存储，
+旧 TypeScript 包 `@ipab/ipfs-store` 已退出主仓源码与交付（下表部分 `store.*`
+键反映历史 CLI 时期配置）。
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
 `ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 

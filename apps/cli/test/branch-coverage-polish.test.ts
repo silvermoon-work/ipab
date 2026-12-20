@@ -60,7 +60,7 @@ function makeTempPipeEndpoint(prefix: string): string {
   const id = randomUUID().replace(/-/g, "").slice(0, 16);
   return process.platform === "win32"
     ? `\\\\.\\pipe\\ipab-pol-${prefix}-${id}`
-    : path.join(tmpdir(), `ipab-pol-${prefix}-${id}.sock`);
+    : path.join(tmpdir(), `p-${prefix.slice(0, 1)}-${id}`);
 }
 
 describe(

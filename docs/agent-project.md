@@ -40,8 +40,13 @@
     （`liquidjs`）与 `app-authoring`/`prebuild`（`esbuild`），并清理
     `packages/bundle` 的 `swarmRootType` / `SWARM_ROOT_SCHEMA_CID` 四路径
     硬编码（移除 `@ipab/bundle/swarm-state` 导出）。
-  - `apps/cli` 已完全解除 `@ipab/ipfs-store` 运行期依赖（零 `@ipab/ipfs-store`
-    导入）；`packages/ipfs-store` 仍保留并供独立无头服务端 `@ipab/hub` 使用。
+  - `@ipab/bundle` 与 `scripts/package-smoke.mjs` 已解除对 `@ipab/ipfs-store`
+    与 `@ipab/hub-protocol` 的依赖；旧自托管 Hub 与 TypeScript Store
+    （`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`）已退出主仓源码与
+    npm 交付。保留 Rust `ipab-store`（L0 `ipab-kernel`）、Kernel ABI、
+    `@ipab/bundle` 与 `@ipab/bundle-builder`；下游生态脱离与既有存量 Hub
+    服务下线均未因主仓退出自动完成，且可选 Host Gateway 与独立 Sync App 均未在
+    此次退役中实现。
   - 已移除旧 TS 回环 HTTP Daemon、草稿/Checkpoint 协商代管及 Web/Console
     特权宿主模块。
 - **授信止损与发版说明**：
@@ -51,38 +56,37 @@
   - **0.3.0 演进线暂不提前修改包版本号发版**，待全量端到端验收闭环后再按
     `release/*` 流程统一对齐版本号发版。
 
-## 1. 仓库边界与 7 包交付清单
+## 1. 仓库边界与 4 包交付清单
 
 本仓（`silvermoon-work/ipab`）为 IPAB 核心内核与宿主仓，workspace 为
-`apps/*` 与 `packages/*`，交付 **7 个公开 npm 包**（根包保持 `private: true`）：
+`apps/*` 与 `packages/*`，交付 **4 个公开 npm 包**（根包保持 `private: true`）：
 
-| 目录                      | 包名                   | 角色                                                                 |
-| ------------------------- | ---------------------- | -------------------------------------------------------------------- |
-| `packages/app-protocol`   | `@ipab/app-protocol`   | Layer 0 权威 App ABI/IPC 契约与唯一 `IpabAbiError`（零运行期依赖）   |
-| `packages/ipfs-store`     | `@ipab/ipfs-store`     | 本地验证内容寻址块存储、无锁两阶段 Retention 与可选只读 Gateway      |
-| `packages/bundle`         | `@ipab/bundle`         | UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG     |
-| `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器                         |
-| `packages/hub-protocol`   | `@ipab/hub-protocol`   | 自托管 Hub 线协议、Ed25519 请求签名、CAR 与路径级 UnixFS 变更        |
-| `apps/hub`                | `@ipab/hub`            | 独立无头自托管 Hub 服务端 CLI（`ipab-hub init` / `serve`）           |
-| `apps/cli`                | `@ipab/cli`            | 客户端 CLI / L1 宿主壳 / MCP 控制桥（`ipab`，托管 L0 `ipab-kernel`） |
+| 目录                      | 包名                   | 角色                                                                  |
+| ------------------------- | ---------------------- | --------------------------------------------------------------------- |
+| `packages/app-protocol`   | `@ipab/app-protocol`   | Layer 0 权威 App ABI/IPC 契约与唯一 `IpabAbiError`（零运行期依赖）    |
+| `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG |
+| `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器                          |
+| `apps/cli`                | `@ipab/cli`            | 客户端 CLI / L1 宿主壳 / MCP 控制桥（`ipab`，托管 L0 `ipab-kernel`）  |
 
 跨仓与离线构建边界：
 
 - **Layer 0 ABI 与 L0/L1 边界隔离**：`@ipab/cli` 生产仅通过 `workspace:*` 依赖
-  `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`
-  以及外部 L0 内核包 `@ipab/kernel` / `@ipab/kernel-client`，**零
-  `@ipab/ipfs-store`
-  依赖**，也不生产依赖 App SDK、`skills`、`liquidjs` 或 `esbuild`。
+  `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
+  以及外部 L0 内核包
+  `@ipab/kernel` / `@ipab/kernel-client`，**零 `@ipab/ipfs-store` /
+  `@ipab/hub-protocol` / `@ipab/hub` 生产依赖**，也不生产依赖 App
+  SDK、`skills`、
+  `liquidjs` 或 `esbuild`（`@ipab/bundle` 亦零 `@ipab/ipfs-store` 依赖）。
   `@ipab/app-sdk` 等上层 SDK 包由
   [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)
   维护。
 - **独立生态仓**：离线 Docker Testlab 位于 `silvermoon-work/ipab-testlab`；
   领域生态位于 `silvermoon-work/silvermoon`、`ipab-slides`、`ipab-incubator`。
-- **Hub 最小依赖与密钥隔离**：`@ipab/hub` 与 `@ipab/hub-protocol` 不引入
-  `@modelcontextprotocol/sdk`、`esbuild`、`react`、`vite`
-  等重依赖；`packages/ipfs-store`
-  保留供 `@ipab/hub` 服务端使用；`ipab-hub serve` 运行期永不读取 Owner 私钥、
-  不挂载 Web UI。
+- **旧包退役边界**：`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store` 已退出
+  主仓源码与交付；不将旧 TypeScript Store 搬迁或改名复制，离线内容工具不启动
+  Kernel；Gateway 仅为 Host 的可选入口（未实现），Sync 规划为独立 App（未实现）。
+  历史部署与存量迁移注意事项见
+  [旧自托管 Hub 退役与迁移说明](self-hosted-hub.md)。
 
 ## 2. 核心架构与运行期约定
 
@@ -119,9 +123,8 @@
   ACL，避免每次写入启动 PowerShell 重写单文件 ACL。接受继承前必须验证父目录属主与
   当前账号独占的可继承 FullControl；失败不缓存也不隐式修复，进程生命周期内缓存
   成功结果并在设备/inode/创建时间变化时重验。POSIX 保留逐文件 mode/owner 保护。
-- 保留以下必要边界：
-  - `packages/hub-protocol/src/node/protected-files.ts`：新建私有根与无已验证继承
-    路径文件仍显式设置保护，独立密钥访问保留只读校验。
+- 保留以下必要边界（原 `packages/hub-protocol/src/node/protected-files.ts`
+  已随 `@ipab/hub-protocol` 退役）：
   - `apps/cli/src/l1-endpoint.ts`：Windows 状态目录属主与可继承 DACL 校验及
     工作台独占锁（非每次 SQL 或宿主机维护 tick 钩子）。日常子命令按需读写，
     不把每条命令变成全目录诊断。
@@ -136,7 +139,7 @@
   [schedule.json](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)，
   最高稳定 LTS Lithium，v26 支持至 2029-04-30）。升级 `.node-version` 前必须
   重新获取 1 小时内的新鲜官方证据。
-- **消费者最低 Node**：根 `package.json` 与全部 7 个代码包的 `engines.node`
+- **消费者最低 Node**：根 `package.json` 与全部 4 个代码包的 `engines.node`
   统一为 `>=22.20.0`；不得未经授权自动提高消费者最低版本。
 - **pnpm 与依赖管理**：使用根 `packageManager`（`pnpm@12.29.0`）；共享第三方
   依赖放入 `pnpm-workspace.yaml` 的 `catalog`，内部跨包依赖使用 `workspace:*`；
@@ -166,11 +169,11 @@
      `typecheck`、全仓 `lint` 与成员
      `test-ci`（`--tags-filter "(unit or mock) and !release-e2e"`），
      不执行耗时 E2E 或生成部分覆盖率。
-   - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 7 包隔离
+   - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 4 包隔离
      安装 smoke 由 `pnpm check-release` 及远端 `release-validation.yaml`
      强制执行。
    - `scripts/package-smoke.mjs` 仅通过公开包导出（`exports`）与已安装二进制
-     入口验证全部 7 包（禁止绕过 `exports` 导入包内私有 `dist/*` 文件）。
+     入口验证全部 4 包（禁止绕过 `exports` 导入包内私有 `dist/*` 文件）。
 
 ## 6. 工程门禁与测试纪律
 
@@ -203,10 +206,10 @@
   分支对准确提交 SHA 手动触发三环境（默认 Node、`22.20.0`、`24.11.1`）× 三分组
   （`static`、`cli`、`workspace`）完整验证（显式拒绝 `main` 及其他非发布分支），
   核对 `inputs.sha === GITHUB_SHA === HEAD` 及 `origin/${GITHUB_REF_NAME}` 祖先
-  关系，覆盖四项 90% 覆盖率、全部 E2E 与 7 包安装 smoke，9 项全部成功才产生
+  关系，覆盖四项 90% 覆盖率、全部 E2E 与 4 包安装 smoke，9 项全部成功才产生
   `Release verification (v2)`；日常 `CI verification (v2)` 与旧
   `Release verification (v1)` 不是完整发布证据。
-- **单包 npm 发布（`publish-npm.yaml`）**：全部 7 个交付包均配置
+- **单包 npm 发布（`publish-npm.yaml`）**：全部 4 个交付包均配置
   `deliverable.yaml`（`type: npm`）与
   `prepublishOnly: node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml`
   （共享门禁实现位于 `scripts/lib/publish-gate.mjs`，单元测试位于

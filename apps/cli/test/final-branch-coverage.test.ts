@@ -520,7 +520,7 @@ describe(
     });
 
     it("covers additional kernel-content, cli/fs-commands, cli/direct-commands, and gateway-controller branches", async () => {
-      const root = await mkdtemp(path.join(tmpdir(), "ipab-fin2-"));
+      const root = await mkdtemp(path.join(tmpdir(), "f2-"));
       try {
         // fsSet on empty directory -> throws empty directory error
         const emptyDir = path.join(root, "empty-dir");

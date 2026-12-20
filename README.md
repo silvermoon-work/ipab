@@ -11,14 +11,14 @@ Handoff Note 协同工作。
 > `ipab-kernel`（`@ipab/kernel@0.3.0` /
 > `@ipab/kernel-client@0.3.0`）与 L1 本地宿主壳的迁移，彻底剥离
 > `skill`（`skills@1.9.1`）、
-> `template`（`liquidjs`）、`app-authoring`/`prebuild`（`esbuild`），并使
-> `apps/cli`
-> 实现零 `@ipab/ipfs-store` 运行期依赖（`packages/ipfs-store` 仍保留供
-> `@ipab/hub`
-> 服务端使用）。L1 Trust Monitor 已正式切换至 `@ipab/kernel@0.3.0` 强类型
-> `trust.changed` SSE 实时止损（含游标续传与 `409 events.invalidCursor` 缺口
-> 恢复）+ 30 秒全量复核；**暂不提前修改包版本号发版**，待全量端到端验收闭环后
-> 统一对齐发版。
+> `template`（`liquidjs`）、`app-authoring`/`prebuild`（`esbuild`），并已将
+> 旧自托管 Hub 与 TypeScript Store（`@ipab/hub`、`@ipab/hub-protocol`、
+> `@ipab/ipfs-store`）退出主仓源码与 npm 交付。`@ipab/cli` 与 `@ipab/bundle`
+> 生产交付均实现零 `@ipab/ipfs-store` 依赖（下游生态脱离与既有存量 Hub
+> 服务下线迁移须另行推进，不因主仓退出自动完成）。L1 Trust Monitor 已正式切换至
+> `@ipab/kernel@0.3.0` 强类型 `trust.changed` SSE 实时止损（含游标续传与
+> `409 events.invalidCursor` 缺口恢复）+ 30 秒全量复核；**暂不提前修改包版本号
+> 发版**，待全量端到端验收闭环后统一对齐发版。
 
 > 愿景与设计思路见 [Vision](VISION.md)；正式版路线图与生态拆分见
 > [正式版路线图](docs/release-roadmap.md)。
@@ -38,8 +38,12 @@ Handoff Note 协同工作。
   MCP 控制壳；
   `ipab host service-spec` 只读导出 macOS `launchd`、Linux `systemd --user` 与
   Windows SCM（显式禁止 `LocalSystem`）托管配置，仅托管单一 L1 宿主进程。
-- **跨设备协作可扩展**：需要多设备共享时，可部署独立无头服务端 `@ipab/hub`
-  （`ipab-hub init` / `serve`）。
+- **清晰的内容与宿主边界**：保留 Rust `ipab-store`（L0 `ipab-kernel`）、Kernel
+  ABI 与离线内容工具链（`@ipab/bundle` / `@ipab/bundle-builder`）；旧版
+  TypeScript `@ipab/hub` / `@ipab/hub-protocol` / `@ipab/ipfs-store` 已退出主仓
+  交付。后续跨设备同步规划为独立 Sync App（当前未实现），Gateway 仅为 Host
+  的可选入口（当前未实现）；历史部署与迁移注意事项见
+  [旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md)。
 
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
 > 只运行你信任的应用。
@@ -117,32 +121,33 @@ ipab host service-spec --platform win32 --account .\alice
 
 ---
 
-## 跨设备协作：独立无头自托管 Hub（`@ipab/hub`）
+## 旧自托管 Hub（`@ipab/hub`）退役与迁移说明
 
-独立无头服务端 `@ipab/hub`（命令 `ipab-hub`）仍保留在工作区并由
-`packages/ipfs-store`
-提供块存储支持：
+旧版 TypeScript 服务端与存储包（`@ipab/hub`、`@ipab/hub-protocol`、
+`@ipab/ipfs-store`）已退出本仓源码与 npm 交付，不再推荐用于新安装或新建部署。
 
-```sh
-npm install --global @ipab/hub
-ipab-hub init --name "My Bench"
-ipab-hub serve
-```
+- **边界说明**：主仓退出交付**不等同于**下游生态仓已完成脱离，也**不等同于**存量
+  自托管 Hub 服务已下线。后续独立 Sync App 与 Host 可选 Gateway 尚未在此实现。
+- **存量部署迁移风险**：若仍有运行中的 `ipab-hub` 实例，停机前须另行授权并完成
+  备份与恢复演练、隔离导入、路径与 CID 核对、历史保留策略确认、成员权限重新审批
+  （不得自动继承旧成员权限）及客户端试切与回退验证。
 
-HTTPS 接入方案（Cloudflare Tunnel / Tailscale Serve / Caddy /
-Nginx）与 Owner 私钥
-冷存分离见 [自托管 Hub 指南](docs/self-hosted-hub.md)。
+历史参数、HTTPS 接入记录与迁移核查清单见
+[旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md)。
 
 ---
 
 ## 核心交付包与生态版图
 
-### 核心仓 npm 交付包（7 个内核包）
+### 核心仓 npm 交付包（4 个内核包）
 
-| 类别             | 包名                                                                                                   | 定位                                                                                                                         |
-| ---------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| **内核与协议**   | `@ipab/app-protocol`、`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol` | App ABI/IPC 契约、Hub 侧内容寻址 Store、Bundle 格式与 ABI §4.1 构建器、Hub 路径级协议                                        |
-| **宿主与服务端** | `@ipab/cli`、`@ipab/hub`                                                                               | 客户端 CLI / L1 宿主壳 / MCP 控制桥（`ipab`，托管 L0 `ipab-kernel`，零 `@ipab/ipfs-store` 依赖）与独立无头 Hub（`ipab-hub`） |
+| 类别           | 包名                                                         | 定位                                                                                       |
+| -------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| **内核与协议** | `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder` | App ABI/IPC 契约、离线 UnixFS Bundle 校验与 ABI §4.1 确定性 CAR 构建器（零 TS Store 依赖） |
+| **宿主与 CLI** | `@ipab/cli`                                                  | 客户端 CLI / L1 宿主壳 / MCP 控制桥（`ipab`，托管 L0 `ipab-kernel`，零 TS Store 依赖）     |
+
+> 注：`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store` 已退出核心仓交付；已
+> 发布的 npm 历史版本不会自动撤包，下游仓依赖升级与存量部署迁移独立推进。
 
 ### 上层 SDK、官方应用与测试仓
 
@@ -179,8 +184,8 @@ Nginx）与 Owner 私钥
 - [愿景（Vision）](VISION.md) 与
   [核心概念 Wiki](wiki/README.md)：长期场景、术语与边界。
 - [命令参考](docs/reference.md)：16 顶层入口完整命令手册、全局选项与退出码。
-- [自托管 Hub 指南](docs/self-hosted-hub.md) 与
-  [内置单机 Local Swarm](docs/local-swarm.md)：跨设备 Hub 部署、HTTPS 接入、Owner 私钥分离与单机本地 Swarm 说明。
+- [旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md) 与
+  [内置单机 Local Swarm](docs/local-swarm.md)：旧 Hub 退役边界、存量迁移前置条件、历史 HTTPS 接入参考与单机本地 Swarm 设计记录。
 - [App SDK 分层](docs/design-overview.md#app-sdk-分层)、
   [标准 Open App 协议](docs/open-app.md) 与
   [会话级静态资源代理](docs/static-content-proxy.md)：开发面向 MCP
@@ -205,9 +210,9 @@ pnpm link-cli
 ipab --version
 ```
 
-- **Monorepo 结构**：`apps/`（`@ipab/cli`、`@ipab/hub`）、`packages/`（5 个内核与协议库：`@ipab/app-protocol`、`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`）、`templates/`、`examples/`。
+- **Monorepo 结构**：`apps/`（`@ipab/cli`）、`packages/`（3 个内核与协议库：`@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`）、`templates/`、`examples/`。
 - **验证分层**：日常 `pnpm check`／`pnpm check-ci` 执行 unit/mock；发布前只读
-  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 7 包安装 smoke。详见
+  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 4 包安装 smoke。详见
   [参与贡献（CONTRIBUTING.md）](CONTRIBUTING.md) ·
   [问题反馈](https://github.com/silvermoon-work/ipab/issues)。
 

@@ -6,9 +6,6 @@ on:
       - "@ipab/cli@*"
       - "@ipab/bundle@*"
       - "@ipab/bundle-builder@*"
-      - "@ipab/hub@*"
-      - "@ipab/hub-protocol@*"
-      - "@ipab/ipfs-store@*"
   workflow_dispatch:
     inputs:
       package:
@@ -17,11 +14,8 @@ on:
         type: choice
         options:
           - "@ipab/app-protocol"
-          - "@ipab/ipfs-store"
           - "@ipab/bundle"
           - "@ipab/bundle-builder"
-          - "@ipab/hub-protocol"
-          - "@ipab/hub"
           - "@ipab/cli"
       version:
         description: Exact version matching package.json

@@ -1,19 +1,12 @@
 # Bundle runtime
 
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
-single-block type definitions. Callers own the block resolver/Store. There is no
-upload, pinning, network schema resolution or Schema Bundle directory.
-Historical Scope/Variable clients and retired Bundle subpaths (including the
-removed `@ipab/bundle/swarm-state` and `@ipab/bundle/open` subpaths) are not
-part of the current public API.
-
-On Windows, `@ipab/hub-protocol/node/protected-files` runs PowerShell ACL checks
-and protection with hidden console windows, including batch checks. Account-only
-permissions and error propagation are unchanged. `requireAccountOnlyDirectory`
-checks that an existing directory belongs to the current account and grants only
-that account inheritable FullControl; it does not repair permissions.
-`saveProtected` creates files exclusively under that verified directory and
-inherits its ACL instead of rewriting the new file's ACL.
+single-block type definitions offline over caller-supplied block resolvers
+(`resolveCid`), with no dependency on the retired `@ipab/ipfs-store`. Callers
+own the block resolver. There is no upload, pinning, network schema resolution
+or Schema Bundle directory. Historical Scope/Variable clients and retired Bundle
+subpaths (including the removed `@ipab/bundle/swarm-state` and
+`@ipab/bundle/open` subpaths) are not part of the current public API.
 
 Open App target and draft contracts, including `OpenTargetDescriptor` and
 `OpenPendingDraftDescriptor`, are defined by `@ipab/app-protocol`. Trusted Apps

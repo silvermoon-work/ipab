@@ -134,7 +134,7 @@ async function writeReadOnlyRootJwk(
 ): Promise<string> {
   const filePath = path.join(dir, "root.jwk.json");
   await writeFile(filePath, JSON.stringify(root.publicJwk), "utf8");
-  await chmod(filePath, 0o444);
+  await chmod(filePath, 0o400);
   return filePath;
 }
 

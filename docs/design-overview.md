@@ -4,10 +4,10 @@
 
 当前 `apps/cli` 实现已确认 CLI：exec/open、pin、register、config、
 history、通用 Template init／上层 App build，以及 Node 子进程运行时。Content
-Bundle 与 Store 已迁入 private
-成员
-`@ipab/bundle`、`@ipab/ipfs-store`。当前 Store 统一为本地存储与只读 Gateway，
-不包含 npm 交付流程。CLI 的用户确认规范和后续
+Bundle 校验已由公开包 `@ipab/bundle`（离线、零 `@ipab/ipfs-store` 依赖）承载；
+旧 TypeScript `@ipab/ipfs-store`（连同 `@ipab/hub`、`@ipab/hub-protocol`）已
+退出主仓源码与交付，0.3.0 线改由托管 L0 `ipab-kernel`（Rust `ipab-store`）承担
+本地内容存储（Host 可选 Gateway 尚未在此实现）。CLI 的用户确认规范和后续
 Node／Store 决定取代下文历史草案的单 CID 输入、apps 命令及临时 Open With。
 
 上层 App 构建新增显式 `ipab-prebuild` 项目脚本策略：本地严格类型检查后执行
@@ -399,7 +399,9 @@ outputCid 始终是整个输出 Space 的目录 root，不是单文件 CID、App
 ## 配置、历史与所有权
 
 命令、JSON 字段、优先级及隐私说明见 [命令参考](reference.md)。
-默认 `store.gateway=null` 使用 ipfs-store `/node` 公共配置及本地默认数据目录；
+默认 `store.gateway=null` 在历史 `@ipab/ipfs-store` 阶段使用其 `/node`
+公共配置及本地默认数据目录（`@ipab/ipfs-store`
+现已退出主仓交付，保留此处说明作历史对照）；
 显式 URL 只覆盖 HTTP Gateway，不改变本地保留责任，不使用 Kubo RPC。
 默认状态为平台用户数据目录下的 ipab；SQLite 元数据使用 WAL 与短事务，
 与内容 blocks 分离。不忽略 malformed config，不保存 URL 凭据。

@@ -1,30 +1,52 @@
-# 自托管 IPAB Hub 指南（单人多设备 / Agent Team）
+# 自托管 IPAB Hub 退役与迁移说明（历史指南归档参考）
 
-本指南面向**单人 2–3 台设备（或 Agent
-Team）**的跨设备协作场景，介绍如何独立部署轻量无头服务端
-`@ipab/hub`（`ipab-hub`），并通过 HTTPS 安全接入多台零 Kubo 的
-`@ipab/cli`（`ipab`）客户端。
+> **退役声明（2026-12-20）**：旧版自托管 Hub 与 TypeScript Store 三包
+> （`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`）已**退出本仓
+> （`silvermoon-work/ipab`）源码与 npm 交付**，**不再推荐用于新安装或新建部署**。
+>
+> - **主仓退出 ≠ 下游脱离**：下游生态仓（`ipab-sdk`、`ipab-apps`、
+>   `ipab-incubator`、`ipab-slides`）仍存在对历史版本 `@ipab/cli` /
+>   `@ipab/bundle` / `@ipab/ipfs-store` 的声明或锁文件引用，尚未完成脱离，须另行
+>   规划与授权升级。
+> - **主仓退出 ≠ 存量服务下线**：本文件仅为历史部署参考，不是线上实例台账；当前
+>   是否仍有运行中的自托管 `ipab-hub` 实例处于**未知**状态，切勿推断为零，也不得
+>   在未授权情况下停机或操作存量数据。
+> - **后续方向边界**：内容存储保留 Rust `ipab-store`（L0 `ipab-kernel`）与离线
+>   `@ipab/bundle` /
+>   `@ipab/bundle-builder`；Gateway 仅为 Host 的可选入口（不接管
+>   Hub 中心树，当前未实现），跨设备同步规划为独立 Sync App（当前未实现）。
 
-## 1. 组件分工与安装
+## 0. 存量部署迁移与下线前置条件
 
-IPAB 将**服务端**与**客户端**拆分为两个独立包：
+若存在运行中的旧版 `ipab-hub` 实例，**须在另行明确授权后**按以下顺序完成迁移与
+下线准备，绝不可直接停服或自动继承旧权限：
 
-- **`@ipab/hub`（命令：`ipab-hub`）**：轻量无头 HTTP
-  API 服务端，部署在服务器、NAS 或常开主机上，永不挂载 Web
-  UI，也不包含 MCP/esbuild/React 等客户端依赖。
-- **`@ipab/cli`（命令：`ipab`）**：安装在每台协作设备上的客户端与 Owner 远程管理工具（包含
-  `ipab swarm`、`ipab fs set` / `fs get`、`ipab swarm request` / `member` /
-  `authority`）。
+1. **台账核查**：确认实例清单、负责人、公网/内网入口、接入客户端、路径与 CID、
+   历史快照及成员列表。
+2. **备份与恢复验证**：完整备份数据目录（`blocks/`、`hub-state.json`、
+   `hub-identity.json`）与 Owner 私钥，并在隔离环境中验证备份可实际恢复。
+3. **隔离导入与一致性核对**：在目标环境隔离导入数据，逐路径核对路径绑定与精确
+   CID。
+4. **历史保留与权限重审**：明确历史快照保留策略，并对所有成员权限重新审批——
+   **不得自动继承旧 Hub 成员权限**。
+5. **试切与回退演练**：完成客户端试切并验证回退路径后，方可单独决策停止旧服务。
 
-Node.js 版本要求：`>= 22.20.0`。
+---
 
-```sh
-# 在 Hub 主机上安装独立服务端
-npm install --global @ipab/hub
+以下内容保留作为**历史技术参考**，仅用于既有存量 `ipab-hub` 实例排查与迁移核对，
+不构成当前安装或新建部署推荐。
 
-# 在每台协作设备（含 Owner 个人设备）上安装客户端
-npm install --global @ipab/cli
-```
+## 1. 历史组件分工（已退役）
+
+早期 IPAB 将自托管服务端与客户端拆分为两个独立包：
+
+- **`@ipab/hub`（命令：`ipab-hub`，已退出主仓交付）**：轻量无头 HTTP API
+  服务端，用于早期自托管跨设备共享，不挂载 Web UI。
+- **`@ipab/cli`（命令：`ipab`）**：安装在协作设备上的客户端 CLI 与 L1 宿主壳
+  （当前 0.3.0 线托管 L0 `ipab-kernel`，不再推荐新建接入旧 `@ipab/hub`）。
+
+> 旧版服务端 `@ipab/hub` 已停止从主仓交付，不再提供新安装推荐命令；如仅需安装
+> 当前 CLI，请参考根目录 [README.md](../README.md)。
 
 ## 2. 两步快速启动
 
@@ -220,10 +242,13 @@ ipab fs get ipab://team/notes/hello
 > 写入必须在线连接 Hub；离线时仅支持只读本机已缓存的内容。不同路径的并发发布会自动合并，同路径并发冲突会返回
 > `PATH_CONFLICT`。
 
-## 7. 未来演进：多 Hub P2P 同步与异地灾备
+## 7. 历史草案：多 Hub P2P 同步与异地灾备（已随旧 Hub 退役停止推进）
 
-当前版本聚焦单主自托管 Hub（`ipab-hub init` /
-`ipab-hub serve`）。后续 Post-GA 阶段将在同一命令面平行引入
+> 以下 `ipab-hub join` 规划属于旧 `@ipab/hub` 架构的 Post-GA 历史草案，已随旧
+> Hub 退出主仓交付停止推进，不再作为当前路线图承诺；保留原文仅作历史上下文记录。
+
+早期版本聚焦单主自托管 Hub（`ipab-hub init` /
+`ipab-hub serve`）。原计划在 Post-GA 阶段平行引入
 `ipab-hub join <HUB_URL> --owner <OWNER_PUBLIC_KEY>`：
 
 - 备用 `ipab-hub` 节点无需 Owner 私钥即可验证双跳信任链并拉取完整 UnixFS Merkle

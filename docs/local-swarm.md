@@ -32,9 +32,10 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
   `daemon run`、`bundle assemble --no-import` 及纯本地 `.car` 的
   `bundle inspect` 不拉起后台
   daemon）。
-- **完全复用 Swarm 协议与数据模型**：底层仍是标准
-  UnixFS 根树（`dag-pb`）和本机 Local
-  Store（`@ipab/ipfs-store`），上层命令语义与远端 Swarm 保持一致。
+- **完全复用 Swarm 协议与数据模型**：底层仍是标准 UnixFS 根树（`dag-pb`）和
+  本机内容存储（历史 0.1/0.2 阶段使用 `@ipab/ipfs-store`，该 TypeScript 包现已
+  退出主仓源码与交付，0.3.0 线改为由托管 L0 `ipab-kernel` / Rust `ipab-store`
+  承担），上层命令语义与远端 Swarm 保持一致。
 - **清晰边界**：明确隔离单机 Swarm 与远端协作 Swarm，绝不向 `.invalid`
   发起任何网络请求或启动 Kubo，daemon 远端同步循环也完全跳过 `local`。
 

@@ -187,6 +187,83 @@ export function attachDisconnectAbort(
   };
 }
 
+const MAX_EARLY_REJECT_DRAIN_BYTES = 256 * 1024;
+const EARLY_REJECT_CLOSE_GRACE_MS = 1_000;
+
+function writeJsonAndClose(
+  res: ServerResponse,
+  statusCode: number,
+  data: Buffer,
+  extraHeaders?: Record<string, string>,
+): void {
+  const req = res.req as IncomingMessage | undefined;
+  const socket = res.socket;
+  const isEarlyError =
+    statusCode >= 400 &&
+    req !== undefined &&
+    !req.complete &&
+    socket !== null &&
+    !socket.destroyed;
+
+  if (!isEarlyError) {
+    res.writeHead(statusCode, {
+      "Content-Type": MEDIA_TYPE_JSON,
+      "Content-Length": String(data.length),
+      Connection: "close",
+      ...extraHeaders,
+    });
+    res.end(data);
+    return;
+  }
+
+  // Early rejection while the client is still writing its request body:
+  // pause reading, prevent Node's resOnFinish from immediately calling
+  // socket.destroy() (which triggers EPIPE on UDS/Named Pipe before the client
+  // reads the error response), half-close the server->client write side once
+  // flushed, and release the socket boundedly on peer EOF or drain cap.
+  req.pause();
+  res.shouldKeepAlive = true;
+  res.writeHead(statusCode, {
+    "Content-Type": MEDIA_TYPE_JSON,
+    "Content-Length": String(data.length),
+    ...extraHeaders,
+  });
+  res.end(data, () => {
+    if (socket.destroyed) return;
+    socket.end();
+    if (req.complete || req.readableEnded || socket.readableEnded) {
+      socket.destroy();
+      return;
+    }
+    let drained = 0;
+    const finish = () => {
+      clearTimeout(timer);
+      req.off("data", onData);
+      req.off("end", finish);
+      socket.off("end", finish);
+      socket.off("error", finish);
+      socket.off("close", finish);
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    };
+    const onData = (chunk: Buffer) => {
+      drained += chunk.length;
+      if (drained >= MAX_EARLY_REJECT_DRAIN_BYTES) {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, EARLY_REJECT_CLOSE_GRACE_MS);
+    timer.unref();
+    req.on("data", onData);
+    req.once("end", finish);
+    socket.once("end", finish);
+    socket.once("error", finish);
+    socket.once("close", finish);
+    req.resume();
+  });
+}
+
 export function sendJson(
   res: ServerResponse,
   statusCode: number,
@@ -208,21 +285,10 @@ export function sendJson(
       }),
       "utf8",
     );
-    res.writeHead(502, {
-      "Content-Type": MEDIA_TYPE_JSON,
-      "Content-Length": String(errBuf.length),
-      Connection: "close",
-    });
-    res.end(errBuf);
+    writeJsonAndClose(res, 502, errBuf);
     return;
   }
-  res.writeHead(statusCode, {
-    "Content-Type": MEDIA_TYPE_JSON,
-    "Content-Length": String(data.length),
-    Connection: "close",
-    ...extraHeaders,
-  });
-  res.end(data);
+  writeJsonAndClose(res, statusCode, data, extraHeaders);
 }
 
 export function sendHostError(res: ServerResponse, err: unknown): void {

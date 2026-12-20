@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
+import net from "node:net";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -447,6 +448,209 @@ describe(
         const files = await readdir(dir);
         expect(files.filter((f) => f.endsWith(".part"))).toEqual([]);
         expect(files).not.toContain("broken.bin");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("handles uploadStream early-reject races, broken pipe, cancellation, source error, and truncated response", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-early-"));
+      const makeContinuousSource = () => {
+        let closed = false;
+        const src = new Readable({
+          read() {
+            this.push(Buffer.alloc(4096, 1));
+          },
+        });
+        src.on("close", () => {
+          closed = true;
+        });
+        return { src, isClosed: () => closed };
+      };
+
+      try {
+        // 1. Write-error arrives before response event while a complete 422 response is readable:
+        //    the readable structured error response must win and stop the source.
+        const epRace = deriveL1Endpoint(
+          await mkdtemp(path.join(dir, "r-")),
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
+        const raceServer = http.createServer((req, res) => {
+          req.pause();
+          const body = Buffer.from(
+            JSON.stringify({
+              error: {
+                code: "content.invalidGraph",
+                message: "race car",
+                detail: null,
+              },
+            }),
+            "utf8",
+          );
+          res.shouldKeepAlive = true;
+          res.writeHead(422, {
+            "Content-Type": "application/json",
+            "Content-Length": String(body.length),
+          });
+          res.end(body, () => {
+            res.socket?.end();
+          });
+        });
+        await new Promise<void>((resolve) => {
+          raceServer.listen(epRace, resolve);
+        });
+        try {
+          const origRequest = http.request.bind(http);
+          const spy = vi
+            .spyOn(http, "request")
+            .mockImplementation((...args: unknown[]) => {
+              const req = (
+                origRequest as (...a: unknown[]) => http.ClientRequest
+              )(...args);
+              const origEmit = req.emit.bind(req);
+              let injected = false;
+              req.emit = ((event: string | symbol, ...eArgs: unknown[]) => {
+                if (event === "response" && !injected) {
+                  injected = true;
+                  const epipe = Object.assign(new Error("write EPIPE"), {
+                    code: "EPIPE",
+                  });
+                  origEmit("error", epipe);
+                }
+                return origEmit(event, ...eArgs);
+              }) as typeof req.emit;
+              return req;
+            });
+          try {
+            const client = new L1IpcClient({ endpoint: epRace });
+            const { src, isClosed } = makeContinuousSource();
+            await expect(client.uploadCar(src)).rejects.toMatchObject({
+              code: "content.invalidGraph",
+              httpStatus: 422,
+            });
+            expect(isClosed() || src.destroyed).toBe(true);
+          } finally {
+            spy.mockRestore();
+          }
+        } finally {
+          await new Promise<void>((resolve) => {
+            raceServer.close(() => {
+              resolve();
+            });
+          });
+        }
+
+        // 2. True broken pipe with no HTTP response rejects with real transport error and stops source
+        const epDrop = deriveL1Endpoint(
+          await mkdtemp(path.join(dir, "d-")),
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
+        const dropServer = net.createServer((socket) => {
+          socket.once("data", () => {
+            socket.destroy();
+          });
+        });
+        await new Promise<void>((resolve) => {
+          dropServer.listen(epDrop, resolve);
+        });
+        try {
+          const client = new L1IpcClient({ endpoint: epDrop });
+          const { src, isClosed } = makeContinuousSource();
+          await expect(client.uploadFile(src)).rejects.toThrow();
+          expect(isClosed() || src.destroyed).toBe(true);
+        } finally {
+          await new Promise<void>((resolve) => {
+            dropServer.close(() => {
+              resolve();
+            });
+          });
+        }
+
+        // 3. AbortSignal cancellation and source error propagate cleanly without hanging
+        const epHang = deriveL1Endpoint(
+          await mkdtemp(path.join(dir, "h-")),
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
+        const hangSockets = new Set<net.Socket>();
+        const hangServer = http.createServer((req) => {
+          hangSockets.add(req.socket);
+          req.socket.once("close", () => {
+            hangSockets.delete(req.socket);
+          });
+          req.resume();
+        });
+        await new Promise<void>((resolve) => {
+          hangServer.listen(epHang, resolve);
+        });
+        try {
+          const client = new L1IpcClient({ endpoint: epHang });
+
+          const ac = new AbortController();
+          const { src: cancelSrc, isClosed: cancelClosed } =
+            makeContinuousSource();
+          const cancelPromise = client.uploadCar(cancelSrc, {
+            signal: ac.signal,
+          });
+          ac.abort(new Error("upload-cancelled"));
+          await expect(cancelPromise).rejects.toThrow();
+          expect(cancelClosed() || cancelSrc.destroyed).toBe(true);
+
+          const errSrc = new Readable({
+            read() {
+              this.destroy(new Error("source-boom"));
+            },
+          });
+          await expect(client.uploadFile(errSrc)).rejects.toThrow(
+            "source-boom",
+          );
+        } finally {
+          for (const s of hangSockets) s.destroy();
+          await new Promise<void>((resolve) => {
+            hangServer.close(() => {
+              resolve();
+            });
+          });
+        }
+
+        // 4. Truncated error response rejects instead of hanging or forging a structured error
+        const epTrunc = deriveL1Endpoint(
+          await mkdtemp(path.join(dir, "t-")),
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
+        const truncSockets = new Set<net.Socket>();
+        const truncServer = net.createServer((socket) => {
+          truncSockets.add(socket);
+          socket.once("close", () => {
+            truncSockets.delete(socket);
+          });
+          socket.once("data", () => {
+            socket.pause();
+            socket.end(
+              "HTTP/1.1 422 Unprocessable Entity\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Content-Length: 200\r\n\r\n" +
+                '{"error":{"code":"content.invalid',
+            );
+          });
+        });
+        await new Promise<void>((resolve) => {
+          truncServer.listen(epTrunc, resolve);
+        });
+        try {
+          const client = new L1IpcClient({ endpoint: epTrunc });
+          const { src, isClosed } = makeContinuousSource();
+          await expect(client.uploadCar(src)).rejects.toThrow(
+            /closed before completion|aborted|socket|reset/i,
+          );
+          expect(isClosed() || src.destroyed).toBe(true);
+        } finally {
+          for (const s of truncSockets) s.destroy();
+          await new Promise<void>((resolve) => {
+            truncServer.close(() => {
+              resolve();
+            });
+          });
+        }
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

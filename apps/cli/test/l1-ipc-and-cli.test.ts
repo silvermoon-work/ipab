@@ -194,50 +194,108 @@ describe(
         await expect(dupServer.start()).rejects.toThrow();
 
         // Raw invalid JSON and JSON array bodies return 400 INVALID_JSON
-        const sendRaw = (rawBody: string) =>
+        const sendRaw = (rawBody: string, label = "raw") =>
           new Promise<{ statusCode: number; body: string }>(
             (resolve, reject) => {
+              let settled = false;
+              let responseReceived = false;
+              let writeError: Error | null = null;
+              const settleResolve = (value: {
+                statusCode: number;
+                body: string;
+              }) => {
+                if (settled) return;
+                settled = true;
+                resolve(value);
+              };
+              const settleReject = (stage: string, err: unknown) => {
+                if (settled) return;
+                settled = true;
+                const base =
+                  err instanceof Error ? err : new Error(String(err));
+                reject(
+                  new Error(
+                    `sendRaw[${label}] failed at ${stage}: ${base.message}`,
+                    { cause: base },
+                  ),
+                );
+              };
               const req = http.request(
                 {
                   socketPath: endpoint,
                   method: "POST",
                   path: "/v1/notes/set",
+                  agent: false,
                   headers: {
                     Host: "localhost",
+                    Connection: "close",
                     "Content-Type": "application/json",
                     "Content-Length": String(Buffer.byteLength(rawBody)),
                   },
                 },
                 (res) => {
+                  responseReceived = true;
+                  let resEnded = false;
                   const chunks: Buffer[] = [];
                   res.on("data", (c: Buffer) => chunks.push(c));
+                  res.on("error", (err) => {
+                    settleReject("response-read", err);
+                  });
+                  res.on("close", () => {
+                    if (!resEnded && !res.complete) {
+                      settleReject(
+                        "response-truncated",
+                        new Error("response closed before end"),
+                      );
+                    }
+                  });
                   res.on("end", () => {
-                    resolve({
+                    resEnded = true;
+                    if (!req.writableEnded && !req.destroyed) {
+                      req.destroy();
+                    }
+                    settleResolve({
                       statusCode: res.statusCode ?? 0,
                       body: Buffer.concat(chunks).toString("utf8"),
                     });
                   });
                 },
               );
-              req.on("error", reject);
+              req.on("error", (err) => {
+                if (responseReceived) return;
+                writeError ??= err;
+                if (req.closed) {
+                  settleReject("request-write", writeError);
+                }
+              });
+              req.once("close", () => {
+                if (!responseReceived) {
+                  settleReject(
+                    "before-response",
+                    writeError ?? new Error("socket closed before response"),
+                  );
+                }
+              });
+              req.flushHeaders();
               req.end(rawBody);
             },
           );
 
-        const badJson = await sendRaw("{invalid");
+        const badJson = await sendRaw("{invalid", "badJson");
         expect(badJson.statusCode).toBe(400);
         expect(badJson.body).toContain("INVALID_JSON");
 
-        const arrJson = await sendRaw("[]");
+        const arrJson = await sendRaw("[]", "arrJson");
         expect(arrJson.statusCode).toBe(400);
         expect(arrJson.body).toContain("INVALID_JSON");
 
-        const emptyJson = await sendRaw("");
+        const emptyJson = await sendRaw("", "emptyJson");
         expect(emptyJson.statusCode).toBe(200);
 
         // Oversized request (> 2 MiB) returns 413 PAYLOAD_TOO_LARGE
         const huge = await sendRaw(
           `{"x":"${"a".repeat(2 * 1024 * 1024 + 64)}"}`,
+          "huge-413",
         );
         expect(huge.statusCode).toBe(413);
         expect(huge.body).toContain("PAYLOAD_TOO_LARGE");

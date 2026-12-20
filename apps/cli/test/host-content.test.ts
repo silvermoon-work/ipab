@@ -37,6 +37,7 @@ function rawHttp(
   options: {
     method: string;
     path: string;
+    label?: string;
     headers?: Record<string, string>;
     body?: Buffer | string;
     chunked?: boolean;
@@ -46,6 +47,9 @@ function rawHttp(
   headers: http.IncomingHttpHeaders;
   body: string;
 }> {
+  const stageTag =
+    options.label ??
+    `${options.method} ${options.path}${options.chunked ? " (chunked)" : ""}`;
   return new Promise((resolve, reject) => {
     const buf =
       options.body !== undefined
@@ -64,6 +68,28 @@ function rawHttp(
     if (options.chunked) {
       headers["Transfer-Encoding"] = "chunked";
     }
+    let settled = false;
+    let responseReceived = false;
+    let writeError: Error | null = null;
+    const settleResolve = (value: {
+      statusCode: number;
+      headers: http.IncomingHttpHeaders;
+      body: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const settleReject = (stage: string, err: unknown) => {
+      if (settled) return;
+      settled = true;
+      const base = err instanceof Error ? err : new Error(String(err));
+      reject(
+        new Error(`rawHttp[${stageTag}] failed at ${stage}: ${base.message}`, {
+          cause: base,
+        }),
+      );
+    };
     const req = http.request(
       {
         socketPath: endpoint,
@@ -73,10 +99,27 @@ function rawHttp(
         agent: false,
       },
       (res) => {
+        responseReceived = true;
+        let resEnded = false;
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("error", (err) => {
+          settleReject("response-read", err);
+        });
+        res.on("close", () => {
+          if (!resEnded && !res.complete) {
+            settleReject(
+              "response-truncated",
+              new Error("response closed before end"),
+            );
+          }
+        });
         res.on("end", () => {
-          resolve({
+          resEnded = true;
+          if (!req.writableEnded && !req.destroyed) {
+            req.destroy();
+          }
+          settleResolve({
             statusCode: res.statusCode ?? 0,
             headers: res.headers,
             body: Buffer.concat(chunks).toString("utf8"),
@@ -84,7 +127,22 @@ function rawHttp(
         });
       },
     );
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (responseReceived) return;
+      writeError ??= err;
+      if (req.closed) {
+        settleReject("request-write", writeError);
+      }
+    });
+    req.once("close", () => {
+      if (!responseReceived) {
+        settleReject(
+          "before-response",
+          writeError ?? new Error("socket closed before response"),
+        );
+      }
+    });
+    req.flushHeaders();
     if (buf && options.chunked) {
       const half = Math.floor(buf.length / 2);
       req.write(buf.subarray(0, half));

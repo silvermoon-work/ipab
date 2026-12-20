@@ -273,11 +273,22 @@ function readBoundedResponse(
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
+    const finishResolve = (buf: Buffer) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     res.on("data", (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
         res.destroy();
-        reject(
+        finishReject(
           new L1IpcError(
             tooLargeCode,
             "L1 IPC response exceeded maximum size.",
@@ -289,9 +300,16 @@ function readBoundedResponse(
       chunks.push(chunk);
     });
     res.on("end", () => {
-      resolve(Buffer.concat(chunks, total));
+      finishResolve(Buffer.concat(chunks, total));
     });
-    res.on("error", reject);
+    res.on("error", finishReject);
+    res.on("close", () => {
+      if (!settled && !res.complete) {
+        finishReject(
+          new Error("L1 IPC response stream closed before completion."),
+        );
+      }
+    });
   });
 }
 
@@ -531,6 +549,7 @@ export class L1IpcClient {
 
     return await new Promise<Receipt>((resolve, reject) => {
       let responseReceived = false;
+      let writeError: Error | null = null;
 
       const req = http.request({
         socketPath: this.endpoint,
@@ -557,7 +576,20 @@ export class L1IpcClient {
       req.on("error", (err) => {
         // Ignore EPIPE/ECONNRESET if the server already sent an early rejection response.
         if (responseReceived) return;
-        fail(err);
+        stopSource();
+        writeError ??= toError(err);
+        if (req.closed) {
+          fail(writeError);
+        }
+      });
+
+      req.once("close", () => {
+        if (!responseReceived) {
+          fail(
+            writeError ??
+              new Error("L1 IPC upload closed before receiving a response."),
+          );
+        }
       });
 
       req.on("response", (res) => {
@@ -566,6 +598,9 @@ export class L1IpcClient {
         const status = res.statusCode!;
         if (status !== 200) {
           void readClientErrorResponse(res, status).then((err) => {
+            if (!req.writableEnded && !req.destroyed) {
+              req.destroy();
+            }
             settler.reject(err);
           });
           return;
@@ -598,7 +633,8 @@ export class L1IpcClient {
       };
       readable.on("error", onSourceError);
 
-      const isStopped = () => responseReceived || req.destroyed;
+      const isStopped = () =>
+        responseReceived || writeError !== null || req.destroyed;
       void (async () => {
         try {
           for await (const chunk of readable) {
@@ -617,11 +653,13 @@ export class L1IpcClient {
                   req.off("drain", done);
                   req.off("close", done);
                   req.off("error", done);
+                  req.off("response", done);
                   resolveDrain();
                 };
                 req.once("drain", done);
                 req.once("close", done);
                 req.once("error", done);
+                req.once("response", done);
               });
             }
           }

@@ -171,6 +171,8 @@ ipab binding set <schema-cid> <app-cid> --swarm work --swarm team
 ipab binding rm <schema-cid> --swarm work
 
 ipab open ipab://work/notes/hello [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]
+ipab open notes/hello --swarm work --no-browser
+ipab open ipfs://<CID> --no-browser
 ipab app set console ./app.console.car --swarm local
 ipab config set console.cid <CID>   # 可选：授予精确 CID 本地宿主控制面特权
 ipab exec [--wait] [--browser | --no-browser] [--log] console
@@ -181,6 +183,25 @@ ipab exec --no-browser --wait ./dist/app.car --help
   App Bundle
   CID），提供按 App 视角的 N:M 支持类型与静态发现元数据查询；移除 App 时绝不静默删除默认绑定，并在存在引用时输出明确
   `Warning`。
+- **`open` 文档目标解析顺序**（适用于
+  `ipab open CONTENT`、`POST /v1/sessions/open`
+  与 MCP `session_open(target)`，与 App 短名解析相互独立）：
+  1. 先识别无歧义显式形态：`ipab://` URI（保留权威与路径校验，允许规范化单个尾
+     `/`；`name:` 拒绝）、`builtin:` URI（仅允许随包 Schema）、`ipfs://<CID>`
+     （大小写不敏感，仅接受 Bundle 根 CID，拒绝子路径／尾 `/`／query／fragment，
+     规范化为与裸 CID 等价的 CIDv1）与精确裸 CID；
+  2. 显式本地路径（`.`、`..`、`./`、`../`、`.\`、`..\`、盘符、UNC、绝对路径与
+     `*.car`）始终按调用方本地快照解析，即使显式传入 `--swarm` 且本地缺失也绝不
+     重解释为 Swarm 路径；
+  3. 单个前导 `/` 路径保留“已存在本地路径优先”语义；仅在本地真实缺失
+     （`ENOENT`，不含权限错误、常规非 `.car` 文件、符号链接或无效 Bundle）且显式
+     传入 `--swarm` / `swarm` 时按 Swarm 路径解析；
+  4. 普通安全相对路径（如 `notes/a`）：显式传入 `--swarm` / `swarm` 时**先按目标
+     Swarm 路径规范化解析**（绝不探测当前目录同名 decoy，也不跨 Swarm 回退），与
+     `ipab://<swarm>/<path>` 归一化到同一 Session 复用键与回写 URI；未显式传入
+     `--swarm` / `swarm`
+     时（即使已配置默认 Swarm）仍按调用方当前工作目录本地快照
+     解析，缺失报 `1/ENOENT`。
 - **统一 App 引用解析顺序**（适用于全量 8 个 App 引用入口：`ipab exec`、
   `session_exec`、`ipab open --app`、`session_open(app)`、`ipab app inspect`、
   `app_inspect`、`ipab binding set`、`binding_set`）：

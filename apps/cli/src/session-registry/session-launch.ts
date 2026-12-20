@@ -28,6 +28,10 @@ import type {
   KernelChannelEndpoint,
   KernelChannelHandler,
 } from "../ipc.js";
+import {
+  classifyOpenDocumentTarget,
+  formatSwarmOpenUri,
+} from "../open-document-target.js";
 import { isUuid } from "../session-note.js";
 import type { RunRecord } from "../state.js";
 import { startInProcessManagedApp } from "./managed-app.js";
@@ -945,7 +949,34 @@ export class SessionLaunchService {
       );
     }
 
-    const resolvedTarget = await this.ctx.resolveTarget(params.target);
+    const effectiveSwarmExplicit =
+      params.swarmExplicit ?? params.swarm !== undefined;
+    const classifiedTarget = classifyOpenDocumentTarget(params.target, {
+      swarmExplicit: effectiveSwarmExplicit,
+    });
+    let resolvedTarget: string;
+    switch (classifiedTarget.kind) {
+      case "swarm-uri":
+        resolvedTarget = formatSwarmOpenUri(
+          classifiedTarget.swarm ?? "",
+          classifiedTarget.path,
+        );
+        break;
+      case "swarm-relative":
+        resolvedTarget = formatSwarmOpenUri("", classifiedTarget.path);
+        break;
+      case "cid":
+        resolvedTarget = classifiedTarget.cid;
+        break;
+      case "builtin":
+        resolvedTarget = classifiedTarget.uri;
+        break;
+      case "explicit-local-path":
+      case "ambiguous-root-path":
+      case "relative-local-path":
+        resolvedTarget = await this.ctx.resolveTarget(params.target);
+        break;
+    }
     const rawApp = params.app;
 
     let preResolved: ResolvedOpenTarget | undefined;

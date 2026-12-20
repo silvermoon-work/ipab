@@ -477,13 +477,6 @@ export function resolveOpenDraftTarget(params: {
   return null;
 }
 
-export function stripIpabUriTrailingSlash(reference: string): string {
-  const match = /^(ipab:\/\/[^/]*\/)(.*)$/is.exec(reference);
-  if (!match) return reference;
-  const trimmedPath = match[2]!.replace(/\/+$/, "");
-  return `${match[1]!}${trimmedPath}`;
-}
-
 export function isCasConflictError(cause: unknown): boolean {
   return (
     cause instanceof HostError &&

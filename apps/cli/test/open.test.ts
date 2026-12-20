@@ -8,7 +8,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema, openBundle } from "@ipab/bundle";
@@ -134,7 +134,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         kind === "absolute"
           ? source
           : kind === "relative"
-            ? relative(process.cwd(), source)
+            ? `.${sep}${relative(process.cwd(), source)}`
             : ".";
       const cwd =
         path === "." ? vi.spyOn(process, "cwd").mockReturnValue(source) : null;

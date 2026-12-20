@@ -14,9 +14,35 @@ import {
   DaemonRunsCoordinator,
   type DaemonRunsHost,
 } from "../src/daemon-service/runs-coordinator.js";
-import type { ActiveRunSession } from "../src/daemon-service/helpers.js";
+import {
+  resolveOpenDraftTarget,
+  type ActiveRunSession,
+} from "../src/daemon-service/helpers.js";
+import * as authoringModule from "../src/authoring.js";
+import * as historyModule from "../src/history.js";
 import * as bundleModule from "../src/space.js";
-import type * as swarmModule from "../src/swarm.js";
+import * as swarmModule from "../src/swarm.js";
+import * as swarmFsModule from "../src/swarm-fs.js";
+import {
+  SessionRegistry,
+  type SessionRunHost,
+} from "../src/daemon-session-registry.js";
+
+vi.mock("../src/authoring.js", async (original) => {
+  const actual = await original<typeof authoringModule>();
+  return {
+    ...actual,
+    resolveLocalBundleInput: vi.fn(actual.resolveLocalBundleInput),
+  };
+});
+
+vi.mock("../src/history.js", async (original) => {
+  const actual = await original<typeof historyModule>();
+  return {
+    ...actual,
+    recoverInactive: vi.fn(actual.recoverInactive),
+  };
+});
 
 vi.mock("../src/space.js", async (original) => {
   const actual = await original<typeof bundleModule>();
@@ -31,6 +57,15 @@ vi.mock("../src/swarm.js", async (original) => {
   return {
     ...actual,
     swarmAssociation: vi.fn(),
+    resolveReference: vi.fn(actual.resolveReference),
+  };
+});
+
+vi.mock("../src/swarm-fs.js", async (original) => {
+  const actual = await original<typeof swarmFsModule>();
+  return {
+    ...actual,
+    statSwarmFsPath: vi.fn(actual.statSwarmFsPath),
   };
 });
 
@@ -43,7 +78,10 @@ function createHostMocks() {
   const activeRuns = new Map<string, ActiveRunSession>();
   const runDraftTargets = new Map<string, unknown>();
   const resolveTargetSwarm = vi.fn();
+  const resolveAppReference = vi.fn();
   const hubResolveBinding = vi.fn();
+  const hubResolvePath = vi.fn();
+  const hubFsStat = vi.fn();
   const hubBridgeCid = vi.fn(() => Promise.resolve());
   const configuredConsoleCid = vi.fn<() => string | null>(() => null);
   const loadApp = vi.fn();
@@ -59,8 +97,19 @@ function createHostMocks() {
     generation: "gen-1",
     activeRuns,
     runDraftTargets,
+    state: {
+      identity: "test-identity",
+      directory: "D:\\fake-state",
+      allSwarms: () => [{ cid: LOCAL_SWARM_URL, alias: "local", local: true }],
+      resolveSwarm: (ref: string) => (ref === "local" ? LOCAL_SWARM_URL : ref),
+      resolve: (ref: string) => ref,
+    },
+    getStore: vi.fn(() => Promise.resolve({})),
+    configValue: vi.fn(() => false),
     hubManager: {
       resolveBinding: hubResolveBinding,
+      resolvePath: hubResolvePath,
+      fsStat: hubFsStat,
       bridgeCidToStore: hubBridgeCid,
     },
     validatedAppCache: {
@@ -73,6 +122,7 @@ function createHostMocks() {
     },
     configuredConsoleCid,
     resolveTargetSwarm,
+    resolveAppReference,
     createSwarmContext: vi.fn(() => Promise.resolve({ store: {} })),
     finishSwarmContext: vi.fn(() => Promise.resolve()),
   } as unknown as DaemonRunsHost;
@@ -81,8 +131,12 @@ function createHostMocks() {
   return {
     coordinator,
     activeRuns,
+    runDraftTargets,
     resolveTargetSwarm,
+    resolveAppReference,
     hubResolveBinding,
+    hubResolvePath,
+    hubFsStat,
     hubBridgeCid,
     configuredConsoleCid,
     loadApp,
@@ -459,6 +513,241 @@ describe(
         }),
       ).rejects.toMatchObject({ code: "MAX_EMBEDS" });
       expect(embedRun.channels?.size).toBe(0);
+    });
+
+    it("resolves explicit-Swarm relative paths and ipfs:// CIDs identically across preflight & direct prepare without local probing (BUG-014 & BUG-015)", async () => {
+      const m = createHostMocks();
+      const digest = await sha256.digest(
+        new TextEncoder().encode("coord-d1-bundle"),
+      );
+      const bundleV0 = CID.createV0(digest).toString();
+      const bundleCid = CID.createV0(digest).toV1().toString();
+      const appCid = await makeCid("coord-d1-app");
+      const schemaKey = await makeCid("coord-d1-schema");
+
+      const fakeOwner = {
+        retain: vi.fn(() => Promise.resolve()),
+        release: vi.fn(() => Promise.resolve()),
+      };
+      const ownershipSpy = vi
+        .spyOn(historyModule.Ownership, "create")
+        .mockResolvedValue(fakeOwner as unknown as historyModule.Ownership);
+      vi.mocked(historyModule.recoverInactive).mockResolvedValue(undefined);
+      vi.mocked(bundleModule.validatedBundle).mockResolvedValue({
+        schemaKey,
+      } as unknown as Awaited<ReturnType<typeof bundleModule.validatedBundle>>);
+      vi.mocked(swarmModule.swarmAssociation).mockResolvedValue({
+        schemaCid: schemaKey,
+        appCid,
+        argv: ["%"],
+      });
+      vi.mocked(swarmModule.resolveReference).mockResolvedValue({
+        targetCid: bundleCid,
+        cid: bundleCid,
+      });
+      vi.mocked(swarmFsModule.statSwarmFsPath).mockResolvedValue({
+        readOnly: false,
+        virtual: false,
+      } as unknown as Awaited<
+        ReturnType<typeof swarmFsModule.statSwarmFsPath>
+      >);
+      const localProbeMock = vi.mocked(authoringModule.resolveLocalBundleInput);
+      localProbeMock.mockClear();
+
+      try {
+        // 1. BUG-014 (local): ipab://local/notes/a and notes/a + swarm:"local" yield identical reuse key, label, and openTarget without local probe
+        m.resolveTargetSwarm.mockResolvedValue({
+          kind: "local",
+          url: LOCAL_SWARM_URL,
+        });
+        const fromUri = await m.coordinator.resolveOpenTargetForReuse({
+          target: "ipab://local/notes/a",
+        });
+        const fromRel = await m.coordinator.resolveOpenTargetForReuse({
+          target: "notes/a",
+          swarm: "local",
+          swarmExplicit: true,
+        });
+        expect(localProbeMock).not.toHaveBeenCalled();
+        expect(fromRel.reuseKey).toBe(fromUri.reuseKey);
+        expect(fromRel.reuseKey).toBe(
+          `uri:${LOCAL_SWARM_URL}:/notes/a::app:${appCid}`,
+        );
+        expect(fromRel.targetLabel).toBe("ipab://local/notes/a");
+        expect(fromRel.openTarget).toEqual(fromUri.openTarget);
+        expect(fromRel.openTarget).toMatchObject({
+          uri: "ipab://local/notes/a",
+          swarmUrl: LOCAL_SWARM_URL,
+          path: "notes/a",
+          writable: true,
+          initialCid: bundleCid,
+        });
+
+        // 2. BUG-014 (Hub with spaces): formatNameReference encodes spaces properly and never probes local fs
+        m.resolveTargetSwarm.mockResolvedValue({
+          kind: "hub",
+          url: "https://hub.example",
+          entry: { alias: "team", url: "https://hub.example" },
+        });
+        m.hubResolvePath.mockResolvedValue({ cid: bundleCid });
+        m.hubFsStat.mockResolvedValue({ kind: "file", isBundle: true });
+        m.hubResolveBinding.mockResolvedValue({
+          schemaCid: schemaKey,
+          appCid,
+          argv: ["%"],
+        });
+        vi.spyOn(m.coordinator, "resolveHubOpenCid").mockResolvedValue({
+          targetCid: bundleCid,
+          cid: bundleCid,
+        });
+
+        const hubUri = await m.coordinator.resolveOpenTargetForReuse({
+          target: "ipab://team/notes/my%20doc",
+        });
+        const hubRel = await m.coordinator.resolveOpenTargetForReuse({
+          target: "notes/my doc",
+          swarm: "team",
+          swarmExplicit: true,
+        });
+        expect(localProbeMock).not.toHaveBeenCalled();
+        expect(hubRel.reuseKey).toBe(hubUri.reuseKey);
+        expect(hubRel.targetLabel).toBe("ipab://team/notes/my%20doc");
+        expect(hubRel.openTarget).toEqual({
+          uri: "ipab://team/notes/my%20doc",
+          swarmUrl: "https://hub.example",
+          path: "notes/my doc",
+          writable: true,
+          initialCid: bundleCid,
+        });
+
+        // 3. BUG-015 (Hub & local): bare CIDv0, CIDv1, ipfs://CIDv0, and IPFS://CIDv1 all normalize to cid:<v1>::app:<appCid>,
+        //    never call resolveLocalBundleInput or hubManager.resolvePath, and select CID draft target
+        m.hubResolvePath.mockClear();
+        m.hubBridgeCid.mockClear();
+        const cidFromBare = await m.coordinator.resolveOpenTargetForReuse({
+          target: bundleV0,
+          swarm: "team",
+        });
+        const cidFromIpfs = await m.coordinator.resolveOpenTargetForReuse({
+          target: `IPFS://${bundleV0}`,
+          swarm: "team",
+        });
+        expect(localProbeMock).not.toHaveBeenCalled();
+        expect(m.hubResolvePath).not.toHaveBeenCalled();
+        expect(m.hubBridgeCid).toHaveBeenCalledWith(
+          { alias: "team", url: "https://hub.example" },
+          bundleCid,
+          expect.anything(),
+          expect.anything(),
+        );
+        expect(cidFromIpfs.reuseKey).toBe(cidFromBare.reuseKey);
+        expect(cidFromIpfs.reuseKey).toBe(`cid:${bundleCid}::app:${appCid}`);
+        expect(cidFromIpfs.kind).toBe("cid");
+        expect(cidFromIpfs.targetLabel).toBe(bundleCid);
+        expect(cidFromIpfs.normalizedTarget).toBe(bundleCid);
+        expect(cidFromIpfs.openTarget).toBeNull();
+        expect(
+          resolveOpenDraftTarget({
+            openTarget: cidFromIpfs.openTarget,
+            localPath: null,
+            bundleCid: cidFromIpfs.bundleCid,
+          }),
+        ).toEqual({
+          targetKey: `cid:${bundleCid}`,
+          draftPath: `.ipab/drafts/cids/${bundleCid}`,
+        });
+
+        // 4. Direct handleRunPrepare (no preResolved) rejects unavailable Hub / missing / invalid without creating a run
+        m.hubResolvePath.mockRejectedValueOnce(
+          new HostError("Hub unreachable", 1, "HUB_UNAVAILABLE", "network"),
+        );
+        await expect(
+          m.coordinator.handleRunPrepare(
+            { origin: "open", target: "notes/a", swarm: "team" },
+            new AbortController().signal,
+            () => {},
+          ),
+        ).rejects.toMatchObject({ code: "HUB_UNAVAILABLE" });
+        expect(m.activeRuns.size).toBe(0);
+        expect(localProbeMock).not.toHaveBeenCalled();
+
+        // Direct handleRunPrepare with ipfs:// also skips local probe and Hub resolvePath
+        m.hubResolvePath.mockClear();
+        m.hubBridgeCid.mockRejectedValueOnce(
+          new HostError("block missing", 1, "NOT_FOUND", "store"),
+        );
+        await expect(
+          m.coordinator.handleRunPrepare(
+            { origin: "open", target: `ipfs://${bundleV0}`, swarm: "team" },
+            new AbortController().signal,
+            () => {},
+          ),
+        ).rejects.toMatchObject({ code: "NOT_FOUND" });
+        expect(m.hubResolvePath).not.toHaveBeenCalled();
+        expect(localProbeMock).not.toHaveBeenCalled();
+        expect(m.activeRuns.size).toBe(0);
+
+        // 5. Single-leading-slash non-ENOENT errors (e.g. symlink / regular file) are NOT reinterpreted as Swarm names
+        localProbeMock.mockRejectedValueOnce(
+          new HostError(
+            "Local bundle input must be a regular Bundle directory or .car file, not a symbolic link: /sym.",
+          ),
+        );
+        await expect(
+          m.coordinator.resolveOpenTargetForReuse({
+            target: "/sym",
+            swarm: "local",
+            swarmExplicit: true,
+          }),
+        ).rejects.toThrow(/symbolic link/i);
+
+        // 6. MCP bypass of HTTP router: SessionRegistry.openSession normalizes relative explicit-Swarm and ipfs:// before ctx.resolveTarget
+        const resolveTargetSpy = vi.fn((x: string) => Promise.resolve(x));
+        const resolveOpenTargetSpy = vi.fn(() =>
+          Promise.reject(new Error("stop-after-preflight")),
+        );
+        const reg = new SessionRegistry({
+          stateDir: "D:\\fake-state",
+          resolveTarget: resolveTargetSpy,
+          runHost: {
+            resolveOpenTarget: resolveOpenTargetSpy,
+            prepareRun: vi.fn(),
+            cancelRun: vi.fn(),
+            finishRun: vi.fn(),
+            closeRun: vi.fn(),
+            getRunContextServer: vi.fn(),
+          } as unknown as SessionRunHost,
+        });
+        await expect(
+          reg.openSession({
+            target: "notes/a",
+            swarm: "local",
+            swarmExplicit: true,
+          }),
+        ).rejects.toThrow("stop-after-preflight");
+        expect(resolveTargetSpy).not.toHaveBeenCalled();
+        expect(resolveOpenTargetSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            target: "ipab:///notes/a",
+            swarm: "local",
+            swarmExplicit: true,
+          }),
+        );
+
+        await expect(
+          reg.openSession({
+            target: `IPFS://${bundleV0}`,
+          }),
+        ).rejects.toThrow("stop-after-preflight");
+        expect(resolveTargetSpy).not.toHaveBeenCalled();
+        expect(resolveOpenTargetSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            target: bundleCid,
+          }),
+        );
+      } finally {
+        ownershipSpy.mockRestore();
+      }
     });
   },
 );

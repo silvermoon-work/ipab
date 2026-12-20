@@ -13,8 +13,11 @@ import {
   vi,
 } from "vitest";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
+import { initHub, startHubServer } from "@ipab/hub";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { CID } from "multiformats/cid";
 import { buildBundle } from "../src/authoring.js";
+import { accountIdentity } from "../src/identity.js";
 import {
   createDaemonBrowserHostHandler,
   renderBrowserHostHtml,
@@ -995,5 +998,213 @@ describe(
         await env.close();
       }
     });
+  },
+);
+
+describe(
+  "Open document target reuse across local & loopback Hub (release-e2e)",
+  { tags: ["release-e2e"] },
+  () => {
+    it(
+      "BUG-014 & BUG-015: normalizes Hub relative paths, encoded Hub URIs, detached reuse, and ipfs:// CIDs to one launch",
+      { timeout: 60_000 },
+      async () => {
+        const root = await makeTempDir("reuse-hub-d1");
+        const ownerHome = join(root, "owner-home");
+        const memberHome = join(root, "member-home");
+        const memberState = join(root, "member-state");
+        const hubDir = join(root, "hub-data");
+        const ownerEnv: NodeJS.ProcessEnv = {
+          HOME: ownerHome,
+          USERPROFILE: ownerHome,
+        };
+        const memberEnv: NodeJS.ProcessEnv = {
+          HOME: memberHome,
+          USERPROFILE: memberHome,
+        };
+
+        const ownerIdentity = await accountIdentity(ownerEnv, true);
+        const initialized = await initHub({
+          hubDir,
+          name: "D1 Reuse Hub",
+          ownerIdentity,
+        });
+        const hub = await startHubServer({
+          hubDir,
+          host: "127.0.0.1",
+          port: 0,
+        });
+        const service = await DaemonService.create({
+          stateDir: memberState,
+          env: memberEnv,
+        });
+
+        try {
+          const mcp = service.createMcpBackend();
+          const joined = await service.hubManager.join({
+            url: hub.url,
+            owner: initialized.owner,
+            name: "Member",
+            alias: "team",
+          });
+          await hub.engine.reviewJoinRequest(initialized.owner, {
+            requestId: joined.requestId,
+            decision: "approve",
+          });
+          await service.hubManager.connect({
+            url: hub.url,
+            owner: initialized.owner,
+            alias: "team",
+          });
+
+          const store = await service.getStore();
+          const note = await content(store, { title: "Hub Note" });
+          const schemaCid = note.schema;
+          const schemaEncoded = await encodeSchema(note.definition);
+          const supported = schemaCar([schemaEncoded.cid], [schemaEncoded]);
+          const editorA = await app(store, "/* editor-a */", supported);
+          const editorB = await app(store, "/* editor-b */", supported);
+
+          await mcp.fsSet({
+            target: "ipab://team/notes/a",
+            cid: note.root,
+          });
+          await mcp.appSet({
+            name: "editor",
+            appRef: editorA,
+            swarm: "team",
+          });
+          await mcp.bindingSet({
+            schemaCid,
+            appRef: editorA,
+            swarm: "team",
+          });
+
+          const fixture = createMockOpenAppFixture();
+          const alivePids = new Set<number>();
+          const runHost = (
+            service as unknown as { createSessionRunHost(): SessionRunHost }
+          ).createSessionRunHost();
+          const registry = new SessionRegistry({
+            stateDir: join(root, "reg"),
+            runHost,
+            startManagedApp: (prepared, opts) => {
+              const m = fixture.startManagedApp(prepared, opts);
+              if (m.pid !== null) alivePids.add(m.pid);
+              void m.exited.then(() => {
+                if (m.pid !== null) alivePids.delete(m.pid);
+              });
+              return m;
+            },
+            createDownstreamClient: fixture.createDownstreamClient,
+            isProcessAlive: (pid) => alivePids.has(pid),
+            getDaemonPort: () => 43210,
+          });
+
+          try {
+            // 1. Hub: ipab://team/notes/a, notes/a + swarm:"team", and notes/a + swarm:hub.url share ONE session
+            const openUri = await registry.openSession(
+              {
+                target: "ipab://team/notes/a",
+                app: "editor",
+              },
+              "vp-hub",
+            );
+            expect(openUri.reused).toBe(false);
+            expect(openUri.session.target).toBe("ipab://team/notes/a");
+            expect(openUri.session.bundleCid).toBe(note.root);
+
+            const openRel = await registry.openSession({
+              target: "notes/a",
+              swarm: "team",
+              swarmExplicit: true,
+              app: "editor",
+            });
+            expect(openRel.reused).toBe(true);
+            expect(openRel.session.sessionId).toBe(openUri.session.sessionId);
+
+            const openByUrl = await registry.openSession({
+              target: "notes/a",
+              swarm: hub.url,
+              app: "editor",
+            });
+            expect(openByUrl.reused).toBe(true);
+            expect(openByUrl.session.sessionId).toBe(openUri.session.sessionId);
+
+            // Detached reuse for Hub relative path
+            await registry.onViewportDisconnected("vp-hub");
+            expect(
+              registry.snapshotSession(openUri.session.sessionId)?.status,
+            ).toBe("detached");
+            const openDetachedRel = await registry.openSession({
+              target: "notes/a",
+              swarm: "team",
+              app: "editor",
+            });
+            expect(openDetachedRel.reused).toBe(true);
+            expect(openDetachedRel.session.sessionId).toBe(
+              openUri.session.sessionId,
+            );
+            expect(openDetachedRel.session.status).toBe("active");
+            expect(fixture.launches).toHaveLength(1);
+
+            // 2. Immutable CID: bare CID and ipfs://CID share one reuse key distinct from Hub named URI
+            const openBare = await registry.openSession(
+              {
+                target: note.root,
+                swarm: "team",
+                app: editorA,
+              },
+              "vp-cid",
+            );
+            expect(openBare.reused).toBe(false);
+            expect(openBare.session.sessionId).not.toBe(
+              openUri.session.sessionId,
+            );
+
+            const openIpfs = await registry.openSession({
+              target: `ipfs://${note.root}`,
+              swarm: "team",
+              app: editorA,
+            });
+            expect(openIpfs.reused).toBe(true);
+            expect(openIpfs.session.sessionId).toBe(openBare.session.sessionId);
+
+            // Detached reuse for ipfs://CID
+            await registry.onViewportDisconnected("vp-cid");
+            expect(
+              registry.snapshotSession(openBare.session.sessionId)?.status,
+            ).toBe("detached");
+            const openIpfsDetached = await registry.openSession({
+              target: `IPFS://${CID.parse(note.root).toV1().toString()}`,
+              swarm: "team",
+              app: editorA,
+            });
+            expect(openIpfsDetached.reused).toBe(true);
+            expect(openIpfsDetached.session.sessionId).toBe(
+              openBare.session.sessionId,
+            );
+            expect(openIpfsDetached.session.status).toBe("active");
+
+            // Different editor does NOT reuse
+            const openOtherApp = await registry.openSession({
+              target: `ipfs://${note.root}`,
+              swarm: "team",
+              app: editorB,
+            });
+            expect(openOtherApp.reused).toBe(false);
+            expect(openOtherApp.session.sessionId).not.toBe(
+              openBare.session.sessionId,
+            );
+            expect(fixture.launches).toHaveLength(3);
+          } finally {
+            await registry.shutdown();
+          }
+        } finally {
+          await service.close();
+          await hub.close();
+        }
+      },
+    );
   },
 );

@@ -7,6 +7,7 @@ import {
 import type { SessionStatus } from "../daemon-session-registry.js";
 import { HostError, syntax } from "../host-error.js";
 import { parseNameReference } from "../name-reference.js";
+import { classifyOpenDocumentTarget } from "../open-document-target.js";
 import { visibleOutputCid } from "../space-path.js";
 import type { CliCommandContext } from "./context.js";
 import { runDetails, table } from "./format.js";
@@ -640,7 +641,23 @@ export async function runSessionCommand(
     // ---- open & exec ----
     case "exec":
     case "open": {
-      const named = parseNameReference(first!);
+      const swarmExplicit = parsed.flags.swarm !== undefined;
+      const named =
+        parsed.path === "open"
+          ? (() => {
+              const classified = classifyOpenDocumentTarget(first!, {
+                swarmExplicit,
+              });
+              return classified.kind === "swarm-uri"
+                ? {
+                    ...(classified.swarm !== undefined
+                      ? { swarm: classified.swarm }
+                      : {}),
+                    name: classified.path,
+                  }
+                : undefined;
+            })()
+          : parseNameReference(first!);
       assertSwarmTargetConsistent(
         named?.swarm,
         parsed.flags.swarm,
@@ -659,7 +676,6 @@ export async function runSessionCommand(
       if (parsed.options.log && !value("history.enabled")) {
         throw new HostError("Execution logging requires history.enabled=true.");
       }
-      const swarmExplicit = parsed.flags.swarm !== undefined;
       const waitForExit = Boolean(parsed.options.wait);
 
       const waitWithDetach = async (sessionId: string) => {

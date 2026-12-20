@@ -1,15 +1,18 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
-import { serveDaemon } from "../src/daemon.js";
+import { createDaemonMcpHandler, DaemonMcpServer } from "../src/daemon-mcp.js";
+import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
 import { DaemonClient } from "../src/daemon-client.js";
 import type { SessionRunHost } from "../src/daemon-session-registry.js";
 import { State } from "../src/state.js";
@@ -538,6 +541,10 @@ async function setupCliDaemonFixture(prefix: string) {
     env,
   });
   let daemonPort = 0;
+  let endpointInfo: DaemonClientEndpointInfo | undefined;
+  const mcpServer = new DaemonMcpServer({
+    backend: service.createMcpBackend(),
+  });
   const baseApiHandler = createDaemonApiHandler(service);
   let onWaitRequest: (() => void) | undefined;
   const awaitNextWaitRequest = () =>
@@ -554,10 +561,14 @@ async function setupCliDaemonFixture(prefix: string) {
       }
       return baseApiHandler(req, res);
     },
+    mcpHandler: createDaemonMcpHandler(mcpServer),
     browserHostHandler: createDaemonBrowserHostHandler(
       service.sessionRegistry,
       { getPort: () => daemonPort },
     ),
+    onEndpoint: (info) => {
+      endpointInfo = info;
+    },
     onListen: (info) => {
       daemonPort = info.port;
       service.setDaemonPort(info.port);
@@ -567,14 +578,17 @@ async function setupCliDaemonFixture(prefix: string) {
   const client = new DaemonClient({ stateDir });
 
   return {
+    work,
     stateDir,
     env,
     state,
     store,
     service,
     client,
+    getEndpoint: () => endpointInfo!,
     awaitNextWaitRequest,
     close: async () => {
+      await mcpServer.close();
       await stopDaemon();
       await service.close();
       await store.close();
@@ -958,6 +972,473 @@ describe(
             },
           ).toMatchObject({ appCid: batchExecCid, status: "finished" });
         } finally {
+          await fixture.close();
+        }
+      },
+    );
+
+    it(
+      "TC-10 (BUG-014 & BUG-015): competing CLI/HTTP/MCP explicit-Swarm relative paths, cwd decoy vs explicit dot-relative, and ipfs:// CID reuse & save isolation",
+      { timeout: 60_000 },
+      async () => {
+        const fixture = await setupCliDaemonFixture("cli-daemon-d1-e2e");
+        const { work, stateDir, env, store, client, getEndpoint } = fixture;
+
+        const saveCapableOpenAppSource = `
+(async () => {
+  const inputCid = process.argv[2];
+  await ipab.beginOpenSession(inputCid);
+  ipab.onShutdownRequest(() => ({
+    accepted: true,
+    finalize: () => {
+      setTimeout(() => process.exit(0), 10);
+    },
+  }));
+  const channel = await ipab.openChannel("ipab.mcp", {
+    lifecycle: { kind: "open-v1" },
+  });
+  channel.onMessage((msg) => {
+    if (!msg || typeof msg !== "object" || !("id" in msg)) return;
+    if (msg.method === "initialize") {
+      void channel.send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: "save-open-app", version: "1.0.0" },
+        },
+      });
+      return;
+    }
+    if (msg.method === "tools/list") {
+      void channel.send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            {
+              name: "save_title",
+              description: "Derive and save updated bundle",
+              inputSchema: { type: "object", properties: { title: { type: "string" } } },
+            },
+          ],
+        },
+      });
+      return;
+    }
+    if (msg.method === "resources/list") {
+      void channel.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+      return;
+    }
+    if (msg.method === "tools/call" && msg.params && msg.params.name === "save_title") {
+      const title = (msg.params.arguments && msg.params.arguments.title) || "Updated";
+      void (async () => {
+        const nextCid = await ipab.deriveBundle(inputCid, {
+          "data.json": new TextEncoder().encode(JSON.stringify({ title })),
+        });
+        const target = await ipab.getOpenTarget();
+        let savedToUri = null;
+        if (target && target.writable) {
+          await ipab.saveOpenTarget({ cid: nextCid, expectCid: target.baseCid });
+          savedToUri = target.uri;
+        } else {
+          await ipab.submitBundleResult(nextCid);
+        }
+        await channel.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            content: [{ type: "text", text: "saved" }],
+            structuredContent: { nextCid, savedToUri, hadTarget: Boolean(target) },
+          },
+        });
+      })();
+    }
+  });
+  setInterval(() => {}, 60000);
+})();
+`;
+
+        const mcpClient = new Client({
+          name: "d1-e2e-mcp",
+          version: "1.0.0",
+        });
+        const ep = getEndpoint();
+        const transport = new StreamableHTTPClientTransport(
+          new URL(`http://127.0.0.1:${ep.port}/mcp`),
+          {
+            requestInit: {
+              headers: { Authorization: `Bearer ${ep.token}` },
+            },
+          },
+        );
+        await mcpClient.connect(transport);
+
+        const originalCwd = process.cwd();
+        const callerCwd = join(work, "caller-cwd");
+        const decoyDir = join(callerCwd, "notes", "a");
+        await mkdir(decoyDir, { recursive: true });
+        await writeFile(
+          join(decoyDir, ".bundle.yaml"),
+          `type: .bundle-type.yaml\nentry: data.json\ntitle: Decoy\ndescription: Local cwd decoy\n`,
+        );
+        await writeFile(
+          join(decoyDir, ".bundle-type.yaml"),
+          JSON.stringify(DOC_SCHEMA),
+        );
+        await writeFile(
+          join(decoyDir, "data.json"),
+          JSON.stringify({ title: "DECOY-LOCAL" }),
+        );
+
+        try {
+          const swarmNote = await content(store, { title: "SWARM-NOTE" });
+          const schemaEncoded = await encodeSchema(swarmNote.definition);
+          const supported = schemaCar([schemaEncoded.cid], [schemaEncoded]);
+          const editorCid = await app(
+            store,
+            saveCapableOpenAppSource,
+            supported,
+          );
+
+          expect(
+            (
+              await cli(
+                stateDir,
+                ["app", "set", "editor", editorCid, "--swarm", "local"],
+                { env },
+              )
+            ).code,
+          ).toBe(0);
+          expect(
+            (
+              await cli(
+                stateDir,
+                ["fs", "set", "notes/a", swarmNote.root, "--swarm", "local"],
+                { env },
+              )
+            ).code,
+          ).toBe(0);
+
+          process.chdir(callerCwd);
+
+          // 1. BUG-014: competing CLI ipab://, CLI relative --swarm local (with cwd decoy present!), HTTP, and MCP
+          const [cliUriRes, cliRelRes, httpRelRes, mcpRelRes] =
+            await Promise.all([
+              cli(
+                stateDir,
+                [
+                  "open",
+                  "ipab://local/notes/a",
+                  "--app",
+                  "editor",
+                  "--no-browser",
+                  "--json",
+                ],
+                { env },
+              ),
+              cli(
+                stateDir,
+                [
+                  "open",
+                  "notes/a",
+                  "--app",
+                  "editor",
+                  "--swarm",
+                  "local",
+                  "--no-browser",
+                  "--json",
+                ],
+                { env },
+              ),
+              client.sessions.open({
+                target: "notes/a",
+                swarm: "local",
+                app: "editor",
+                openBrowser: false,
+              }),
+              mcpClient.callTool({
+                name: "session_open",
+                arguments: {
+                  target: "notes/a",
+                  swarm: "local",
+                  app: "editor",
+                  openBrowser: false,
+                },
+              }),
+            ]);
+
+          expect(cliUriRes.code, cliUriRes.err).toBe(0);
+          expect(cliRelRes.code, cliRelRes.err).toBe(0);
+          expect(mcpRelRes.isError).not.toBe(true);
+
+          const cliUri = JSON.parse(cliUriRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            appCid: string;
+            target: string;
+            reused: boolean;
+          };
+          const cliRel = JSON.parse(cliRelRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            appCid: string;
+            target: string;
+            reused: boolean;
+          };
+          const mcpRel = mcpRelRes.structuredContent as {
+            sessionId: string;
+            bundleCid: string;
+            appCid: string;
+            target: string;
+            reused: boolean;
+          };
+
+          // All 4 share one sessionId, one process, and canonical Swarm URI + bundleCid (NOT the cwd decoy)
+          expect(cliRel.sessionId).toBe(cliUri.sessionId);
+          expect(httpRelRes.session.sessionId).toBe(cliUri.sessionId);
+          expect(mcpRel.sessionId).toBe(cliUri.sessionId);
+          expect(cliRel.bundleCid).toBe(swarmNote.root);
+          expect(cliRel.target).toBe("ipab://local/notes/a");
+          expect(
+            [
+              cliUri.reused,
+              cliRel.reused,
+              httpRelRes.reused,
+              mcpRel.reused,
+            ].filter((r) => !r).length,
+          ).toBe(1);
+
+          // Explicit dot-relative path (.\notes\a on Windows, ./notes/a on POSIX) with --swarm local opens the local decoy!
+          const dotRelTarget = `.${sep}notes${sep}a`;
+          const cliDotLocalRes = await cli(
+            stateDir,
+            [
+              "open",
+              dotRelTarget,
+              "--app",
+              "editor",
+              "--swarm",
+              "local",
+              "--no-browser",
+              "--json",
+            ],
+            { env },
+          );
+          expect(cliDotLocalRes.code, cliDotLocalRes.err).toBe(0);
+          const cliDotLocal = JSON.parse(cliDotLocalRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            reused: boolean;
+          };
+          expect(cliDotLocal.sessionId).not.toBe(cliUri.sessionId);
+          expect(cliDotLocal.bundleCid).not.toBe(swarmNote.root);
+          expect(cliDotLocal.reused).toBe(false);
+
+          // Implicit relative path WITHOUT --swarm reuses the local cwd snapshot!
+          const cliImplicitLocalRes = await cli(
+            stateDir,
+            ["open", "notes/a", "--app", "editor", "--no-browser", "--json"],
+            { env },
+          );
+          expect(cliImplicitLocalRes.code, cliImplicitLocalRes.err).toBe(0);
+          const cliImplicitLocal = JSON.parse(cliImplicitLocalRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            reused: boolean;
+          };
+          expect(cliImplicitLocal.sessionId).toBe(cliDotLocal.sessionId);
+          expect(cliImplicitLocal.reused).toBe(true);
+
+          // Missing unflagged relative path throws ENOENT
+          const cliMissingRel = await cli(
+            stateDir,
+            [
+              "open",
+              "notes/missing-local",
+              "--app",
+              "editor",
+              "--no-browser",
+              "--json",
+            ],
+            { env },
+          );
+          expect(cliMissingRel.code).toBe(1);
+          expect(JSON.parse(cliMissingRel.out)).toMatchObject({
+            code: "ENOENT",
+          });
+
+          // Conflicting CLI --swarm vs ipab:// authority rejects with exit 2
+          const cliConflict = await cli(
+            stateDir,
+            [
+              "open",
+              "ipab://local/notes/a",
+              "--swarm",
+              "other-swarm",
+              "--no-browser",
+              "--json",
+            ],
+            { env },
+          );
+          expect(cliConflict.code).toBe(2);
+
+          // Save through the named session writes back to ipab://local/notes/a
+          const namedSave = await client.sessions.call(cliUri.sessionId, {
+            tool: "save_title",
+            arguments: { title: "SAVED-TO-SWARM" },
+          });
+          const namedSaveOut = namedSave.structuredContent as {
+            nextCid: string;
+            savedToUri: string | null;
+          };
+          expect(namedSaveOut.savedToUri).toBe("ipab://local/notes/a");
+          const statAfterNamedSave = await cli(
+            stateDir,
+            ["fs", "stat", "ipab://local/notes/a", "--json"],
+            { env },
+          );
+          expect(statAfterNamedSave.code, statAfterNamedSave.err).toBe(0);
+          expect(
+            (JSON.parse(statAfterNamedSave.out) as { cid: string }).cid,
+          ).toBe(namedSaveOut.nextCid);
+
+          // 2. BUG-015: concurrent bare CID, ipfs://CID, IPFS://CID via CLI & MCP coalesce to ONE session distinct from named URI
+          const currentSwarmCid = namedSaveOut.nextCid;
+          const [cliBareRes, cliIpfsRes, cliIpfsUpperRes, mcpIpfsRes] =
+            await Promise.all([
+              cli(
+                stateDir,
+                [
+                  "open",
+                  currentSwarmCid,
+                  "--app",
+                  "editor",
+                  "--no-browser",
+                  "--json",
+                ],
+                { env },
+              ),
+              cli(
+                stateDir,
+                [
+                  "open",
+                  `ipfs://${currentSwarmCid}`,
+                  "--app",
+                  "editor",
+                  "--no-browser",
+                  "--json",
+                ],
+                { env },
+              ),
+              cli(
+                stateDir,
+                [
+                  "open",
+                  `IPFS://${currentSwarmCid}`,
+                  "--app",
+                  "editor",
+                  "--no-browser",
+                  "--json",
+                ],
+                { env },
+              ),
+              mcpClient.callTool({
+                name: "session_open",
+                arguments: {
+                  target: `ipfs://${currentSwarmCid}`,
+                  app: "editor",
+                  openBrowser: false,
+                },
+              }),
+            ]);
+
+          expect(cliBareRes.code, cliBareRes.err).toBe(0);
+          expect(cliIpfsRes.code, cliIpfsRes.err).toBe(0);
+          expect(cliIpfsUpperRes.code, cliIpfsUpperRes.err).toBe(0);
+          expect(mcpIpfsRes.isError).not.toBe(true);
+
+          const cliBare = JSON.parse(cliBareRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            reused: boolean;
+          };
+          const cliIpfs = JSON.parse(cliIpfsRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            reused: boolean;
+          };
+          const cliIpfsUpper = JSON.parse(cliIpfsUpperRes.out) as {
+            sessionId: string;
+            bundleCid: string;
+            reused: boolean;
+          };
+          const mcpIpfs = mcpIpfsRes.structuredContent as {
+            sessionId: string;
+            bundleCid: string;
+            reused: boolean;
+          };
+
+          expect(cliIpfs.sessionId).toBe(cliBare.sessionId);
+          expect(cliIpfsUpper.sessionId).toBe(cliBare.sessionId);
+          expect(mcpIpfs.sessionId).toBe(cliBare.sessionId);
+          expect(cliBare.sessionId).not.toBe(cliUri.sessionId);
+          expect(cliIpfs.bundleCid).toBe(currentSwarmCid);
+          expect(
+            [
+              cliBare.reused,
+              cliIpfs.reused,
+              cliIpfsUpper.reused,
+              mcpIpfs.reused,
+            ].filter((r) => !r).length,
+          ).toBe(1);
+
+          // Save on immutable ipfs:// session produces a checkpoint only and does NOT mutate ipab://local/notes/a
+          const cidSave = await client.sessions.call(cliBare.sessionId, {
+            tool: "save_title",
+            arguments: { title: "CID-CHECKPOINT-ONLY" },
+          });
+          const cidSaveOut = cidSave.structuredContent as {
+            nextCid: string;
+            savedToUri: string | null;
+            hadTarget: boolean;
+          };
+          expect(cidSaveOut.hadTarget).toBe(false);
+          expect(cidSaveOut.savedToUri).toBeNull();
+          const statAfterCidSave = await cli(
+            stateDir,
+            ["fs", "stat", "ipab://local/notes/a", "--json"],
+            { env },
+          );
+          expect(
+            (JSON.parse(statAfterCidSave.out) as { cid: string }).cid,
+          ).toBe(currentSwarmCid);
+
+          // Malformed ipfs:// subpath exits 2 (INVALID_ARGUMENT)
+          const badIpfsRes = await cli(
+            stateDir,
+            [
+              "open",
+              `ipfs://${currentSwarmCid}/data.json`,
+              "--app",
+              "editor",
+              "--no-browser",
+              "--json",
+            ],
+            { env },
+          );
+          expect(badIpfsRes.code).toBe(2);
+          expect(JSON.parse(badIpfsRes.out)).toMatchObject({
+            code: "INVALID_ARGUMENT",
+          });
+
+          await client.sessions.close(cliUri.sessionId);
+          await client.sessions.close(cliDotLocal.sessionId);
+          await client.sessions.close(cliBare.sessionId);
+        } finally {
+          process.chdir(originalCwd);
+          await mcpClient.close().catch(() => {});
           await fixture.close();
         }
       },

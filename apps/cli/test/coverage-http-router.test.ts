@@ -1,8 +1,11 @@
 import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LOCAL_SWARM_URL } from "../src/config.js";
+import * as authoringModule from "../src/authoring.js";
 import {
   DaemonHttpRouter,
   type DaemonHttpRouterHost,
@@ -100,6 +103,15 @@ function createRouterHostMocks() {
   const hubRemove = vi.fn();
   const hubList = vi.fn(() => Promise.resolve([]));
   const registerCliSession = vi.fn(() => ({ sessionId: "s-1" }));
+  const openSession = vi.fn(() =>
+    Promise.resolve({
+      session: { sessionId: "s-open-1" },
+      tools: [],
+      views: [],
+      reused: false,
+    }),
+  );
+  const getSessionBrowserHostPath = vi.fn(() => "/ui/sessions/s-open-1");
   const requestGracefulShutdown = vi.fn();
   const callTool = vi.fn();
   const resolveSessionId = vi.fn();
@@ -142,6 +154,8 @@ function createRouterHostMocks() {
       snapshotSessions,
       getPressureSnapshot,
       registerCliSession,
+      openSession,
+      getSessionBrowserHostPath,
       requestGracefulShutdown,
       callTool,
       resolveSessionId,
@@ -161,6 +175,8 @@ function createRouterHostMocks() {
     hubResolve,
     hubRemove,
     registerCliSession,
+    openSession,
+    getSessionBrowserHostPath,
     requestGracefulShutdown,
     callTool,
     resolveSessionId,
@@ -423,6 +439,113 @@ describe(
       );
       expect(rPutOther.getStatus()).toBe(200);
       expect(m.setConfig).toHaveBeenCalledWith("history.limit", 15);
+    });
+
+    it("enforces Open document grammar for POST /v1/sessions/open before local probing (BUG-014 & BUG-015)", async () => {
+      const m = createRouterHostMocks();
+      const localProbeSpy = vi.spyOn(
+        authoringModule,
+        "resolveLocalBundleInput",
+      );
+      const digest = await sha256.digest(
+        new TextEncoder().encode("http-router-open-cid"),
+      );
+      const cidV0 = CID.createV0(digest).toString();
+      const cidV1 = CID.createV0(digest).toV1().toString();
+
+      // 1. Valid ipfs:// (both lowercase and uppercase, CIDv0 and CIDv1) without swarm bypasses local probe
+      for (const uri of [`ipfs://${cidV1}`, `IPFS://${cidV0}`]) {
+        const res = createMockRes();
+        await m.router.handleRequest(
+          createMockReq("POST", "/v1/sessions/open", { target: uri }),
+          res.res,
+        );
+        expect(res.getStatus()).toBe(200);
+        expect(m.openSession).toHaveBeenLastCalledWith(
+          expect.objectContaining({ target: uri, swarmExplicit: false }),
+        );
+      }
+      expect(localProbeSpy).not.toHaveBeenCalled();
+
+      // 2. Malformed / subpath / query / fragment / case-variant ipfs: rejected with 400 before local probe
+      for (const badIpfs of [
+        "ipfs://",
+        "IPFS://bad-cid",
+        `ipfs:${cidV1}`,
+        `ipfs://${cidV1}/`,
+        `ipfs://${cidV1}/subpath`,
+        `IPFS://${cidV1}?x=1`,
+        `ipfs://${cidV1}#frag`,
+      ]) {
+        const res = createMockRes();
+        await m.router.handleRequest(
+          createMockReq("POST", "/v1/sessions/open", { target: badIpfs }),
+          res.res,
+        );
+        expect(res.getStatus(), badIpfs).toBe(400);
+        expect(JSON.parse(res.getBody()), badIpfs).toMatchObject({
+          code: "INVALID_ARGUMENT",
+          exitCode: 2,
+        });
+      }
+      expect(localProbeSpy).not.toHaveBeenCalled();
+
+      // 3. Explicit swarm + relative Swarm path forwards directly without local probe
+      const resExplicitRel = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("POST", "/v1/sessions/open", {
+          target: "notes/a",
+          swarm: "local",
+        }),
+        resExplicitRel.res,
+      );
+      expect(resExplicitRel.getStatus()).toBe(200);
+      expect(m.openSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          target: "notes/a",
+          swarm: "local",
+          swarmExplicit: true,
+        }),
+      );
+      expect(localProbeSpy).not.toHaveBeenCalled();
+
+      // 4. Relative Swarm path with swarmExplicit:true but missing swarm returns 400 without local probe
+      const resMissingSwarmRel = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("POST", "/v1/sessions/open", {
+          target: "notes/a",
+          swarmExplicit: true,
+        }),
+        resMissingSwarmRel.res,
+      );
+      expect(resMissingSwarmRel.getStatus()).toBe(400);
+      expect(localProbeSpy).not.toHaveBeenCalled();
+
+      // 5. Unnamed ipab:/// without swarm returns 400 without local probe
+      const resUnnamedUri = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("POST", "/v1/sessions/open", {
+          target: "ipab:///notes/a",
+        }),
+        resUnnamedUri.res,
+      );
+      expect(resUnnamedUri.getStatus()).toBe(400);
+      expect(localProbeSpy).not.toHaveBeenCalled();
+
+      // 6. Explicit local path without swarm probes local filesystem and returns local ENOENT error
+      localProbeSpy.mockRejectedValueOnce(
+        new Error("Local bundle input does not exist: ./missing-dir."),
+      );
+      const resMissingLocal = createMockRes();
+      await m.router.handleRequest(
+        createMockReq("POST", "/v1/sessions/open", {
+          target: "./missing-dir",
+        }),
+        resMissingLocal.res,
+      );
+      expect(resMissingLocal.getStatus()).toBeGreaterThanOrEqual(400);
+      expect(localProbeSpy).toHaveBeenCalledWith("./missing-dir");
+      localProbeSpy.mockRestore();
     });
   },
 );

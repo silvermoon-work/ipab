@@ -15,8 +15,11 @@ import {
 } from "@ipab/app-protocol/protocol";
 import { ContentError, type IpfsStore } from "@ipab/ipfs-store";
 import { readAppSessionDeclaration } from "../app-session.js";
-import { resolveLocalBundleInput, snapshotLocalBundle } from "../authoring.js";
-import { isBuiltinReference } from "../builtin-uri.js";
+import {
+  resolveLocalBundleInput,
+  snapshotLocalBundle,
+  type LocalBundleInput,
+} from "../authoring.js";
 import {
   isLocalSwarm,
   LOCAL_SWARM_ALIAS,
@@ -77,6 +80,10 @@ import type { HubSwarmEntry } from "../hub-store.js";
 import { ContextHandler, ContextServer } from "../ipc.js";
 import { formatNameReference, parseNameReference } from "../name-reference.js";
 import {
+  classifyOpenDocumentTarget,
+  formatSwarmOpenUri,
+} from "../open-document-target.js";
+import {
   OutputSpace,
   validatedBundle,
   type ValidatedAppCache,
@@ -117,8 +124,6 @@ import {
   requireString,
   resolveOpenDraftTarget,
   storeFactoryFor,
-  stripIpabUriTrailingSlash,
-  tryParseCid,
   type ActiveRunSession,
   type BuiltinContent,
   type OpenDraftTarget,
@@ -556,56 +561,28 @@ export class DaemonRunsCoordinator {
           argv = [resolvedTargetCid];
         }
       } else if (origin === "open" && rawTarget) {
-        let localInput: Awaited<ReturnType<typeof resolveLocalBundleInput>>;
-        if (rawTarget.startsWith("/") && !rawTarget.startsWith("//") && swarm) {
-          try {
-            localInput = await resolveLocalBundleInput(rawTarget);
-          } catch (cause) {
-            if (
-              !(cause instanceof HostError) ||
-              !cause.message.includes("does not exist")
-            ) {
-              throw cause;
-            }
-            localInput = undefined;
-          }
-        } else {
-          localInput = await resolveLocalBundleInput(rawTarget);
-        }
-        let effectiveTarget = rawTarget;
-        if (!localInput) {
-          effectiveTarget = stripIpabUriTrailingSlash(rawTarget);
-          if (effectiveTarget.startsWith("/") && swarm) {
-            const normalizedPath = normalizeSwarmFsPath(effectiveTarget, {
-              allowRoot: true,
-            });
-            effectiveTarget = formatNameReference(swarm, normalizedPath.path);
-          }
-        }
-        const named = localInput
-          ? undefined
-          : parseNameReference(effectiveTarget);
-        const explicitSwarmTarget = swarm
-          ? await this.ctx.resolveTargetSwarm(swarm)
-          : undefined;
-        const candidateSwarmRef = named?.swarm ?? swarm;
-        openTargetSwarmRef = named?.swarm;
-        const resolvedSwarmTarget = candidateSwarmRef
-          ? named?.swarm
-            ? await this.ctx.resolveTargetSwarm(named.swarm)
-            : explicitSwarmTarget
-          : undefined;
-        const fallbackSwarmUrl =
-          explicitSwarmTarget && explicitSwarmTarget.kind !== "hub"
-            ? explicitSwarmTarget.url
-            : undefined;
+        const adapted = await this.adaptOpenDocumentInput({
+          target: rawTarget,
+          ...(swarm !== undefined ? { swarm } : {}),
+          swarmExplicit,
+        });
+        const {
+          resolvedSwarmTarget,
+          fallbackSwarmUrl,
+          openTargetSwarmRef: resolvedSwarmRef,
+        } = await this.resolveOpenSwarmSelection({
+          adapted,
+          ...(swarm !== undefined ? { swarm } : {}),
+          swarmExplicit,
+        });
+        openTargetSwarmRef = resolvedSwarmRef;
         const registrySwarm = resolvedSwarmTarget?.url;
         let resolvedOuterTargetCid: string | undefined;
-        if (localInput) {
+        if (adapted.kind === "local") {
           localInputUsed = true;
-          resolvedLocalPath = localInput.path;
+          resolvedLocalPath = adapted.localInput.path;
           resolvedTargetCid = await snapshotLocalBundle(
-            localInput,
+            adapted.localInput,
             owner,
             session,
             {
@@ -617,12 +594,12 @@ export class DaemonRunsCoordinator {
           );
         } else if (
           resolvedSwarmTarget?.kind === "hub" &&
-          !isBuiltinReference(effectiveTarget)
+          adapted.kind !== "builtin"
         ) {
-          if (named) {
+          if (adapted.kind === "named") {
             const resolved = await this.ctx.hubManager.resolvePath(
               resolvedSwarmTarget.entry.alias,
-              named.name,
+              adapted.named.name,
               {
                 ...(refresh !== undefined ? { refresh } : {}),
                 signal,
@@ -638,39 +615,18 @@ export class DaemonRunsCoordinator {
             resolvedOuterTargetCid = unwrapped.targetCid;
             resolvedTargetCid = unwrapped.cid;
           } else {
-            const bareCid = tryParseCid(effectiveTarget);
-            if (bareCid) {
-              await this.ctx.hubManager.bridgeCidToStore(
-                resolvedSwarmTarget.entry,
-                bareCid,
-                store,
-                { signal },
-              );
-              resolvedTargetCid = bareCid;
-            } else {
-              const resolved = await this.ctx.hubManager.resolvePath(
-                resolvedSwarmTarget.entry.alias,
-                effectiveTarget,
-                {
-                  ...(refresh !== undefined ? { refresh } : {}),
-                  signal,
-                },
-              );
-              const unwrapped = await this.resolveHubOpenCid(
-                resolvedSwarmTarget.entry,
-                resolved.cid,
-                store,
-                raw,
-                signal,
-              );
-              resolvedOuterTargetCid = unwrapped.targetCid;
-              resolvedTargetCid = unwrapped.cid;
-            }
+            await this.ctx.hubManager.bridgeCidToStore(
+              resolvedSwarmTarget.entry,
+              adapted.cid,
+              store,
+              { signal },
+            );
+            resolvedTargetCid = adapted.cid;
           }
         } else {
           const resolved = await resolveReference(
             swarmCtx,
-            effectiveTarget,
+            adapted.effectiveTarget,
             fallbackSwarmUrl,
             (localRef) => this.ctx.state.resolve(localRef),
             raw,
@@ -688,68 +644,23 @@ export class DaemonRunsCoordinator {
         );
         inputSchema ??= content.schemaKey;
 
-        if (named && resolvedTargetCid) {
-          const openSwarmTarget =
-            resolvedSwarmTarget ??
-            (await this.ctx.resolveTargetSwarm(
-              named.swarm ?? swarm ?? LOCAL_SWARM_ALIAS,
-            ));
-          const canonicalSwarmUrl = openSwarmTarget.url;
-          const normalizedFs = normalizeSwarmFsPath(named.name, {
-            allowRoot: true,
-          });
-          const canonicalPath = normalizedFs.isRoot
-            ? "/"
-            : `/${normalizedFs.path}`;
-          const swarmAlias =
-            openSwarmTarget.kind === "hub"
-              ? openSwarmTarget.entry.alias
-              : isLocalSwarm(canonicalSwarmUrl)
-                ? LOCAL_SWARM_ALIAS
-                : (this.ctx.state
-                    .allSwarms()
-                    .find((entry) => entry.cid === canonicalSwarmUrl)?.alias ??
-                  canonicalSwarmUrl);
-          const uri = `ipab://${swarmAlias}${canonicalPath}`;
-          let writable = false;
-          if (!normalizedFs.isRoot) {
-            if (openSwarmTarget.kind === "hub") {
-              try {
-                const stat = await this.ctx.hubManager.fsStat(
-                  openSwarmTarget.entry.alias,
-                  { path: normalizedFs.path, signal },
-                );
-                writable =
-                  (stat.kind === "file" || stat.isBundle === true) &&
-                  !normalizedFs.path.startsWith(".");
-              } catch {
-                writable = false;
-              }
-            } else {
-              try {
-                const stat = await statSwarmFsPath(
-                  swarmCtx,
-                  canonicalSwarmUrl,
-                  normalizedFs.path,
-                  { mode: "local-first" },
-                );
-                writable = !stat.readOnly && !stat.virtual;
-              } catch {
-                writable = false;
-              }
-            }
-          }
+        if (adapted.kind === "named" && resolvedTargetCid) {
           const canonicalBundleCid = CID.parse(resolvedTargetCid)
             .toV1()
             .toString();
-          const initialTargetCid = resolvedOuterTargetCid ?? canonicalBundleCid;
-          preparedOpenTarget = {
-            uri,
-            swarmUrl: canonicalSwarmUrl,
-            path: normalizedFs.path,
-            writable,
-            initialCid: initialTargetCid,
-          };
+          const built = await this.buildNamedOpenTarget({
+            swarmCtx,
+            openSwarmTarget:
+              resolvedSwarmTarget ??
+              (await this.ctx.resolveTargetSwarm(
+                adapted.named.swarm ?? swarm ?? LOCAL_SWARM_ALIAS,
+              )),
+            namedPath: adapted.named.name,
+            resolvedOuterTargetCid,
+            canonicalBundleCid,
+            signal,
+          });
+          preparedOpenTarget = built.openTarget;
         }
 
         if (!appCid) {
@@ -2373,6 +2284,248 @@ export class DaemonRunsCoordinator {
     };
   }
 
+  private async adaptOpenDocumentInput(params: {
+    readonly target: string;
+    readonly swarm?: string;
+    readonly swarmExplicit: boolean;
+  }): Promise<
+    | {
+        readonly kind: "local";
+        readonly localInput: LocalBundleInput;
+        readonly effectiveTarget: string;
+      }
+    | {
+        readonly kind: "named";
+        readonly effectiveTarget: string;
+        readonly named: { readonly swarm?: string; readonly name: string };
+      }
+    | {
+        readonly kind: "cid";
+        readonly effectiveTarget: string;
+        readonly cid: string;
+      }
+    | {
+        readonly kind: "builtin";
+        readonly effectiveTarget: string;
+        readonly uri: string;
+      }
+  > {
+    const classified = classifyOpenDocumentTarget(params.target, {
+      swarmExplicit: params.swarmExplicit,
+    });
+    switch (classified.kind) {
+      case "swarm-uri":
+        return {
+          kind: "named",
+          effectiveTarget: formatSwarmOpenUri(
+            classified.swarm ?? "",
+            classified.path,
+          ),
+          named: {
+            ...(classified.swarm !== undefined
+              ? { swarm: classified.swarm }
+              : {}),
+            name: classified.path,
+          },
+        };
+      case "swarm-relative": {
+        if (!params.swarm) {
+          syntax(
+            "Explicit swarm parameter is required when opening a Swarm path without an embedded swarm.",
+          );
+        }
+        return {
+          kind: "named",
+          effectiveTarget: formatSwarmOpenUri("", classified.path),
+          named: { name: classified.path },
+        };
+      }
+      case "cid":
+        return {
+          kind: "cid",
+          effectiveTarget: classified.cid,
+          cid: classified.cid,
+        };
+      case "builtin":
+        return {
+          kind: "builtin",
+          effectiveTarget: classified.uri,
+          uri: classified.uri,
+        };
+      case "explicit-local-path":
+      case "relative-local-path": {
+        const localInput = await resolveLocalBundleInput(classified.raw);
+        if (!localInput) {
+          throw new HostError(
+            `Local bundle input does not exist: ${classified.raw}.`,
+          );
+        }
+        return {
+          kind: "local",
+          localInput,
+          effectiveTarget: localInput.path,
+        };
+      }
+      case "ambiguous-root-path": {
+        let localInput: LocalBundleInput | undefined;
+        if (params.swarmExplicit && params.swarm) {
+          try {
+            localInput = await resolveLocalBundleInput(classified.raw);
+          } catch (cause) {
+            if (
+              !(cause instanceof HostError) ||
+              !cause.message.startsWith("Local bundle input does not exist:")
+            ) {
+              throw cause;
+            }
+            localInput = undefined;
+          }
+        } else {
+          localInput = await resolveLocalBundleInput(classified.raw);
+        }
+        if (localInput) {
+          return {
+            kind: "local",
+            localInput,
+            effectiveTarget: localInput.path,
+          };
+        }
+        const normalized = normalizeSwarmFsPath(classified.raw, {
+          allowRoot: true,
+          allowTrailingSlash: false,
+        });
+        return {
+          kind: "named",
+          effectiveTarget: formatSwarmOpenUri("", normalized.path),
+          named: { name: normalized.path },
+        };
+      }
+    }
+  }
+
+  private async resolveOpenSwarmSelection(params: {
+    readonly adapted:
+      | {
+          readonly kind: "local";
+          readonly localInput: LocalBundleInput;
+          readonly effectiveTarget: string;
+        }
+      | {
+          readonly kind: "named";
+          readonly effectiveTarget: string;
+          readonly named: { readonly swarm?: string; readonly name: string };
+        }
+      | {
+          readonly kind: "cid";
+          readonly effectiveTarget: string;
+          readonly cid: string;
+        }
+      | {
+          readonly kind: "builtin";
+          readonly effectiveTarget: string;
+          readonly uri: string;
+        };
+    readonly swarm?: string;
+    readonly swarmExplicit: boolean;
+  }): Promise<{
+    readonly resolvedSwarmTarget:
+      Awaited<ReturnType<DaemonRunsHost["resolveTargetSwarm"]>> | undefined;
+    readonly fallbackSwarmUrl: string | undefined;
+    readonly openTargetSwarmRef: string | undefined;
+  }> {
+    const namedSwarm =
+      params.adapted.kind === "named" ? params.adapted.named.swarm : undefined;
+    const explicitSwarmTarget = params.swarm
+      ? await this.ctx.resolveTargetSwarm(params.swarm)
+      : undefined;
+    const resolvedSwarmTarget = namedSwarm
+      ? await this.ctx.resolveTargetSwarm(namedSwarm)
+      : explicitSwarmTarget;
+    const fallbackSwarmUrl =
+      explicitSwarmTarget && explicitSwarmTarget.kind !== "hub"
+        ? explicitSwarmTarget.url
+        : undefined;
+    return {
+      resolvedSwarmTarget,
+      fallbackSwarmUrl,
+      openTargetSwarmRef: namedSwarm,
+    };
+  }
+
+  private async buildNamedOpenTarget(params: {
+    readonly swarmCtx: SwarmContext;
+    readonly openSwarmTarget: Awaited<
+      ReturnType<DaemonRunsHost["resolveTargetSwarm"]>
+    >;
+    readonly namedPath: string;
+    readonly resolvedOuterTargetCid: string | undefined;
+    readonly canonicalBundleCid: string;
+    readonly signal: AbortSignal;
+  }): Promise<{
+    readonly canonicalSwarmUrl: string;
+    readonly canonicalPath: string;
+    readonly uri: string;
+    readonly openTarget: PreparedOpenTarget;
+  }> {
+    const canonicalSwarmUrl = params.openSwarmTarget.url;
+    const normalizedFs = normalizeSwarmFsPath(params.namedPath, {
+      allowRoot: true,
+    });
+    const canonicalPath = normalizedFs.isRoot ? "/" : `/${normalizedFs.path}`;
+    const swarmAlias =
+      params.openSwarmTarget.kind === "hub"
+        ? params.openSwarmTarget.entry.alias
+        : isLocalSwarm(canonicalSwarmUrl)
+          ? LOCAL_SWARM_ALIAS
+          : (this.ctx.state
+              .allSwarms()
+              .find((entry) => entry.cid === canonicalSwarmUrl)?.alias ??
+            canonicalSwarmUrl);
+    const uri = formatSwarmOpenUri(swarmAlias, normalizedFs.path);
+    let writable = false;
+    if (!normalizedFs.isRoot) {
+      if (params.openSwarmTarget.kind === "hub") {
+        try {
+          const stat = await this.ctx.hubManager.fsStat(
+            params.openSwarmTarget.entry.alias,
+            { path: normalizedFs.path, signal: params.signal },
+          );
+          writable =
+            (stat.kind === "file" || stat.isBundle === true) &&
+            !normalizedFs.path.startsWith(".");
+        } catch {
+          writable = false;
+        }
+      } else {
+        try {
+          const stat = await statSwarmFsPath(
+            params.swarmCtx,
+            canonicalSwarmUrl,
+            normalizedFs.path,
+            { mode: "local-first" },
+          );
+          writable = !stat.readOnly && !stat.virtual;
+        } catch {
+          writable = false;
+        }
+      }
+    }
+    const initialTargetCid =
+      params.resolvedOuterTargetCid ?? params.canonicalBundleCid;
+    return {
+      canonicalSwarmUrl,
+      canonicalPath,
+      uri,
+      openTarget: {
+        uri,
+        swarmUrl: canonicalSwarmUrl,
+        path: normalizedFs.path,
+        writable,
+        initialCid: initialTargetCid,
+      },
+    };
+  }
+
   async resolveOpenTargetForReuse(params: {
     readonly target: string;
     readonly swarm?: string;
@@ -2405,83 +2558,43 @@ export class DaemonRunsCoordinator {
     });
 
     try {
-      const explicitSwarmTarget = params.swarm
-        ? await this.ctx.resolveTargetSwarm(params.swarm)
-        : undefined;
+      const effectiveSwarmExplicit =
+        params.swarmExplicit ?? params.swarm !== undefined;
+      const adapted = await this.adaptOpenDocumentInput({
+        target: params.target,
+        ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+        swarmExplicit: effectiveSwarmExplicit,
+      });
+      const { resolvedSwarmTarget, fallbackSwarmUrl } =
+        await this.resolveOpenSwarmSelection({
+          adapted,
+          ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          swarmExplicit: effectiveSwarmExplicit,
+        });
       const raw = params.raw ?? false;
       let appCid = params.appCid;
       const explicitAppOverride = Boolean(appCid);
-
-      let localInput: Awaited<ReturnType<typeof resolveLocalBundleInput>>;
-      if (
-        params.target.startsWith("/") &&
-        !params.target.startsWith("//") &&
-        params.swarm
-      ) {
-        try {
-          localInput = await resolveLocalBundleInput(params.target);
-        } catch (cause) {
-          if (
-            !(cause instanceof HostError) ||
-            !cause.message.includes("does not exist")
-          ) {
-            throw cause;
-          }
-          localInput = undefined;
-        }
-      } else {
-        localInput = await resolveLocalBundleInput(params.target);
-      }
-      let effectiveTarget = params.target;
-      if (!localInput) {
-        effectiveTarget = stripIpabUriTrailingSlash(params.target);
-        if (effectiveTarget.startsWith("/") && params.swarm) {
-          const normalizedPath = normalizeSwarmFsPath(effectiveTarget, {
-            allowRoot: true,
-          });
-          effectiveTarget = formatNameReference(
-            explicitSwarmTarget?.kind === "hub"
-              ? explicitSwarmTarget.entry.alias
-              : (explicitSwarmTarget?.url ?? params.swarm),
-            normalizedPath.path,
-          );
-        }
-      }
-
-      const named = localInput
-        ? undefined
-        : parseNameReference(effectiveTarget);
-      const candidateSwarmRef = named?.swarm ?? params.swarm;
-      const resolvedSwarmTarget = candidateSwarmRef
-        ? named?.swarm
-          ? await this.ctx.resolveTargetSwarm(named.swarm)
-          : explicitSwarmTarget
-        : undefined;
-      const fallbackSwarmUrl =
-        explicitSwarmTarget && explicitSwarmTarget.kind !== "hub"
-          ? explicitSwarmTarget.url
-          : undefined;
       const registrySwarm =
         resolvedSwarmTarget?.url ??
         this.ctx.state.resolveSwarm(LOCAL_SWARM_ALIAS);
 
       let resolvedTargetCid: string;
       let resolvedOuterTargetCid: string | undefined;
-      if (localInput) {
+      if (adapted.kind === "local") {
         resolvedTargetCid = await snapshotLocalBundle(
-          localInput,
+          adapted.localInput,
           owner,
           probeSession,
           { signal, diagnostic: noopDiagnostic },
         );
       } else if (
         resolvedSwarmTarget?.kind === "hub" &&
-        !isBuiltinReference(effectiveTarget)
+        adapted.kind !== "builtin"
       ) {
-        if (named) {
+        if (adapted.kind === "named") {
           const resolved = await this.ctx.hubManager.resolvePath(
             resolvedSwarmTarget.entry.alias,
-            named.name,
+            adapted.named.name,
             {
               ...(params.refresh !== undefined
                 ? { refresh: params.refresh }
@@ -2499,41 +2612,18 @@ export class DaemonRunsCoordinator {
           resolvedOuterTargetCid = unwrapped.targetCid;
           resolvedTargetCid = unwrapped.cid;
         } else {
-          const bareCid = tryParseCid(effectiveTarget);
-          if (bareCid) {
-            await this.ctx.hubManager.bridgeCidToStore(
-              resolvedSwarmTarget.entry,
-              bareCid,
-              store,
-              { signal },
-            );
-            resolvedTargetCid = bareCid;
-          } else {
-            const resolved = await this.ctx.hubManager.resolvePath(
-              resolvedSwarmTarget.entry.alias,
-              effectiveTarget,
-              {
-                ...(params.refresh !== undefined
-                  ? { refresh: params.refresh }
-                  : {}),
-                signal,
-              },
-            );
-            const unwrapped = await this.resolveHubOpenCid(
-              resolvedSwarmTarget.entry,
-              resolved.cid,
-              store,
-              raw,
-              signal,
-            );
-            resolvedOuterTargetCid = unwrapped.targetCid;
-            resolvedTargetCid = unwrapped.cid;
-          }
+          await this.ctx.hubManager.bridgeCidToStore(
+            resolvedSwarmTarget.entry,
+            adapted.cid,
+            store,
+            { signal },
+          );
+          resolvedTargetCid = adapted.cid;
         }
       } else {
         const resolved = await resolveReference(
           swarmCtx,
-          effectiveTarget,
+          adapted.effectiveTarget,
           fallbackSwarmUrl,
           (localRef) => this.ctx.state.resolve(localRef),
           raw,
@@ -2600,11 +2690,10 @@ export class DaemonRunsCoordinator {
       }
 
       if (explicitAppOverride) {
-        const effectiveSwarmExplicit =
-          params.swarmExplicit ?? params.swarm !== undefined;
         const effectiveAppSwarm = effectiveSwarmExplicit
           ? params.swarm
-          : (named?.swarm ?? params.swarm);
+          : ((adapted.kind === "named" ? adapted.named.swarm : undefined) ??
+            params.swarm);
         const resolvedApp = await this.ctx.resolveAppReference({
           app: appCid,
           ...(effectiveAppSwarm !== undefined
@@ -2639,13 +2728,13 @@ export class DaemonRunsCoordinator {
 
       const canonicalBundleCid = CID.parse(resolvedTargetCid).toV1().toString();
 
-      if (localInput) {
-        const canonicalAbs = canonicalLocalPath(localInput.path);
+      if (adapted.kind === "local") {
+        const canonicalAbs = canonicalLocalPath(adapted.localInput.path);
         return {
           reuseKey: `local:${canonicalAbs}::snapshot:${canonicalBundleCid}::app:${appCid}`,
           kind: "local",
           targetLabel: params.target,
-          normalizedTarget: localInput.path,
+          normalizedTarget: adapted.localInput.path,
           bundleCid: canonicalBundleCid,
           appCid,
           inputSchema,
@@ -2654,74 +2743,30 @@ export class DaemonRunsCoordinator {
         };
       }
 
-      if (named) {
+      if (adapted.kind === "named") {
         const openSwarmTarget =
           resolvedSwarmTarget ??
           (await this.ctx.resolveTargetSwarm(
-            named.swarm ?? params.swarm ?? LOCAL_SWARM_ALIAS,
+            adapted.named.swarm ?? params.swarm ?? LOCAL_SWARM_ALIAS,
           ));
-        const canonicalSwarmUrl = openSwarmTarget.url;
-        const normalizedFs = normalizeSwarmFsPath(named.name, {
-          allowRoot: true,
+        const built = await this.buildNamedOpenTarget({
+          swarmCtx,
+          openSwarmTarget,
+          namedPath: adapted.named.name,
+          resolvedOuterTargetCid,
+          canonicalBundleCid,
+          signal,
         });
-        const canonicalPath = normalizedFs.isRoot
-          ? "/"
-          : `/${normalizedFs.path}`;
-        const swarmAlias =
-          openSwarmTarget.kind === "hub"
-            ? openSwarmTarget.entry.alias
-            : isLocalSwarm(canonicalSwarmUrl)
-              ? LOCAL_SWARM_ALIAS
-              : (this.ctx.state
-                  .allSwarms()
-                  .find((entry) => entry.cid === canonicalSwarmUrl)?.alias ??
-                canonicalSwarmUrl);
-        const uri = `ipab://${swarmAlias}${canonicalPath}`;
-        let writable = false;
-        if (!normalizedFs.isRoot) {
-          if (openSwarmTarget.kind === "hub") {
-            try {
-              const stat = await this.ctx.hubManager.fsStat(
-                openSwarmTarget.entry.alias,
-                { path: normalizedFs.path, signal },
-              );
-              writable =
-                (stat.kind === "file" || stat.isBundle === true) &&
-                !normalizedFs.path.startsWith(".");
-            } catch {
-              writable = false;
-            }
-          } else {
-            try {
-              const stat = await statSwarmFsPath(
-                swarmCtx,
-                canonicalSwarmUrl,
-                normalizedFs.path,
-                { mode: "local-first" },
-              );
-              writable = !stat.readOnly && !stat.virtual;
-            } catch {
-              writable = false;
-            }
-          }
-        }
-        const initialTargetCid = resolvedOuterTargetCid ?? canonicalBundleCid;
         return {
-          reuseKey: `uri:${canonicalSwarmUrl}:${canonicalPath}::app:${appCid}`,
+          reuseKey: `uri:${built.canonicalSwarmUrl}:${built.canonicalPath}::app:${appCid}`,
           kind: "uri",
-          targetLabel: uri,
-          normalizedTarget: effectiveTarget,
+          targetLabel: built.uri,
+          normalizedTarget: adapted.effectiveTarget,
           bundleCid: canonicalBundleCid,
           appCid,
           inputSchema,
-          swarmUrl: canonicalSwarmUrl,
-          openTarget: {
-            uri,
-            swarmUrl: canonicalSwarmUrl,
-            path: normalizedFs.path,
-            writable,
-            initialCid: initialTargetCid,
-          },
+          swarmUrl: built.canonicalSwarmUrl,
+          openTarget: built.openTarget,
         };
       }
 
@@ -2729,7 +2774,7 @@ export class DaemonRunsCoordinator {
         reuseKey: `cid:${canonicalBundleCid}::app:${appCid}`,
         kind: "cid",
         targetLabel: canonicalBundleCid,
-        normalizedTarget: effectiveTarget,
+        normalizedTarget: adapted.effectiveTarget,
         bundleCid: canonicalBundleCid,
         appCid,
         inputSchema,

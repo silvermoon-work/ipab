@@ -327,9 +327,16 @@ describe(
         expect(await resolveOpenOrExecTarget("./notes/a", "local")).toBe(
           resolve("notes/a"),
         );
-        expect(await resolveOpenOrExecTarget(".\\notes\\a", "local")).toBe(
-          resolve("notes/a"),
-        );
+        if (process.platform === "win32") {
+          expect(await resolveOpenOrExecTarget(".\\notes\\a", "local")).toBe(
+            resolve("notes/a"),
+          );
+        } else {
+          // On POSIX backslash is a literal filename char, not a Swarm path; still fails ENOENT locally
+          await expect(
+            resolveOpenOrExecTarget(".\\notes\\a", "local"),
+          ).rejects.toMatchObject({ exitCode: 1, code: "ENOENT" });
+        }
 
         // Missing explicit local path with explicit swarm throws ENOENT (never reinterpreted as Swarm)
         await expect(

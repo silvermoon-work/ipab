@@ -26,6 +26,20 @@ pnpm typecheck
 pnpm build
 ```
 
+## Managed Exec Readiness & Browser Ownership
+
+`src/server/main.ts` passes `openBrowser: false` to `runWebApp` and uses
+`onListening` to validate the canonical `http://127.0.0.1:<port>/` listener,
+announce `{ port }` via the one-shot `ipab.web/v1` channel
+(`globalThis.ipab.openChannel`), and close the channel handle after host
+acknowledgement.
+
+The IPAB host owns browser opening: `ipab exec <App>` returns the live session
+with canonical `webUrl` and opens the browser once unless `--no-browser` is
+passed; MCP/HTTP `session_exec` opens the browser only when `openBrowser: true`
+is explicitly requested. If readiness announcement fails, the App aborts and
+closes its local HTTP server and exits with a non-zero status.
+
 ## Graceful Shutdown
 
 `runWebApp` automatically wires IPAB graceful shutdown negotiation, draining

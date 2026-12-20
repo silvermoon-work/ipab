@@ -107,7 +107,8 @@ export interface SessionLaunchHost {
   readonly isProcessAlive: (pid: number) => boolean;
   readonly onDiagnostic: (text: string) => void;
   readonly getDaemonPortFn: (() => number | null) | undefined;
-  readonly openBrowserUrlFn: ((url: string) => void) | undefined;
+  readonly openBrowserUrlFn:
+    ((url: string, kind?: "daemon-session" | "web-app") => void) | undefined;
   readonly resolveScopedTarget: SessionRegistryOptions["resolveScopedTarget"];
   readonly shuttingDown: boolean;
   lookupSession(idOrRunId: string): InternalSession | undefined;
@@ -446,9 +447,11 @@ export class SessionLaunchService {
       [IPAB_EMBED_CHANNEL_NAME, embedChannel],
       [IPAB_STATIC_CHANNEL_NAME, staticChannel],
     ]);
+    const daemonPort = this.ctx.getDaemonPortFn?.() ?? null;
     return startInProcessManagedApp(this.ctx.runHost, prepared, {
       sessionId,
       ...(openBrowser !== undefined ? { openBrowser } : {}),
+      daemonPort,
       graceMs: this.ctx.graceMs,
       onDiagnostic: this.ctx.onDiagnostic,
       extraChannels,
@@ -459,7 +462,7 @@ export class SessionLaunchService {
   maybeOpenBrowserForSession(session: InternalSession): void {
     if (session.webUrl) {
       try {
-        this.ctx.openBrowserUrlFn?.(session.webUrl);
+        this.ctx.openBrowserUrlFn?.(session.webUrl, "web-app");
       } catch (cause) {
         this.ctx.onDiagnostic(
           `[session][${session.sessionId}] Failed to open browser URL: ${formatError(cause)}`,
@@ -473,7 +476,7 @@ export class SessionLaunchService {
       if (hostPath && daemonPort && daemonPort > 0) {
         const browserUrl = `http://127.0.0.1:${daemonPort}${hostPath}`;
         try {
-          this.ctx.openBrowserUrlFn?.(browserUrl);
+          this.ctx.openBrowserUrlFn?.(browserUrl, "daemon-session");
         } catch (cause) {
           this.ctx.onDiagnostic(
             `[session][${session.sessionId}] Failed to open browser host URL: ${formatError(cause)}`,
@@ -892,7 +895,7 @@ export class SessionLaunchService {
         this.ctx.emitSessionState(session);
       }
 
-      if (meta.openBrowser === true && !session.webUrl) {
+      if (meta.openBrowser === true) {
         this.maybeOpenBrowserForSession(session);
       }
 

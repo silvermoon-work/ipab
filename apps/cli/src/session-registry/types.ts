@@ -859,7 +859,10 @@ export interface SessionRegistryOptions {
   ) => KillProcessTreeResult | Promise<KillProcessTreeResult>;
   readonly onDiagnostic?: (text: string) => void;
   readonly getDaemonPort?: () => number | null;
-  readonly openBrowserUrl?: (url: string) => void;
+  readonly openBrowserUrl?: (
+    url: string,
+    kind?: "daemon-session" | "web-app",
+  ) => void;
   readonly getRunRecord?: (runId: string) => RunRecord | undefined;
   readonly getPendingDraft?: (session: {
     readonly target: string | null;

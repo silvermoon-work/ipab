@@ -599,6 +599,36 @@ export function openLoopbackUrl(url: string): void {
   spawnBrowserOpener(url);
 }
 
+export function isCanonicalWebAppRootUrl(url: string): boolean {
+  const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/$/.exec(url);
+  if (!match) return false;
+  const port = Number(match[1]);
+  return Number.isSafeInteger(port) && port >= 1 && port <= 65535;
+}
+
+export function openWebAppUrl(
+  url: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { readonly excludePort?: number | null },
+): void {
+  if (!isCanonicalWebAppRootUrl(url)) {
+    throw new HostError("Refusing to open a non-loopback Web App root URL.");
+  }
+  if (
+    typeof options?.excludePort === "number" &&
+    options.excludePort > 0 &&
+    url === `http://127.0.0.1:${String(options.excludePort)}/`
+  ) {
+    throw new HostError(
+      "Refusing to open a Web App URL targeting the daemon port.",
+    );
+  }
+  if (env.IPAB_NO_OPEN_BROWSER === "1" || env.VITEST === "true") {
+    return;
+  }
+  spawnBrowserOpener(url);
+}
+
 export function openBrowserSessionUrl(
   url: string,
   env: NodeJS.ProcessEnv = process.env,

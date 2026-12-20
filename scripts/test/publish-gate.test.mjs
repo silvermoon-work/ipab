@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -35,6 +35,7 @@ import {
   verifyWorkflowRun,
   workflowFilenames,
 } from "../lib/publish-gate.mjs";
+import { createCleanGitEnv, createIsolatedGitRunner } from "./git-test-env.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const GATE_SCRIPT = join(REPO_ROOT, "scripts", "lib", "publish-gate.mjs");
@@ -48,14 +49,6 @@ async function withTempDir(fn) {
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   }
-}
-
-function git(cwd, ...args) {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
 }
 
 function createResponse(body, { status = 200, headers = {} } = {}) {
@@ -146,6 +139,7 @@ async function createMockRepo(dir, options = {}) {
   );
   await writeFile(join(pkgDir, "deliverable.yaml"), "type: npm\n", "utf8");
 
+  const git = createIsolatedGitRunner(dirname(dir));
   git(dir, "init", "--quiet", "-b", "main");
   git(dir, "config", "user.name", "Test User");
   git(dir, "config", "user.email", "test@example.com");
@@ -170,7 +164,7 @@ async function createMockRepo(dir, options = {}) {
     git(dir, "tag", `${pkgName}@${pkgVersion}`, mainSha);
   }
 
-  return { dir, pkgDir, depDir, mainSha, releaseSha, pkgName, pkgVersion };
+  return { dir, pkgDir, depDir, mainSha, releaseSha, pkgName, pkgVersion, git };
 }
 
 function createWorkspacePmMock(repo) {
@@ -658,7 +652,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           TARGET_SHA: repo.releaseSha,
           PACKAGE_INPUT: "@ipab/sample",
         },
-        { packageManager: pm },
+        { packageManager: pm, git: repo.git },
       );
       assert.deepEqual(dispatchTarget, {
         directory: "packages/sample",
@@ -678,7 +672,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
               GITHUB_SHA: repo.releaseSha,
               PACKAGE_INPUT: "@ipab/sample",
             },
-            { packageManager: pm },
+            { packageManager: pm, git: repo.git },
           ),
         /release\/\* branch/,
       );
@@ -695,7 +689,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
               TARGET_SHA: "0".repeat(40),
               PACKAGE_INPUT: "@ipab/sample",
             },
-            { packageManager: pm },
+            { packageManager: pm, git: repo.git },
           ),
         /input SHA must match/,
       );
@@ -708,7 +702,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           GITHUB_REF_TYPE: "tag",
           GITHUB_REF: "refs/tags/@ipab/sample@0.1.1",
         },
-        { packageManager: pm },
+        { packageManager: pm, git: repo.git },
       );
       assert.equal(tagTarget.name, "@ipab/sample");
       assert.equal(tagTarget.version, "0.1.1");
@@ -729,7 +723,12 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
         repo.pkgDir,
         env,
         ["ci.yaml", "release-validation.yaml"],
-        { fetch: fetchImpl, packageManager: pm, autoFetchReleaseRefs: false },
+        {
+          fetch: fetchImpl,
+          packageManager: pm,
+          git: repo.git,
+          autoFetchReleaseRefs: false,
+        },
       );
       assert.equal(result.name, "@ipab/sample");
       assert.equal(result.version, "0.1.1");
@@ -763,7 +762,12 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
         repo.pkgDir,
         okEnv,
         ["ci.yaml", "release-validation.yaml"],
-        { fetch: fetchImpl, packageManager: pm, autoFetchReleaseRefs: false },
+        {
+          fetch: fetchImpl,
+          packageManager: pm,
+          git: repo.git,
+          autoFetchReleaseRefs: false,
+        },
       );
       assert.equal(result.dryRun, true);
 
@@ -783,6 +787,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             {
               fetch: fetchImpl,
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -805,6 +810,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             {
               fetch: fetchImpl,
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -829,6 +835,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             {
               fetch: fetchImpl,
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -843,7 +850,12 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           extra: { PNPM_CONFIG_DRY_RUN: "false" },
         }),
         ["ci.yaml", "release-validation.yaml"],
-        { fetch: fetchImpl, packageManager: pm, autoFetchReleaseRefs: false },
+        {
+          fetch: fetchImpl,
+          packageManager: pm,
+          git: repo.git,
+          autoFetchReleaseRefs: false,
+        },
       );
       assert.equal(pushExplicitFalseDryRun.dryRun, false);
 
@@ -868,6 +880,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
               {
                 fetch: fetchImpl,
                 packageManager: pm,
+                git: repo.git,
                 autoFetchReleaseRefs: false,
               },
             ),
@@ -896,6 +909,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             {
               fetch: fetchImpl,
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -908,7 +922,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             repo.dir,
             repo.mainSha,
             {},
-            { autoFetchReleaseRefs: false },
+            { git: repo.git, autoFetchReleaseRefs: false },
           ),
         /never directly from main/,
       );
@@ -934,6 +948,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             {
               fetch: fetchImpl,
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -953,6 +968,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 ciRunOverrides: { head_branch: "main" },
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -972,6 +988,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 ciRunOverrides: { event: "pull_request" },
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -991,6 +1008,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 rvRunOverrides: { head_branch: "main" },
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1010,6 +1028,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 rvRunOverrides: { conclusion: "failure" },
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1032,6 +1051,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 ),
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1054,6 +1074,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 ),
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1073,6 +1094,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 args[0] === "config"
                   ? "https://evil.registry.example/"
                   : pm(cwd, env, ...args),
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1109,6 +1131,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
                 },
               }),
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1126,6 +1149,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
             {
               fetch: fetchImpl,
               packageManager: pm,
+              git: repo.git,
               autoFetchReleaseRefs: false,
             },
           ),
@@ -1138,6 +1162,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
     const helpRes = spawnSync(process.execPath, [GATE_SCRIPT, "--help"], {
       encoding: "utf8",
       shell: false,
+      env: createCleanGitEnv(),
     });
     assert.equal(helpRes.status, 0, helpRes.stderr);
     assert.match(helpRes.stdout, /release-branch-only npm publish gate/i);

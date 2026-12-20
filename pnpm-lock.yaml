@@ -502,15 +502,18 @@ importers:
 
   packages/bundle:
     dependencies:
-      '@ipab/ipfs-store':
-        specifier: workspace:*
-        version: link:../ipfs-store
       '@ipld/dag-cbor':
         specifier: 'catalog:'
         version: 10.0.2
+      '@ipld/dag-pb':
+        specifier: 'catalog:'
+        version: 4.2.0
       ajv:
         specifier: 'catalog:'
         version: 8.20.0
+      ipfs-unixfs-exporter:
+        specifier: 'catalog:'
+        version: 16.2.3
       multiformats:
         specifier: 'catalog:'
         version: 14.0.5
@@ -521,9 +524,6 @@ importers:
         specifier: 'catalog:'
         version: 2.9.1
     devDependencies:
-      '@ipld/dag-pb':
-        specifier: 'catalog:'
-        version: 4.2.0
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.6

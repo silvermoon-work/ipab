@@ -56,13 +56,13 @@
   "dependencies": {
     "ajv": "catalog:",
     "@ipld/dag-cbor": "catalog:",
-    "@ipab/ipfs-store": "workspace:*",
+    "@ipld/dag-pb": "catalog:",
+    "ipfs-unixfs-exporter": "catalog:",
     "multiformats": "catalog:",
     "typebox": "catalog:",
     "yaml": "catalog:"
   },
   "devDependencies": {
-    "@ipld/dag-pb": "catalog:",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "ipfs-unixfs-importer": "catalog:",

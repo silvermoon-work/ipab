@@ -1,5 +1,4 @@
-import { ContentError, openContent, prepareContent } from "@ipab/ipfs-store";
-import type { UnixfsNode } from "@ipab/ipfs-store";
+import { composeSignals, unixfsReader, type UnixfsNode } from "./unixfs.js";
 import { CID } from "multiformats/cid";
 import { ContentBundleError } from "./errors.js";
 import {
@@ -121,8 +120,7 @@ function contextual(
       { cause },
     );
   const capacity =
-    (cause instanceof ContentError && cause.code === "capacity_exceeded") ||
-    (cause instanceof Error && /capacity exceeded/u.test(cause.message));
+    cause instanceof Error && /capacity exceeded/u.test(cause.message);
   return new ContentBundleError(
     signal?.aborted
       ? "ABORTED"
@@ -178,47 +176,11 @@ function reader(
         path,
       );
     const lifetime = new AbortController();
-    const signal = request.signal
-      ? AbortSignal.any([request.signal, lifetime.signal])
-      : lifetime.signal;
-    let node: Awaited<ReturnType<typeof openContent>>;
-    const seen = new Set<string>();
-    let bytesRead = 0;
+    const { signal, dispose } = composeSignals(request.signal, lifetime.signal);
+    let node: UnixfsNode;
     try {
-      node = await openContent(
-        {
-          block: {
-            get: async (value, options) => {
-              const cid = CID.parse(value);
-              const bytes = await source.resolveCid(cid, options ?? {});
-              const key = cid.toV1().toString();
-              if (
-                (Number.isFinite(limits.bytes) ||
-                  Number.isFinite(limits.blocks)) &&
-                !seen.has(key)
-              ) {
-                seen.add(key);
-                bytesRead += bytes.byteLength;
-                if (bytesRead > limits.bytes || seen.size > limits.blocks)
-                  throw new ContentError(
-                    "capacity_exceeded",
-                    "File stream block/byte budget exceeded.",
-                  );
-              }
-              return bytes;
-            },
-          },
-        },
+      node = await unixfsReader(source, limits, signal).read(
         `${root.toString()}/${path}`,
-        {
-          cacheBlocks: false,
-          signal,
-          retainedBlocks: new Map(),
-          retentionBudget: { bytes: 0, limit: limits.bytes },
-          maxBlockBytes: limits.blockBytes,
-          maxDagBlocks: limits.blocks,
-          depth: limits.depth,
-        },
       );
       if (node.type !== "raw" && node.type !== "file")
         throw new ContentBundleError(
@@ -227,6 +189,7 @@ function reader(
           path,
         );
     } catch (cause) {
+      dispose();
       throw contextual(cause, path, "", [], signal);
     }
     const iterator = node.content()[Symbol.asyncIterator]();
@@ -235,6 +198,7 @@ function reader(
       if (!finished) {
         finished = true;
         lifetime.abort();
+        dispose();
         await iterator.return();
       }
     };
@@ -281,38 +245,7 @@ async function operation(
       "CONTENT_INVALID",
       "Bundle root must be a CIDv1 DAG-PB SHA-256 UnixFS directory CID.",
     );
-  const seen = new Set<string>();
-  let bytesRead = 0;
-  const source = {
-    block: {
-      get: async (value: string, request: { signal?: AbortSignal } = {}) => {
-        const cid = CID.parse(value);
-        const bytes = await options.resolveCid(cid, request);
-        if (Number.isFinite(limits.bytes) || Number.isFinite(limits.blocks)) {
-          const key = cid.toV1().toString();
-          if (!seen.has(key)) {
-            seen.add(key);
-            bytesRead += bytes.byteLength;
-            if (bytesRead > limits.bytes || seen.size > limits.blocks)
-              throw new ContentError(
-                "capacity_exceeded",
-                "Bundle block/byte budget exceeded.",
-              );
-          }
-        }
-        return bytes;
-      },
-    },
-  };
-  const access = {
-    cacheBlocks: false,
-    signal: options.signal ?? new AbortController().signal,
-    retainedBlocks: new Map<string, Uint8Array>(),
-    retentionBudget: { bytes: 0, limit: limits.bytes },
-    maxBlockBytes: limits.blockBytes,
-    maxDagBlocks: limits.blocks,
-    depth: limits.depth,
-  };
+  const unixfs = unixfsReader(options, limits, options.signal);
   const files = new Set<string>();
   const directories = new Set<string>();
   let parsed = 0,
@@ -335,24 +268,8 @@ async function operation(
   };
   const join = (base: string, path: string) =>
     base ? `${base}/${safePath(path)}` : safePath(path);
-  const read = async (path: string): Promise<UnixfsNode> => {
-    const node = await openContent(
-      source,
-      path ? `${cid.toString()}/${path}` : cid.toString(),
-      access,
-    );
-    if (
-      node.type !== "directory" &&
-      node.type !== "file" &&
-      node.type !== "raw"
-    )
-      throw new ContentBundleError(
-        "CONTENT_INVALID",
-        "Unsupported UnixFS node.",
-        path,
-      );
-    return node;
-  };
+  const read = (path: string) =>
+    unixfs.read(path ? `${cid.toString()}/${path}` : cid.toString());
   const shallow = options.shallow === true;
   const bytesAt = async (path: string, maximum: number) => {
     safePath(path);
@@ -436,7 +353,7 @@ async function operation(
           "Bundle root must be a UnixFS directory CID.",
         );
     } else {
-      await prepareContent(source, cid.toString(), access);
+      await unixfs.verify(cid);
       await index("", 0);
     }
     const manifest = parseBundleManifest(

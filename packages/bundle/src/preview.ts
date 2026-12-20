@@ -1,5 +1,4 @@
-import { ContentError, IpfsStore } from "@ipab/ipfs-store";
-import type { UnixfsNode } from "@ipab/ipfs-store";
+import { unixfsReader, type UnixfsNode } from "./unixfs.js";
 import { CID } from "multiformats/cid";
 import { resolveBundleLimits } from "./bundle.js";
 import { ContentBundleError } from "./errors.js";
@@ -90,14 +89,12 @@ function resolveReadMode(mode: unknown): "graceful" | "strict" {
 function isCapacityError(cause: unknown): boolean {
   return (
     (cause instanceof ContentBundleError && cause.code === "LIMIT_EXCEEDED") ||
-    (cause instanceof ContentError && cause.code === "capacity_exceeded") ||
     (cause instanceof Error && /capacity exceeded/u.test(cause.message))
   );
 }
 
 function isPathNotFoundError(cause: unknown): boolean {
   if (!cause || typeof cause !== "object") return false;
-  if (cause instanceof ContentError) return false;
   const candidate = cause as { name?: unknown; code?: unknown };
   return (
     candidate.code === "ERR_NOT_FOUND" || candidate.name === "NotFoundError"
@@ -227,21 +224,9 @@ function createShallowReader(
     );
   const cid = decoded.toV1();
   const canonicalCid = cid.toString();
-  const store = IpfsStore.fromClient(
-    {
-      block: {
-        get: async (value, request) =>
-          options.resolveCid(CID.parse(value), request ?? {}),
-      },
-    },
-    {
-      bytes: limits.bytes,
-      blocks: limits.blocks,
-      blockBytes: limits.blockBytes,
-      depth: limits.depth,
-    },
-  );
-  const request = options.signal ? { signal: options.signal } : {};
+  const unixfs = unixfsReader(options, limits, options.signal, {
+    cacheBlocks: true,
+  });
   let parsed = 0;
   let work = 0;
   const charge = () => {
@@ -261,7 +246,7 @@ function createShallowReader(
       );
   };
   const readNode = (path: string) =>
-    store.read(path ? `${canonicalCid}/${path}` : cid, request);
+    unixfs.read(path ? `${canonicalCid}/${path}` : canonicalCid);
 
   const readRequiredBytes = async (
     path: string,
@@ -386,7 +371,6 @@ function createShallowReader(
     canonicalCid,
     limits,
     charge,
-    store,
     readManifest,
     readRequiredBytes,
     readOptionalBytes,
@@ -607,8 +591,6 @@ export async function readBundleCardPreview(
     });
   } catch (cause) {
     throw wrapError(cause, ctx.canonicalCid, options.signal);
-  } finally {
-    await ctx.store.close();
   }
 }
 
@@ -747,8 +729,6 @@ export async function readBundleThumbnail(
     });
   } catch (cause) {
     throw wrapError(cause, ctx.canonicalCid, options.signal);
-  } finally {
-    await ctx.store.close();
   }
 }
 
@@ -834,7 +814,5 @@ export async function readBundleSnapshot(
     });
   } catch (cause) {
     throw wrapError(cause, ctx.canonicalCid, options.signal);
-  } finally {
-    await ctx.store.close();
   }
 }

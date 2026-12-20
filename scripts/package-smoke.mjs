@@ -85,6 +85,42 @@ async function stopChild(child, timeoutMs = 10_000) {
   });
 }
 
+async function resolveCliEsmExport(
+  cliPackageDir,
+  installedNodeModules,
+  specifier,
+) {
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      "process.stdout.write(import.meta.resolve(process.argv[1]))",
+      "--",
+      specifier,
+    ],
+    {
+      cwd: cliPackageDir,
+      encoding: "utf8",
+      shell: false,
+      timeout: 30_000,
+    },
+  );
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  const resolvedUrl = new URL(result.stdout.trim());
+  assert.equal(
+    resolvedUrl.protocol,
+    "file:",
+    `${specifier} must resolve to a file: URL`,
+  );
+  assert.ok(
+    (await realpath(resolvedUrl)).startsWith(`${installedNodeModules}${sep}`),
+    `${specifier} must resolve inside the isolated installed consumer`,
+  );
+  return resolvedUrl;
+}
+
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
 assert.deepEqual([...names].sort(), [
   "@ipab/app-protocol",
@@ -95,19 +131,28 @@ assert.deepEqual([...names].sort(), [
   "@ipab/hub-protocol",
   "@ipab/ipfs-store",
 ]);
+const installedNodeModules = await realpath("node_modules");
+const cliPackageDir = await realpath(join("node_modules", "@ipab/cli"));
 const cliManifest = JSON.parse(
-  await readFile(join("node_modules", "@ipab/cli", "package.json"), "utf8"),
+  await readFile(join(cliPackageDir, "package.json"), "utf8"),
 );
-const cliRequire = createRequire(
-  await realpath(join("node_modules", "@ipab/cli", "package.json")),
-);
+const cliRequire = createRequire(join(cliPackageDir, "package.json"));
 assert.equal(cliManifest.dependencies["@ipab/app-sdk"], undefined);
+assert.equal(
+  typeof cliManifest.dependencies?.["@ipld/car"],
+  "string",
+  "@ipab/cli must directly declare @ipld/car in dependencies",
+);
+assert.ok(
+  cliManifest.dependencies["@ipld/car"].length > 0,
+  "@ipab/cli @ipld/car dependency range must be non-empty",
+);
 const protocolManifestUrl = pathToFileURL(
   cliRequire.resolve("@ipab/app-protocol/package.json"),
 );
 assert.ok(
   (await realpath(protocolManifestUrl)).startsWith(
-    `${await realpath("node_modules")}${sep}`,
+    `${installedNodeModules}${sep}`,
   ),
   "Layer 0 must resolve inside the isolated installed consumer",
 );
@@ -208,28 +253,71 @@ for (const name of names) {
         assert.equal(inspected.manifest?.entry, "README.md");
         assert.equal(inspected.validation?.entry?.status, "schema-absent");
 
-        const { decodeBlocksFromCar } = await import("@ipab/hub-protocol");
+        const carIteratorUrl = await resolveCliEsmExport(
+          cliPackageDir,
+          installedNodeModules,
+          "@ipld/car/iterator",
+        );
+        const { CarBlockIterator } = await import(carIteratorUrl.href);
         const { openBundle } = await import("@ipab/bundle");
-        const blocks = await decodeBlocksFromCar(await readFile(carPath), {
-          maxBlockBytes: 2 * 1024 * 1024,
-          maxBatchCids: 1024,
-        });
-        const blockMap = new Map(
-          blocks.map((block) => [block.cid.toV1().toString(), block.bytes]),
+        const carIterator = await CarBlockIterator.fromBytes(
+          await readFile(carPath),
         );
-        const rootBlock = blocks.find(
-          (block) => block.cid.toV1().toString() === inspected.cid,
+        const roots = await carIterator.getRoots();
+        assert.equal(
+          roots.length,
+          1,
+          "sample.car must contain exactly one root CID",
         );
-        assert.ok(rootBlock, "sample.car must contain the inspected root CID");
-        const opened = await openBundle(rootBlock.cid, {
+        const rootCid = roots[0].toV1();
+        assert.equal(
+          rootCid.toString(),
+          inspected.cid,
+          "sample.car root CID must match inspected CID",
+        );
+        const maxBlockBytes = 2 * 1024 * 1024;
+        const maxBlocks = 1024;
+        const blockMap = new Map();
+        let blockCount = 0;
+        for await (const block of carIterator) {
+          blockCount += 1;
+          assert.ok(
+            blockCount <= maxBlocks,
+            `sample.car exceeds max block count (${maxBlocks})`,
+          );
+          assert.ok(
+            block.bytes.byteLength <= maxBlockBytes,
+            `Block ${block.cid.toString()} exceeds maxBlockBytes (${maxBlockBytes})`,
+          );
+          blockMap.set(
+            block.cid.toV1().toString(),
+            Uint8Array.from(block.bytes),
+          );
+        }
+        assert.ok(
+          blockMap.has(rootCid.toString()),
+          "sample.car must contain the inspected root CID",
+        );
+        const opened = await openBundle(rootCid, {
           resolveCid: async (cid) => {
             const bytes = blockMap.get(cid.toV1().toString());
             if (!bytes) throw new Error(`Missing block ${cid.toString()}`);
             return bytes;
           },
         });
+        assert.equal(opened.cid.toV1().toString(), inspected.cid);
+        assert.equal(opened.manifest.title, "Smoke");
         assert.equal(opened.manifest.entry, "README.md");
         assert.equal(opened.validation.status, "schema-absent");
+        assert.deepEqual(opened.files, [
+          ".bundle-type.yaml",
+          ".bundle.yaml",
+          "README.md",
+        ]);
+        const entryText = await new Response(
+          await opened.readFile("README.md"),
+        ).text();
+        assert.equal(entryText, "# Smoke\n");
 
         const serviceSpecRes = spawnSync(
           process.execPath,

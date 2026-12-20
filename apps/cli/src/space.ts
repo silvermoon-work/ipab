@@ -274,6 +274,11 @@ function encodeDerivedManifestYaml(manifest: {
   );
 }
 
+export interface DerivedBundleResult {
+  readonly cid: string;
+  readonly schemaKey: string;
+}
+
 /** Checkpoints are owned by the execution, not pins; only the final result is handed to history. */
 export async function deriveBundle(
   inputCid: string,
@@ -282,6 +287,23 @@ export async function deriveBundle(
   owner: Ownership,
   signalOrOptions?: AbortSignal | DeriveBundleOptions,
 ): Promise<string> {
+  const derived = await deriveBundleWithSchema(
+    inputCid,
+    replacements,
+    store,
+    owner,
+    signalOrOptions,
+  );
+  return derived.cid;
+}
+
+export async function deriveBundleWithSchema(
+  inputCid: string,
+  replacements: unknown,
+  store: IpfsStore,
+  owner: Ownership,
+  signalOrOptions?: AbortSignal | DeriveBundleOptions,
+): Promise<DerivedBundleResult> {
   const signal =
     signalOrOptions instanceof AbortSignal
       ? signalOrOptions
@@ -488,7 +510,7 @@ export async function deriveBundle(
       );
     await owner.retain([result], signal);
     signal?.throwIfAborted();
-    return result;
+    return { cid: result, schemaKey: derived.schemaKey };
   } finally {
     await temporary.release();
   }

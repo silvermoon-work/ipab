@@ -51,6 +51,11 @@ import {
 } from "@ipab/app-protocol/protocol";
 import { HostError } from "./host-error.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
+import {
+  beginShutdownSpan,
+  endShutdownSpan,
+  recordShutdownTrace,
+} from "./shutdown-trace.js";
 
 import type {
   BundleInspection,
@@ -452,6 +457,14 @@ export function createContext(port: Port): {
       signal: controller.signal,
     };
     const handlers = [...shutdownHandlers].reverse();
+    const shutdownStartMs = beginShutdownSpan();
+    recordShutdownTrace({
+      requestId: frame.requestId,
+      operation: "child_shutdown",
+      phase: "recv",
+      count: handlers.length,
+      detail: frame.reason,
+    });
 
     void (async () => {
       let response: ShutdownResponseFrame | undefined;
@@ -464,10 +477,17 @@ export function createContext(port: Port): {
           if (isAborted() || isContextClosed()) {
             break;
           }
+          const handlerStartMs = beginShutdownSpan();
           let decision: ShutdownDecision | void;
           try {
             decision = await handler(request);
           } catch (error) {
+            endShutdownSpan(handlerStartMs, {
+              requestId: frame.requestId,
+              operation: "child_shutdown",
+              phase: "handler",
+              ok: false,
+            });
             if (isAborted() || isCancelled() || isContextClosed()) {
               return;
             }
@@ -485,6 +505,17 @@ export function createContext(port: Port): {
             };
             return;
           }
+          endShutdownSpan(handlerStartMs, {
+            requestId: frame.requestId,
+            operation: "child_shutdown",
+            phase: "handler",
+            ok: true,
+            detail: decision
+              ? decision.accepted
+                ? "accepted"
+                : "rejected"
+              : "void",
+          });
 
           if (isAborted() || isContextClosed()) {
             break;
@@ -531,9 +562,22 @@ export function createContext(port: Port): {
           if (isAborted() || isContextClosed()) {
             return;
           }
+          const finStartMs = beginShutdownSpan();
           try {
             await finalize();
+            endShutdownSpan(finStartMs, {
+              requestId: frame.requestId,
+              operation: "child_shutdown",
+              phase: "finalizer",
+              ok: true,
+            });
           } catch (error) {
+            endShutdownSpan(finStartMs, {
+              requestId: frame.requestId,
+              operation: "child_shutdown",
+              phase: "finalizer",
+              ok: false,
+            });
             if (isAborted() || isCancelled() || isContextClosed()) {
               return;
             }
@@ -571,8 +615,26 @@ export function createContext(port: Port): {
           activeShutdown = undefined;
         }
         if (response && !isAborted() && !isCancelled() && !isContextClosed()) {
+          endShutdownSpan(shutdownStartMs, {
+            requestId: frame.requestId,
+            operation: "child_shutdown",
+            phase: "send_response",
+            ok: true,
+            detail: response.decision,
+          });
           sendShutdownResponse(response, true);
         } else {
+          endShutdownSpan(shutdownStartMs, {
+            requestId: frame.requestId,
+            operation: "child_shutdown",
+            phase: "suppressed",
+            ok: false,
+            detail: isCancelled()
+              ? "cancelled"
+              : isAborted()
+                ? "aborted"
+                : "closed",
+          });
           releaseShutdownRef();
         }
       }

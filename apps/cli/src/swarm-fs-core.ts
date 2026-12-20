@@ -7,6 +7,7 @@ import type { IpfsStore } from "@ipab/ipfs-store";
 import type { Variable } from "./local-head.js";
 import { isLocalSwarm } from "./config.js";
 import { HostError, message, pathConflictError, syntax } from "./errors.js";
+import { beginShutdownSpan, endShutdownSpan } from "./shutdown-trace.js";
 import { exactCid } from "./state.js";
 import {
   BINARY_SNIFF_BYTES,
@@ -48,7 +49,12 @@ export type SwarmReadMode = "active" | "local-first";
 
 export interface BoundHead {
   read(): Promise<Variable & { root: string; etag: string }>;
-  write(root: string, cid: string, key: string): Promise<Variable>;
+  write(
+    root: string,
+    cid: string,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<Variable>;
 }
 
 export interface SwarmFsTransport {
@@ -59,6 +65,7 @@ export interface SwarmFsTransport {
     head: BoundHead,
     root: string,
     cid: string,
+    signal?: AbortSignal,
   ): Promise<Variable>;
   readSnapshot(
     store: IpfsStore,
@@ -1354,11 +1361,18 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
           await options.writeBlocks(bufferedBlocks);
         } else if (autoStageSession && bufferedBlocks.length > 0) {
           autoStageUsed = true;
+          const tStage = beginShutdownSpan();
           await context.store.stageBlocks(
             autoStageSession,
             bufferedBlocks,
             options.signal ? { signal: options.signal } : {},
           );
+          endShutdownSpan(tStage, {
+            operation: "swarm_commit",
+            phase: "stage_blocks",
+            count: bufferedBlocks.length,
+            ok: true,
+          });
         }
         const createdDirCids = applied.createdDirCids;
         const removedCids = applied.removedCids;
@@ -1375,6 +1389,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
 
         let written: Variable;
         options.signal?.throwIfAborted();
+        const tWriteHead = beginShutdownSpan();
         try {
           written = await transport.writeNamesHead(
             context,
@@ -1382,10 +1397,19 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
             head,
             nextRoot,
             currentHead.cid,
+            options.signal,
           );
+          endShutdownSpan(tWriteHead, {
+            operation: "swarm_commit",
+            phase: "write_head",
+            ok: true,
+          });
         } catch (cause) {
           if (cause instanceof HostError && cause.code === "HEAD_CONFLICT")
             continue;
+          if (options.signal?.aborted) {
+            throw cause;
+          }
           throw new HostError(
             options.messages?.unconfirmed?.(cause, configUrl) ??
               `HEAD update could not be confirmed for ${configUrl}: ${message(cause)}. Inspect HEAD before retrying.`,
@@ -1396,9 +1420,16 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         }
 
         if (options.refreshAfterCommit !== false) {
+          const tRefresh = beginShutdownSpan();
           try {
-            options.signal?.throwIfAborted();
+            // HEAD has already durably committed; complete local refresh before
+            // surfacing any post-CAS cancellation as PIN_STALE ("HEAD updated").
             await transport.swarmHeader(context, configUrl, true);
+            endShutdownSpan(tRefresh, {
+              operation: "swarm_commit",
+              phase: "refresh_header",
+              ok: true,
+            });
             options.signal?.throwIfAborted();
           } catch (cause) {
             throw new HostError(
@@ -1458,9 +1489,14 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     if (expected !== undefined && replace)
       syntax("--expect and --replace are mutually exclusive.");
 
+    options?.signal?.throwIfAborted();
     try {
-      await context.store.block.get(canonicalTarget);
+      await context.store.block.get(
+        canonicalTarget,
+        options?.signal ? { signal: options.signal } : {},
+      );
     } catch (cause) {
+      if (options?.signal?.aborted) throw cause;
       if (transport.missingContent(cause)) {
         throw new HostError(
           `Target CID ${canonicalTarget} is not available in the local store. Import or build the content first.`,

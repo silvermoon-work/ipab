@@ -367,6 +367,7 @@ export function fakeManagedApp(
         web: { url: "http://127.0.0.1:1/" },
       },
     }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     supportsShutdownNegotiation: true,
     closeCount: 0,

@@ -88,6 +88,7 @@ import {
   validatedBundle,
   type ValidatedAppCache,
 } from "../space.js";
+import { beginShutdownSpan, endShutdownSpan } from "../shutdown-trace.js";
 import {
   exactCid,
   type Association,
@@ -1212,29 +1213,61 @@ export class DaemonRunsCoordinator {
             `Refusing to save draft CID "${canonicalDraftCid}": CID was not opened or derived in this session.`,
           );
         }
-        const validated = await validatedBundle(
-          canonicalDraftCid,
-          store,
-          owner,
-          reqSignal,
-        );
-        if (inputSchema && validated.schemaKey !== inputSchema) {
+        const tDraftStart = beginShutdownSpan();
+        const tValidate = tDraftStart;
+        const provenSchemaKey =
+          derivedSchemaProofs.has(canonicalDraftCid) &&
+          owner.hasRetained(canonicalDraftCid)
+            ? derivedSchemaProofs.get(canonicalDraftCid)
+            : undefined;
+        const draftSchemaKey =
+          provenSchemaKey ??
+          (await validatedBundle(canonicalDraftCid, store, owner, reqSignal))
+            .schemaKey;
+        endShutdownSpan(tValidate, {
+          sessionId: id,
+          runId: id,
+          operation: "saveOpenDraft",
+          phase: provenSchemaKey !== undefined ? "validate_reused" : "validate",
+          ok: true,
+        });
+        if (inputSchema && draftSchemaKey !== inputSchema) {
           throw new IpabAbiError(
             "OPERATION_FAILED",
-            `Refusing to save draft CID "${canonicalDraftCid}": schema "${validated.schemaKey}" does not match session schema "${inputSchema}".`,
+            `Refusing to save draft CID "${canonicalDraftCid}": schema "${draftSchemaKey}" does not match session schema "${inputSchema}".`,
           );
         }
-        await this.ctx.handleSwarmFsSet(
-          {
-            kind: "fs",
-            swarm: LOCAL_SWARM_ALIAS,
-            path: draftTarget.draftPath,
-            cid: canonicalDraftCid,
-            replace: true,
-          },
-          diagnostic,
-          reqSignal,
-        );
+        const tFsSet = beginShutdownSpan();
+        let postCasStaleError: HostError | undefined;
+        try {
+          await this.ctx.handleSwarmFsSet(
+            {
+              kind: "fs",
+              swarm: LOCAL_SWARM_ALIAS,
+              path: draftTarget.draftPath,
+              cid: canonicalDraftCid,
+              replace: true,
+            },
+            diagnostic,
+            reqSignal,
+          );
+        } catch (cause) {
+          // If HEAD already committed (PIN_STALE) when reqSignal aborted right after CAS,
+          // still reconcile matching open_drafts metadata so local Swarm & SQLite stay coherent.
+          if (cause instanceof HostError && cause.code === "PIN_STALE") {
+            postCasStaleError = cause;
+          } else {
+            throw cause;
+          }
+        }
+        endShutdownSpan(tFsSet, {
+          sessionId: id,
+          runId: id,
+          operation: "saveOpenDraft",
+          phase: "fs_set",
+          ok: postCasStaleError === undefined,
+        });
+        const tRow = beginShutdownSpan();
         const updatedAt = new Date().toISOString();
         this.ctx.state.upsertOpenDraft({
           targetKey: draftTarget.targetKey,
@@ -1245,6 +1278,20 @@ export class DaemonRunsCoordinator {
           draftCid: canonicalDraftCid,
           revision: params.revision,
           updatedAt,
+        });
+        endShutdownSpan(tRow, {
+          sessionId: id,
+          runId: id,
+          operation: "saveOpenDraft",
+          phase: "draft_row",
+          ok: true,
+        });
+        endShutdownSpan(tDraftStart, {
+          sessionId: id,
+          runId: id,
+          operation: "saveOpenDraft",
+          phase: "total",
+          ok: postCasStaleError === undefined,
         });
         const remoteCid =
           liveOpenTarget?.baseCid ??
@@ -1257,6 +1304,9 @@ export class DaemonRunsCoordinator {
           remoteCid,
           updatedAt,
         });
+        if (postCasStaleError !== undefined) {
+          throw postCasStaleError;
+        }
         return {
           status: "saved",
           draftPath: `ipab://${LOCAL_SWARM_ALIAS}/${draftTarget.draftPath}`,
@@ -1292,10 +1342,18 @@ export class DaemonRunsCoordinator {
         await clearOpenDraftForTarget();
       };
       const derived = new Set<string>();
-      const onDerivedBundle = (derivedCid: string): void => {
+      const derivedSchemaProofs = new Map<string, string>();
+      const onDerivedBundle = (
+        derivedCid: string,
+        schemaKey?: string,
+      ): void => {
         try {
-          derived.add(CID.parse(derivedCid).toV1().toString());
-          knownBundleCids.add(CID.parse(derivedCid).toV1().toString());
+          const canonical = CID.parse(derivedCid).toV1().toString();
+          derived.add(canonical);
+          knownBundleCids.add(canonical);
+          if (schemaKey !== undefined && owner.hasRetained(canonical)) {
+            derivedSchemaProofs.set(canonical, schemaKey);
+          }
         } catch {
           knownBundleCids.add(derivedCid);
         }
@@ -1902,8 +1960,17 @@ export class DaemonRunsCoordinator {
   ): Promise<void> {
     const { record, owner, handler } = session;
     session.phase = "finalizing";
+    const tTotal = beginShutdownSpan();
     await this.ctx.sessionRegistry.embedManager.drainSaves(session.id);
+    endShutdownSpan(tTotal, {
+      sessionId: session.id,
+      runId: session.id,
+      operation: "finalizeRunCleanup",
+      phase: "drain_saves",
+      ok: true,
+    });
     try {
+      const tClose = beginShutdownSpan();
       if (session.channels) {
         for (const channel of session.channels.values()) {
           channel.closeFromRemote("Run ended.");
@@ -1928,13 +1995,29 @@ export class DaemonRunsCoordinator {
       } catch (cause) {
         diagnostic?.(`Error: cleanup failed: ${message(cause)}`);
       }
+      endShutdownSpan(tClose, {
+        sessionId: session.id,
+        runId: session.id,
+        operation: "finalizeRunCleanup",
+        phase: "close_and_unlink",
+        ok: true,
+      });
       record.endedAt = new Date().toISOString();
       let mountedPath: string | null = null;
       let mountWarning: string | null = null;
       if (record.outputCid && session.history && session.retain) {
         const mountPath = runOutputPath(session.id, record.startedAt);
+        const tMountQueue = beginShutdownSpan();
         try {
           await this.ctx.mutex.run(LOCAL_SWARM_MUTEX_KEY, async () => {
+            endShutdownSpan(tMountQueue, {
+              sessionId: session.id,
+              runId: session.id,
+              operation: "finalizeRunCleanup",
+              phase: "mount_mutex_wait",
+              ok: true,
+            });
+            const tMountExec = beginShutdownSpan();
             const ctx = await this.ctx.createSwarmContext(() => {}, {
               includeSecrets: false,
             });
@@ -1949,6 +2032,13 @@ export class DaemonRunsCoordinator {
             } finally {
               await this.ctx.finishSwarmContext(ctx);
             }
+            endShutdownSpan(tMountExec, {
+              sessionId: session.id,
+              runId: session.id,
+              operation: "finalizeRunCleanup",
+              phase: "mount_fs_set",
+              ok: true,
+            });
           });
           mountedPath = mountPath;
           record.outputPath = mountPath;
@@ -1960,9 +2050,17 @@ export class DaemonRunsCoordinator {
         record.outputPath = null;
       }
       if (session.history) {
+        const tHistory = beginShutdownSpan();
         try {
           const store = await this.ctx.getStore();
           await saveHistory(this.ctx.state, store, record, false);
+          endShutdownSpan(tHistory, {
+            sessionId: session.id,
+            runId: session.id,
+            operation: "finalizeRunCleanup",
+            phase: "save_history",
+            ok: true,
+          });
         } catch (cause) {
           session.historyWriteError = message(cause);
           throw cause;
@@ -1972,7 +2070,15 @@ export class DaemonRunsCoordinator {
           "History is disabled: output has no history-owned retention and may be reclaimed by its backend.",
         );
       }
+      const tRelease = beginShutdownSpan();
       await owner.release();
+      endShutdownSpan(tRelease, {
+        sessionId: session.id,
+        runId: session.id,
+        operation: "finalizeRunCleanup",
+        phase: "owner_release",
+        ok: true,
+      });
       if (session.history) {
         this.ctx.state.transaction(() => {
           if (
@@ -2001,6 +2107,13 @@ export class DaemonRunsCoordinator {
       this.ctx.activeRuns.delete(session.id);
       this.ctx.previewThumbnailRegistry.revokeScope(session.id);
       this.ctx.sessionRegistry.staticContentRegistry.revokeSession(session.id);
+      endShutdownSpan(tTotal, {
+        sessionId: session.id,
+        runId: session.id,
+        operation: "finalizeRunCleanup",
+        phase: "total",
+        ok: true,
+      });
     }
   }
 

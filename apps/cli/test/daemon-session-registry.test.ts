@@ -29,6 +29,18 @@ import {
 
 const cleanups: Array<() => Promise<void>> = [];
 
+function pairedExit(
+  assign: (resolve: (exit: ManagedDaemonAppExit) => void) => void,
+): Pick<ManagedDaemonApp, "processExited" | "exited"> {
+  const exited = new Promise<ManagedDaemonAppExit>((resolve) => {
+    assign(resolve);
+  });
+  return {
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
+    exited,
+  };
+}
+
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -626,6 +638,10 @@ describe(
                 },
               },
             }),
+            processExited: exited.then(({ code, signal }) => ({
+              code,
+              signal,
+            })),
             exited,
             supportsShutdownNegotiation: true,
             requestShutdown: (params) => {
@@ -871,6 +887,10 @@ describe(
                 },
               },
             }),
+            processExited: exited.then(({ code, signal }) => ({
+              code,
+              signal,
+            })),
             exited,
             supportsShutdownNegotiation: true,
             requestShutdown: (params) => {
@@ -970,7 +990,7 @@ describe(
               },
             },
           }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveExit1 = r;
           }),
           requestShutdown: async (params) => {
@@ -1040,7 +1060,7 @@ describe(
                 },
               },
             }),
-            exited: new Promise((r) => {
+            ...pairedExit((r) => {
               resolveProactive = r;
             }),
             requestShutdown: () => {
@@ -1094,7 +1114,7 @@ describe(
               },
             },
           }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveLate = r;
           }),
           requestShutdown: (params) =>
@@ -1154,7 +1174,7 @@ describe(
               },
             },
           }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveExited = r;
           }),
           requestShutdown: () => new Promise(() => {}),
@@ -1251,7 +1271,7 @@ describe(
                 },
               },
             }),
-            exited: new Promise((r) => {
+            ...pairedExit((r) => {
               resolveExited = r;
             }),
             requestShutdown: (params) => {
@@ -1349,6 +1369,7 @@ describe(
         startManagedApp: (): ManagedDaemonApp => ({
           pid: 56001,
           ready: new Promise(() => {}),
+          processExited: new Promise(() => {}),
           exited: new Promise(() => {}),
           requestShutdown: vi.fn(),
           close: () => Promise.resolve(),
@@ -1383,6 +1404,7 @@ describe(
         startManagedApp: (): ManagedDaemonApp => ({
           pid: 56002,
           ready: Promise.resolve({ kind: "channel", endpoint: a1Endpoint }),
+          processExited: new Promise(() => {}),
           exited: new Promise(() => {}),
           hasActivatedOpenSession: true,
           requestShutdown: (params) =>
@@ -1437,7 +1459,7 @@ describe(
         startManagedApp: (): ManagedDaemonApp => ({
           pid: 56003,
           ready: Promise.resolve({ kind: "channel", endpoint: a2Endpoint }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveA2Exit = r;
           }),
           hasActivatedOpenSession: false,
@@ -1480,6 +1502,7 @@ describe(
             bundleCid: FAKE_BUNDLE_CID,
             interfaces: { web: { url: "http://127.0.0.1:4444/" } },
           }),
+          processExited: new Promise(() => {}),
           exited: new Promise(() => {}),
           requestShutdown: (params) =>
             Promise.resolve({
@@ -2283,7 +2306,7 @@ describe(
         startManagedApp: (): ManagedDaemonApp => ({
           pid: 58201,
           ready: Promise.resolve({ kind: "channel", endpoint }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveExit = r;
           }),
           requestShutdown: (params) => {
@@ -2351,7 +2374,7 @@ describe(
               kind: "channel",
               endpoint: createMockChannelEndpoint(),
             }),
-            exited: new Promise((resolve) => {
+            ...pairedExit((resolve) => {
               resolveExit = resolve;
             }),
             requestShutdown,
@@ -2431,7 +2454,7 @@ describe(
               kind: "channel",
               endpoint: createMockChannelEndpoint(),
             }),
-            exited: new Promise((resolve) => {
+            ...pairedExit((resolve) => {
               resolveExit = resolve;
             }),
             requestShutdown: () => {
@@ -2535,7 +2558,7 @@ describe(
               kind: "channel",
               endpoint: createMockChannelEndpoint(),
             }),
-            exited: new Promise((resolve) => {
+            ...pairedExit((resolve) => {
               resolveExit = resolve;
             }),
             requestShutdown,
@@ -2618,7 +2641,7 @@ describe(
         startManagedApp: (): ManagedDaemonApp => ({
           pid: 58301,
           ready: Promise.resolve({ kind: "channel", endpoint }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveExit = r;
           }),
           requestShutdown: (params) => {
@@ -2691,7 +2714,7 @@ describe(
         startManagedApp: (): ManagedDaemonApp => ({
           pid: 58401,
           ready: Promise.resolve({ kind: "channel", endpoint }),
-          exited: new Promise((r) => {
+          ...pairedExit((r) => {
             resolveExit = r;
           }),
           requestShutdown: requestShutdownSpy,

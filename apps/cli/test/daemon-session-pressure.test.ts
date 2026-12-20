@@ -176,6 +176,7 @@ function createControlledApp(options: {
           }
         : {},
     }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     ...(options.supportsShutdownNegotiation !== undefined
       ? { supportsShutdownNegotiation: options.supportsShutdownNegotiation }

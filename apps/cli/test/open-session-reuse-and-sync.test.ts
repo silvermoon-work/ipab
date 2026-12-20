@@ -112,6 +112,7 @@ function createMockOpenAppFixture(options?: {
     return {
       pid: 90_000 + launches.length,
       ready,
+      processExited: exited.then(({ code, signal }) => ({ code, signal })),
       exited,
       requestShutdown(params) {
         queueMicrotask(() => {
@@ -553,6 +554,7 @@ describe(
               return {
                 pid: null,
                 ready: Promise.reject(new Error("boom")),
+                processExited: Promise.resolve({ code: 1, signal: null }),
                 exited: Promise.resolve({
                   code: 1,
                   signal: null,
@@ -576,6 +578,7 @@ describe(
                   },
                 },
               }),
+              processExited: new Promise(() => {}),
               exited: new Promise(() => {}),
               close: () => Promise.resolve(),
             };

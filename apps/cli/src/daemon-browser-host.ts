@@ -34,6 +34,7 @@ import {
   type SessionStaticContentRegistry,
 } from "./daemon-static-content.js";
 import { EMPTY_UNIXFS_DIRECTORY_CID, visibleOutputCid } from "./space-path.js";
+import { describeShutdownTimeoutPhase } from "./shutdown-negotiation.js";
 
 export const UI_SESSION_COOKIE_NAME = "ipab_ui_session" as const;
 export const UI_RPC_HEADER_NAME = "x-ipab-ui-rpc" as const;
@@ -851,7 +852,11 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
             if (payload && payload.outcome === "rejected") {
               showBanner("Application rejected close: " + ((neg && neg.appReason) || payload.error || "Session remains running."), true);
             } else if (payload && payload.outcome === "timed_out") {
-              showBanner("Close timed out without force killing: " + ((neg && neg.appReason) || payload.error || "Retry or force kill from System Console."), true);
+              if (neg && neg.timeoutPhase === "run_finalization") {
+                showBanner("Process exited; host is still finalizing the run: " + ((neg && neg.appReason) || payload.error || "Refresh status or retry close."), true);
+              } else {
+                showBanner("Close timed out without force killing: " + ((neg && neg.appReason) || payload.error || "Retry or force kill from System Console."), true);
+              }
             } else if (payload && payload.outcome === "exited_abnormally") {
               handleTerminalStatus({
                 status: (payload && payload.status) || "crashed",
@@ -2442,16 +2447,15 @@ export function createDaemonBrowserHostHandler(
           return true;
         }
         if (neg.outcome === "timed_out") {
+          const projection = describeShutdownTimeoutPhase(neg.timeoutPhase);
           writeJson(response, 409, {
             code: "SESSION_CLOSE_TIMEOUT",
-            error:
-              neg.appReason ??
-              `Session "${sessionId}" timed out during graceful shutdown (${neg.timeoutPhase ?? "unknown"}); host did not force kill.`,
+            error: neg.appReason ?? projection.browserError(sessionId),
             sessionId: closed.sessionId,
             status: closed.status,
             outcome: "timed_out",
             negotiation: neg,
-            canForceKill: true,
+            canForceKill: projection.canForceKill,
           });
           return true;
         }

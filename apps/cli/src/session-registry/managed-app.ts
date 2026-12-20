@@ -35,12 +35,18 @@ import type {
 import { ExecutionLogs } from "../logs.js";
 import { killProcessTreeAsync } from "../process-kill.js";
 import {
+  beginShutdownSpan,
+  endShutdownSpan,
+  recordShutdownTrace,
+} from "../shutdown-trace.js";
+import {
   DEFAULT_SHUTDOWN_NEGOTIATION_TIMEOUT_MS,
   formatError,
   isRecord,
   type ManagedAppReadyResult,
   type ManagedDaemonApp,
   type ManagedDaemonAppExit,
+  type ManagedDaemonAppProcessExit,
   type ManagedDaemonAppShutdownParams,
   type SessionRunHost,
 } from "./types.js";
@@ -125,6 +131,17 @@ export function startInProcessManagedApp(
     };
   });
   ready.catch(() => {});
+
+  let resolveProcessExited!: (exit: ManagedDaemonAppProcessExit) => void;
+  let processExitSettled = false;
+  const processExited = new Promise<ManagedDaemonAppProcessExit>((res) => {
+    resolveProcessExited = res;
+  });
+  const settleProcessExit = (obs: ManagedDaemonAppProcessExit): void => {
+    if (processExitSettled) return;
+    processExitSettled = true;
+    resolveProcessExited(obs);
+  };
 
   let resolveExited!: (exit: ManagedDaemonAppExit) => void;
   const exited = new Promise<ManagedDaemonAppExit>((res) => {
@@ -603,22 +620,51 @@ export function startInProcessManagedApp(
     }
 
     void (async () => {
+      const tFinStart = beginShutdownSpan();
+      const tLogs = tFinStart;
       await logsReady;
       if (executionLogs) {
         await executionLogs.close().catch(() => {
           logFailed = true;
         });
       }
+      endShutdownSpan(tLogs, {
+        sessionId: options.sessionId,
+        runId: prepared.runId,
+        operation: "managed_finalize",
+        phase: "logs_drain",
+        ok: !logFailed,
+      });
+      const tCtx = beginShutdownSpan();
       if (contextServer) {
         await contextServer.close().catch(() => {});
       }
+      endShutdownSpan(tCtx, {
+        sessionId: options.sessionId,
+        runId: prepared.runId,
+        operation: "managed_finalize",
+        phase: "context_close",
+        ok: true,
+      });
+      const tIpc = beginShutdownSpan();
+      const ipcCount = ipcTasks.size;
       await Promise.allSettled([...ipcTasks]);
-      let exitCode = code ?? (cancellation || (signal ? 143 : 1));
-      let outputCid: string | null = null;
+      endShutdownSpan(tIpc, {
+        sessionId: options.sessionId,
+        runId: prepared.runId,
+        operation: "managed_finalize",
+        phase: "ipc_tasks_drain",
+        count: ipcCount,
+        ok: true,
+      });
+      let exitCode: number;
+      let outputCid: string | null;
       let runCancelled = cancellation !== 0;
       let runErrorMessage: string | null = fatalError
         ? formatError(fatalError)
         : null;
+      const tRunHost = beginShutdownSpan();
+      let runHostOk = true;
       try {
         if (cancellation) {
           runCancelStarted = true;
@@ -649,10 +695,32 @@ export function startInProcessManagedApp(
           runErrorMessage = finished.record.error?.message ?? runErrorMessage;
         }
       } catch (finishError) {
+        runHostOk = false;
+        const finishMessage = formatError(finishError);
         options.onDiagnostic(
-          `[session][${options.sessionId}] Failed to finalize run ${prepared.runId}: ${formatError(finishError)}`,
+          `[session][${options.sessionId}] Failed to finalize run ${prepared.runId}: ${finishMessage}`,
         );
+        exitCode = code !== null && code !== 0 ? code : 1;
+        outputCid = null;
+        runErrorMessage = runErrorMessage
+          ? `${runErrorMessage}; run finalization failed: ${finishMessage}`
+          : `Run finalization failed: ${finishMessage}`;
       }
+      endShutdownSpan(tRunHost, {
+        sessionId: options.sessionId,
+        runId: prepared.runId,
+        operation: "managed_finalize",
+        phase: cancellation ? "cancel_run" : "finish_run",
+        ok: runHostOk,
+      });
+      endShutdownSpan(tFinStart, {
+        sessionId: options.sessionId,
+        runId: prepared.runId,
+        operation: "managed_finalize",
+        phase: "exited_resolved",
+        ok: runHostOk,
+        detail: `code=${String(code)},signal=${String(signal)}`,
+      });
       resolveExited({
         code,
         signal,
@@ -683,10 +751,16 @@ export function startInProcessManagedApp(
     );
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
+    settleProcessExit({
+      code: null,
+      signal: null,
+      spawnError: formatError(err),
+    });
     finalize(null, null, err);
     return {
       pid: null,
       ready,
+      processExited,
       exited,
       close: async () => {
         await exited;
@@ -731,10 +805,16 @@ export function startInProcessManagedApp(
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
       terminateChild(false, err);
+      settleProcessExit({
+        code: null,
+        signal: null,
+        spawnError: formatError(err),
+      });
       finalize(null, null, err);
       return {
         pid: child.pid ?? null,
         ready,
+        processExited,
         exited,
         close: async () => {
           await exited;
@@ -793,16 +873,40 @@ export function startInProcessManagedApp(
   child.once("disconnect", () => {
     pendingShutdown?.settle(null);
   });
+  child.once("exit", (code, signal) => {
+    recordShutdownTrace({
+      sessionId: options.sessionId,
+      runId: prepared.runId,
+      operation: "managed_child",
+      phase: "exit",
+      detail: `code=${String(code)},signal=${String(signal)}`,
+    });
+    settleProcessExit({ code, signal });
+  });
   child.once("error", (error) => {
+    settleProcessExit({
+      code: null,
+      signal: null,
+      spawnError: formatError(error),
+    });
     finalize(null, null, error);
   });
   child.once("close", (code, signal) => {
+    recordShutdownTrace({
+      sessionId: options.sessionId,
+      runId: prepared.runId,
+      operation: "managed_child",
+      phase: "close",
+      detail: `code=${String(code)},signal=${String(signal)}`,
+    });
+    settleProcessExit({ code, signal });
     finalize(code, signal);
   });
 
   return {
     pid: child.pid ?? null,
     ready,
+    processExited,
     exited,
     get supportsShutdownNegotiation(): boolean {
       return contextServer

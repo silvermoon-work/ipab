@@ -14,8 +14,14 @@ import {
 import {
   clampShutdownGraceMs,
   classifyLegacyUnhandledShutdown,
+  describeShutdownTimeoutPhase,
   raceWithTimeout,
 } from "../shutdown-negotiation.js";
+import {
+  beginShutdownSpan,
+  endShutdownSpan,
+  recordShutdownTrace,
+} from "../shutdown-trace.js";
 import {
   SessionRegistryError,
   canonicalizeSwarmTarget,
@@ -31,6 +37,7 @@ import {
   type GracefulShutdownOptions,
   type InternalSession,
   type ManagedDaemonAppExit,
+  type ManagedDaemonAppProcessExit,
   type SessionCloseResult,
   type SessionKillResult,
   type SessionRunHost,
@@ -675,7 +682,15 @@ export class SessionShutdownService {
     const closeTask = (async (): Promise<SessionCloseResult> => {
       try {
         // Persist "closing" without tearing down Embeds or downstream channels before acceptance.
+        const tPersist = beginShutdownSpan();
         await this.ctx.persist();
+        endShutdownSpan(tPersist, {
+          sessionId: session.sessionId,
+          requestId,
+          operation: "shutdown",
+          phase: "persist_closing",
+          detail: reason,
+        });
         this.ctx.emitSessionState(session);
 
         const branchCtx: GracefulShutdownBranchContext = {
@@ -738,6 +753,9 @@ export class SessionShutdownService {
 
     const getSettledExit = (): ManagedDaemonAppExit | undefined =>
       session.settledExit;
+    const getSettledProcessExit = (): ManagedDaemonAppProcessExit | undefined =>
+      session.settledProcessExit;
+    const getPendingKillReasonCode = () => session.pendingKillReasonCode;
     const app = session.managedApp;
     const existingPhase2Meta = capturedClosingNegotiationMeta ??
       session.closingNegotiationMeta ?? {
@@ -760,8 +778,39 @@ export class SessionShutdownService {
             },
       );
     }
+    if (getPendingKillReasonCode() !== null) {
+      const latestExit = getSettledExit();
+      return {
+        sessionId: session.sessionId,
+        status: session.status,
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "exited_abnormally",
+          decision: alreadyInPhase2Closing
+            ? existingPhase2Meta.decision
+            : "no_response",
+          appReason:
+            session.pendingKillError ??
+            "Shutdown preempted by explicit Force Kill.",
+          appCode:
+            getPendingKillReasonCode() === "resource_pressure_killed"
+              ? "RESOURCE_PRESSURE_KILLED"
+              : "KILLED_BY_USER",
+          timeoutPhase: null,
+          usedLegacyFallback: alreadyInPhase2Closing
+            ? existingPhase2Meta.usedLegacyFallback
+            : false,
+          exitCode: latestExit ? effectiveManagedExitCode(latestExit) : null,
+          signal:
+            latestExit?.signal ??
+            (session.status === "interrupted" ? "SIGKILL" : null),
+        },
+      };
+    }
     if (!app) {
       if (alreadyInPhase2Closing) {
+        const procExit = getSettledProcessExit();
         return {
           sessionId: session.sessionId,
           status: session.status,
@@ -770,12 +819,16 @@ export class SessionShutdownService {
           negotiation: {
             outcome: "timed_out",
             decision: existingPhase2Meta.decision,
-            appReason: existingPhase2Meta.appReason,
-            appCode: existingPhase2Meta.appCode,
-            timeoutPhase: "process_exit",
+            appReason: procExit
+              ? "应用进程已退出，但宿主仍在完成运行收尾（日志、存储与历史落盘）；无需强制终止，请稍后查询状态或重试关闭。"
+              : existingPhase2Meta.appReason,
+            appCode: procExit
+              ? "RUN_FINALIZATION_TIMEOUT"
+              : existingPhase2Meta.appCode,
+            timeoutPhase: procExit ? "run_finalization" : "process_exit",
             usedLegacyFallback: existingPhase2Meta.usedLegacyFallback,
-            exitCode: null,
-            signal: null,
+            exitCode: procExit ? procExit.code : null,
+            signal: procExit ? procExit.signal : null,
           },
         };
       }
@@ -815,6 +868,14 @@ export class SessionShutdownService {
       // Phase 1: Send ShutdownRequestFrame and race response vs proactive exit vs timeout vs kill preemption.
       if (typeof app.requestShutdown === "function") {
         let p1Timer: NodeJS.Timeout | undefined;
+        const tP1 = beginShutdownSpan();
+        recordShutdownTrace({
+          sessionId: session.sessionId,
+          requestId,
+          operation: "shutdown",
+          phase: "p1_dispatch",
+          detail: `budget=${String(negotiationTimeoutMs)}ms,exit=${String(exitGraceMs)}ms`,
+        });
         const responsePromise = app
           .requestShutdown({
             requestId,
@@ -846,8 +907,19 @@ export class SessionShutdownService {
           makeAbortPromise(),
         ]);
         if (p1Timer) clearTimeout(p1Timer);
+        endShutdownSpan(tP1, {
+          sessionId: session.sessionId,
+          requestId,
+          operation: "shutdown",
+          phase: "p1_result",
+          ok: p1.kind !== "timeout",
+          detail:
+            p1.kind === "response"
+              ? `response:${p1.frame?.decision ?? "null"}`
+              : p1.kind,
+        });
 
-        if (p1.kind === "aborted" || session.pendingKillReasonCode !== null) {
+        if (p1.kind === "aborted" || getPendingKillReasonCode() !== null) {
           const latestExit = getSettledExit();
           return {
             sessionId: session.sessionId,
@@ -861,7 +933,7 @@ export class SessionShutdownService {
                 session.pendingKillError ??
                 "Shutdown preempted by explicit Force Kill.",
               appCode:
-                session.pendingKillReasonCode === "resource_pressure_killed"
+                getPendingKillReasonCode() === "resource_pressure_killed"
                   ? "RESOURCE_PRESSURE_KILLED"
                   : "KILLED_BY_USER",
               timeoutPhase: null,
@@ -1047,14 +1119,23 @@ export class SessionShutdownService {
         }
       } else {
         // decision === "accepted": teardown embeds & downstream strictly AFTER acceptance.
+        const tTd = beginShutdownSpan();
         await teardownEmbedsAndDownstream();
+        endShutdownSpan(tTd, {
+          sessionId: session.sessionId,
+          requestId,
+          operation: "shutdown",
+          phase: "teardown_downstream",
+          ok: true,
+        });
       }
     }
 
     const phase2Decision: "accepted" | "unhandled" =
       decision === "unhandled" ? "unhandled" : "accepted";
 
-    // Phase 2: Wait for managedApp.exited within exitGraceMs (NEVER Force Kill on timeout).
+    // Phase 2: Separate raw process termination (app.processExited) from host run finalization (app.exited).
+    // NEVER Force Kill on timeout.
     const preP2Exit = getSettledExit();
     if (preP2Exit) {
       return finalizeDaemonExit(preP2Exit, {
@@ -1065,20 +1146,7 @@ export class SessionShutdownService {
       });
     }
 
-    let p2Timer: NodeJS.Timeout | undefined;
-    const p2 = await Promise.race([
-      app.exited.then((exit) => ({ kind: "exit" as const, exit })),
-      new Promise<{ readonly kind: "timeout" }>((resolve) => {
-        p2Timer = setTimeout(() => {
-          resolve({ kind: "timeout" });
-        }, exitGraceMs);
-        p2Timer.unref();
-      }),
-      makeAbortPromise(),
-    ]);
-    if (p2Timer) clearTimeout(p2Timer);
-
-    if (p2.kind === "aborted" || session.pendingKillReasonCode !== null) {
+    const buildAbortedResult = (): SessionCloseResult => {
       const latestExit = getSettledExit();
       return {
         sessionId: session.sessionId,
@@ -1098,10 +1166,128 @@ export class SessionShutdownService {
             (session.status === "interrupted" ? "SIGKILL" : null),
         },
       };
+    };
+
+    const p2StartMs = this.ctx.nowMs();
+    const tP2Mono = beginShutdownSpan();
+    let observedProcessExit = getSettledProcessExit();
+
+    if (!observedProcessExit) {
+      let p2Timer: NodeJS.Timeout | undefined;
+      recordShutdownTrace({
+        sessionId: session.sessionId,
+        requestId,
+        operation: "shutdown",
+        phase: "p2_wait_start",
+        detail: `exitGraceMs=${String(exitGraceMs)}`,
+      });
+      const p2 = await Promise.race([
+        app.exited.then((exit) => ({ kind: "exit" as const, exit })),
+        app.processExited.then((processExit) => ({
+          kind: "process_exit" as const,
+          processExit,
+        })),
+        new Promise<{ readonly kind: "timeout" }>((resolve) => {
+          p2Timer = setTimeout(() => {
+            resolve({ kind: "timeout" });
+          }, exitGraceMs);
+          p2Timer.unref();
+        }),
+        makeAbortPromise(),
+      ]);
+      if (p2Timer) clearTimeout(p2Timer);
+      endShutdownSpan(tP2Mono, {
+        sessionId: session.sessionId,
+        requestId,
+        operation: "shutdown",
+        phase: "p2_result",
+        ok: p2.kind === "exit" || p2.kind === "process_exit",
+        detail: p2.kind,
+      });
+
+      if (p2.kind === "aborted" || getPendingKillReasonCode() !== null) {
+        return buildAbortedResult();
+      }
+
+      if (p2.kind === "exit") {
+        return finalizeDaemonExit(p2.exit, {
+          decision: phase2Decision,
+          appReason,
+          appCode,
+          usedLegacyFallback,
+        });
+      }
+
+      if (p2.kind === "process_exit") {
+        observedProcessExit = p2.processExit;
+        session.settledProcessExit = p2.processExit;
+      } else {
+        // Recheck both observations before and across persistence so a process
+        // that exited at the timer boundary is never misclassified as live.
+        const boundaryExit = getSettledExit();
+        if (boundaryExit) {
+          return finalizeDaemonExit(boundaryExit, {
+            decision: phase2Decision,
+            appReason,
+            appCode,
+            usedLegacyFallback,
+          });
+        }
+        observedProcessExit = getSettledProcessExit();
+        if (!observedProcessExit) {
+          session.closingNegotiationMeta = {
+            decision: phase2Decision,
+            appReason,
+            appCode,
+            usedLegacyFallback,
+          };
+          session.updatedAt = new Date().toISOString();
+          const tPersist = beginShutdownSpan();
+          await this.ctx.persist();
+          endShutdownSpan(tPersist, {
+            sessionId: session.sessionId,
+            requestId,
+            operation: "shutdown",
+            phase: "persist_timeout",
+            detail: "process_exit",
+          });
+          const postPersistExit = getSettledExit();
+          if (postPersistExit) {
+            return finalizeDaemonExit(postPersistExit, {
+              decision: phase2Decision,
+              appReason,
+              appCode,
+              usedLegacyFallback,
+            });
+          }
+          observedProcessExit = getSettledProcessExit();
+          if (!observedProcessExit) {
+            this.ctx.emitSessionState(session);
+            return {
+              sessionId: session.sessionId,
+              status: session.status,
+              saved: false,
+              outputCid: null,
+              negotiation: {
+                outcome: "timed_out",
+                decision: phase2Decision,
+                appReason,
+                appCode,
+                timeoutPhase: "process_exit",
+                usedLegacyFallback,
+                exitCode: null,
+                signal: null,
+              },
+            };
+          }
+        }
+      }
     }
 
-    if (p2.kind === "exit") {
-      return finalizeDaemonExit(p2.exit, {
+    // Child process has exited; await bounded single-flight run finalization (app.exited).
+    const postProcExit = getSettledExit();
+    if (postProcExit) {
+      return finalizeDaemonExit(postProcExit, {
         decision: phase2Decision,
         appReason,
         appCode,
@@ -1109,10 +1295,60 @@ export class SessionShutdownService {
       });
     }
 
-    // Check settledExit one more time before returning process_exit timeout.
-    const boundaryExit = getSettledExit();
-    if (boundaryExit) {
-      return finalizeDaemonExit(boundaryExit, {
+    const elapsedP2Ms = Math.max(0, this.ctx.nowMs() - p2StartMs);
+    // User close gets one separate bounded finalization window capped at exitGraceMs;
+    // daemon_shutdown / pressure / idle / embed cleanup strictly clip to remaining exitGraceMs.
+    const finalizationGraceMs =
+      reason === "user_close"
+        ? exitGraceMs
+        : Math.max(0, Math.trunc(exitGraceMs - elapsedP2Ms));
+
+    if (finalizationGraceMs > 0) {
+      let finTimer: NodeJS.Timeout | undefined;
+      const tFinWait = beginShutdownSpan();
+      recordShutdownTrace({
+        sessionId: session.sessionId,
+        requestId,
+        operation: "shutdown",
+        phase: "finalization_wait_start",
+        detail: `budget=${String(finalizationGraceMs)}ms`,
+      });
+      const fin = await Promise.race([
+        app.exited.then((exit) => ({ kind: "exit" as const, exit })),
+        new Promise<{ readonly kind: "timeout" }>((resolve) => {
+          finTimer = setTimeout(() => {
+            resolve({ kind: "timeout" });
+          }, finalizationGraceMs);
+          finTimer.unref();
+        }),
+        makeAbortPromise(),
+      ]);
+      if (finTimer) clearTimeout(finTimer);
+      endShutdownSpan(tFinWait, {
+        sessionId: session.sessionId,
+        requestId,
+        operation: "shutdown",
+        phase: "finalization_wait_result",
+        ok: fin.kind === "exit",
+        detail: fin.kind,
+      });
+
+      if (fin.kind === "aborted" || getPendingKillReasonCode() !== null) {
+        return buildAbortedResult();
+      }
+      if (fin.kind === "exit") {
+        return finalizeDaemonExit(fin.exit, {
+          decision: phase2Decision,
+          appReason,
+          appCode,
+          usedLegacyFallback,
+        });
+      }
+    }
+
+    const preFinPersistExit = getSettledExit();
+    if (preFinPersistExit) {
+      return finalizeDaemonExit(preFinPersistExit, {
         decision: phase2Decision,
         appReason,
         appCode,
@@ -1127,7 +1363,24 @@ export class SessionShutdownService {
       usedLegacyFallback,
     };
     session.updatedAt = new Date().toISOString();
+    const tFinPersist = beginShutdownSpan();
     await this.ctx.persist();
+    endShutdownSpan(tFinPersist, {
+      sessionId: session.sessionId,
+      requestId,
+      operation: "shutdown",
+      phase: "persist_timeout",
+      detail: "run_finalization",
+    });
+    const postFinPersistExit = getSettledExit();
+    if (postFinPersistExit) {
+      return finalizeDaemonExit(postFinPersistExit, {
+        decision: phase2Decision,
+        appReason,
+        appCode,
+        usedLegacyFallback,
+      });
+    }
     this.ctx.emitSessionState(session);
     return {
       sessionId: session.sessionId,
@@ -1137,12 +1390,13 @@ export class SessionShutdownService {
       negotiation: {
         outcome: "timed_out",
         decision: phase2Decision,
-        appReason,
-        appCode,
-        timeoutPhase: "process_exit",
+        appReason:
+          "应用进程已退出，但宿主仍在完成运行收尾（日志、存储与历史落盘）；无需强制终止，请稍后查询状态或重试关闭。",
+        appCode: "RUN_FINALIZATION_TIMEOUT",
+        timeoutPhase: "run_finalization",
         usedLegacyFallback,
-        exitCode: null,
-        signal: null,
+        exitCode: observedProcessExit.code,
+        signal: observedProcessExit.signal,
       },
     };
   }
@@ -1666,19 +1920,16 @@ export class SessionShutdownService {
       };
     }
     if (neg.outcome === "timed_out") {
+      const projection = describeShutdownTimeoutPhase(neg.timeoutPhase);
       return {
         sessionId: session.sessionId,
         status: "timed_out",
         action: "close",
-        processExited: false,
+        processExited: projection.processExited,
         outputCid: null,
         candidateOutputCid: session.candidateOutputCid ?? null,
         negotiation: neg,
-        error:
-          neg.appReason ??
-          (neg.timeoutPhase === "process_exit"
-            ? "Application accepted shutdown but did not exit within grace period."
-            : "Application did not respond to shutdown request within grace period."),
+        error: neg.appReason ?? projection.verifiedError,
       };
     }
     return {
@@ -1932,13 +2183,21 @@ export class SessionShutdownService {
                   }),
                 ]);
                 if (result === null) {
+                  const inFlightPhase = session.settledProcessExit
+                    ? "run_finalization"
+                    : "process_exit";
                   timedOutSessions.push({
                     sessionId: session.sessionId,
                     outcome: "timed_out",
                     appReason:
-                      "In-flight session close did not complete within daemon shutdown budget.",
-                    appCode: "DAEMON_SHUTDOWN_TIMEOUT",
-                    timeoutPhase: "process_exit",
+                      inFlightPhase === "run_finalization"
+                        ? "In-flight session process exited, but host run finalization did not complete within daemon shutdown budget."
+                        : "In-flight session close did not complete within daemon shutdown budget.",
+                    appCode:
+                      inFlightPhase === "run_finalization"
+                        ? "RUN_FINALIZATION_TIMEOUT"
+                        : "DAEMON_SHUTDOWN_TIMEOUT",
+                    timeoutPhase: inFlightPhase,
                   });
                   return;
                 }

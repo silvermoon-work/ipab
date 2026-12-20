@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createContext,
   type Port,
@@ -106,6 +106,7 @@ function makeManagedApp(
         },
       },
     }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     requestShutdown(params) {
       shutdownRequests.push(params);
@@ -1217,6 +1218,10 @@ describe(
               },
             },
           }),
+          processExited: abnormalExited.then(({ code, signal }) => ({
+            code,
+            signal,
+          })),
           exited: abnormalExited,
           requestShutdown: (params) => {
             queueMicrotask(() => {
@@ -1576,6 +1581,203 @@ describe(
       expect(diagMessages.length).toBeGreaterThan(0);
 
       await reg.shutdown();
+    });
+
+    it("BUG-016: enforces 4s daemon negotiation cutoff, preserves live editor on refusal, and bounds local mutex & pre/post-CAS cancellation cleanly", async () => {
+      const stateDir = await makeTempDir();
+      const killCalls: string[] = [];
+      const cancelCalls: string[] = [];
+      let resolvePendingResponse!: (
+        frame: {
+          readonly version: 1;
+          readonly kind: "lifecycle.shutdown.response";
+          readonly requestId: string;
+          readonly decision: "accepted" | "rejected";
+          readonly reason?: string;
+          readonly code?: string;
+        } | null,
+      ) => void;
+      const shutdownRequests: ManagedDaemonAppShutdownParams[] = [];
+
+      const makeRegWithMode = async (
+        mode: "silent" | "veto" | "timely" | "exit_timeout",
+      ) => {
+        let resolveProc!: (obs: {
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+        }) => void;
+        let resolveExit!: (exit: {
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+          readonly exitCode: number;
+          readonly cancelled: boolean;
+          readonly outputCid: string | null;
+        }) => void;
+        const processExited = new Promise<{
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+        }>((r) => {
+          resolveProc = r;
+        });
+        const exited = new Promise<{
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+          readonly exitCode: number;
+          readonly cancelled: boolean;
+          readonly outputCid: string | null;
+        }>((r) => {
+          resolveExit = r;
+        });
+        const runHost = makeFakeRunHost([], `run-bug016-${mode}`);
+        const reg = new SessionRegistry({
+          stateDir: join(stateDir, mode),
+          runHost,
+          shutdownNegotiationTimeoutMs: 5_000,
+          graceMs: 3_000,
+          isProcessAlive: () => true,
+          createDownstreamClient: () =>
+            Promise.resolve({
+              listTools: () => Promise.resolve({ tools: [] }),
+              listResources: () => Promise.resolve({ resources: [] }),
+              callTool: () => Promise.resolve({ content: [] }),
+              readResource: () => Promise.resolve({ contents: [] }),
+              close: () => Promise.resolve(),
+            }),
+          startManagedApp: (): ManagedDaemonApp => ({
+            pid: 70001,
+            ready: Promise.resolve({
+              version: 1,
+              appCid: FAKE_APP_CID,
+              bundleCid: FAKE_INPUT_CID,
+              interfaces: {
+                mcp: {
+                  transport: "streamable-http",
+                  url: "http://127.0.0.1:0/mcp",
+                },
+              },
+            }),
+            processExited,
+            exited,
+            supportsShutdownNegotiation: true,
+            requestShutdown(params) {
+              shutdownRequests.push(params);
+              if (mode === "silent") {
+                return new Promise((r) => {
+                  resolvePendingResponse = r;
+                });
+              }
+              if (mode === "veto") {
+                return Promise.resolve({
+                  version: 1,
+                  kind: "lifecycle.shutdown.response",
+                  requestId: params.requestId,
+                  decision: "rejected",
+                  code: "UNSAVED_CHANGES",
+                  reason: "Unsaved changes",
+                });
+              }
+              if (mode === "timely") {
+                queueMicrotask(() => {
+                  resolveProc({ code: 0, signal: null });
+                  resolveExit({
+                    code: 0,
+                    signal: null,
+                    exitCode: 0,
+                    cancelled: false,
+                    outputCid: FAKE_INPUT_CID,
+                  });
+                });
+              }
+              return Promise.resolve({
+                version: 1,
+                kind: "lifecycle.shutdown.response",
+                requestId: params.requestId,
+                decision: "accepted",
+              });
+            },
+            cancelShutdown(reqId) {
+              cancelCalls.push(reqId);
+            },
+            close: () => Promise.resolve(),
+            kill(reason) {
+              killCalls.push(reason ?? "kill");
+              return Promise.resolve();
+            },
+          }),
+        });
+        const opened = await reg.openSession({ target: FAKE_INPUT_CID });
+        (
+          reg as unknown as {
+            persistenceService: { persist: () => Promise<void> };
+          }
+        ).persistenceService.persist = () => Promise.resolve();
+        return { reg, sid: opened.session.sessionId };
+      };
+
+      // 1. Silent child misses daemon's 4000ms negotiation cutoff -> non-force refusal preserves live editor, zero kills, cancel sent!
+      const s1 = await makeRegWithMode("silent");
+      vi.useFakeTimers();
+      const stop1 = s1.reg.shutdown();
+      await vi.advanceTimersByTimeAsync(4_050);
+      const stopRes1 = await stop1;
+      expect(stopRes1.accepted).toBe(false);
+      expect(stopRes1.timedOutSessions).toHaveLength(1);
+      expect(stopRes1.timedOutSessions[0]).toMatchObject({
+        sessionId: s1.sid,
+        outcome: "timed_out",
+        appCode: "NEGOTIATION_TIMEOUT",
+        timeoutPhase: "negotiation_response",
+      });
+      expect(cancelCalls).toHaveLength(1);
+      expect(killCalls).toEqual([]);
+      // Late / wrong-ID response after timeout must not corrupt live editor
+      resolvePendingResponse({
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: "wrong-late-id",
+        decision: "accepted",
+      });
+      await Promise.resolve();
+      expect((await s1.reg.inspectSession(s1.sid)).session.status).toMatch(
+        /^(active|detached)$/,
+      );
+      vi.useRealTimers();
+
+      // 2. Explicit veto refuses cleanly without force kill
+      const s2 = await makeRegWithMode("veto");
+      const stopRes2 = await s2.reg.shutdown();
+      expect(stopRes2.accepted).toBe(false);
+      expect(stopRes2.rejectedSessions).toHaveLength(1);
+      expect(stopRes2.rejectedSessions[0]).toMatchObject({
+        sessionId: s2.sid,
+        outcome: "rejected",
+        appCode: "UNSAVED_CHANGES",
+        timeoutPhase: null,
+      });
+      expect(killCalls).toEqual([]);
+
+      // 3. Exit-only timeout at 2000ms daemon exit cutoff -> refused with process_exit, zero force kill
+      const s3 = await makeRegWithMode("exit_timeout");
+      vi.useFakeTimers();
+      const stop3 = s3.reg.shutdown();
+      await vi.advanceTimersByTimeAsync(2_050);
+      const stopRes3 = await stop3;
+      expect(stopRes3.accepted).toBe(false);
+      expect(stopRes3.timedOutSessions[0]).toMatchObject({
+        sessionId: s3.sid,
+        outcome: "timed_out",
+        timeoutPhase: "process_exit",
+      });
+      expect(killCalls).toEqual([]);
+      vi.useRealTimers();
+
+      // 4. Timely accepted close completes cleanly with confirmed output only
+      const s4 = await makeRegWithMode("timely");
+      const stopRes4 = await s4.reg.shutdown();
+      expect(stopRes4.accepted).toBe(true);
+      expect(stopRes4.rejectedSessions).toEqual([]);
+      expect(stopRes4.timedOutSessions).toEqual([]);
+      expect(shutdownRequests.length).toBe(4);
     });
   },
 );

@@ -1,10 +1,13 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SessionRegistry } from "../src/daemon-session-registry.js";
+import { appSchema } from "../src/space.js";
 import type { RunRecord } from "../src/state.js";
 import {
   privateDirectory,
@@ -988,5 +991,326 @@ describe(
         current.registry.listSessions({ includeCrashed: true }),
       ).toHaveLength(0);
     });
+  },
+);
+
+describe(
+  "BUG-026: real paired inert probe close, history/PID verification, and unchanged hang/abnormal controls",
+  { tags: ["release-e2e"] },
+  () => {
+    const repoRoot = resolve(
+      fileURLToPath(new URL("../../..", import.meta.url)),
+    );
+    const cliBin = join(repoRoot, "apps", "cli", "dist", "main.js");
+
+    function runCli(
+      args: readonly string[],
+      env: NodeJS.ProcessEnv,
+      cwd: string,
+      timeoutMs = 30_000,
+    ): Promise<{
+      readonly code: number;
+      readonly stdout: string;
+      readonly stderr: string;
+      readonly json: Record<string, unknown> | null;
+    }> {
+      return new Promise((resolveRun, rejectRun) => {
+        const child = spawn(process.execPath, [cliBin, ...args], {
+          cwd,
+          env,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        child.stdout.on("data", (d: Buffer) => out.push(d));
+        child.stderr.on("data", (d: Buffer) => err.push(d));
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          rejectRun(new Error(`CLI timed out: ${args.join(" ")}`));
+        }, timeoutMs);
+        timer.unref();
+        child.on("error", (e) => {
+          clearTimeout(timer);
+          rejectRun(e);
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          const stdout = Buffer.concat(out).toString("utf8");
+          const stderr = Buffer.concat(err).toString("utf8");
+          let json: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(stdout) as unknown;
+            if (parsed && typeof parsed === "object") {
+              json = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // ignore non-JSON
+          }
+          resolveRun({ code: code ?? 1, stdout, stderr, json });
+        });
+      });
+    }
+
+    async function buildProbeCar(
+      work: string,
+      name: string,
+      script: string,
+      env: NodeJS.ProcessEnv,
+    ): Promise<string> {
+      const dir = join(work, `app-${name}`);
+      await mkdir(join(dir, "resources"), { recursive: true });
+      await writeFile(join(dir, "resources", "app.cjs"), script);
+      await writeFile(
+        join(dir, ".bundle-type.yaml"),
+        JSON.stringify(appSchema),
+      );
+      await writeFile(
+        join(dir, ".bundle.yaml"),
+        `title: ${name}\ndescription: Probe ${name}\nentry: app.json\ntype: .bundle-type.yaml\n`,
+      );
+      await writeFile(
+        join(dir, "app.json"),
+        JSON.stringify({ name, version: "0.1.0", entry: "resources/app.cjs" }),
+      );
+      const carPath = join(work, `${name}.car`);
+      const res = await runCli(
+        ["bundle", "build", dir, "--output", carPath, "--no-import", "--json"],
+        env,
+        work,
+      );
+      expect(res.code, res.stderr).toBe(0);
+      return carPath;
+    }
+
+    it(
+      "closes the second of two independent inert Apps gracefully with PID death, history, removable record, no duplicate mount, and preserves hang/abnormal controls",
+      { timeout: 120_000 },
+      async () => {
+        const work = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-bug026-e2e-"),
+        );
+        const home = join(work, "home");
+        const stateDir = join(work, "state");
+        const storeDir = join(work, "store");
+        await mkdir(home, { recursive: true });
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          APPDATA: join(home, "AppData", "Roaming"),
+          LOCALAPPDATA: join(home, "AppData", "Local"),
+          XDG_CONFIG_HOME: join(home, ".config"),
+          XDG_DATA_HOME: join(home, ".local", "share"),
+          XDG_STATE_HOME: join(home, ".local", "state"),
+          IPAB_STATE_DIR: stateDir,
+          IPAB_STORE_DIR: storeDir,
+          IPAB_NO_OPEN_BROWSER: "1",
+          IPAB_DAEMON_AUTOSTART: "1",
+        };
+        delete env.VITEST;
+        delete env.TASK_CONTENT_CONFIG;
+        delete env.NODE_V8_COVERAGE;
+
+        try {
+          const makeMcpScript = (shutdownBody: string) => `
+(async () => {
+  ipab.onShutdownRequest(() => (${shutdownBody}));
+  const ch = await ipab.openChannel("ipab.mcp");
+  ch.onMessage((msg) => {
+    if (!msg || typeof msg !== "object" || !("id" in msg)) return;
+    if (msg.method === "initialize") {
+      void ch.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "probe", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      void ch.send({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+    } else if (msg.method === "resources/list") {
+      void ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+    }
+  });
+})();
+`;
+          const acceptCar = await buildProbeCar(
+            work,
+            "probe-accept",
+            makeMcpScript(
+              "{ accepted: true, finalize: () => { setTimeout(() => process.exit(0), 20); } }",
+            ),
+            env,
+          );
+          const hangCar = await buildProbeCar(
+            work,
+            "probe-hang",
+            `const _keepAlive = setInterval(() => {}, 60_000);\n` +
+              makeMcpScript("{ accepted: true }"),
+            env,
+          );
+          const abnormalCar = await buildProbeCar(
+            work,
+            "probe-abnormal",
+            makeMcpScript(
+              "{ accepted: true, finalize: () => { setTimeout(() => process.exit(7), 20); } }",
+            ),
+            env,
+          );
+
+          expect(
+            (
+              await runCli(
+                ["app", "set", "probe-accept", acceptCar, "--json"],
+                env,
+                work,
+              )
+            ).code,
+          ).toBe(0);
+          expect(
+            (
+              await runCli(
+                ["app", "set", "probe-hang", hangCar, "--json"],
+                env,
+                work,
+              )
+            ).code,
+          ).toBe(0);
+          expect(
+            (
+              await runCli(
+                ["app", "set", "probe-abnormal", abnormalCar, "--json"],
+                env,
+                work,
+              )
+            ).code,
+          ).toBe(0);
+
+          // Launch two independent accepting probes; close probe 2 first
+          const p1 = await runCli(
+            ["exec", "--no-browser", "--json", "probe-accept"],
+            env,
+            work,
+          );
+          expect(p1.code, p1.stderr).toBe(0);
+          const sid1 = String(p1.json?.sessionId);
+
+          const p2 = await runCli(
+            ["exec", "--no-browser", "--json", "probe-accept"],
+            env,
+            work,
+          );
+          expect(p2.code, p2.stderr).toBe(0);
+          const sid2 = String(p2.json?.sessionId);
+          const show2Before = await runCli(
+            ["session", "show", sid2, "--json"],
+            env,
+            work,
+          );
+          const session2Before = show2Before.json?.session as
+            Record<string, unknown> | undefined;
+          const pid2 = Number(session2Before?.pid ?? show2Before.json?.pid);
+          expect(
+            Number.isInteger(pid2) && pid2 > 0,
+            show2Before.stdout || show2Before.stderr,
+          ).toBe(true);
+
+          const close2 = await runCli(
+            ["session", "close", sid2, "--json"],
+            env,
+            work,
+          );
+          expect(close2.code, close2.stderr || close2.stdout).toBe(0);
+          expect(close2.json?.status).toBe("finished");
+          expect(
+            (close2.json?.negotiation as Record<string, unknown> | undefined)
+              ?.outcome,
+          ).toBe("exited_gracefully");
+
+          // Verify PID 2 is dead, probe 1 is unaffected, and probe 2 is ended & removable
+          let pid2Alive = true;
+          try {
+            process.kill(pid2, 0);
+          } catch {
+            pid2Alive = false;
+          }
+          expect(pid2Alive).toBe(false);
+
+          const show1 = await runCli(
+            ["session", "show", sid1, "--json"],
+            env,
+            work,
+          );
+          const session1 = show1.json?.session as
+            Record<string, unknown> | undefined;
+          expect(["active", "detached"], `show1=${show1.stdout}`).toContain(
+            String(session1?.status ?? show1.json?.status),
+          );
+
+          const rm2 = await runCli(
+            ["session", "rm", sid2, "--yes", "--json"],
+            env,
+            work,
+          );
+          expect(rm2.code, rm2.stderr).toBe(0);
+
+          const close1 = await runCli(
+            ["session", "close", sid1, "--json"],
+            env,
+            work,
+          );
+          expect(close1.code, close1.stderr).toBe(0);
+
+          // Unchanged ACK-stay-alive hang control -> SESSION_CLOSE_TIMEOUT, timeoutPhase: process_exit, canForceKill: true
+          const hangLaunch = await runCli(
+            ["exec", "--no-browser", "--json", "probe-hang"],
+            env,
+            work,
+          );
+          expect(hangLaunch.code).toBe(0);
+          const hangSid = String(hangLaunch.json?.sessionId);
+          const hangClose = await runCli(
+            ["session", "close", hangSid, "--json"],
+            env,
+            work,
+          );
+          expect(hangClose.code).toBe(1);
+          expect(hangClose.json?.code).toBe("SESSION_CLOSE_TIMEOUT");
+          const hangDetails = hangClose.json?.details as
+            Record<string, unknown> | undefined;
+          expect(hangDetails?.canForceKill).toBe(true);
+          const hangNeg = hangDetails?.negotiation as
+            Record<string, unknown> | undefined;
+          expect(hangNeg?.timeoutPhase).toBe("process_exit");
+          expect(
+            (await runCli(["session", "kill", hangSid, "--json"], env, work))
+              .code,
+          ).toBe(0);
+
+          // Unchanged abnormal exit control -> non-zero exit reported cleanly
+          const abnLaunch = await runCli(
+            ["exec", "--no-browser", "--json", "probe-abnormal"],
+            env,
+            work,
+          );
+          expect(abnLaunch.code).toBe(0);
+          const abnSid = String(abnLaunch.json?.sessionId);
+          const abnClose = await runCli(
+            ["session", "close", abnSid, "--json"],
+            env,
+            work,
+          );
+          expect(abnClose.code).toBe(1);
+          expect(abnClose.json?.code).toBe("SESSION_EXITED_ABNORMALLY");
+        } finally {
+          await runCli(
+            ["daemon", "stop", "--force", "--json"],
+            env,
+            work,
+          ).catch(() => {});
+          await rm(work, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          }).catch(() => {});
+        }
+      },
+    );
   },
 );

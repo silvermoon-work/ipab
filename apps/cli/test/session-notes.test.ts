@@ -335,6 +335,7 @@ describe(
           kind: "channel",
           endpoint: createFakeChannel(),
         }),
+        processExited: new Promise(() => {}),
         exited: new Promise(() => {}),
         close: () => Promise.resolve(),
       });

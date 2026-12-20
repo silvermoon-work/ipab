@@ -39,6 +39,7 @@ import {
   type DaemonTelemetry,
 } from "./daemon-telemetry.js";
 import { HostError } from "./host-error.js";
+import { describeShutdownTimeoutPhase } from "./shutdown-negotiation.js";
 import { visibleOutputCid } from "./space-path.js";
 
 export const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
@@ -2893,12 +2894,13 @@ export class DaemonMcpServer {
           };
         }
         if (neg.outcome === "timed_out") {
+          const projection = describeShutdownTimeoutPhase(neg.timeoutPhase);
           return {
             isError: true,
             content: [
               {
                 type: "text",
-                text: `Session ${closed.sessionId} timed out during graceful shutdown (${neg.timeoutPhase ?? "unknown"}); host did not force kill. Retry or call session_kill to force terminate.`,
+                text: projection.mcpText(closed.sessionId),
               },
             ],
             structuredContent: {
@@ -2908,7 +2910,7 @@ export class DaemonMcpServer {
               timeoutPhase: neg.timeoutPhase,
               appReason: neg.appReason,
               appCode: neg.appCode,
-              canForceKill: true,
+              canForceKill: projection.canForceKill,
               negotiation: neg,
             },
           };

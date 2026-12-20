@@ -255,6 +255,22 @@ target URI write-back.
     (`{ baseCid, draftCid, remoteCid, updatedAt }`), allowing the user to
     restore (`restore_draft`) or discard (`discard_draft`) it. Successful `save`
     or explicit discard clears the local draft.
+  - **Shutdown negotiation budget, refusal, and recovery**:
+    - Non-force `ipab daemon stop` enforces a bounded **4 s negotiation + 2 s
+      exit** per-session budget (`min(5000, 4000) ms` for negotiation response
+      plus `min(3000, 2000) ms` for process exit). User-initiated
+      `ipab session close` uses **5 s negotiation + 3 s process exit** (plus one
+      bounded run-finalization window capped at the exit grace duration if the
+      child process has already exited while host cleanup is still finishing).
+    - If a dirty editor rejects shutdown or misses the negotiation cutoff
+      (`timeoutPhase: "negotiation_response"`), non-force `daemon stop` refuses
+      shutdown (`DAEMON_SHUTDOWN_REJECTED`, HTTP `409`, CLI exit `1`) without
+      force-killing the child, preserving the live editor and IPC channel and
+      never leaking an unconfirmed draft into final `outputCid`.
+    - Recovery: retry graceful close (`ipab session close <id>` or
+      `ipab daemon stop`), save explicitly via `session call <id> save`, or
+      force-terminate explicitly via `ipab session kill <id>` /
+      `ipab daemon stop --force`.
 
 ## Unified `save` (Checkpoint & Target CAS) and retention
 

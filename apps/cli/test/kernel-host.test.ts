@@ -1,4 +1,8 @@
-import type { ChildProcess, SpawnOptions } from "node:child_process";
+import {
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   access,
@@ -7,6 +11,7 @@ import {
   readFile,
   realpath,
   rm,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +21,7 @@ import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import {
   L1_KERNEL_PID_FILENAME,
+  L1_KERNEL_PID_LOCK_FILENAME,
   buildKernelArgs,
   clearKernelPidFile,
   createKernelClient,
@@ -624,6 +630,124 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
 
       clearKernelPidFile(stateDirDirect, 62_000);
       await expect(access(directPidPath)).rejects.toThrow(/ENOENT/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes l1-kernel.pid writes and conditional deletes across processes via exclusive lock", async () => {
+    const root = await mkdtemp(
+      path.join(await realpath(tmpdir()), "ipab-kernel-pidlock-"),
+    );
+    const stateDirRace = path.join(root, "race");
+    const stateDirTimeout = path.join(root, "timeout");
+    const stateDirStale = path.join(root, "stale");
+    await mkdir(stateDirRace, { recursive: true });
+    await mkdir(stateDirTimeout, { recursive: true });
+    await mkdir(stateDirStale, { recursive: true });
+
+    try {
+      // 1) Cross-process contention: another process holds l1-kernel.pid.lock while
+      //    taking over l1-kernel.pid (61002 -> 61999). clearKernelPidFile(61002) must
+      //    wait for the lock, re-read 61999, and preserve the winner PID file.
+      const racePidPath = path.join(stateDirRace, L1_KERNEL_PID_FILENAME);
+      const raceLockPath = path.join(stateDirRace, L1_KERNEL_PID_LOCK_FILENAME);
+      persistKernelPidFile(stateDirRace, 61_002);
+
+      const helperScript = `
+        const fs = require("node:fs");
+        const [lockPath, pidPath, winnerPid] = process.argv.slice(1);
+        const fd = fs.openSync(lockPath, "wx", 0o600);
+        fs.closeSync(fd);
+        process.stdout.write("LOCKED\\n");
+        setTimeout(() => {
+          fs.writeFileSync(pidPath, winnerPid + "\\n", "utf8");
+          fs.rmSync(lockPath, { force: true });
+        }, 80);
+      `;
+      const helper = spawn(
+        process.execPath,
+        ["-e", helperScript, raceLockPath, racePidPath, "61999"],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        helper.stdout.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("LOCKED")) {
+            resolve();
+          }
+        });
+        helper.once("error", reject);
+        helper.once("exit", (code) => {
+          if (!out.includes("LOCKED")) {
+            reject(
+              new Error(`Lock helper exited early with code ${String(code)}`),
+            );
+          }
+        });
+      });
+
+      clearKernelPidFile(stateDirRace, 61_002, {
+        lockTimeoutMs: 2_000,
+        retryIntervalMs: 10,
+      });
+
+      await new Promise<void>((resolve) => {
+        if (helper.exitCode !== null) {
+          resolve();
+          return;
+        }
+        helper.once("exit", () => {
+          resolve();
+        });
+      });
+
+      expect((await readFile(racePidPath, "utf8")).trim()).toBe("61999");
+      await expect(access(raceLockPath)).rejects.toThrow(/ENOENT/);
+
+      // 2) Active fresh lock timeout: clearKernelPidFile must NOT delete without acquiring lock.
+      const timeoutPidPath = path.join(stateDirTimeout, L1_KERNEL_PID_FILENAME);
+      const timeoutLockPath = path.join(
+        stateDirTimeout,
+        L1_KERNEL_PID_LOCK_FILENAME,
+      );
+      persistKernelPidFile(stateDirTimeout, 64_000);
+      await writeFile(timeoutLockPath, "held\n", "utf8");
+
+      clearKernelPidFile(stateDirTimeout, 64_000, {
+        lockTimeoutMs: 30,
+        staleLockMs: 5_000,
+        retryIntervalMs: 10,
+      });
+      expect((await readFile(timeoutPidPath, "utf8")).trim()).toBe("64000");
+
+      // 3) Stale lock recovery: an abandoned lock older than staleLockMs is reclaimed cleanly.
+      const stalePidPath = path.join(stateDirStale, L1_KERNEL_PID_FILENAME);
+      const staleLockPath = path.join(
+        stateDirStale,
+        L1_KERNEL_PID_LOCK_FILENAME,
+      );
+      await writeFile(staleLockPath, "abandoned\n", "utf8");
+      const past = new Date(Date.now() - 10_000);
+      await utimes(staleLockPath, past, past);
+
+      persistKernelPidFile(stateDirStale, 65_000, {
+        staleLockMs: 1_000,
+        lockTimeoutMs: 500,
+        retryIntervalMs: 5,
+      });
+      expect((await readFile(stalePidPath, "utf8")).trim()).toBe("65000");
+      await expect(access(staleLockPath)).rejects.toThrow(/ENOENT/);
+
+      clearKernelPidFile(stateDirStale, 65_000, {
+        staleLockMs: 1_000,
+        lockTimeoutMs: 500,
+        retryIntervalMs: 5,
+      });
+      await expect(access(stalePidPath)).rejects.toThrow(/ENOENT/);
+      await expect(access(staleLockPath)).rejects.toThrow(/ENOENT/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

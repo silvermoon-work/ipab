@@ -713,6 +713,165 @@ test("blocking 3a: in-flight prepare tracked across cleanup budget surfaces late
   }
 });
 
+test("blocking 3a-order: cleanup waits for in-flight prepare to settle before deleting registered rootDir so late mkdir cannot recreate it", async () => {
+  const registeredDirInBudget = await makeTempRoot("b3a-late-mkdir-in-budget-");
+  const registeredDirPastBudget = await makeTempRoot(
+    "b3a-late-mkdir-past-budget-",
+  );
+
+  try {
+    // 1) Root is registered BEFORE cleanup starts; prepare later executes mkdir + writeFile
+    //    inside cleanup budget. runTrackedScenarioCleanup must wait for prepare to settle
+    //    BEFORE deleting the registered rootDir so no recreated directory remains.
+    const trackerInBudget = createTempRootTracker();
+    const order = [];
+    await assert.rejects(
+      () =>
+        executeScenarioLifecycle({
+          scenarioId: "b3a-late-mkdir-after-register-in-budget",
+          budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 500 },
+          settleGraceMs: 20,
+          prepare: () =>
+            trackerInBudget.trackPrepare(async () => {
+              trackerInBudget.onRootCreated(registeredDirInBudget);
+              await new Promise((resolve) => setTimeout(resolve, 90));
+              const lateSubdir = path.join(
+                registeredDirInBudget,
+                "late-subdir",
+              );
+              await mkdir(lateSubdir, { recursive: true });
+              await writeFile(
+                path.join(lateSubdir, "marker.txt"),
+                "late-write\n",
+                "utf8",
+              );
+              order.push("prepare-late-mkdir-done");
+              return {};
+            }),
+          run: async () => {},
+          observe: async () => ({}),
+          invariants: () => {},
+          cleanup: (ctx, { signal }) =>
+            runTrackedScenarioCleanup({
+              ctx,
+              rootTracker: trackerInBudget,
+              cleanupBudgetMs: 500,
+              signal,
+              createFallbackOwnership: (dir) => {
+                const ownership = createProcessOwnership({
+                  stateDir: path.join(dir, "state"),
+                  rootDir: dir,
+                  execFn: makeHostNotRunningExecFn(),
+                });
+                return {
+                  cleanup: async (opts) => {
+                    order.push("primary-cleanup-delete");
+                    return ownership.cleanup(opts);
+                  },
+                };
+              },
+              createCleanupError: (msg, details) =>
+                new CleanupError(msg, details),
+            }),
+        }),
+      (err) => {
+        assert.ok(err instanceof ScenarioExecutionError);
+        assert.equal(err.report.failedPhase, "prepare");
+        assert.equal(err.report.cleanupError, null);
+        return true;
+      },
+    );
+    assert.deepEqual(order, [
+      "prepare-late-mkdir-done",
+      "primary-cleanup-delete",
+    ]);
+    await assert.rejects(() => access(registeredDirInBudget), /ENOENT/);
+
+    // 2) Root is registered BEFORE cleanup starts; prepare exceeds cleanup budget and
+    //    executes mkdir + writeFile AFTER cleanup exits. Cleanup must fail explicitly
+    //    with report.cleanupError (never ok: true), and background compensation must
+    //    delete the recreated directory once prepare finishes.
+    const trackerPastBudget = createTempRootTracker();
+    let releaseSlowPrepare = null;
+    const slowPrepareDone = new Promise((resolve) => {
+      releaseSlowPrepare = resolve;
+    });
+    await assert.rejects(
+      () =>
+        executeScenarioLifecycle({
+          scenarioId: "b3a-late-mkdir-after-register-past-budget",
+          budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 120 },
+          settleGraceMs: 20,
+          prepare: () =>
+            trackerPastBudget.trackPrepare(async () => {
+              trackerPastBudget.onRootCreated(registeredDirPastBudget);
+              await slowPrepareDone;
+              const lateSubdir = path.join(
+                registeredDirPastBudget,
+                "very-late-subdir",
+              );
+              await mkdir(lateSubdir, { recursive: true });
+              await writeFile(
+                path.join(lateSubdir, "marker.txt"),
+                "recreated-after-cleanup\n",
+                "utf8",
+              );
+              return {};
+            }),
+          run: async () => {},
+          observe: async () => ({}),
+          invariants: () => {},
+          cleanup: (ctx, { signal }) =>
+            runTrackedScenarioCleanup({
+              ctx,
+              rootTracker: trackerPastBudget,
+              cleanupBudgetMs: 120,
+              signal,
+              createFallbackOwnership: (dir) =>
+                createProcessOwnership({
+                  stateDir: path.join(dir, "state"),
+                  rootDir: dir,
+                  execFn: makeHostNotRunningExecFn(),
+                }),
+              createCleanupError: (msg, details) =>
+                new CleanupError(msg, details),
+            }),
+        }),
+      (err) => {
+        assert.ok(err instanceof ScenarioExecutionError);
+        assert.equal(err.report.failedPhase, "prepare");
+        assert.ok(err.report.cleanupError !== null);
+        assert.match(
+          String(err.report.cleanupError),
+          /In-flight prepare did not settle within cleanup budget/i,
+        );
+        return true;
+      },
+    );
+
+    releaseSlowPrepare();
+    const bgDeadline = Date.now() + 2_000;
+    let removedInBackground = false;
+    while (Date.now() < bgDeadline) {
+      try {
+        await access(registeredDirPastBudget);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } catch {
+        removedInBackground = true;
+        break;
+      }
+    }
+    assert.equal(
+      removedInBackground,
+      true,
+      "Background compensation must delete recreated rootDir after late prepare settles",
+    );
+  } finally {
+    await rm(registeredDirInBudget, { recursive: true, force: true });
+    await rm(registeredDirPastBudget, { recursive: true, force: true });
+  }
+});
+
 test("blocking 3b: invariants phase binds AbortSignal to ctx.execIpab so post-timeout calls reject without spawning", async () => {
   const rootDir = await makeTempRoot("b3b-invariants-");
   const stateDir = path.join(rootDir, "state");

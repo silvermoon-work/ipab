@@ -72,9 +72,14 @@ export interface TempRootTracker {
   trackPrepare: <T>(fnOrPromise: (() => Promise<T>) | Promise<T>) => Promise<T>;
   onRootCreated: (dir: string) => void;
   markCleanupStarted: () => string | null;
+  waitForPrepare: (options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }) => Promise<string[]>;
   waitForCompensations: (options?: {
     timeoutMs?: number;
     signal?: AbortSignal;
+    skipPrepareWait?: boolean;
   }) => Promise<string[]>;
   getRootDir: () => string | null;
   isCleanupStarted: () => boolean;

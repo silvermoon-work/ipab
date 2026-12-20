@@ -640,7 +640,9 @@ describe(
                 // Windows Named Pipes do not support OS-level half-close; destroy after
                 // flushing the truncated response so the peer observes EOF even with
                 // unread request bytes buffered on the paused server socket.
-                socket.destroy();
+                if (process.platform === "win32") {
+                  socket.destroy();
+                }
               },
             );
           });

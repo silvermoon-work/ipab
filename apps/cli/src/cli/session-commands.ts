@@ -370,14 +370,32 @@ export async function runSessionCommand(
         ...(viewUri !== undefined ? { viewUri } : {}),
       });
       let effectiveWebUrl = viewed.webUrl;
+      let isDaemonSessionUi = false;
       if (!effectiveWebUrl && viewed.browserHostPath) {
         const endpoint = await client.resolveEndpoint();
         effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${viewed.browserHostPath}`;
+        isDaemonSessionUi = true;
       }
       if (!parsed.options["no-browser"] && effectiveWebUrl) {
         try {
-          const { openBrowserSessionUrl } = await import("../daemon.js");
-          openBrowserSessionUrl(effectiveWebUrl, env);
+          if (isDaemonSessionUi) {
+            const { openBrowserSessionUrl } = await import("../daemon.js");
+            openBrowserSessionUrl(effectiveWebUrl, env);
+          } else {
+            const { openBrowserSessionUrl, openWebAppUrl } =
+              await import("../daemon.js");
+            if (
+              viewed.mode === "exec" &&
+              (viewed.status === "active" || viewed.status === "detached")
+            ) {
+              const endpoint = await client.resolveEndpoint();
+              openWebAppUrl(effectiveWebUrl, env, {
+                excludePort: endpoint.port,
+              });
+            } else {
+              openBrowserSessionUrl(effectiveWebUrl, env);
+            }
+          }
         } catch (cause) {
           const { message } = await import("../errors.js");
           io.err(`Warning: failed to open browser: ${message(cause)}`);
@@ -706,11 +724,18 @@ export async function runSessionCommand(
       const openBrowserIfNeeded = async (
         shouldOpen: boolean,
         webUrl: string | null,
+        kind: "daemon-session" | "web-app" = "daemon-session",
       ): Promise<void> => {
         if (!shouldOpen || !webUrl) return;
         try {
-          const { openBrowserSessionUrl } = await import("../daemon.js");
-          openBrowserSessionUrl(webUrl, env);
+          if (kind === "web-app") {
+            const { openWebAppUrl } = await import("../daemon.js");
+            const endpoint = await client.resolveEndpoint();
+            openWebAppUrl(webUrl, env, { excludePort: endpoint.port });
+          } else {
+            const { openBrowserSessionUrl } = await import("../daemon.js");
+            openBrowserSessionUrl(webUrl, env);
+          }
         } catch (cause) {
           const { message } = await import("../errors.js");
           io.err(`Warning: failed to open browser: ${message(cause)}`);
@@ -832,11 +857,22 @@ export async function runSessionCommand(
         openBrowser: false,
       });
       let effectiveWebUrl = launched.session.webUrl;
+      let isDaemonSessionUi = false;
       if (!effectiveWebUrl && launched.browserHostPath) {
         const endpoint = await client.resolveEndpoint();
         effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${launched.browserHostPath}`;
+        isDaemonSessionUi = true;
       }
-      await openBrowserIfNeeded(!execNoBrowser, effectiveWebUrl);
+      const isLiveWebAppUrl =
+        !isDaemonSessionUi &&
+        effectiveWebUrl !== null &&
+        (launched.session.status === "active" ||
+          launched.session.status === "detached");
+      await openBrowserIfNeeded(
+        !execNoBrowser,
+        effectiveWebUrl,
+        isLiveWebAppUrl ? "web-app" : "daemon-session",
+      );
 
       const basePayload = {
         sessionId: launched.session.sessionId,

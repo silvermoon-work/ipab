@@ -285,7 +285,8 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   private readonly getDaemonPortFn: (() => number | null) | undefined;
 
-  private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
+  private readonly openBrowserUrlFn:
+    ((url: string, kind?: "daemon-session" | "web-app") => void) | undefined;
 
   private readonly getRunRecord:
     ((runId: string) => RunRecord | undefined) | undefined;

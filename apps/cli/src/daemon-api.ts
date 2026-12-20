@@ -25,7 +25,7 @@ import {
   type ConfigValue,
 } from "./config.js";
 import { createPlatformProcessMemorySampler } from "./process-memory.js";
-import { openBrowserSessionUrl } from "./daemon.js";
+import { openBrowserSessionUrl, openWebAppUrl } from "./daemon.js";
 import {
   DEFAULT_EMBED_LIMITS_CONFIG,
   IPAB_EMBED_CAPABILITY,
@@ -1605,8 +1605,12 @@ export class DaemonService {
         const run = this.activeRuns.get(child);
         if (run) run.cas = null;
       },
-      openBrowserUrl: (url) => {
-        openBrowserSessionUrl(url, this.env);
+      openBrowserUrl: (url, kind = "daemon-session") => {
+        if (kind === "web-app") {
+          openWebAppUrl(url, this.env, { excludePort: this.daemonPort });
+        } else {
+          openBrowserSessionUrl(url, this.env);
+        }
       },
       onDiagnostic: (text) => {
         this.diagnostic?.(text);

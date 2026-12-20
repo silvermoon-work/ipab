@@ -536,7 +536,7 @@ stdout／stderr 流失败或诊断接收器抛错同样失败，先停止自有�
 `pnpm typecheck`、`pnpm build`。生成的 `pnpm-workspace.yaml` 仅允许
 esbuild 必需的安装脚本，不全局开放第三方生命周期脚本。
 与 Node 模板相同，项目声明 `packageManager: pnpm@12.29.0` 和
-`@ipab/cli@0.1.0-rc.5` 开发依赖，安装后无需手动 approve 或链接 CLI 即可构建。
+`@ipab/cli@0.2.0-rc.0` 开发依赖，安装后无需手动 approve 或链接 CLI 即可构建。
 
 ```powershell
 ipab template render web-app my-web-app --param webAppDependency=0.1.0-rc.2
@@ -545,13 +545,17 @@ npm install
 npm run build -- --no-import
 ipab bundle import .\dist\app.car
 ipab exec <返回的App CID>
-# 只打印 URL，不自动打开浏览器：
+# 只返回 webUrl，不自动打开浏览器：
 ipab exec --no-browser <返回的App CID>
 ```
 
-运行后默认用系统浏览器打开本机 URL，也始终向 stderr 报告该 URL。
-`--no-browser` 关闭框架的自动打开行为，适用于 SSH／无桌面环境；
-打开失败明确报告并保留服务，可手动访问 URL。
+Web App 模板关闭 SDK 自建浏览器行为（`openBrowser: false`），在回环监听器就绪后
+通过一次性 `ipab.web/v1` 通道向宿主报告监听端口并关闭通道句柄；宿主仅构造规范的
+`http://127.0.0.1:<port>/` 作为会话 `webUrl`（并拒绝与 Daemon 端口冲突）。
+浏览器打开归属 IPAB 宿主统一管理：`ipab exec` 默认仅打开一次返回的 `webUrl`，
+`--no-browser` 关闭自动打开（适用于 SSH／无桌面环境），MCP/HTTP 仅在显式传入
+`openBrowser: true` 时打开；打开失败明确发出警告并保留活跃会话，可手动访问返回的
+`webUrl` 或通过 `ipab session view <sessionId>` 查看。
 前端 Vite 产物与 Node 后端在同一 App Bundle，
 运行不需要 Vite dev server 或 node_modules。前端与后端分开构建、通过框架通信；
 IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 Viewer／Task 业务。

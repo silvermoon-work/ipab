@@ -43,6 +43,7 @@ export const IPAB_CHANNEL_NAME_PATTERN =
 export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
 export const IPAB_STATIC_CHANNEL_NAME = "ipab.static" as const;
 export const IPAB_EMBED_CHANNEL_NAME = "ipab.embed/v1" as const;
+export const IPAB_WEB_CHANNEL_NAME = "ipab.web/v1" as const;
 export const IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS = 128;
 export const IPAB_RETENTION_REQUEST_ID_MAX_CHARS = 128;
 export const IPAB_SHUTDOWN_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -344,6 +345,28 @@ export function validateChannelPayload(
     message,
     byteLength,
   };
+}
+
+export interface IpabWebChannelMetadata {
+  readonly port: number;
+}
+
+export function isIpabWebChannelMetadata(
+  value: unknown,
+): value is IpabWebChannelMetadata {
+  if (!isPlainObject(value)) return false;
+  if (Object.getOwnPropertySymbols(value).length > 0) return false;
+  const ownNames = Object.getOwnPropertyNames(value);
+  if (ownNames.length !== 1 || ownNames[0] !== "port") return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "port") return false;
+  const port = value.port;
+  return (
+    typeof port === "number" &&
+    Number.isSafeInteger(port) &&
+    port >= 1 &&
+    port <= 65535
+  );
 }
 
 export function isRpcRequestFrame(value: unknown): value is RpcRequestFrame {

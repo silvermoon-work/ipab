@@ -15,6 +15,8 @@ import {
 import {
   IPAB_MCP_CHANNEL_NAME,
   IPAB_RETENTION_REQUEST_ID_MAX_CHARS,
+  IPAB_WEB_CHANNEL_NAME,
+  isIpabWebChannelMetadata,
   isRetentionReleaseFrame,
   isRetentionSetFrame,
   isShutdownResponseFrame,
@@ -95,6 +97,7 @@ export function startInProcessManagedApp(
   options: {
     readonly sessionId: string;
     readonly openBrowser?: boolean;
+    readonly daemonPort?: number | null;
     readonly graceMs: number;
     readonly onDiagnostic: (text: string) => void;
     readonly extraChannels?: ReadonlyMap<string, KernelChannelHandler>;
@@ -769,11 +772,47 @@ export function startInProcessManagedApp(
   }
 
   if (useContextServer) {
+    let primaryInterface: "mcp" | "web" | null = null;
+    const isLiveChildForStartup = (): boolean =>
+      child.connected !== false &&
+      !finalizeStarted &&
+      !processExitSettled &&
+      cancellation === 0 &&
+      !fatalError &&
+      child.exitCode === null &&
+      child.signalCode === null;
+
+    const claimPrimaryInterface = (
+      kind: "mcp" | "web",
+      signal: AbortSignal,
+    ): void => {
+      if (signal.aborted || !isLiveChildForStartup()) {
+        throw new IpabAbiError(
+          "OPERATION_ABORTED",
+          `Cannot open primary "${kind}" interface for an inactive or cancelled session.`,
+        );
+      }
+      if (primaryInterface === kind) {
+        throw new IpabAbiError(
+          "CHANNEL_ALREADY_OPEN",
+          `Primary "${kind}" interface has already been opened for this session.`,
+        );
+      }
+      if (primaryInterface !== null) {
+        throw new IpabAbiError(
+          "CHANNEL_FORBIDDEN",
+          `Cannot open "${kind}" interface after "${primaryInterface}" primary interface has already been claimed.`,
+        );
+      }
+      primaryInterface = kind;
+    };
+
     const channels = new Map<string, KernelChannelHandler>([
       [
         IPAB_MCP_CHANNEL_NAME,
         {
           onOpen(endpoint, ctx) {
+            claimPrimaryInterface("mcp", ctx.signal);
             mcpChannelEndpoint = endpoint;
             resolveReady({
               kind: "channel",
@@ -784,9 +823,41 @@ export function startInProcessManagedApp(
         },
       ],
     ]);
+    if (prepared.origin === "exec") {
+      channels.set(IPAB_WEB_CHANNEL_NAME, {
+        onOpen(_endpoint, ctx) {
+          if (!isIpabWebChannelMetadata(ctx.metadata)) {
+            throw new IpabAbiError(
+              "CHANNEL_PAYLOAD_INVALID",
+              "Web readiness metadata must be a plain object with only a valid port (1-65535).",
+            );
+          }
+          if (
+            typeof options.daemonPort === "number" &&
+            options.daemonPort > 0 &&
+            ctx.metadata.port === options.daemonPort
+          ) {
+            throw new IpabAbiError(
+              "CHANNEL_PAYLOAD_INVALID",
+              "Web readiness port must not match the daemon port.",
+            );
+          }
+          claimPrimaryInterface("web", ctx.signal);
+          resolveReady({
+            version: 1,
+            interfaces: {
+              web: { url: `http://127.0.0.1:${String(ctx.metadata.port)}/` },
+            },
+          });
+        },
+      });
+    }
     if (options.extraChannels) {
       for (const [channelName, channelHandler] of options.extraChannels) {
-        if (!channels.has(channelName)) {
+        if (
+          !channels.has(channelName) &&
+          channelName !== IPAB_WEB_CHANNEL_NAME
+        ) {
           channels.set(channelName, channelHandler);
         }
       }

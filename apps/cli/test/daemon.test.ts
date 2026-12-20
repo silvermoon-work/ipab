@@ -664,12 +664,16 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
   });
 
   it("validates browser session URLs, suppresses browser launch in test/headless env, and spawns when enabled", async () => {
-    const { openBrowserSessionUrl } = await import("../src/daemon.js");
+    const { isCanonicalWebAppRootUrl, openBrowserSessionUrl, openWebAppUrl } =
+      await import("../src/daemon.js");
     expect(() => {
       openBrowserSessionUrl("https://evil.example/ui/sessions/s1");
     }).toThrow("non-loopback");
     expect(() => {
       openBrowserSessionUrl("http://127.0.0.1:4321/other");
+    }).toThrow("non-loopback");
+    expect(() => {
+      openBrowserSessionUrl("http://127.0.0.1:4321/");
     }).toThrow("non-loopback");
 
     openBrowserSessionUrl("http://127.0.0.1:4321/ui/sessions/s1", {
@@ -687,6 +691,46 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     openBrowserSessionUrl("http://127.0.0.1:4321/ui/sessions/s1", {});
     expect(mocks.spawn).toHaveBeenCalledOnce();
     expect(fakeChild.unref).toHaveBeenCalledOnce();
+
+    // Strict narrow Web App root URL validation and opening
+    expect(isCanonicalWebAppRootUrl("http://127.0.0.1:1/")).toBe(true);
+    expect(isCanonicalWebAppRootUrl("http://127.0.0.1:4321/")).toBe(true);
+    expect(isCanonicalWebAppRootUrl("http://127.0.0.1:65535/")).toBe(true);
+    for (const invalidWebUrl of [
+      "http://127.0.0.1:0/",
+      "http://127.0.0.1:04321/",
+      "http://127.0.0.1:65536/",
+      "http://127.0.0.1:4321",
+      "http://127.0.0.1:4321/ui/sessions/s1",
+      "http://127.0.0.1:4321/?token=abc",
+      "http://127.0.0.1:4321/#hash",
+      "http://user:pass@127.0.0.1:4321/",
+      "http://localhost:4321/",
+      "https://127.0.0.1:4321/",
+      "https://evil.example/",
+    ]) {
+      expect(isCanonicalWebAppRootUrl(invalidWebUrl)).toBe(false);
+      expect(() => {
+        openWebAppUrl(invalidWebUrl, {});
+      }).toThrow("non-loopback Web App root URL");
+    }
+
+    expect(() => {
+      openWebAppUrl("http://127.0.0.1:4321/", {}, { excludePort: 4321 });
+    }).toThrow("daemon port");
+
+    mocks.spawn.mockClear();
+    openWebAppUrl("http://127.0.0.1:4321/", { IPAB_NO_OPEN_BROWSER: "1" });
+    openWebAppUrl("http://127.0.0.1:4321/", { VITEST: "true" });
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    const webChild = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockReturnValueOnce(
+      webChild as unknown as ChildProcess.ChildProcess,
+    );
+    openWebAppUrl("http://127.0.0.1:4322/", {}, { excludePort: 4321 });
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+    expect(webChild.unref).toHaveBeenCalledOnce();
   });
 
   it("covers browser host, /v1, /mcp routing, token redaction, and idle shutdown", async () => {

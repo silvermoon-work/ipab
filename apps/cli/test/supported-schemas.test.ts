@@ -4,11 +4,26 @@ import { memoryTree } from "@ipab/bundle-builder";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
+  blockLength,
+  createWriter,
+  headerLength,
+} from "@ipld/car/buffer-writer";
+import {
   buildSupportedSchemas,
   readSupportedSchemaBlocks,
   readSupportedSchemas,
 } from "../src/supported-schemas.js";
-import { schemaCar } from "./helpers.js";
+
+function schemaCar(
+  roots: readonly CID[],
+  blocks: readonly { cid: CID; bytes: Uint8Array }[],
+): Uint8Array {
+  let size = headerLength({ roots: [...roots] });
+  for (const block of blocks) size += blockLength(block);
+  const writer = createWriter(new ArrayBuffer(size), { roots: [...roots] });
+  for (const block of blocks) writer.write(block);
+  return writer.close();
+}
 
 it(
   "bounds source counts, individual bytes and aggregate Schema work",

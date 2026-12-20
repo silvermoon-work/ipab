@@ -1,7 +1,6 @@
 import { isBuiltinReference } from "./builtin-uri.js";
 import { syntax } from "./host-error.js";
-import { relativePath } from "./space-path.js";
-import { parseFsReadTarget } from "./swarm-fs-path.js";
+import { relativePath } from "./path-tools.js";
 
 export function formalName(name: string): string {
   relativePath(name);
@@ -13,18 +12,19 @@ export function parseNameReference(
   reference: string,
 ): { swarm?: string; name: string } | undefined {
   if (/^name:/i.test(reference))
-    syntax("name: is unsupported; use ipab://ALIAS/PATH.");
+    syntax("name: is unsupported; use a tree path (/path) or ipfs://<cid>.");
   if (!/^ipab:/i.test(reference)) return undefined;
-  const parsed = parseFsReadTarget(reference, {
-    allowRoot: true,
-    allowTrailingSlash: false,
-    allowEmpty: false,
-  });
-  if (parsed.mode !== "swarm") syntax("Invalid IPAB URI.");
-  return {
-    ...(parsed.swarm !== undefined ? { swarm: parsed.swarm } : {}),
-    name: parsed.path,
-  };
+  const match = /^ipab:\/\/([^/]+)\/?(.*)$/i.exec(reference);
+  if (!match) syntax("Invalid IPAB URI.");
+  const swarm = decodeURIComponent(match[1]!);
+  const rawPath = match[2] ?? "";
+  const name = rawPath
+    ? rawPath
+        .split("/")
+        .map((seg) => decodeURIComponent(seg))
+        .join("/")
+    : "";
+  return { swarm, name };
 }
 
 export function formatNameReference(swarm: string, name: string): string {

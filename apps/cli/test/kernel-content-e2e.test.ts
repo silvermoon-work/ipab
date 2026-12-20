@@ -1,0 +1,270 @@
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  appInspect,
+  appList,
+  appRm,
+  appSet,
+  bindingList,
+  bindingResolve,
+  bindingRm,
+  bindingSet,
+  bundleImportKernel,
+  bundleInspectKernel,
+  fsCat,
+  fsGet,
+  fsLs,
+  fsRm,
+  fsSet,
+  fsStat,
+} from "../src/kernel-content.js";
+import { ensureKernel, type KernelHandle } from "../src/kernel-host.js";
+
+describe(
+  "kernel-content real ipab-kernel e2e",
+  { tags: ["release-e2e"] },
+  () => {
+    it(
+      "verifies fs set/ls/stat/cat/get, probe deduplication, CAS conflicts, fs rm, and /ipab/{apps,bindings}",
+      { timeout: 60_000 },
+      async () => {
+        const root = await mkdtemp(
+          path.join(await realpath(tmpdir()), "ipab-content-e2e-"),
+        );
+        const stateDir = path.join(root, "state");
+        const workDir = path.join(root, "work");
+        await mkdir(workDir, { recursive: true });
+
+        let handle: KernelHandle | null = null;
+        try {
+          handle = await ensureKernel({ stateDir, mode: "managed" });
+          const { client } = handle;
+
+          // 1. Single file: fs set -> fs ls / fs stat / fs cat / fs get
+          const helloFile = path.join(workDir, "hello.txt");
+          const helloContent = "Hello IPAB 0.3.0 Kernel!\n";
+          await writeFile(helloFile, helloContent, "utf8");
+
+          const setFileRes = await fsSet(client, "/notes/hello.txt", helloFile);
+          expect(setFileRes.path).toBe("/notes/hello.txt");
+          expect(setFileRes.cid).toMatch(/^bafy/);
+
+          const statFile = await fsStat(client, {
+            root: null,
+            path: "/notes/hello.txt",
+          });
+          expect(statFile.kind).toBe("file");
+          expect(statFile.cid).toBe(setFileRes.cid);
+          expect(statFile.size).toBe(Buffer.byteLength(helloContent, "utf8"));
+
+          const lsRoot = await fsLs(
+            client,
+            { root: null, path: "/" },
+            { recursive: true },
+          );
+          expect(lsRoot.entries.map((e) => e.path)).toContain(
+            "notes/hello.txt",
+          );
+
+          const catFile = await fsCat(client, {
+            root: null,
+            path: "/notes/hello.txt",
+          });
+          expect(Buffer.from(catFile.bytes).toString("utf8")).toBe(
+            helloContent,
+          );
+
+          const downloadedFile = path.join(workDir, "downloaded-hello.txt");
+          const getFileRes = await fsGet(
+            client,
+            { root: null, path: "/notes/hello.txt" },
+            { output: downloadedFile },
+          );
+          expect(getFileRes.filesWritten).toBe(1);
+          expect(await readFile(downloadedFile, "utf8")).toBe(helloContent);
+
+          // 2. Content Bundle directory: fs set -> fs stat / fs cat --entry / fs get / bundle inspect
+          const bundleDir = path.join(workDir, "guide-bundle");
+          await mkdir(path.join(bundleDir, "assets"), { recursive: true });
+          await writeFile(
+            path.join(bundleDir, ".bundle.yaml"),
+            'title: "Kernel Guide"\ndescription: "Real kernel bundle test"\nentry: "README.md"\ntype: ".bundle-type.yaml"\n',
+          );
+          await writeFile(
+            path.join(bundleDir, ".bundle-type.yaml"),
+            'contentType: "text/markdown"\n',
+          );
+          await writeFile(
+            path.join(bundleDir, "README.md"),
+            "# Kernel Guide\nHello from UnixFS v1!\n",
+          );
+          await writeFile(
+            path.join(bundleDir, "assets", "note.txt"),
+            "nested asset payload",
+          );
+
+          const setBundleRes = await fsSet(client, "/docs/guide", bundleDir);
+          expect(setBundleRes.upload).not.toBeNull();
+          expect(setBundleRes.upload!.uploadedBlocks).toBeGreaterThan(0);
+
+          const statBundle = await fsStat(client, {
+            root: null,
+            path: "/docs/guide",
+          });
+          expect(statBundle.kind).toBe("bundle");
+          expect(statBundle.isBundle).toBe(true);
+          expect(statBundle.cid).toBe(setBundleRes.cid);
+          expect(statBundle.manifest?.title).toBe("Kernel Guide");
+          expect(statBundle.manifest?.entry).toBe("README.md");
+          expect(statBundle.tid).toMatch(/^bafyre/);
+
+          const catEntry = await fsCat(
+            client,
+            { root: null, path: "/docs/guide" },
+            { entry: true },
+          );
+          expect(Buffer.from(catEntry.bytes).toString("utf8")).toBe(
+            "# Kernel Guide\nHello from UnixFS v1!\n",
+          );
+
+          const extractedDir = path.join(workDir, "extracted-guide");
+          const getBundleRes = await fsGet(
+            client,
+            { root: null, path: "/docs/guide" },
+            { output: extractedDir },
+          );
+          expect(getBundleRes.kind).toBe("bundle");
+          expect(getBundleRes.filesWritten).toBe(4);
+          expect(
+            await readFile(path.join(extractedDir, "README.md"), "utf8"),
+          ).toBe("# Kernel Guide\nHello from UnixFS v1!\n");
+          expect(
+            await readFile(
+              path.join(extractedDir, "assets", "note.txt"),
+              "utf8",
+            ),
+          ).toBe("nested asset payload");
+
+          const inspected = await bundleInspectKernel(client, {
+            root: null,
+            path: "/docs/guide",
+          });
+          expect(inspected.cid).toBe(setBundleRes.cid);
+          expect(inspected.schemaCid).toBe(statBundle.tid);
+          expect(inspected.validation.entry?.status).toBe("schema-absent");
+
+          // 3. Re-importing identical subtree hits content.probe "complete" (0 blocks uploaded)
+          const reimport = await bundleImportKernel(client, bundleDir);
+          expect(reimport.cid).toBe(setBundleRes.cid);
+          expect(reimport.uploadedBlocks).toBe(0);
+          expect(reimport.skippedComplete).toBe(1);
+
+          // 4. CAS conflict tests: absent conflict, stale expect, stale expectedHead, concurrent race
+          await expect(
+            fsSet(client, "/notes/hello.txt", helloFile),
+          ).rejects.toMatchObject({ code: "CONFLICT" });
+
+          const wrongCid = setBundleRes.cid;
+          await expect(
+            fsSet(client, "/notes/hello.txt", helloFile, { expect: wrongCid }),
+          ).rejects.toMatchObject({ code: "CONFLICT" });
+
+          await expect(
+            fsSet(client, "/notes/stale-head.txt", helloFile, {
+              expectedHead: setFileRes.previousHead,
+            }),
+          ).rejects.toMatchObject({ code: "CONFLICT" });
+
+          // Concurrent CAS race on the same new path: exactly 1 succeeds, 1 fails with CONFLICT
+          const fileA = path.join(workDir, "race-a.txt");
+          const fileB = path.join(workDir, "race-b.txt");
+          await writeFile(fileA, "winner-a", "utf8");
+          await writeFile(fileB, "winner-b", "utf8");
+
+          const raceResults = await Promise.allSettled([
+            fsSet(client, "/race/slot", fileA),
+            fsSet(client, "/race/slot", fileB),
+          ]);
+          const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+          const rejected = raceResults.filter((r) => r.status === "rejected");
+          expect(fulfilled).toHaveLength(1);
+          expect(rejected).toHaveLength(1);
+          expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+            code: "CONFLICT",
+          });
+
+          // Existing file untouched after all conflict attempts
+          const verifyUnchanged = await fsCat(client, {
+            root: null,
+            path: "/notes/hello.txt",
+          });
+          expect(Buffer.from(verifyUnchanged.bytes).toString("utf8")).toBe(
+            helloContent,
+          );
+
+          // 5. App & Binding catalog on /ipab/apps and /ipab/bindings via real DAG links
+          const appSetRes = await appSet(client, "guide-viewer", bundleDir);
+          expect(appSetRes.path).toBe("/ipab/apps/guide-viewer");
+
+          const apps = await appList(client);
+          expect(apps.map((a) => a.name)).toContain("guide-viewer");
+
+          const inspectedApp = await appInspect(client, "guide-viewer");
+          expect(inspectedApp.cid).toBe(setBundleRes.cid);
+          expect(inspectedApp.title).toBe("Kernel Guide");
+
+          const tid = statBundle.tid!;
+          const bindRes = await bindingSet(client, tid, "guide-viewer");
+          expect(bindRes.path).toBe(`/ipab/bindings/${tid}`);
+          expect(bindRes.cid).toBe(setBundleRes.cid);
+
+          const bindings = await bindingList(client);
+          expect(bindings).toEqual([
+            {
+              schemaCid: tid,
+              path: `/ipab/bindings/${tid}`,
+              appCid: setBundleRes.cid,
+              kind: "bundle",
+            },
+          ]);
+
+          const resolved = await bindingResolve(client, "/docs/guide");
+          expect(resolved.schemaCid).toBe(tid);
+          expect(resolved.appCid).toBe(setBundleRes.cid);
+
+          await bindingRm(client, tid);
+          expect(await bindingList(client)).toHaveLength(0);
+
+          await appRm(client, "guide-viewer");
+          expect(await appList(client)).toHaveLength(0);
+
+          // 6. fs rm atomic removal
+          const rmRes = await fsRm(client, "/notes/hello.txt", {
+            expect: setFileRes.cid,
+          });
+          expect(rmRes.path).toBe("/notes/hello.txt");
+          await expect(
+            fsStat(client, { root: null, path: "/notes/hello.txt" }),
+          ).rejects.toMatchObject({ code: "NOT_FOUND" });
+        } finally {
+          await handle?.stop();
+          await rm(root, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+  },
+);

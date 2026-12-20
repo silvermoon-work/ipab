@@ -33,14 +33,6 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    "./swarm-state/contract": {
-      "types": "./dist/swarm-state-contract.d.ts",
-      "import": "./dist/swarm-state-contract.js"
-    },
-    "./swarm-state": {
-      "types": "./dist/swarm-state.d.ts",
-      "import": "./dist/swarm-state.js"
-    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"

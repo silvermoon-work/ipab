@@ -1,12 +1,11 @@
 # Bundle runtime
 
-The `0.2.0-rc.0` candidate uses the current Bundle and Swarm Root contracts.
-Node >=22.20.0 is unchanged. Historical Scope/Variable clients and retired
-Bundle subpaths are not part of the current public API.
-
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
 single-block type definitions. Callers own the block resolver/Store. There is no
 upload, pinning, network schema resolution or Schema Bundle directory.
+Historical Scope/Variable clients and retired Bundle subpaths (including the
+removed `@ipab/bundle/swarm-state` and `@ipab/bundle/open` subpaths) are not
+part of the current public API.
 
 On Windows, `@ipab/hub-protocol/node/protected-files` runs PowerShell ACL checks
 and protection with hidden console windows, including batch checks. Account-only
@@ -16,28 +15,12 @@ that account inheritable FullControl; it does not repair permissions.
 `saveProtected` creates files exclusively under that verified directory and
 inherits its ACL instead of rewriting the new file's ACL.
 
-Local and self-hosted Hub Swarms use content-addressed Artifacts and the current
-Name/publication contracts. See [Local Swarm](../../docs/local-swarm.md) and
-[self-hosted Hub](../../docs/self-hosted-hub.md).
-
 Open App target and draft contracts, including `OpenTargetDescriptor` and
 `OpenPendingDraftDescriptor`, are defined by `@ipab/app-protocol`. Trusted Apps
-consume an exact content Bundle CID over the `ipab.mcp` channel and use the
-host-managed target/draft methods. The retired `@ipab/bundle/open` endpoint
-discovery API and stdout `OpenDescriptor` are not supported. See
-[Standard Open App](../../docs/open-app.md) and the recommended
+consume an exact content Bundle CID over the `ipab.mcp` channel. The retired
+`@ipab/bundle/open` endpoint discovery API and stdout `OpenDescriptor` are not
+supported. See [Standard Open App](../../docs/open-app.md) and the recommended
 [`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk).
-
-`@ipab/bundle/swarm-state` shares the Swarm Root Bundle type (`swarmRootType`),
-its lazy encoded schema (`getSwarmRootSchema()`),
-`parseSwarmRootState(unknown)`, and `resolveSwarmRootPaths` with CLI and browser
-consumers. Swarm Root Bundles are identified by `SWARM_ROOT_SCHEMA_CID` without
-a redundant numeric version field. The root contains exactly `appPath`,
-`bindingPath`, `skillPath` and `templatePath`, each a safe current-Swarm Name
-path; Config URLs and `registryPath` are not part of the contract. The
-`@ipab/bundle/swarm-state/contract` subpath provides the same parser, interfaces
-and type descriptors without schema encoding; neither subpath uses top-level
-await. See [Swarm State](../../docs/swarm-meta.md).
 
 ## Instance manifest and pure type
 
@@ -82,10 +65,8 @@ schema:
   any declared schema is checked, but entry data validation is unsupported.
   Parser selection ignores case but does not strip MIME parameters;
   parameterized MIME is legal and currently reports `unsupported`.
-- Entry data is supplied by the author or a general Template Bundle. Schema
-  annotations such as `default` never generate or mutate it.
-  `ipab template render TEMPLATE NAME [DIR]` renders Template Bundles;
-  `bundle init` has been removed.
+- Entry data is supplied by the author. Schema annotations such as `default`
+  never generate or mutate it; `bundle init` has been removed.
 
 The pure type object is directly encoded as canonical DAG-CBOR with a
 CIDv1/DAG-CBOR/SHA-256 identity. That CID is the Schema-to-App registration key.
@@ -249,5 +230,4 @@ and special `x-content-ref` interpretation remain removed.
 
 The split changes canonical type bytes and therefore all existing type CIDs.
 Rebuild definitions and all embedded supported-schema CARs, then explicitly
-update pins/registrations. Template parameter `default` values are separate and
-remain supported.
+update pins/registrations.

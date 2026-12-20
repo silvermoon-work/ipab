@@ -1,0 +1,613 @@
+import { KernelApiError, type KernelClient } from "@ipab/kernel-client";
+import { describe, expect, it, vi } from "vitest";
+import {
+  ActivityManagerError,
+  computeInstanceKey,
+  L1ActivityManager,
+} from "../src/l1-activity-manager.js";
+import { L1Store } from "../src/l1-store.js";
+
+function createMockActivityKernel(
+  options: {
+    startDelayMs?: number;
+    trusted?: boolean;
+    trustError?: Error;
+    requestError?: Error;
+  } = {},
+) {
+  let sessionSeq = 0;
+  const started: { sessionId: string; appCid: string; argv: string[] }[] = [];
+  const stopped: string[] = [];
+  const killed: string[] = [];
+  const notified: { sessionId: string; data: string }[] = [];
+
+  const client: Pick<KernelClient, "session" | "trust"> = {
+    trust: {
+      inspect: vi.fn(),
+      install: vi.fn(),
+      apply: vi.fn(),
+      list: vi.fn(),
+      evaluate: vi.fn(() => {
+        if (options.trustError) return Promise.reject(options.trustError);
+        return Promise.resolve({
+          trusted: options.trusted ?? true,
+          epoch: "1",
+          barrier: "bar-1",
+        });
+      }),
+    },
+    session: {
+      inspect: vi.fn(),
+      list: vi.fn(),
+      start: vi.fn(async (req: { appCid: string; argv: readonly string[] }) => {
+        if (options.startDelayMs) {
+          await new Promise((r) => setTimeout(r, options.startDelayMs));
+        }
+        sessionSeq += 1;
+        const sessionId = `act-sess-${String(sessionSeq)}`;
+        started.push({
+          sessionId,
+          appCid: req.appCid,
+          argv: [...req.argv],
+        });
+        return {
+          cursor: `boot-1:${String(sessionSeq)}`,
+          process: {
+            sessionId,
+            appCid: req.appCid,
+            argv: [...req.argv],
+            startedAt: "2026-12-20T00:00:00.000Z",
+            state: { kind: "running" as const },
+          },
+        };
+      }),
+      stop: vi.fn((req: { sessionId: string }) => {
+        stopped.push(req.sessionId);
+        return Promise.resolve({
+          cursor: "boot-1:50",
+          process: {
+            sessionId: req.sessionId,
+            appCid: "bafyapp1",
+            argv: [],
+            startedAt: "2026-12-20T00:00:00.000Z",
+            state: {
+              kind: "exited" as const,
+              endedAt: "2026-12-20T00:01:00.000Z",
+              exit: { kind: "code" as const, code: 0 },
+            },
+          },
+        });
+      }),
+      kill: vi.fn((req: { sessionId: string }) => {
+        killed.push(req.sessionId);
+        return Promise.resolve({
+          cursor: "boot-1:51",
+          process: {
+            sessionId: req.sessionId,
+            appCid: "bafyapp1",
+            argv: [],
+            startedAt: "2026-12-20T00:00:00.000Z",
+            state: {
+              kind: "exited" as const,
+              endedAt: "2026-12-20T00:01:00.000Z",
+              exit: { kind: "killed" as const },
+            },
+          },
+        });
+      }),
+      request: vi.fn((req: { payload: { data: string } }) => {
+        if (options.requestError) return Promise.reject(options.requestError);
+        return Promise.resolve({ data: req.payload.data });
+      }),
+      notify: vi.fn((req: { sessionId: string; payload: { data: string } }) => {
+        notified.push({ sessionId: req.sessionId, data: req.payload.data });
+        return Promise.resolve({});
+      }),
+      readLogs: vi.fn(() =>
+        Promise.resolve({
+          first: "0",
+          next: "5",
+          end: "5",
+          data: Buffer.from("hello", "utf8").toString("base64url"),
+          cursor: "boot-1:52",
+        }),
+      ),
+    },
+  };
+
+  return { client, started, stopped, killed, notified };
+}
+
+function grantForAllNewActivities(
+  store: L1Store,
+  appCid = "bafyapp1",
+  argv: readonly string[] = [],
+) {
+  // Wrap createActivity to auto-issue a matching active launch grant for unit/mock tests.
+  const origCreate = store.createActivity.bind(store);
+  store.createActivity = (input) => {
+    const act = origCreate(input);
+    store.createLaunchGrant({
+      ownerKind: "activity",
+      ownerId: act.activityId,
+      deviceId: "dev-1",
+      appCid: input.appCid || appCid,
+      argv,
+      contractVersion: "1",
+      approvedEpoch: "1",
+      approvedBarrier: "bar-1",
+    });
+    return act;
+  };
+}
+
+describe(
+  "l1-activity-manager instance keys, coalescing, leases, LRU eviction, and single 5s exit",
+  { tags: ["mock"] },
+  () => {
+    it("computes deterministic instance keys and rejects singleton + forceNew", async () => {
+      expect(
+        computeInstanceKey({
+          workspaceHash: "ws1",
+          mode: "singleton",
+          stableAppIdentity: "app-a",
+        }),
+      ).toBe("singleton:ws1:app-a");
+      expect(
+        computeInstanceKey({
+          workspaceHash: "ws1",
+          mode: "target",
+          stableAppIdentity: "app-a",
+          canonicalTargetIdentity: "/docs/a.md",
+        }),
+      ).toBe("target:ws1:app-a:/docs/a.md");
+
+      const store = new L1Store(":memory:");
+      const mock = createMockActivityKernel();
+      const mgr = new L1ActivityManager({
+        store,
+        client: mock.client,
+        workspaceHash: "ws1",
+        deviceId: "dev-1",
+      });
+      try {
+        await expect(
+          mgr.open({ appCid: "bafyapp1", singleton: true, forceNew: true }),
+        ).rejects.toMatchObject({
+          code: "SINGLETON_FORCE_NEW_REJECTED",
+        });
+        await expect(mgr.open({ appCid: "   " })).rejects.toMatchObject({
+          code: "INVALID_INPUT",
+        });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("coalesces concurrent open calls on the same target key and supports reuse/resume/independent", async () => {
+      const store = new L1Store(":memory:");
+      store.bindWorkspace({
+        stateHash: "ws1",
+        deviceId: "dev-1",
+        workbenchRunId: "wb-1",
+        kernelBoot: "boot-1",
+      });
+      grantForAllNewActivities(store);
+
+      const mock = createMockActivityKernel({ startDelayMs: 30 });
+      const mgr = new L1ActivityManager({
+        store,
+        client: mock.client,
+        workspaceHash: "ws1",
+        deviceId: "dev-1",
+      });
+
+      try {
+        // Two concurrent opens on the same target coalesce into ONE session.start
+        const [r1, r2] = await Promise.all([
+          mgr.open({
+            appCid: "bafyapp1",
+            targetId: "/docs/spec.md",
+            participantId: "p1",
+          }),
+          mgr.open({
+            appCid: "bafyapp1",
+            targetId: "/docs/spec.md",
+            participantId: "p2",
+          }),
+        ]);
+        expect(mock.started).toHaveLength(1);
+        expect(r1.activityId).toBe(r2.activityId);
+        expect(r1.sessionId).toBe("act-sess-1");
+        expect(r1.attachmentId).not.toBe(r2.attachmentId);
+        expect([r1.disposition, r2.disposition].sort()).toEqual([
+          "created",
+          "reused",
+        ]);
+
+        // Sequential open reuses running session
+        const r3 = await mgr.open({
+          appCid: "bafyapp1",
+          targetId: "/docs/spec.md",
+          participantId: "p3",
+        });
+        expect(r3.disposition).toBe("reused");
+        expect(r3.activityId).toBe(r1.activityId);
+        expect(mock.started).toHaveLength(1);
+
+        // Explicit suspend uses L0 session.stop (single 5s window), then open resumes same activityId
+        await mgr.suspend(r1.activityId);
+        expect(mock.stopped).toEqual(["act-sess-1"]);
+        expect(mgr.inspect(r1.activityId).activity.lifecycle).toBe("stopped");
+
+        const resumed = await mgr.open({
+          appCid: "bafyapp1",
+          targetId: "/docs/spec.md",
+          participantId: "p4",
+        });
+        expect(resumed.disposition).toBe("resumed");
+        expect(resumed.activityId).toBe(r1.activityId);
+        expect(resumed.sessionId).toBe("act-sess-2");
+
+        // Independent multi-instance via forceNew creates a separate activityId
+        const indep = await mgr.open({
+          appCid: "bafyapp1",
+          targetId: "/docs/spec.md",
+          forceNew: true,
+          participantId: "p5",
+        });
+        expect(indep.disposition).toBe("created");
+        expect(indep.activityId).not.toBe(r1.activityId);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("manages independent participant leases, expiry pruning, and background LRU eviction with tie-breaking", async () => {
+      let nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+      const store = new L1Store(":memory:", {
+        now: () => new Date(nowMs).toISOString(),
+      });
+      store.bindWorkspace({
+        stateHash: "ws1",
+        deviceId: "dev-1",
+        workbenchRunId: "wb-1",
+        kernelBoot: "boot-1",
+      });
+      grantForAllNewActivities(store);
+
+      const mock = createMockActivityKernel();
+      const mgr = new L1ActivityManager({
+        store,
+        client: mock.client,
+        workspaceHash: "ws1",
+        deviceId: "dev-1",
+        leaseTtlMs: 45_000,
+        maxBackgroundActivities: 2,
+        backgroundIdleTtlMs: 30 * 60 * 1_000,
+        maxConcurrentEvictions: 2,
+        now: () => nowMs,
+      });
+
+      try {
+        // Open 3 independent activities
+        const a1 = await mgr.open({
+          appCid: "bafyapp1",
+          forceNew: true,
+          participantId: "u1",
+        });
+        nowMs += 1_000;
+        const a2 = await mgr.open({
+          appCid: "bafyapp1",
+          forceNew: true,
+          participantId: "u2",
+        });
+        nowMs += 1_000;
+        const a3 = await mgr.open({
+          appCid: "bafyapp1",
+          forceNew: true,
+          participantId: "u3",
+        });
+
+        // Attach a second participant to a1; detaching u1 keeps a1 attached!
+        const a1Second = mgr.attach(a1.activityId, "u1-second");
+        const detach1 = mgr.detach(a1.attachmentId);
+        expect(detach1.remainingAttachments).toBe(1);
+        expect(mgr.inspect(a1.activityId).activity.linkState).toBe("attached");
+
+        // Heartbeat extends lease
+        nowMs += 15_000;
+        const hb = mgr.heartbeat(a1Second.attachmentId);
+        expect(Date.parse(hb.expiresAt)).toBe(nowMs + 45_000);
+
+        // Detaching last participant transitions to detached/idle
+        const detach2 = mgr.detach(a1Second.attachmentId);
+        expect(detach2.remainingAttachments).toBe(0);
+        expect(mgr.inspect(a1.activityId).activity.linkState).toBe("detached");
+        expect(mgr.inspect(a1.activityId).activity.lifecycle).toBe("idle");
+
+        // Let a2 and a3 leases expire (> 45s)
+        nowMs += 50_000;
+        const pruned = mgr.pruneExpiredLeases();
+        expect(pruned.prunedCount).toBeGreaterThanOrEqual(2);
+        expect(pruned.detachedActivityIds).toContain(a2.activityId);
+        expect(pruned.detachedActivityIds).toContain(a3.activityId);
+
+        // Now all 3 are detached running; maxBackgroundActivities=2 -> oldest (a2, since a1 had heartbeat later!) evicted via session.stop
+        const evicted = await mgr.evictBackgroundLru();
+        expect(evicted.evictedActivityIds).toEqual([a2.activityId]);
+        expect(mock.stopped).toContain(a2.sessionId);
+
+        // Proxy calls: request, notify, readLogs on running activity a3
+        const reqRes = await mgr.request(a3.activityId, { data: "cGluZw" });
+        expect(reqRes.data).toBe("cGluZw");
+        expect(mgr.inspect(a3.activityId).activity.operationState).toBe("idle");
+
+        await mgr.notify(a3.activityId, { data: "bm90aWZ5" });
+        expect(mock.notified).toHaveLength(1);
+
+        const logs = await mgr.readLogs(a3.activityId);
+        expect(Buffer.from(logs.data, "base64url").toString("utf8")).toBe(
+          "hello",
+        );
+
+        // Explicit kill uses L0 session.kill
+        await mgr.kill(a3.activityId, { reason: "trust_revoke" });
+        expect(mock.killed).toContain(a3.sessionId);
+        expect(mgr.inspect(a3.activityId).activity.lifecycle).toBe(
+          "blocked_trust",
+        );
+
+        // shutdownAll stops remaining running activity a1 via session.stop
+        await mgr.shutdownAll();
+        expect(mock.stopped).toContain(a1.sessionId);
+        expect(mgr.list()).toHaveLength(3);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("handles trust denial, trust unavailable, and missing activity/attachment error paths", async () => {
+      const store = new L1Store(":memory:");
+      grantForAllNewActivities(store);
+
+      const deniedMock = createMockActivityKernel({ trusted: false });
+      const mgrDenied = new L1ActivityManager({
+        store,
+        client: deniedMock.client,
+        workspaceHash: "ws1",
+        deviceId: "dev-1",
+      });
+
+      try {
+        await expect(
+          mgrDenied.open({ appCid: "bafyapp1", forceNew: true }),
+        ).rejects.toMatchObject({ code: "TRUST_DENIED" });
+
+        const unavailMock = createMockActivityKernel({
+          trustError: new KernelApiError({
+            code: "trust.unavailable",
+            message: "offline",
+            httpStatus: 503,
+            detail: null,
+          }),
+        });
+        const mgrUnavail = new L1ActivityManager({
+          store,
+          client: unavailMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+        await expect(
+          mgrUnavail.open({ appCid: "bafyapp1", forceNew: true }),
+        ).rejects.toMatchObject({ code: "TRUST_UNAVAILABLE" });
+
+        expect(() => mgrDenied.inspect("missing")).toThrow(
+          ActivityManagerError,
+        );
+        expect(() => mgrDenied.heartbeat("missing")).toThrow(
+          ActivityManagerError,
+        );
+        expect(() => mgrDenied.detach("missing")).toThrow(ActivityManagerError);
+        await expect(
+          mgrDenied.request("missing", { data: "AA" }),
+        ).rejects.toThrow(ActivityManagerError);
+
+        // Request error marks operationState='failed', and stopped activity rejects request/notify
+        const failReqMock = createMockActivityKernel({
+          requestError: new Error("rpc timeout"),
+        });
+        const mgrReq = new L1ActivityManager({
+          store,
+          client: failReqMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+          maxBackgroundActivities: 8,
+          backgroundIdleTtlMs: 1_000,
+        });
+        const opened = await mgrReq.open({
+          appCid: "bafyapp1",
+          forceNew: true,
+          participantId: "p-req",
+        });
+        await expect(
+          mgrReq.request(opened.activityId, { data: "AA" }),
+        ).rejects.toThrow(/rpc timeout/);
+        expect(mgrReq.inspect(opened.activityId).activity.operationState).toBe(
+          "failed",
+        );
+
+        // Detach and suspend -> notify/request fail with SESSION_NOT_RUNNING
+        mgrReq.detach(opened.attachmentId);
+        await mgrReq.suspend(opened.activityId);
+        await expect(
+          mgrReq.request(opened.activityId, { data: "AA" }),
+        ).rejects.toMatchObject({ code: "SESSION_NOT_RUNNING" });
+        await expect(
+          mgrReq.notify(opened.activityId, { data: "AA" }),
+        ).rejects.toMatchObject({ code: "SESSION_NOT_RUNNING" });
+        // Suspending or killing an already-stopped activity is idempotent
+        await mgrReq.suspend(opened.activityId);
+        await mgrReq.kill(opened.activityId);
+        expect(() => mgrReq.attach(opened.activityId, "   ")).toThrow(
+          ActivityManagerError,
+        );
+
+        // Idle TTL eviction when detached >= backgroundIdleTtlMs even if count <= maxBackground
+        let nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+        const idleStore = new L1Store(":memory:", {
+          now: () => new Date(nowMs).toISOString(),
+        });
+        grantForAllNewActivities(idleStore);
+        const idleMock = createMockActivityKernel();
+        const mgrIdle = new L1ActivityManager({
+          store: idleStore,
+          client: idleMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+          maxBackgroundActivities: 8,
+          backgroundIdleTtlMs: 10_000,
+          now: () => nowMs,
+        });
+        try {
+          const idleAct = await mgrIdle.open({
+            appCid: "bafyapp1",
+            forceNew: true,
+            participantId: "p-idle",
+          });
+          mgrIdle.detach(idleAct.attachmentId);
+          nowMs += 15_000;
+          const evictedIdle = await mgrIdle.evictBackgroundLru();
+          expect(evictedIdle.evictedActivityIds).toContain(idleAct.activityId);
+
+          // Singleton mode reuses the same instance across opens
+          const s1 = await mgrIdle.open({
+            appCid: "bafyapp1",
+            singleton: true,
+            participantId: "p-s1",
+          });
+          const s2 = await mgrIdle.open({
+            appCid: "bafyapp1",
+            singleton: true,
+            participantId: "p-s2",
+          });
+          expect(s1.activityId).toBe(s2.activityId);
+          expect(s2.disposition).toBe("reused");
+
+          // Transport error on session.start -> startUnknown (sessionId=null, processState='starting')
+          const lostMock = createMockActivityKernel();
+          lostMock.client.session.start = vi
+            .fn()
+            .mockRejectedValue(new Error("transport reset"));
+          const mgrLost = new L1ActivityManager({
+            store: idleStore,
+            client: lostMock.client,
+            workspaceHash: "ws1",
+            deviceId: "dev-1",
+          });
+          const lostOpened = await mgrLost.open({
+            appCid: "bafyapp1",
+            forceNew: true,
+          });
+          expect(lostOpened.sessionId).toBeNull();
+          expect(
+            mgrLost.inspect(lostOpened.activityId).activity.processState,
+          ).toBe("starting");
+
+          // session.stop error marks linkState='degraded' and rethrows
+          const errStopMock = createMockActivityKernel();
+          errStopMock.client.session.stop = vi
+            .fn()
+            .mockRejectedValue(new Error("stop timeout"));
+          const mgrErrStop = new L1ActivityManager({
+            store: idleStore,
+            client: errStopMock.client,
+            workspaceHash: "ws1",
+            deviceId: "dev-1",
+          });
+          await expect(mgrErrStop.suspend(s1.activityId)).rejects.toThrow(
+            /stop timeout/,
+          );
+          expect(mgrErrStop.inspect(s1.activityId).activity.linkState).toBe(
+            "degraded",
+          );
+
+          // session.notFound on session.stop cleanly marks exited without throwing
+          const nfStopMock = createMockActivityKernel();
+          nfStopMock.client.session.stop = vi.fn().mockRejectedValue(
+            new KernelApiError({
+              code: "session.notFound",
+              message: "already gone",
+              httpStatus: 404,
+              detail: null,
+            }),
+          );
+          const mgrNfStop = new L1ActivityManager({
+            store: idleStore,
+            client: nfStopMock.client,
+            workspaceHash: "ws1",
+            deviceId: "dev-1",
+          });
+          const nfOpen = await mgrNfStop.open({
+            appCid: "bafyapp1",
+            forceNew: true,
+          });
+          await mgrNfStop.suspend(nfOpen.activityId);
+          expect(mgrNfStop.inspect(nfOpen.activityId).activity.lifecycle).toBe(
+            "stopped",
+          );
+
+          // LRU tie-breaking by activityId ASC when lastInteractionAt is identical
+          const tieA = await mgrIdle.open({
+            appCid: "bafyapp1",
+            forceNew: true,
+          });
+          const tieB = await mgrIdle.open({
+            appCid: "bafyapp1",
+            forceNew: true,
+          });
+          mgrIdle.detach(tieA.attachmentId);
+          mgrIdle.detach(tieB.attachmentId);
+          const sameTs = new Date(nowMs - 20_000).toISOString();
+          idleStore.updateActivity(tieA.activityId, {
+            lastInteractionAt: sameTs,
+          });
+          idleStore.updateActivity(tieB.activityId, {
+            lastInteractionAt: sameTs,
+          });
+          const tieEvicted = await mgrIdle.evictBackgroundLru();
+          expect(tieEvicted.evictedActivityIds).toHaveLength(2);
+
+          // LRU race guard: if a new attachment arrives while eviction awaits lock, eviction is skipped
+          const raceAct = await mgrIdle.open({
+            appCid: "bafyapp1",
+            forceNew: true,
+            signal: AbortSignal.timeout(5_000),
+          });
+          mgrIdle.detach(raceAct.attachmentId);
+          idleStore.updateActivity(raceAct.activityId, {
+            lastInteractionAt: new Date(nowMs - 20_000).toISOString(),
+          });
+          const origListAtt = idleStore.listActiveAttachments.bind(idleStore);
+          let injected = false;
+          idleStore.listActiveAttachments = (aid: string, iso?: string) => {
+            if (aid === raceAct.activityId && !injected) {
+              injected = true;
+              mgrIdle.attach(raceAct.activityId, "late-arriver");
+            }
+            return origListAtt(aid, iso);
+          };
+          const raceEvicted = await mgrIdle.evictBackgroundLru();
+          expect(raceEvicted.evictedActivityIds).not.toContain(
+            raceAct.activityId,
+          );
+          idleStore.listActiveAttachments = origListAtt;
+        } finally {
+          idleStore.close();
+        }
+      } finally {
+        store.close();
+      }
+    });
+  },
+);

@@ -1,0 +1,482 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import * as dagPb from "@ipld/dag-pb";
+import { KernelApiError, type KernelClient } from "@ipab/kernel-client";
+import { UnixFS } from "ipfs-unixfs";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import { describe, expect, it, vi } from "vitest";
+import { runCli, type IO } from "../src/cli.js";
+import { parse } from "../src/cli/parse.js";
+import {
+  fsLs,
+  fsRm,
+  fsSet,
+  fsStat,
+  normalizeKernelPath,
+  parseKernelTarget,
+  uploadCarWithProbe,
+} from "../src/kernel-content.js";
+
+function createTestIO(): {
+  io: IO;
+  stdout: string[];
+  stderr: string[];
+  bytes: Buffer[];
+} {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const bytes: Buffer[] = [];
+  const io: IO = {
+    out(text) {
+      stdout.push(text);
+    },
+    outBytes(chunk) {
+      bytes.push(Buffer.from(chunk));
+    },
+    err(text) {
+      stderr.push(text);
+    },
+    tty: false,
+    stdoutIsTty: false,
+    confirm: () => Promise.resolve(false),
+  };
+  return { io, stdout, stderr, bytes };
+}
+
+async function makeRawBlock(
+  text: string,
+): Promise<{ cid: CID; bytes: Uint8Array }> {
+  const bytes = Buffer.from(text, "utf8");
+  const cid = CID.createV1(0x55, await sha256.digest(bytes));
+  return { cid, bytes };
+}
+
+async function makeDirBlock(
+  links: { name: string; cid: CID; size: number }[],
+): Promise<{ cid: CID; bytes: Uint8Array }> {
+  const bytes = dagPb.encode(
+    dagPb.prepare({
+      Data: new UnixFS({ type: "directory" }).marshal(),
+      Links: links.map((l) => ({ Name: l.name, Hash: l.cid, Tsize: l.size })),
+    }),
+  );
+  const cid = CID.createV1(dagPb.code, await sha256.digest(bytes));
+  return { cid, bytes };
+}
+
+describe(
+  "kernel-content path & CLI parser unit tests",
+  { tags: ["unit"] },
+  () => {
+    it("normalizes valid kernel paths and rejects unsafe segments", () => {
+      expect(normalizeKernelPath("")).toBe("/");
+      expect(normalizeKernelPath("/")).toBe("/");
+      expect(normalizeKernelPath("docs/guide/")).toBe("/docs/guide");
+      expect(normalizeKernelPath("/a/b/c")).toBe("/a/b/c");
+      expect(() => normalizeKernelPath("/", { allowRoot: false })).toThrow(
+        "must not be the root",
+      );
+      expect(() => normalizeKernelPath("/a/../b")).toThrow(
+        "Invalid path segment",
+      );
+      expect(() => normalizeKernelPath("/a/./b")).toThrow(
+        "Invalid path segment",
+      );
+      expect(() => normalizeKernelPath("/a\\b")).toThrow("Invalid kernel path");
+      expect(() => normalizeKernelPath("/a\0b")).toThrow("Invalid kernel path");
+      expect(() => normalizeKernelPath("/a/\x01b")).toThrow(
+        "control characters",
+      );
+    });
+
+    it("parses tree paths, ipfs:// URIs, and bare CIDs", () => {
+      const sampleCid =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+      expect(parseKernelTarget()).toEqual({ root: null, path: "/" });
+      expect(parseKernelTarget("/docs/readme.md")).toEqual({
+        root: null,
+        path: "/docs/readme.md",
+      });
+      expect(parseKernelTarget(`ipfs://${sampleCid}`)).toEqual({
+        root: sampleCid,
+        path: "/",
+      });
+      expect(parseKernelTarget(`ipfs://${sampleCid}/sub/file.txt`)).toEqual({
+        root: sampleCid,
+        path: "/sub/file.txt",
+      });
+      expect(parseKernelTarget(sampleCid)).toEqual({
+        root: sampleCid,
+        path: "/",
+      });
+      expect(() => parseKernelTarget("ipab://local/docs")).toThrow(
+        "Unsupported URI scheme",
+      );
+    });
+
+    it("rejects removed swarm and store commands and validates CAS flags", () => {
+      expect(() => parse(["swarm", "list"])).toThrow('Unknown command "swarm"');
+      expect(() => parse(["store", "gc"])).toThrow('Unknown command "store"');
+      expect(() => parse(["store", "usage"])).toThrow(
+        'Unknown command "store"',
+      );
+
+      const sampleCid =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+      expect(() =>
+        parse(["fs", "set", "/a", "./a", "--replace", "--expect", sampleCid]),
+      ).toThrow("mutually exclusive");
+
+      const parsedSet = parse([
+        "fs",
+        "set",
+        "/a",
+        "./a",
+        "--expect",
+        sampleCid,
+        "--json",
+      ]);
+      expect(parsedSet.path).toBe("fs set");
+      expect(parsedSet.flags.json).toBe(true);
+      expect(parsedSet.options.expect).toBe(sampleCid);
+    });
+  },
+);
+
+describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
+  it("uploadCarWithProbe skips complete subtrees and uploads only missing blocks", async () => {
+    const leafA = await makeRawBlock("leaf-a");
+    const leafB = await makeRawBlock("leaf-b");
+    const dir = await makeDirBlock([
+      { name: "a", cid: leafA.cid, size: leafA.bytes.length },
+      { name: "b", cid: leafB.cid, size: leafB.bytes.length },
+    ]);
+    const blocks = new Map<string, Uint8Array>([
+      [dir.cid.toString(), dir.bytes],
+      [leafA.cid.toString(), leafA.bytes],
+      [leafB.cid.toString(), leafB.bytes],
+    ]);
+
+    // Case 1: Root is already complete -> 0 bytes uploaded
+    const probeComplete = vi.fn(() =>
+      Promise.resolve({
+        states: ["complete" as const],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      }),
+    );
+    const uploadCarSpy = vi.fn(() =>
+      Promise.resolve({
+        cid: dir.cid.toString(),
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      }),
+    );
+    const mockClientComplete = {
+      content: { probe: probeComplete },
+      uploadCar: uploadCarSpy,
+    } as unknown as KernelClient;
+
+    const skipped = await uploadCarWithProbe(
+      mockClientComplete,
+      dir.cid,
+      blocks,
+    );
+    expect(skipped.uploadedBlocks).toBe(0);
+    expect(skipped.skippedComplete).toBe(1);
+    expect(uploadCarSpy).not.toHaveBeenCalled();
+
+    // Case 2: Root is partial, leafA is complete, leafB is missing -> only leafB uploaded
+    const probePartial = vi.fn(({ cids }: { cids: string[] }) =>
+      Promise.resolve({
+        states: cids.map((c) => {
+          if (c === dir.cid.toString()) return "partial" as const;
+          if (c === leafA.cid.toString()) return "complete" as const;
+          return "missing" as const;
+        }),
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      }),
+    );
+    const uploadCarDelta = vi.fn(() =>
+      Promise.resolve({
+        cid: dir.cid.toString(),
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      }),
+    );
+    const mockClientPartial = {
+      content: { probe: probePartial },
+      uploadCar: uploadCarDelta,
+    } as unknown as KernelClient;
+
+    const delta = await uploadCarWithProbe(mockClientPartial, dir.cid, blocks);
+    expect(delta.uploadedBlocks).toBe(1);
+    expect(delta.skippedComplete).toBe(1);
+    expect(uploadCarDelta).toHaveBeenCalledTimes(1);
+  });
+
+  it("uploadCarWithProbe handles concurrent race where root is partial and all children become complete (ISS-005)", async () => {
+    const child = await makeRawBlock("race-child");
+    const dir = await makeDirBlock([
+      { name: "child.txt", cid: child.cid, size: child.bytes.byteLength },
+    ]);
+    const blocks = new Map<string, Uint8Array>([
+      [dir.cid.toString(), dir.bytes],
+      [child.cid.toString(), child.bytes],
+    ]);
+
+    // Case 1: Re-probe confirms root is now complete -> 0-block upload avoided.
+    const probeReprobeComplete = vi
+      .fn()
+      .mockResolvedValueOnce({
+        states: ["partial"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["complete"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["complete"],
+        protectedUntil: "2026-12-20T04:05:00.000Z",
+      });
+    const uploadNever = vi.fn();
+    const clientVerified = {
+      content: { probe: probeReprobeComplete },
+      uploadCar: uploadNever,
+    } as unknown as KernelClient;
+
+    const verified = await uploadCarWithProbe(clientVerified, dir.cid, blocks);
+    expect(verified.cid).toBe(dir.cid.toString());
+    expect(verified.uploadedBlocks).toBe(0);
+    expect(verified.protectedUntil).toBe("2026-12-20T04:05:00.000Z");
+    expect(uploadNever).not.toHaveBeenCalled();
+
+    // Case 2: Re-probe still not complete -> falls back to uploading full closure (never 0-block CAR).
+    const probeReprobeStillPartial = vi
+      .fn()
+      .mockResolvedValueOnce({
+        states: ["partial"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["complete"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      })
+      .mockResolvedValueOnce({
+        states: ["partial"],
+        protectedUntil: "2026-12-20T04:00:00.000Z",
+      });
+    const uploadFallback = vi.fn(() =>
+      Promise.resolve({
+        cid: dir.cid.toString(),
+        protectedUntil: "2026-12-20T04:10:00.000Z",
+      }),
+    );
+    const clientFallback = {
+      content: { probe: probeReprobeStillPartial },
+      uploadCar: uploadFallback,
+    } as unknown as KernelClient;
+
+    const fallback = await uploadCarWithProbe(clientFallback, dir.cid, blocks);
+    expect(fallback.cid).toBe(dir.cid.toString());
+    expect(fallback.uploadedBlocks).toBe(2);
+    expect(fallback.protectedUntil).toBe("2026-12-20T04:10:00.000Z");
+    expect(uploadFallback).toHaveBeenCalledTimes(1);
+  });
+
+  it("fsLs follows ABI §4.2 pagination continuation and filters hidden entries", async () => {
+    const dirCid =
+      "bafybeid24s36f4da6pfcadpyzmnqgg5fscrbygy7x46hjenre73uttiykm";
+    const listMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        rootCid: dirCid,
+        cid: dirCid,
+        entries: [
+          { name: ".hidden", cid: "bafybeihidden", kind: "file" },
+          { name: "alpha", cid: "bafybeialpha", kind: "file" },
+        ],
+        next: "alpha",
+      })
+      .mockResolvedValueOnce({
+        rootCid: dirCid,
+        cid: dirCid,
+        entries: [{ name: "beta", cid: "bafybeibeta", kind: "file" }],
+        next: null,
+      });
+
+    const client = { content: { list: listMock } } as unknown as KernelClient;
+    const res = await fsLs(client, { root: null, path: "/" });
+    expect(res.entries.map((e) => e.name)).toEqual(["alpha", "beta"]);
+    expect(listMock).toHaveBeenNthCalledWith(
+      2,
+      { target: { root: dirCid, path: "/" }, after: "alpha", limit: 1024 },
+      undefined,
+    );
+  });
+
+  it("maps content.pathConflict and content.notFound to typed HostError codes", async () => {
+    const sampleCid =
+      "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+    const client = {
+      content: {
+        inspect: vi.fn(() =>
+          Promise.reject(
+            new KernelApiError({
+              code: "content.notFound",
+              message: "path missing",
+              httpStatus: 404,
+              detail: null,
+            }),
+          ),
+        ),
+        commit: vi.fn(() =>
+          Promise.reject(
+            new KernelApiError({
+              code: "content.pathConflict",
+              message: "expect mismatch",
+              httpStatus: 409,
+              detail: { kind: "path", index: 0, actual: sampleCid },
+            }),
+          ),
+        ),
+      },
+    } as unknown as KernelClient;
+
+    await expect(
+      fsStat(client, { root: null, path: "/missing" }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(fsSet(client, "/exists", sampleCid)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(
+      fsRm(client, "/exists", { expect: sampleCid }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  it("runs CLI commands with injected KernelClient and local config/help/version", async () => {
+    const sampleCid =
+      "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+    const tmp = await mkdtemp(join(tmpdir(), "ipab-cli-unit-"));
+    try {
+      const localFile = join(tmp, "note.txt");
+      await writeFile(localFile, "hello", "utf8");
+
+      const mockClient = {
+        content: {
+          list: vi.fn(() =>
+            Promise.resolve({
+              rootCid: sampleCid,
+              cid: sampleCid,
+              entries: [{ name: "note.txt", cid: sampleCid, kind: "file" }],
+              next: null,
+            }),
+          ),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootCid: sampleCid,
+              cid: sampleCid,
+              node: { kind: "file", size: "5" },
+            }),
+          ),
+          commit: vi.fn(() =>
+            Promise.resolve({
+              headCid: sampleCid,
+              previousHead: sampleCid,
+              cursor: "boot:1",
+            }),
+          ),
+        },
+        uploadFile: vi.fn(() =>
+          Promise.resolve({
+            cid: sampleCid,
+            protectedUntil: "2026-12-20T04:00:00.000Z",
+          }),
+        ),
+        downloadFile: vi.fn(() =>
+          Promise.resolve({
+            status: 200,
+            rootCid: sampleCid,
+            nodeCid: sampleCid,
+            etag: `"${sampleCid}"`,
+            acceptRanges: "bytes",
+            contentLength: 5,
+            contentRange: null,
+            stream: Readable.from([Buffer.from("hello", "utf8")]),
+          }),
+        ),
+      } as unknown as KernelClient;
+
+      // --version
+      const verIo = createTestIO();
+      expect(await runCli(["--version"], verIo.io)).toBe(0);
+      expect(verIo.stdout[0]).toMatch(/^\d+\.\d+\.\d+/);
+
+      // --help
+      const helpIo = createTestIO();
+      expect(await runCli(["--help"], helpIo.io)).toBe(0);
+      expect(helpIo.stdout[0]).toContain("ipab-kernel");
+      expect(helpIo.stdout[0]).not.toContain("swarm");
+
+      // fs set / ls / stat / cat / rm
+      const setIo = createTestIO();
+      expect(
+        await runCli(
+          ["--state-dir", tmp, "fs", "set", "/note.txt", localFile, "--json"],
+          setIo.io,
+          process.env,
+          { kernelClient: mockClient },
+        ),
+      ).toBe(0);
+      expect((JSON.parse(setIo.stdout[0]!) as { cid: string }).cid).toBe(
+        sampleCid,
+      );
+
+      const lsIo = createTestIO();
+      expect(
+        await runCli(
+          ["--state-dir", tmp, "fs", "ls", "--json"],
+          lsIo.io,
+          process.env,
+          { kernelClient: mockClient },
+        ),
+      ).toBe(0);
+      expect(
+        (JSON.parse(lsIo.stdout[0]!) as { entries: unknown[] }).entries,
+      ).toHaveLength(1);
+
+      const catIo = createTestIO();
+      expect(
+        await runCli(
+          ["--state-dir", tmp, "fs", "cat", "/note.txt"],
+          catIo.io,
+          process.env,
+          { kernelClient: mockClient },
+        ),
+      ).toBe(0);
+      expect(Buffer.concat(catIo.bytes).toString("utf8")).toBe("hello");
+
+      // config set / get / unset
+      const cfgIo = createTestIO();
+      expect(
+        await runCli(
+          ["--state-dir", tmp, "config", "set", "bundle.outputDir", "out"],
+          cfgIo.io,
+        ),
+      ).toBe(0);
+      const getIo = createTestIO();
+      expect(
+        await runCli(
+          ["--state-dir", tmp, "config", "get", "bundle.outputDir", "--json"],
+          getIo.io,
+        ),
+      ).toBe(0);
+      expect((JSON.parse(getIo.stdout[0]!) as { value: string }).value).toBe(
+        "out",
+      );
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

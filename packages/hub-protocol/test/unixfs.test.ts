@@ -8,7 +8,6 @@ import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
 import { openBundle, type BundleType } from "@ipab/bundle";
-import { parseSwarmRootState, swarmRootType } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { HubError } from "../src/index.js";
 import {
@@ -106,16 +105,21 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     ).toThrow(RangeError);
   });
 
-  it("creates a valid Swarm Root Bundle readable by @ipab/bundle", async () => {
+  it("creates a valid JSON Content Bundle readable by @ipab/bundle", async () => {
     const store = await createTempStore();
     try {
-      const state = parseSwarmRootState({
-        appPath: "ipab/apps",
-        bindingPath: "ipab/bindings",
-        templatePath: "ipab/templates",
-        skillPath: "ipab/skills",
+      const sampleType: BundleType = {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          required: ["name"],
+          properties: { name: { type: "string" } },
+          additionalProperties: false,
+        },
+      };
+      const rootCidStr = await createJsonBundle(store, sampleType, {
+        name: "demo",
       });
-      const rootCidStr = await createJsonBundle(store, swarmRootType, state);
       const rootCid = CID.parse(rootCidStr);
 
       const listed = await listUnixfsDirectory(store, rootCid);
@@ -1053,11 +1057,12 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
       ).toEqual([]);
 
       // Non-artifact / non-app bundle schema -> []
-      const rootBundleCidStr = await createJsonBundle(store, swarmRootType, {
-        appPath: "ipab/apps",
-        bindingPath: "ipab/bindings",
-        templatePath: "ipab/templates",
-        skillPath: "ipab/skills",
+      const otherType: BundleType = {
+        contentType: "application/json",
+        schema: { type: "object" },
+      };
+      const rootBundleCidStr = await createJsonBundle(store, otherType, {
+        note: "non-app",
       });
       const rootBundleCid = CID.parse(rootBundleCidStr);
       const rootBundleBytes = await store.block.get(rootBundleCidStr);

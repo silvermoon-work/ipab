@@ -12,14 +12,9 @@ const BUILTIN_SCHEMA_RE = /^builtin:\/\/schema\/([a-z0-9][a-z0-9.-]*)$/i;
 export const BUILTIN_NODE_APP_SCHEMA_URI = "builtin://schema/node-app.v1";
 export const BUILTIN_NODE_APP_SCHEMA_CID =
   "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
-export const BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI =
-  "builtin://schema/project-template.v1";
-export const BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID =
-  "bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u";
 
 export const BUILTIN_SCHEMA_CIDS: ReadonlyMap<string, string> = new Map([
   [BUILTIN_NODE_APP_SCHEMA_URI, BUILTIN_NODE_APP_SCHEMA_CID],
-  [BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI, BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID],
 ]);
 
 export function isBuiltinReference(input: string): boolean {

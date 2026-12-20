@@ -3,16 +3,7 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "!test/**",
-        "template-sdk-versions.json",
-        "$TURBO_ROOT$/skills/ipab/**",
-        "$TURBO_ROOT$/templates/node/**",
-        "$TURBO_ROOT$/templates/web-app/**",
-        "$TURBO_ROOT$/templates/mcp-app/**",
-        "$TURBO_ROOT$/templates/open-app/**"
-      ]
+      "inputs": ["$TURBO_DEFAULT$", "!test/**"]
     },
     "test": {
       "dependsOn": ["build"],

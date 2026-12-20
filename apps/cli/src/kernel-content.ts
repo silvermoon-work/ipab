@@ -1,0 +1,1718 @@
+import { createReadStream } from "node:fs";
+import { lstat, mkdir, open, readdir } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import {
+  blockLength,
+  createWriter,
+  headerLength,
+} from "@ipld/car/buffer-writer";
+import { CarBlockIterator } from "@ipld/car/iterator";
+import * as dagPb from "@ipld/dag-pb";
+import {
+  KernelApiError,
+  type ByteRange,
+  type Condition,
+  type Entry,
+  type Inspection,
+  type KernelClient,
+  type Manifest,
+  type NodeKind,
+  type Target,
+} from "@ipab/kernel-client";
+import { openBundle, type EntryValidation } from "@ipab/bundle";
+import { encodeBundleCar, streamChunks } from "@ipab/bundle-builder";
+import { UnixFS } from "ipfs-unixfs";
+import { importer } from "ipfs-unixfs-importer";
+import { fixedSize } from "ipfs-unixfs-importer/chunker";
+import { balanced } from "ipfs-unixfs-importer/layout";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import {
+  nodeError,
+  readCar,
+  scaffoldFiles,
+  selectedTree,
+  type ImportResult,
+  type InspectResult,
+} from "./authoring.js";
+import {
+  readDiscoveryDeclaration,
+  type AppStaticDiscovery,
+} from "./app-discovery.js";
+import { HostError, syntax } from "./host-error.js";
+import {
+  ensureKernel,
+  type EnsureKernelOptions,
+  type KernelHandle,
+} from "./kernel-host.js";
+import {
+  CaseCollisionTracker,
+  exactCid,
+  isWindowsReservedDeviceName,
+  relativePath,
+} from "./path-tools.js";
+
+export const KERNEL_APPS_PATH = "/ipab/apps";
+export const KERNEL_BINDINGS_PATH = "/ipab/bindings";
+
+const PROBE_BATCH_LIMIT = 4096;
+const LIST_PAGE_LIMIT = 1024;
+const RAW_CODEC = 0x55;
+const MAX_PATH_BYTES = 4096;
+const MAX_PATH_SEGMENTS = 256;
+const MAX_SEGMENT_BYTES = 255;
+
+export interface KernelContentOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface ProbeUploadResult {
+  readonly cid: string;
+  readonly protectedUntil: string;
+  readonly uploadedBlocks: number;
+  readonly skippedComplete: number;
+  readonly totalBlocks: number;
+}
+
+export interface KernelFsListEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly cid: string;
+  readonly kind: NodeKind;
+}
+
+export interface KernelFsListResult {
+  readonly rootCid: string;
+  readonly cid: string;
+  readonly path: string;
+  readonly recursive: boolean;
+  readonly entries: readonly KernelFsListEntry[];
+}
+
+export interface KernelFsStatResult {
+  readonly rootCid: string;
+  readonly cid: string;
+  readonly path: string;
+  readonly kind: NodeKind;
+  readonly size: number | null;
+  readonly entries: number | null;
+  readonly isBundle: boolean;
+  readonly invalidManifest: boolean;
+  readonly tid: string | null;
+  readonly manifestCid: string | null;
+  readonly manifest: Manifest | null;
+}
+
+export interface KernelFsCatResult {
+  readonly rootCid: string;
+  readonly nodeCid: string;
+  readonly path: string;
+  readonly status: 200 | 206;
+  readonly contentLength: number;
+  readonly contentRange: string | null;
+  readonly bytes: Uint8Array;
+}
+
+export interface KernelFsGetResult {
+  readonly rootCid: string;
+  readonly cid: string;
+  readonly kind: NodeKind;
+  readonly destination: string;
+  readonly filesWritten: number;
+  readonly bytesWritten: number;
+}
+
+export interface KernelFsSetResult {
+  readonly path: string;
+  readonly cid: string;
+  readonly headCid: string;
+  readonly previousHead: string;
+  readonly cursor: string;
+  readonly upload: ProbeUploadResult | null;
+}
+
+export interface KernelFsRmResult {
+  readonly path: string;
+  readonly headCid: string;
+  readonly previousHead: string;
+  readonly cursor: string;
+}
+
+export interface KernelAppSummary {
+  readonly name: string;
+  readonly path: string;
+  readonly cid: string;
+  readonly kind: NodeKind;
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly tid: string | null;
+}
+
+export interface KernelAppDetail extends KernelAppSummary {
+  readonly manifest: Manifest | null;
+  readonly discovery: AppStaticDiscovery | null;
+  readonly discoveryStatus: "declared" | "missing" | "invalid";
+  readonly discoveryError: string | null;
+}
+
+export interface KernelBindingSummary {
+  readonly schemaCid: string;
+  readonly path: string;
+  readonly appCid: string;
+  readonly kind: NodeKind;
+}
+
+export interface KernelBindingResolution {
+  readonly target: string | null;
+  readonly schemaCid: string;
+  readonly appCid: string | null;
+  readonly bindingPath: string;
+}
+
+export function mapKernelError(cause: unknown, context?: string): never {
+  if (cause instanceof HostError) throw cause;
+  if (cause instanceof KernelApiError) {
+    const prefix = context ? `${context}: ` : "";
+    if (
+      cause.code === "content.headConflict" ||
+      cause.code === "content.pathConflict"
+    ) {
+      const detailText =
+        cause.detail?.kind === "head"
+          ? ` (actual HEAD: ${cause.detail.actual})`
+          : cause.detail?.kind === "path"
+            ? ` (actual CID at path: ${cause.detail.actual ?? "<absent>"})`
+            : "";
+      throw new HostError(
+        `${prefix}CAS conflict (${cause.code}): ${cause.message}${detailText}`,
+        1,
+        "CONFLICT",
+      );
+    }
+    if (cause.code === "content.notFound") {
+      throw new HostError(
+        `${prefix}Not found: ${cause.message}`,
+        1,
+        "NOT_FOUND",
+      );
+    }
+    if (cause.code === "content.wrongKind") {
+      throw new HostError(
+        `${prefix}Wrong node kind: ${cause.message}`,
+        1,
+        "WRONG_KIND",
+      );
+    }
+    throw new HostError(
+      `${prefix}${cause.code}: ${cause.message}`,
+      1,
+      cause.code,
+    );
+  }
+  throw cause;
+}
+
+export function normalizeKernelPath(
+  raw: string,
+  options: { allowRoot?: boolean } = {},
+): string {
+  const allowRoot = options.allowRoot ?? true;
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "/") {
+    if (!allowRoot) {
+      syntax("Path must not be the root '/'.");
+    }
+    return "/";
+  }
+  if (trimmed.includes("\\") || trimmed.includes("\0")) {
+    syntax(`Invalid kernel path "${raw}".`);
+  }
+  const stripped = trimmed.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (stripped === "") {
+    if (!allowRoot) {
+      syntax("Path must not be the root '/'.");
+    }
+    return "/";
+  }
+  const segments = stripped.split("/");
+  if (segments.length > MAX_PATH_SEGMENTS) {
+    syntax(
+      `Path exceeds maximum depth of ${String(MAX_PATH_SEGMENTS)} segments.`,
+    );
+  }
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      syntax(`Invalid path segment "${seg}" in "${raw}".`);
+    }
+    for (let i = 0; i < seg.length; i++) {
+      const code = seg.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        syntax(`Path segment contains control characters in "${raw}".`);
+      }
+    }
+    if (Buffer.byteLength(seg, "utf8") > MAX_SEGMENT_BYTES) {
+      syntax(`Path segment exceeds ${String(MAX_SEGMENT_BYTES)} UTF-8 bytes.`);
+    }
+  }
+  const normalized = `/${segments.join("/")}`;
+  if (Buffer.byteLength(normalized, "utf8") > MAX_PATH_BYTES) {
+    syntax(`Path exceeds ${String(MAX_PATH_BYTES)} UTF-8 bytes.`);
+  }
+  return normalized;
+}
+
+export function parseKernelTarget(
+  raw?: string,
+  options: { allowRoot?: boolean; allowEmpty?: boolean } = {},
+): Target {
+  const allowRoot = options.allowRoot ?? true;
+  const allowEmpty = options.allowEmpty ?? true;
+  if (raw === undefined || raw.trim() === "") {
+    if (!allowEmpty) {
+      syntax("Target path or CID is required.");
+    }
+    return { root: null, path: normalizeKernelPath("/", { allowRoot }) };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("ipfs://")) {
+    const rest = trimmed.slice("ipfs://".length);
+    const slash = rest.indexOf("/");
+    const cidPart = slash === -1 ? rest : rest.slice(0, slash);
+    const pathPart = slash === -1 ? "/" : rest.slice(slash);
+    const root = exactCid(cidPart, true);
+    return { root, path: normalizeKernelPath(pathPart, { allowRoot }) };
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    syntax(
+      `Unsupported URI scheme in "${raw}". Use a tree path (/path) or ipfs://<cid>[/<subpath>].`,
+    );
+  }
+  if (!trimmed.includes("/")) {
+    try {
+      const parsedCid = CID.parse(trimmed);
+      return { root: parsedCid.toV1().toString(), path: "/" };
+    } catch {
+      // Not a bare CID; treat as a root-relative tree path segment.
+    }
+  }
+  return { root: null, path: normalizeKernelPath(trimmed, { allowRoot }) };
+}
+
+export async function withKernelClient<T>(
+  options: EnsureKernelOptions,
+  fn: (client: KernelClient, handle: KernelHandle) => Promise<T>,
+): Promise<T> {
+  const handle = await ensureKernel({
+    mode: "detached",
+    ...options,
+  });
+  return fn(handle.client, handle);
+}
+
+function encodeCarBytes(
+  rootCid: CID,
+  blocks: ReadonlyMap<string, Uint8Array>,
+  orderedKeys: readonly string[],
+): Uint8Array {
+  const root = rootCid.toV1();
+  const entries: { cid: CID; bytes: Uint8Array }[] = [];
+  let totalBytes = headerLength({ roots: [root] });
+  for (const key of orderedKeys) {
+    const bytes = blocks.get(key);
+    if (!bytes) {
+      throw new HostError(`Missing block ${key} while building CAR.`);
+    }
+    const block = { cid: CID.parse(key).toV1(), bytes };
+    totalBytes += blockLength(block);
+    entries.push(block);
+  }
+  const writer = createWriter(new ArrayBuffer(totalBytes), { roots: [root] });
+  for (const block of entries) {
+    writer.write(block);
+  }
+  return writer.close();
+}
+
+function dagPbChildren(cid: CID, bytes: Uint8Array): CID[] {
+  if (cid.code !== dagPb.code) return [];
+  const node = dagPb.decode(bytes);
+  return node.Links.map((link) => link.Hash.toV1());
+}
+
+/**
+ * Incrementally uploads a DAG rooted at `rootCid` to `ipab-kernel` using
+ * ABI §4.3 `content.probe` pruning:
+ * - `complete`: skips the node and its entire reachable closure
+ * - `partial`: skips uploading this block but probes its `dag-pb` links
+ * - `missing`: includes this block in the delta CAR and probes its links
+ *
+ * Only `raw` (0x55) and `dag-pb` (0x70) blocks reachable from `rootCid` are
+ * uploaded; unlinked standalone blocks (such as `dag-cbor` schema blocks in
+ * local Bundle CARs) are automatically excluded.
+ */
+export async function uploadCarWithProbe(
+  client: KernelClient,
+  rootCidInput: CID,
+  blocks: ReadonlyMap<string, Uint8Array>,
+  options: KernelContentOptions = {},
+): Promise<ProbeUploadResult> {
+  const rootCid = rootCidInput.toV1();
+  const rootKey = rootCid.toString();
+  if (!blocks.has(rootKey)) {
+    throw new HostError(`CAR is missing root block ${rootKey}.`);
+  }
+
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  const visited = new Set<string>([rootKey]);
+  const missingKeys: string[] = [];
+  let skippedComplete = 0;
+  let rootComplete = false;
+  let lastProtectedUntil = "";
+  let frontier: CID[] = [rootCid];
+
+  while (frontier.length > 0) {
+    options.signal?.throwIfAborted();
+    const nextFrontier: CID[] = [];
+    for (
+      let offset = 0;
+      offset < frontier.length;
+      offset += PROBE_BATCH_LIMIT
+    ) {
+      const batch = frontier.slice(offset, offset + PROBE_BATCH_LIMIT);
+      const batchKeys = batch.map((cid) => cid.toString());
+      const availability = await client.content.probe(
+        { cids: batchKeys },
+        callOpts,
+      );
+      lastProtectedUntil = availability.protectedUntil;
+
+      for (let i = 0; i < batch.length; i++) {
+        const cid = batch[i]!;
+        const key = batchKeys[i]!;
+        const state = availability.states[i];
+
+        if (state === "complete") {
+          skippedComplete += 1;
+          if (key === rootKey) {
+            rootComplete = true;
+          }
+          continue;
+        }
+
+        const bytes = blocks.get(key);
+        if (!bytes) {
+          throw new HostError(`Missing block ${key} in local DAG closure.`);
+        }
+        if (cid.code !== dagPb.code && cid.code !== RAW_CODEC) {
+          throw new HostError(
+            `Unsupported block codec 0x${cid.code.toString(16)} for ${key}; kernel content tree accepts only raw and dag-pb.`,
+          );
+        }
+
+        if (state === "missing") {
+          missingKeys.push(key);
+        }
+
+        for (const child of dagPbChildren(cid, bytes)) {
+          const childKey = child.toString();
+          if (!visited.has(childKey)) {
+            visited.add(childKey);
+            nextFrontier.push(child);
+          }
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  if (rootComplete) {
+    return {
+      cid: rootKey,
+      protectedUntil: lastProtectedUntil,
+      uploadedBlocks: 0,
+      skippedComplete,
+      totalBlocks: visited.size,
+    };
+  }
+
+  if (missingKeys.length === 0) {
+    const reprobe = await client.content.probe({ cids: [rootKey] }, callOpts);
+    if (reprobe.states[0] === "complete") {
+      return {
+        cid: rootKey,
+        protectedUntil: reprobe.protectedUntil,
+        uploadedBlocks: 0,
+        skippedComplete: skippedComplete + 1,
+        totalBlocks: visited.size,
+      };
+    }
+    const fallbackKeys = [...visited];
+    const fallbackCar = encodeCarBytes(rootCid, blocks, fallbackKeys);
+    const receipt = await client.uploadCar(fallbackCar, callOpts);
+    return {
+      cid: receipt.cid,
+      protectedUntil: receipt.protectedUntil,
+      uploadedBlocks: fallbackKeys.length,
+      skippedComplete,
+      totalBlocks: visited.size,
+    };
+  }
+
+  const deltaCar = encodeCarBytes(rootCid, blocks, missingKeys);
+  const receipt = await client.uploadCar(deltaCar, callOpts);
+  return {
+    cid: receipt.cid,
+    protectedUntil: receipt.protectedUntil,
+    uploadedBlocks: missingKeys.length,
+    skippedComplete,
+    totalBlocks: visited.size,
+  };
+}
+
+async function readStreamToBuffer(
+  stream: AsyncIterable<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    signal?.throwIfAborted();
+    chunks.push(chunk);
+    total += chunk.byteLength;
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function decodeCarStreamToBlocks(
+  stream: AsyncIterable<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<{ root: CID; blocks: Map<string, Uint8Array> }> {
+  const iterator = await CarBlockIterator.fromIterable(stream);
+  const roots = await iterator.getRoots();
+  if (roots.length !== 1) {
+    throw new HostError("Kernel CAR response must contain exactly one root.");
+  }
+  const blocks = new Map<string, Uint8Array>();
+  for await (const block of iterator) {
+    signal?.throwIfAborted();
+    const hash = await sha256.digest(block.bytes);
+    if (
+      block.cid.multihash.code !== sha256.code ||
+      hash.digest.length !== block.cid.multihash.digest.length ||
+      !hash.digest.every((b, idx) => b === block.cid.multihash.digest[idx])
+    ) {
+      throw new HostError(
+        `Corrupt block digest in CAR for ${block.cid.toString()}.`,
+      );
+    }
+    blocks.set(block.cid.toV1().toString(), block.bytes);
+  }
+  return { root: roots[0]!.toV1(), blocks };
+}
+
+async function buildPlainDirectoryBlocks(
+  dirPath: string,
+  options: KernelContentOptions = {},
+): Promise<{ root: CID; blocks: Map<string, Uint8Array> }> {
+  const candidates: {
+    path: string;
+    content?: AsyncIterable<Uint8Array>;
+  }[] = [];
+
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    options.signal?.throwIfAborted();
+    const entries = await readdir(absDir, { withFileTypes: true });
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const absChild = join(absDir, entry.name);
+      const relChild = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const stat = await lstat(absChild);
+      if (stat.isSymbolicLink()) {
+        throw new HostError(
+          `Directory upload does not allow symbolic links: ${relChild}`,
+        );
+      }
+      if (stat.isDirectory()) {
+        candidates.push({ path: relChild });
+        await walk(absChild, relChild);
+      } else if (stat.isFile()) {
+        candidates.push({
+          path: relChild,
+          content: createReadStream(absChild),
+        });
+      }
+    }
+  };
+
+  await walk(dirPath, "");
+  if (candidates.length === 0) {
+    const emptyBytes = dagPb.encode(
+      dagPb.prepare({
+        Data: new UnixFS({ type: "directory" }).marshal(),
+        Links: [],
+      }),
+    );
+    const root = CID.createV1(dagPb.code, await sha256.digest(emptyBytes));
+    return { root, blocks: new Map([[root.toString(), emptyBytes]]) };
+  }
+
+  candidates.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const blocks = new Map<string, Uint8Array>();
+  const put = async (
+    cid: CID,
+    value: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>,
+  ): Promise<CID> => {
+    options.signal?.throwIfAborted();
+    const parts: Uint8Array[] = [];
+    let len = 0;
+    for await (const part of value instanceof Uint8Array ? [value] : value) {
+      parts.push(part);
+      len += part.byteLength;
+    }
+    const merged = new Uint8Array(len);
+    let offset = 0;
+    for (const part of parts) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    blocks.set(cid.toV1().toString(), merged);
+    return cid;
+  };
+
+  let root: CID | undefined;
+  for await (const entry of importer(
+    candidates,
+    { put },
+    {
+      cidVersion: 1,
+      rawLeaves: true,
+      wrapWithDirectory: true,
+      reduceSingleLeafToSelf: false,
+      shardSplitThresholdBytes: 262_144,
+      shardSplitStrategy: "block-bytes",
+      shardFanoutBits: 8,
+      fileImportConcurrency: 1,
+      blockWriteConcurrency: 1,
+      chunker: fixedSize({ chunkSize: 262_144 }),
+      layout: balanced({ maxChildrenPerNode: 174 }),
+    },
+  )) {
+    root = entry.cid.toV1();
+  }
+  if (!root) {
+    throw new HostError("Failed to encode UnixFS directory.");
+  }
+  return { root, blocks };
+}
+
+async function buildDirectoryBlocks(
+  dirPath: string,
+  options: KernelContentOptions = {},
+): Promise<{
+  root: CID;
+  blocks: Map<string, Uint8Array>;
+  schemaCid: string | null;
+  validation: EntryValidation | null;
+}> {
+  let hasManifest = false;
+  try {
+    const manifestStat = await lstat(join(dirPath, ".bundle.yaml"));
+    hasManifest = manifestStat.isFile();
+  } catch (cause) {
+    if (!nodeError(cause, "ENOENT")) throw cause;
+  }
+
+  if (hasManifest) {
+    const encoded = await encodeBundleCar(
+      await selectedTree(dirPath, undefined, undefined, options),
+      options,
+    );
+    try {
+      const decoded = await decodeCarStreamToBlocks(
+        streamChunks(encoded.stream, options),
+        options.signal,
+      );
+      return {
+        root: encoded.cid.toV1(),
+        blocks: decoded.blocks,
+        schemaCid: encoded.schema.cid.toString(),
+        validation: encoded.validation,
+      };
+    } finally {
+      await encoded.close();
+    }
+  }
+
+  const plain = await buildPlainDirectoryBlocks(dirPath, options);
+  return {
+    root: plain.root,
+    blocks: plain.blocks,
+    schemaCid: null,
+    validation: null,
+  };
+}
+
+// ── fs ls / stat / cat / get / set / rm ───────────────────────────────────────
+
+export async function fsLs(
+  client: KernelClient,
+  target: Target,
+  options: KernelContentOptions & {
+    readonly all?: boolean;
+    readonly recursive?: boolean;
+  } = {},
+): Promise<KernelFsListResult> {
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  const includeHidden = Boolean(options.all);
+  const recursive = Boolean(options.recursive);
+
+  const listAllPages = async (
+    pageTarget: Target,
+  ): Promise<{ rootCid: string; cid: string; entries: Entry[] }> => {
+    let after: string | null = null;
+    let currentTarget: Target = pageTarget;
+    let capturedRootCid = "";
+    let capturedCid = "";
+    const collected: Entry[] = [];
+
+    for (;;) {
+      options.signal?.throwIfAborted();
+      const page = await client.content.list(
+        { target: currentTarget, after, limit: LIST_PAGE_LIMIT },
+        callOpts,
+      );
+      if (!capturedRootCid) {
+        capturedRootCid = page.rootCid;
+        capturedCid = page.cid;
+      }
+      collected.push(...page.entries);
+      if (page.next === null) break;
+      after = page.next;
+      // ABI §4.2 continuation: pin to the directory CID returned on the page.
+      currentTarget = { root: page.cid, path: "/" };
+    }
+    return { rootCid: capturedRootCid, cid: capturedCid, entries: collected };
+  };
+
+  try {
+    const top = await listAllPages(target);
+    const results: KernelFsListEntry[] = [];
+
+    const appendEntries = async (
+      entries: readonly Entry[],
+      prefix: string,
+    ): Promise<void> => {
+      for (const entry of entries) {
+        if (!includeHidden && entry.name.startsWith(".")) continue;
+        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        results.push({
+          name: entry.name,
+          path: relPath,
+          cid: entry.cid,
+          kind: entry.kind,
+        });
+        if (
+          recursive &&
+          (entry.kind === "directory" || entry.kind === "bundle")
+        ) {
+          const childPage = await listAllPages({ root: entry.cid, path: "/" });
+          await appendEntries(childPage.entries, relPath);
+        }
+      }
+    };
+
+    await appendEntries(top.entries, "");
+    return {
+      rootCid: top.rootCid,
+      cid: top.cid,
+      path: target.path,
+      recursive,
+      entries: results,
+    };
+  } catch (cause) {
+    mapKernelError(cause, "fs ls");
+  }
+}
+
+function inspectionToStat(
+  inspection: Inspection,
+  path: string,
+): KernelFsStatResult {
+  const { node } = inspection;
+  switch (node.kind) {
+    case "file":
+    case "block":
+      return {
+        rootCid: inspection.rootCid,
+        cid: inspection.cid,
+        path,
+        kind: node.kind,
+        size: Number(node.size),
+        entries: null,
+        isBundle: false,
+        invalidManifest: false,
+        tid: null,
+        manifestCid: null,
+        manifest: null,
+      };
+    case "directory":
+      return {
+        rootCid: inspection.rootCid,
+        cid: inspection.cid,
+        path,
+        kind: "directory",
+        size: null,
+        entries: Number(node.entries),
+        isBundle: false,
+        invalidManifest: node.invalidManifest,
+        tid: null,
+        manifestCid: null,
+        manifest: null,
+      };
+    case "bundle":
+      return {
+        rootCid: inspection.rootCid,
+        cid: inspection.cid,
+        path,
+        kind: "bundle",
+        size: null,
+        entries: Number(node.entries),
+        isBundle: true,
+        invalidManifest: false,
+        tid: node.tid,
+        manifestCid: node.manifestCid,
+        manifest: node.manifest,
+      };
+  }
+}
+
+export async function fsStat(
+  client: KernelClient,
+  target: Target,
+  options: KernelContentOptions = {},
+): Promise<KernelFsStatResult> {
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  try {
+    const inspection = await client.content.inspect({ target }, callOpts);
+    return inspectionToStat(inspection, target.path);
+  } catch (cause) {
+    mapKernelError(cause, "fs stat");
+  }
+}
+
+export async function fsCat(
+  client: KernelClient,
+  target: Target,
+  options: KernelContentOptions & {
+    readonly entry?: boolean;
+    readonly offset?: number;
+    readonly bytes?: number;
+  } = {},
+): Promise<KernelFsCatResult> {
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  try {
+    const inspection = await client.content.inspect({ target }, callOpts);
+    let downloadTarget: Target = { root: inspection.cid, path: "/" };
+    let effectivePath = target.path;
+
+    if (inspection.node.kind === "bundle" && options.entry) {
+      const entryPath = normalizeKernelPath(inspection.node.manifest.entry);
+      downloadTarget = { root: inspection.cid, path: entryPath };
+      effectivePath =
+        target.path === "/" ? entryPath : `${target.path}${entryPath}`;
+    } else if (
+      inspection.node.kind === "directory" ||
+      inspection.node.kind === "bundle"
+    ) {
+      throw new HostError(
+        inspection.node.kind === "bundle"
+          ? "Target is a Bundle directory. Pass --entry to read its manifest entry file."
+          : "Target is a directory; fs cat requires a file.",
+        1,
+        "WRONG_KIND",
+      );
+    }
+
+    let range: ByteRange | undefined;
+    if (options.offset !== undefined || options.bytes !== undefined) {
+      const start = options.offset ?? 0;
+      if (options.bytes !== undefined) {
+        if (options.bytes === 0) {
+          return {
+            rootCid: inspection.rootCid,
+            nodeCid: inspection.cid,
+            path: effectivePath,
+            status: 200,
+            contentLength: 0,
+            contentRange: null,
+            bytes: new Uint8Array(),
+          };
+        }
+        range = { start, end: start + options.bytes - 1 };
+      } else {
+        range = { start };
+      }
+    }
+
+    const download = await client.downloadFile({
+      target: downloadTarget,
+      ...(range !== undefined ? { range } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const bytes = await readStreamToBuffer(download.stream, options.signal);
+    return {
+      rootCid: inspection.rootCid,
+      nodeCid: download.nodeCid,
+      path: effectivePath,
+      status: download.status,
+      contentLength: download.contentLength,
+      contentRange: download.contentRange,
+      bytes,
+    };
+  } catch (cause) {
+    mapKernelError(cause, "fs cat");
+  }
+}
+
+function assertSafeChildSegment(name: string): void {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes("\0") ||
+    isWindowsReservedDeviceName(name)
+  ) {
+    throw new HostError(`Unsafe export path segment "${name}".`);
+  }
+}
+
+async function assertNoSymlinkAncestors(
+  targetPath: string,
+  allowLeafFile = false,
+): Promise<void> {
+  for (let current = targetPath; ; current = dirname(current)) {
+    try {
+      const stat = await lstat(current);
+      if (stat.isSymbolicLink()) {
+        throw new HostError(
+          "Download destination must not cross a symbolic link.",
+          1,
+          "DESTINATION_UNSAFE",
+        );
+      }
+      if (!stat.isDirectory() && !(allowLeafFile && current === targetPath)) {
+        throw new HostError(
+          "Download destination must not cross a file.",
+          1,
+          "DESTINATION_EXISTS",
+        );
+      }
+    } catch (cause) {
+      if (!nodeError(cause, "ENOENT") && !nodeError(cause, "ENOTDIR")) {
+        throw cause;
+      }
+    }
+    if (dirname(current) === current) break;
+  }
+}
+
+function deriveSingleFileName(
+  sourcePath: string | undefined,
+  cid: string,
+): string {
+  const rawName = sourcePath?.split("/").filter(Boolean).at(-1);
+  if (rawName) {
+    try {
+      assertSafeChildSegment(rawName);
+      relativePath(rawName);
+      return rawName;
+    } catch {
+      // Fall back to CID-based filename.
+    }
+  }
+  return `${cid}.bin`;
+}
+
+function readUnixfsFileBytes(
+  cid: CID,
+  blocks: ReadonlyMap<string, Uint8Array>,
+  depth = 0,
+): Uint8Array {
+  if (depth > 1024) {
+    throw new HostError("UnixFS file DAG exceeds maximum depth.");
+  }
+  const key = cid.toV1().toString();
+  const blockBytes = blocks.get(key);
+  if (!blockBytes) {
+    throw new HostError(`Missing block ${key} while extracting file.`);
+  }
+  if (cid.code === RAW_CODEC) {
+    return blockBytes;
+  }
+  if (cid.code !== dagPb.code) {
+    throw new HostError(`Unexpected codec 0x${cid.code.toString(16)} in file.`);
+  }
+  const node = dagPb.decode(blockBytes);
+  const unixfs = node.Data ? UnixFS.unmarshal(node.Data) : undefined;
+  const parts: Uint8Array[] = [];
+  if (unixfs?.data && unixfs.data.byteLength > 0) {
+    parts.push(unixfs.data);
+  }
+  for (const link of node.Links) {
+    parts.push(readUnixfsFileBytes(link.Hash, blocks, depth + 1));
+  }
+  return Buffer.concat(parts);
+}
+
+function extractUnixfsDirectoryFiles(
+  rootCid: CID,
+  blocks: ReadonlyMap<string, Uint8Array>,
+): Map<string, Uint8Array> {
+  const files = new Map<string, Uint8Array>();
+  const tracker = new CaseCollisionTracker("export path");
+
+  const walk = (cid: CID, prefix: string, depth: number): void => {
+    if (depth > 1024) {
+      throw new HostError("UnixFS directory DAG exceeds maximum depth.");
+    }
+    const key = cid.toV1().toString();
+    const blockBytes = blocks.get(key);
+    if (!blockBytes) {
+      throw new HostError(`Missing block ${key} while extracting directory.`);
+    }
+    if (cid.code !== dagPb.code) {
+      throw new HostError(`Expected dag-pb directory block for ${key}.`);
+    }
+    const node = dagPb.decode(blockBytes);
+    const unixfs = node.Data ? UnixFS.unmarshal(node.Data) : undefined;
+    const isHamt = unixfs?.type === "hamt-sharded-directory";
+
+    for (const link of node.Links) {
+      const rawName = link.Name ?? "";
+      if (isHamt && rawName.length === 2) {
+        // HAMT sub-shard bucket: stay at same logical directory prefix.
+        walk(link.Hash, prefix, depth + 1);
+        continue;
+      }
+      const name = isHamt ? rawName.slice(2) : rawName;
+      assertSafeChildSegment(name);
+      const childRel = prefix ? `${prefix}/${name}` : name;
+      const childCid = link.Hash.toV1();
+      const childBytes = blocks.get(childCid.toString());
+      if (!childBytes) {
+        throw new HostError(
+          `Missing block ${childCid.toString()} for ${childRel}.`,
+        );
+      }
+      let isSubdir = false;
+      if (childCid.code === dagPb.code) {
+        const childNode = dagPb.decode(childBytes);
+        const childUnixfs = childNode.Data
+          ? UnixFS.unmarshal(childNode.Data)
+          : undefined;
+        isSubdir =
+          childUnixfs?.type === "directory" ||
+          childUnixfs?.type === "hamt-sharded-directory";
+      }
+      if (isSubdir) {
+        tracker.add(childRel, "directory");
+        walk(childCid, childRel, depth + 1);
+      } else {
+        tracker.add(childRel, "file");
+        files.set(childRel, readUnixfsFileBytes(childCid, blocks, depth + 1));
+      }
+    }
+  };
+
+  walk(rootCid, "", 0);
+  return files;
+}
+
+export async function fsGet(
+  client: KernelClient,
+  target: Target,
+  options: KernelContentOptions & { readonly output?: string } = {},
+): Promise<KernelFsGetResult> {
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  try {
+    const inspection = await client.content.inspect({ target }, callOpts);
+    const kind = inspection.node.kind;
+
+    if (kind === "file" || kind === "block") {
+      const destination = resolve(
+        options.output ?? deriveSingleFileName(target.path, inspection.cid),
+      );
+      await assertNoSymlinkAncestors(destination, true);
+      await mkdir(dirname(destination), { recursive: true });
+      const download = await client.downloadFile({
+        target: { root: inspection.cid, path: "/" },
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const bytes = await readStreamToBuffer(download.stream, options.signal);
+      let handle;
+      try {
+        handle = await open(destination, "wx");
+      } catch (cause) {
+        if (nodeError(cause, "EEXIST")) {
+          throw new HostError(
+            `Download destination already exists: ${destination}`,
+            1,
+            "DESTINATION_EXISTS",
+          );
+        }
+        throw cause;
+      }
+      try {
+        await handle.writeFile(bytes);
+      } finally {
+        await handle.close();
+      }
+      return {
+        rootCid: inspection.rootCid,
+        cid: inspection.cid,
+        kind,
+        destination,
+        filesWritten: 1,
+        bytesWritten: bytes.byteLength,
+      };
+    }
+
+    const defaultDirName =
+      target.path !== "/"
+        ? (target.path.split("/").filter(Boolean).at(-1) ?? inspection.cid)
+        : inspection.cid;
+    const destination = resolve(options.output ?? defaultDirName);
+    await assertNoSymlinkAncestors(destination, false);
+
+    const download = await client.downloadCar({
+      target: { root: inspection.cid, path: "/" },
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const decoded = await decodeCarStreamToBlocks(
+      download.stream,
+      options.signal,
+    );
+    const extracted = extractUnixfsDirectoryFiles(decoded.root, decoded.blocks);
+    let bytesWritten = 0;
+    const streamMap = new Map<string, AsyncIterable<Uint8Array>>();
+    for (const [relPath, content] of extracted) {
+      bytesWritten += content.byteLength;
+      streamMap.set(relPath, [content] as unknown as AsyncIterable<Uint8Array>);
+    }
+
+    await scaffoldFiles(
+      destination,
+      streamMap,
+      options.signal ? { signal: options.signal } : {},
+    );
+
+    return {
+      rootCid: inspection.rootCid,
+      cid: inspection.cid,
+      kind,
+      destination,
+      filesWritten: extracted.size,
+      bytesWritten,
+    };
+  } catch (cause) {
+    mapKernelError(cause, "fs get");
+  }
+}
+
+async function resolveAndUploadSource(
+  client: KernelClient,
+  source: string,
+  options: KernelContentOptions = {},
+): Promise<{ cid: string; upload: ProbeUploadResult | null }> {
+  const trimmed = source.trim();
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+
+  // 1. Check if `source` is a bare CID already in the kernel.
+  if (!trimmed.includes("/") && !trimmed.includes("\\")) {
+    try {
+      const parsed = CID.parse(trimmed);
+      return { cid: parsed.toV1().toString(), upload: null };
+    } catch {
+      // Not a CID; treat as local filesystem path.
+    }
+  }
+
+  const absPath = resolve(trimmed);
+  let stat;
+  try {
+    stat = await lstat(absPath);
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) {
+      throw new HostError(
+        `Source does not exist: ${absPath}. Pass a local file, directory, .car file, or CID.`,
+        1,
+        "NOT_FOUND",
+      );
+    }
+    throw cause;
+  }
+
+  if (stat.isSymbolicLink()) {
+    throw new HostError(
+      `Source must not be a symbolic link: ${absPath}`,
+      1,
+      "PATH_INVALID",
+    );
+  }
+
+  if (stat.isDirectory()) {
+    const built = await buildDirectoryBlocks(absPath, options);
+    const upload = await uploadCarWithProbe(
+      client,
+      built.root,
+      built.blocks,
+      options,
+    );
+    return { cid: upload.cid, upload };
+  }
+
+  if (stat.isFile() && absPath.toLowerCase().endsWith(".car")) {
+    const car = await readCar(absPath, options);
+    const upload = await uploadCarWithProbe(
+      client,
+      car.root,
+      car.blocks,
+      options,
+    );
+    return { cid: upload.cid, upload };
+  }
+
+  if (stat.isFile()) {
+    const receipt = await client.uploadFile(
+      createReadStream(absPath),
+      callOpts,
+    );
+    return {
+      cid: receipt.cid,
+      upload: {
+        cid: receipt.cid,
+        protectedUntil: receipt.protectedUntil,
+        uploadedBlocks: 1,
+        skippedComplete: 0,
+        totalBlocks: 1,
+      },
+    };
+  }
+
+  throw new HostError(
+    `Unsupported source type at ${absPath}.`,
+    1,
+    "PATH_INVALID",
+  );
+}
+
+export async function fsSet(
+  client: KernelClient,
+  rawPath: string,
+  source: string,
+  options: KernelContentOptions & {
+    readonly replace?: boolean;
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsSetResult> {
+  const path = normalizeKernelPath(rawPath, { allowRoot: false });
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  const expect: Condition =
+    options.expect !== undefined
+      ? { kind: "equal", cid: exactCid(options.expect, true) }
+      : options.replace
+        ? { kind: "any" }
+        : { kind: "absent" };
+
+  try {
+    const { cid, upload } = await resolveAndUploadSource(
+      client,
+      source,
+      options,
+    );
+    const commit = await client.content.commit(
+      {
+        expectedHead:
+          options.expectedHead !== undefined && options.expectedHead !== null
+            ? exactCid(options.expectedHead, true)
+            : null,
+        changes: [{ kind: "bind", path, cid, expect }],
+      },
+      callOpts,
+    );
+    return {
+      path,
+      cid,
+      headCid: commit.headCid,
+      previousHead: commit.previousHead,
+      cursor: commit.cursor,
+      upload,
+    };
+  } catch (cause) {
+    mapKernelError(cause, "fs set");
+  }
+}
+
+export async function fsRm(
+  client: KernelClient,
+  rawPath: string,
+  options: KernelContentOptions & {
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsRmResult> {
+  const path = normalizeKernelPath(rawPath, { allowRoot: false });
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  const expect: Condition =
+    options.expect !== undefined
+      ? { kind: "equal", cid: exactCid(options.expect, true) }
+      : { kind: "any" };
+
+  try {
+    const commit = await client.content.commit(
+      {
+        expectedHead:
+          options.expectedHead !== undefined && options.expectedHead !== null
+            ? exactCid(options.expectedHead, true)
+            : null,
+        changes: [{ kind: "remove", path, expect }],
+      },
+      callOpts,
+    );
+    return {
+      path,
+      headCid: commit.headCid,
+      previousHead: commit.previousHead,
+      cursor: commit.cursor,
+    };
+  } catch (cause) {
+    mapKernelError(cause, "fs rm");
+  }
+}
+
+// ── bundle inspect / import on kernel ─────────────────────────────────────────
+
+export async function bundleInspectKernel(
+  client: KernelClient,
+  target: Target,
+  options: KernelContentOptions = {},
+): Promise<InspectResult> {
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  try {
+    const inspection = await client.content.inspect({ target }, callOpts);
+    const download = await client.downloadCar({
+      target: { root: inspection.cid, path: "/" },
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const decoded = await decodeCarStreamToBlocks(
+      download.stream,
+      options.signal,
+    );
+    const bundle = await openBundle(decoded.root, {
+      resolveCid: (cid) => {
+        const bytes = decoded.blocks.get(cid.toV1().toString());
+        if (!bytes) {
+          return Promise.reject(
+            new HostError(`Missing block ${cid.toString()} in kernel CAR.`),
+          );
+        }
+        return Promise.resolve(bytes);
+      },
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return {
+      kind: "content-bundle",
+      sourceKind: "cid",
+      cid: inspection.cid,
+      schemaCid: bundle.schema.cid.toString(),
+      manifest: bundle.manifest,
+      type: bundle.schema.type,
+      validation: {
+        definition: "valid",
+        storage: "verified",
+        entry: bundle.validation,
+      },
+    };
+  } catch (cause) {
+    mapKernelError(cause, "bundle inspect");
+  }
+}
+
+export async function bundleImportKernel(
+  client: KernelClient,
+  source: string,
+  options: KernelContentOptions = {},
+): Promise<ImportResult> {
+  const absPath = resolve(source);
+  const stat = await lstat(absPath);
+  if (stat.isSymbolicLink()) {
+    throw new HostError(
+      "Import requires a regular .car file or Bundle directory, not a symbolic link.",
+    );
+  }
+  try {
+    if (stat.isDirectory()) {
+      const encoded = await encodeBundleCar(
+        await selectedTree(absPath, undefined, undefined, options),
+        options,
+      );
+      try {
+        const decoded = await decodeCarStreamToBlocks(
+          streamChunks(encoded.stream, options),
+          options.signal,
+        );
+        const upload = await uploadCarWithProbe(
+          client,
+          encoded.cid,
+          decoded.blocks,
+          options,
+        );
+        return {
+          kind: "bundle-import",
+          cid: upload.cid,
+          schemaCid: encoded.schema.cid.toString(),
+          source: absPath,
+          uploadedBlocks: upload.uploadedBlocks,
+          skippedComplete: upload.skippedComplete,
+          totalBlocks: upload.totalBlocks,
+          protectedUntil: upload.protectedUntil,
+          validation: encoded.validation,
+        };
+      } finally {
+        await encoded.close();
+      }
+    }
+
+    if (!stat.isFile() || !absPath.toLowerCase().endsWith(".car")) {
+      throw new HostError(
+        "Import requires a regular .car file or Bundle directory.",
+      );
+    }
+
+    const car = await readCar(absPath, options);
+    const bundle = await openBundle(car.root, {
+      resolveCid: car.resolveCid,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const upload = await uploadCarWithProbe(
+      client,
+      car.root,
+      car.blocks,
+      options,
+    );
+    return {
+      kind: "bundle-import",
+      cid: upload.cid,
+      schemaCid: bundle.schema.cid.toString(),
+      source: absPath,
+      uploadedBlocks: upload.uploadedBlocks,
+      skippedComplete: upload.skippedComplete,
+      totalBlocks: upload.totalBlocks,
+      protectedUntil: upload.protectedUntil,
+      validation: bundle.validation,
+    };
+  } catch (cause) {
+    mapKernelError(cause, "bundle import");
+  }
+}
+
+// ── App & Binding catalog on single tree (/ipab/apps, /ipab/bindings) ─────────
+
+function assertCatalogSegment(name: string, label: string): string {
+  const trimmed = name.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed === "." ||
+    trimmed === ".."
+  ) {
+    syntax(`Invalid ${label} "${name}".`);
+  }
+  return trimmed;
+}
+
+export async function appList(
+  client: KernelClient,
+  options: KernelContentOptions = {},
+): Promise<readonly KernelAppSummary[]> {
+  let listing: KernelFsListResult;
+  try {
+    listing = await fsLs(
+      client,
+      { root: null, path: KERNEL_APPS_PATH },
+      options,
+    );
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      return [];
+    }
+    throw cause;
+  }
+
+  const apps: KernelAppSummary[] = [];
+  for (const entry of listing.entries) {
+    const stat = await fsStat(client, { root: entry.cid, path: "/" }, options);
+    apps.push({
+      name: entry.name,
+      path: `${KERNEL_APPS_PATH}/${entry.name}`,
+      cid: entry.cid,
+      kind: entry.kind,
+      title: stat.manifest?.title ?? null,
+      description: stat.manifest?.description ?? null,
+      tid: stat.tid,
+    });
+  }
+  return apps;
+}
+
+export async function appInspect(
+  client: KernelClient,
+  ref: string,
+  options: KernelContentOptions = {},
+): Promise<KernelAppDetail> {
+  let target: Target;
+  let appName = "";
+  let appPath = "";
+  try {
+    const cid = CID.parse(ref.trim()).toV1().toString();
+    target = { root: cid, path: "/" };
+  } catch {
+    const name = assertCatalogSegment(ref, "App name");
+    appName = name;
+    appPath = `${KERNEL_APPS_PATH}/${name}`;
+    target = { root: null, path: appPath };
+  }
+
+  const stat = await fsStat(client, target, options);
+  let discovery: AppStaticDiscovery | null = null;
+  let discoveryStatus: "declared" | "missing" | "invalid" = "missing";
+  let discoveryError: string | null = null;
+
+  if (stat.isBundle) {
+    try {
+      const download = await client.downloadCar({
+        target: { root: stat.cid, path: "/" },
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const decoded = await decodeCarStreamToBlocks(
+        download.stream,
+        options.signal,
+      );
+      const bundle = await openBundle(decoded.root, {
+        resolveCid: (cid) => {
+          const bytes = decoded.blocks.get(cid.toV1().toString());
+          if (!bytes) {
+            return Promise.reject(
+              new HostError(`Missing block ${cid.toString()}`),
+            );
+          }
+          return Promise.resolve(bytes);
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const readRes = await readDiscoveryDeclaration(bundle, options.signal);
+      discoveryStatus = readRes.status;
+      if (readRes.status === "declared") {
+        discovery = readRes.discovery;
+      } else if (readRes.status === "invalid") {
+        discoveryError = readRes.error;
+      }
+    } catch {
+      // Non-fatal: still return core App stat metadata.
+    }
+  }
+
+  return {
+    name: appName || stat.manifest?.title || stat.cid,
+    path: appPath,
+    cid: stat.cid,
+    kind: stat.kind,
+    title: stat.manifest?.title ?? null,
+    description: stat.manifest?.description ?? null,
+    tid: stat.tid,
+    manifest: stat.manifest,
+    discovery,
+    discoveryStatus,
+    discoveryError,
+  };
+}
+
+export async function appSet(
+  client: KernelClient,
+  name: string,
+  source: string,
+  options: KernelContentOptions & {
+    readonly replace?: boolean;
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsSetResult> {
+  const safeName = assertCatalogSegment(name, "App name");
+  return fsSet(client, `${KERNEL_APPS_PATH}/${safeName}`, source, options);
+}
+
+export async function appRm(
+  client: KernelClient,
+  name: string,
+  options: KernelContentOptions & {
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsRmResult> {
+  const safeName = assertCatalogSegment(name, "App name");
+  return fsRm(client, `${KERNEL_APPS_PATH}/${safeName}`, options);
+}
+
+export async function bindingList(
+  client: KernelClient,
+  options: KernelContentOptions = {},
+): Promise<readonly KernelBindingSummary[]> {
+  let listing: KernelFsListResult;
+  try {
+    listing = await fsLs(
+      client,
+      { root: null, path: KERNEL_BINDINGS_PATH },
+      options,
+    );
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      return [];
+    }
+    throw cause;
+  }
+
+  return listing.entries.map((entry) => ({
+    schemaCid: entry.name,
+    path: `${KERNEL_BINDINGS_PATH}/${entry.name}`,
+    appCid: entry.cid,
+    kind: entry.kind,
+  }));
+}
+
+export async function bindingInspect(
+  client: KernelClient,
+  schemaCidInput: string,
+  options: KernelContentOptions = {},
+): Promise<KernelBindingSummary> {
+  const schemaCid = exactCid(schemaCidInput, true);
+  const bindingPath = `${KERNEL_BINDINGS_PATH}/${schemaCid}`;
+  const stat = await fsStat(client, { root: null, path: bindingPath }, options);
+  return {
+    schemaCid,
+    path: bindingPath,
+    appCid: stat.cid,
+    kind: stat.kind,
+  };
+}
+
+export async function bindingSet(
+  client: KernelClient,
+  schemaCidInput: string,
+  appRef: string,
+  options: KernelContentOptions & {
+    readonly replace?: boolean;
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsSetResult> {
+  const schemaCid = exactCid(schemaCidInput, true);
+  // Resolve appRef: either a registered App name under /ipab/apps/<name> or a CID/local source.
+  let appSource = appRef;
+  if (!appRef.includes("/") && !appRef.includes("\\")) {
+    let isCid = true;
+    try {
+      CID.parse(appRef.trim());
+    } catch {
+      isCid = false;
+    }
+    if (!isCid) {
+      const appStat = await fsStat(
+        client,
+        { root: null, path: `${KERNEL_APPS_PATH}/${appRef.trim()}` },
+        options,
+      );
+      appSource = appStat.cid;
+    }
+  }
+  return fsSet(
+    client,
+    `${KERNEL_BINDINGS_PATH}/${schemaCid}`,
+    appSource,
+    options,
+  );
+}
+
+export async function bindingRm(
+  client: KernelClient,
+  schemaCidInput: string,
+  options: KernelContentOptions & {
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsRmResult> {
+  const schemaCid = exactCid(schemaCidInput, true);
+  return fsRm(client, `${KERNEL_BINDINGS_PATH}/${schemaCid}`, options);
+}
+
+export async function bindingResolve(
+  client: KernelClient,
+  targetOrSchemaCid: string,
+  options: KernelContentOptions = {},
+): Promise<KernelBindingResolution> {
+  const trimmed = targetOrSchemaCid.trim();
+  let schemaCid: string;
+  let targetLabel: string | null = null;
+
+  let parsedCid: CID | undefined;
+  try {
+    parsedCid = CID.parse(trimmed);
+  } catch {
+    parsedCid = undefined;
+  }
+
+  if (parsedCid?.code === 0x71) {
+    schemaCid = parsedCid.toV1().toString();
+  } else {
+    const target = parseKernelTarget(trimmed, { allowEmpty: false });
+    const stat = await fsStat(client, target, options);
+    if (!stat.isBundle || !stat.tid) {
+      throw new HostError(
+        `Target "${trimmed}" is not a Content Bundle with a Schema TID.`,
+        1,
+        "WRONG_KIND",
+      );
+    }
+    schemaCid = stat.tid;
+    targetLabel = trimmed;
+  }
+
+  const bindingPath = `${KERNEL_BINDINGS_PATH}/${schemaCid}`;
+  try {
+    const bound = await fsStat(
+      client,
+      { root: null, path: bindingPath },
+      options,
+    );
+    return {
+      target: targetLabel,
+      schemaCid,
+      appCid: bound.cid,
+      bindingPath,
+    };
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      return {
+        target: targetLabel,
+        schemaCid,
+        appCid: null,
+        bindingPath,
+      };
+    }
+    throw cause;
+  }
+}

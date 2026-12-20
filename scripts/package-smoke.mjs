@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
@@ -150,57 +157,108 @@ for (const name of names) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), pkg.version);
     if (name === "@ipab/cli") {
-      const skillCarPath = join(
-        "node_modules",
-        name,
-        "dist",
-        "builtins",
-        "skill.ipab.car",
+      const cliSmokeDir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-cli-smoke-"),
       );
-      const inspectRes = spawnSync(
-        process.execPath,
-        [
-          join("node_modules", name, entry),
-          "bundle",
-          "inspect",
-          skillCarPath,
-          "--json",
-        ],
-        { encoding: "utf8", shell: false, timeout: 30_000 },
-      );
-      if (inspectRes.error) throw inspectRes.error;
-      assert.equal(inspectRes.status, 0, inspectRes.stderr);
-      const inspected = JSON.parse(inspectRes.stdout);
-      assert.equal(inspected.kind, "content-bundle");
-      assert.equal(inspected.sourceKind, "car");
-      assert.equal(inspected.manifest?.entry, "SKILL.md");
-      assert.equal(inspected.validation?.entry?.status, "validated");
+      try {
+        const bundleDir = join(cliSmokeDir, "sample");
+        const carPath = join(cliSmokeDir, "sample.car");
+        await mkdir(bundleDir, { recursive: true });
+        await writeFile(
+          join(bundleDir, ".bundle.yaml"),
+          'title: "Smoke"\ndescription: "Smoke bundle"\nentry: "README.md"\ntype: ".bundle-type.yaml"\n',
+        );
+        await writeFile(
+          join(bundleDir, ".bundle-type.yaml"),
+          'contentType: "text/markdown"\n',
+        );
+        await writeFile(join(bundleDir, "README.md"), "# Smoke\n");
+        const buildRes = spawnSync(
+          process.execPath,
+          [
+            join("node_modules", name, entry),
+            "bundle",
+            "build",
+            bundleDir,
+            "--output",
+            carPath,
+            "--json",
+          ],
+          { encoding: "utf8", shell: false, timeout: 30_000 },
+        );
+        if (buildRes.error) throw buildRes.error;
+        assert.equal(buildRes.status, 0, buildRes.stderr);
 
-      const { decodeBlocksFromCar } = await import("@ipab/hub-protocol");
-      const { openBundle } = await import("@ipab/bundle");
-      const blocks = await decodeBlocksFromCar(await readFile(skillCarPath), {
-        maxBlockBytes: 2 * 1024 * 1024,
-        maxBatchCids: 1024,
-      });
-      const blockMap = new Map(
-        blocks.map((block) => [block.cid.toV1().toString(), block.bytes]),
-      );
-      const rootBlock = blocks.find(
-        (block) => block.cid.toV1().toString() === inspected.cid,
-      );
-      assert.ok(
-        rootBlock,
-        "skill.ipab.car must contain the inspected root CID",
-      );
-      const skill = await openBundle(rootBlock.cid, {
-        resolveCid: async (cid) => {
-          const bytes = blockMap.get(cid.toV1().toString());
-          if (!bytes) throw new Error(`Missing block ${cid.toString()}`);
-          return bytes;
-        },
-      });
-      assert.equal(skill.manifest.entry, "SKILL.md");
-      assert.equal(skill.validation.status, "validated");
+        const inspectRes = spawnSync(
+          process.execPath,
+          [
+            join("node_modules", name, entry),
+            "bundle",
+            "inspect",
+            carPath,
+            "--json",
+          ],
+          { encoding: "utf8", shell: false, timeout: 30_000 },
+        );
+        if (inspectRes.error) throw inspectRes.error;
+        assert.equal(inspectRes.status, 0, inspectRes.stderr);
+        const inspected = JSON.parse(inspectRes.stdout);
+        assert.equal(inspected.kind, "content-bundle");
+        assert.equal(inspected.sourceKind, "car");
+        assert.equal(inspected.manifest?.entry, "README.md");
+        assert.equal(inspected.validation?.entry?.status, "schema-absent");
+
+        const { decodeBlocksFromCar } = await import("@ipab/hub-protocol");
+        const { openBundle } = await import("@ipab/bundle");
+        const blocks = await decodeBlocksFromCar(await readFile(carPath), {
+          maxBlockBytes: 2 * 1024 * 1024,
+          maxBatchCids: 1024,
+        });
+        const blockMap = new Map(
+          blocks.map((block) => [block.cid.toV1().toString(), block.bytes]),
+        );
+        const rootBlock = blocks.find(
+          (block) => block.cid.toV1().toString() === inspected.cid,
+        );
+        assert.ok(rootBlock, "sample.car must contain the inspected root CID");
+        const opened = await openBundle(rootBlock.cid, {
+          resolveCid: async (cid) => {
+            const bytes = blockMap.get(cid.toV1().toString());
+            if (!bytes) throw new Error(`Missing block ${cid.toString()}`);
+            return bytes;
+          },
+        });
+        assert.equal(opened.manifest.entry, "README.md");
+        assert.equal(opened.validation.status, "schema-absent");
+
+        const serviceSpecRes = spawnSync(
+          process.execPath,
+          [
+            join("node_modules", name, entry),
+            "host",
+            "service-spec",
+            "--platform",
+            "linux",
+            "--state-dir",
+            "/tmp/ipab-smoke-state",
+            "--json",
+          ],
+          { encoding: "utf8", shell: false, timeout: 30_000 },
+        );
+        if (serviceSpecRes.error) throw serviceSpecRes.error;
+        assert.equal(serviceSpecRes.status, 0, serviceSpecRes.stderr);
+        const serviceSpec = JSON.parse(serviceSpecRes.stdout);
+        assert.equal(serviceSpec.platform, "linux");
+        assert.equal(serviceSpec.manager, "systemd-user");
+        assert.equal(serviceSpec.managesIndividualApps, false);
+      } finally {
+        await rm(cliSmokeDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
+      }
     }
     if (name === "@ipab/hub") {
       const smokeDir = await mkdtemp(

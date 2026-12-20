@@ -25,17 +25,9 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openBundle, type BundleType } from "@ipab/bundle";
+import { type BundleType } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import { requireAccountOnly } from "@ipab/hub-protocol/node/protected-files";
-import {
-  DEFAULT_SWARM_APP_PATH,
-  DEFAULT_SWARM_BINDING_PATH,
-  DEFAULT_SWARM_SKILL_PATH,
-  DEFAULT_SWARM_TEMPLATE_PATH,
-  SWARM_ROOT_SCHEMA_CID,
-  parseSwarmRootState,
-} from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   DEFAULT_HUB_LIMITS,
@@ -50,7 +42,10 @@ import {
   type HubSnapshot,
   type Identity,
 } from "@ipab/hub-protocol";
-import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
+import {
+  createJsonBundle,
+  listUnixfsDirectory,
+} from "@ipab/hub-protocol/unixfs";
 import { loadOrCreateOwnerIdentity } from "../src/identity.js";
 import {
   DEFAULT_HEADERS_TIMEOUT_MS,
@@ -964,22 +959,11 @@ describe(
           snapshotBytes,
         );
 
-        const rootBundle = await openBundle(snapshot.fsRootCid, {
-          resolveCid: async (cid) => scoped.block.get(cid.toString()),
-        });
-        expect(rootBundle.schemaKey).toBe(SWARM_ROOT_SCHEMA_CID);
-        expect(rootBundle.validation.status).toBe("validated");
-
-        const entryText = await new Response(
-          await rootBundle.readFile("entry.json"),
-        ).text();
-        const rootState = parseSwarmRootState(JSON.parse(entryText));
-        expect(rootState).toEqual({
-          appPath: DEFAULT_SWARM_APP_PATH,
-          bindingPath: DEFAULT_SWARM_BINDING_PATH,
-          skillPath: DEFAULT_SWARM_SKILL_PATH,
-          templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
-        });
+        const rootEntries = await listUnixfsDirectory(
+          scoped,
+          snapshot.fsRootCid,
+        );
+        expect(rootEntries.size).toBe(0);
       } finally {
         await scoped.close();
         await store.close();
@@ -1017,7 +1001,7 @@ describe(
 
         const readCurrentRoot = async (): Promise<{
           fsRootCid: string;
-          entryText: string;
+          entries: string[];
         }> => {
           const headResp = await signedFetch({
             url: server.url,
@@ -1040,13 +1024,14 @@ describe(
               head.current,
               await scoped.block.get(head.current.toString()),
             );
-            const bundle = await openBundle(snapshot.fsRootCid, {
-              resolveCid: async (cid) => scoped.block.get(cid.toString()),
-            });
-            const entryText = await new Response(
-              await bundle.readFile("entry.json"),
-            ).text();
-            return { fsRootCid: snapshot.fsRootCid.toString(), entryText };
+            const entries = await listUnixfsDirectory(
+              scoped,
+              snapshot.fsRootCid,
+            );
+            return {
+              fsRootCid: snapshot.fsRootCid.toString(),
+              entries: [...entries.keys()].sort(),
+            };
           } finally {
             await scoped.close();
             await store.close();
@@ -1111,7 +1096,7 @@ describe(
 
         const after = await readCurrentRoot();
         expect(after.fsRootCid).toBe(before.fsRootCid);
-        expect(after.entryText).toBe(before.entryText);
+        expect(after.entries).toEqual(before.entries);
       } finally {
         await server.close();
       }

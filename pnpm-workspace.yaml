@@ -6,19 +6,16 @@ engineStrict: true
 saveExact: false
 strictPeerDependencies: true
 
-allowBuilds:
-  esbuild: true
-
 catalog:
   "@ipab/app-sdk": 0.1.0-rc.1
+  "@ipab/kernel": 0.1.0
+  "@ipab/kernel-client": 0.1.0
   "@ipab/mcp-apps-sdk": 0.1.0-rc.3
   "@ipab/open-sdk": 0.1.0-rc.6
   "@ipab/web-app-sdk": 0.1.0-rc.2
   "@modelcontextprotocol/sdk": 1.32.2
   zod: 4.6.7
-  liquidjs: 10.30.1
   vite: 8.3.8
-  esbuild: 0.28.2
   "@ipld/dag-pb": 4.2.0
   "@helia/http": 3.0.4
   "@helia/unixfs": 8.0.9
@@ -61,5 +58,13 @@ minimumReleaseAgeExclude:
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
   - "@ipab/app-sdk@0.1.0-rc.1"
   - "@ipab/bundle@0.1.0-rc.14"
+  - "@ipab/kernel-client@0.1.0"
+  - "@ipab/kernel-darwin-arm64@0.1.0"
+  - "@ipab/kernel-darwin-x64@0.1.0"
+  - "@ipab/kernel-linux-arm64-gnu@0.1.0"
+  - "@ipab/kernel-linux-x64-gnu@0.1.0"
+  - "@ipab/kernel-win32-arm64-msvc@0.1.0"
+  - "@ipab/kernel-win32-x64-msvc@0.1.0"
+  - "@ipab/kernel@0.1.0"
 patchedDependencies:
   "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

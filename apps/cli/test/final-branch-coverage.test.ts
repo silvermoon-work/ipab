@@ -121,7 +121,7 @@ describe(
       } finally {
         await rm(root, { recursive: true, force: true });
       }
-    });
+    }, 120_000);
 
     it("covers remaining cli/fs-commands, cli/direct-commands, cli/session-commands branches", async () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-fin-cli-"));

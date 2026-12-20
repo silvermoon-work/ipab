@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { Readable } from "node:stream";
 import type {
   Authority,
@@ -424,18 +425,23 @@ export async function withWorkbench<T>(
   };
 
   if (mode === "existing") {
+    const makeHostNotRunningError = () =>
+      new HostError(
+        `L1 host is not running for state directory "${target.stateDir}". Start it with "ipab host run".`,
+        1,
+        "HOST_NOT_RUNNING",
+        "state",
+        { targetKind: "local", stateDir: target.stateDir },
+      );
+    if (!options.createLocalClient && !existsSync(target.stateDir)) {
+      throw makeHostNotRunningError();
+    }
     try {
       const existingClient = makeLocalClient({ stateDir: target.stateDir });
       return await fn(existingClient);
     } catch (err) {
       if (isL1TransportUnavailableError(err)) {
-        throw new HostError(
-          `L1 host is not running for state directory "${target.stateDir}". Start it with "ipab host run".`,
-          1,
-          "HOST_NOT_RUNNING",
-          "state",
-          { targetKind: "local", stateDir: target.stateDir },
-        );
+        throw makeHostNotRunningError();
       }
       throw err;
     }
@@ -444,15 +450,17 @@ export async function withWorkbench<T>(
   // mode === "ensure"
   let existingClient: WorkbenchClient | null = null;
   let connected = false;
-  try {
-    existingClient = makeLocalClient({ stateDir: target.stateDir });
-    await existingClient.hostStatus({
-      signal: AbortSignal.timeout(probeTimeoutMs),
-    });
-    connected = true;
-  } catch (err) {
-    if (!isL1TransportUnavailableError(err)) {
-      throw err;
+  if (options.createLocalClient || existsSync(target.stateDir)) {
+    try {
+      existingClient = makeLocalClient({ stateDir: target.stateDir });
+      await existingClient.hostStatus({
+        signal: AbortSignal.timeout(probeTimeoutMs),
+      });
+      connected = true;
+    } catch (err) {
+      if (!isL1TransportUnavailableError(err)) {
+        throw err;
+      }
     }
   }
 

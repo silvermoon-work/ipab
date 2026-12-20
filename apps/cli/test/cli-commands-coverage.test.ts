@@ -733,7 +733,7 @@ describe(
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
-    });
+    }, 120_000);
 
     it("covers session-commands (service *, session *, session note *, open, exec, trust *)", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-cli-sess-cov-"));

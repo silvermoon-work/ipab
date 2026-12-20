@@ -1,5 +1,5 @@
 import http from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -35,14 +35,15 @@ describe(
   () => {
     it("flushes 200 SSE headers before first frame, forwards raw bytes & Last-Event-ID, preserves 400/409/502/504, and cleans up on cancel/stop", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-events-"));
+      const kernelDir = path.join(dir, "k");
+      const hostDir = path.join(dir, "h");
+      await mkdir(kernelDir, { recursive: true });
+      await mkdir(hostDir, { recursive: true });
       const mockKernelEp = deriveL1Endpoint(
-        path.join(dir, "k"),
+        kernelDir,
         FAST_WIN_ENDPOINT_DEPS,
       ).endpoint;
-      const hostEp = deriveL1Endpoint(
-        path.join(dir, "h"),
-        FAST_WIN_ENDPOINT_DEPS,
-      ).endpoint;
+      const hostEp = deriveL1Endpoint(hostDir, FAST_WIN_ENDPOINT_DEPS).endpoint;
 
       let upstreamClosedCount = 0;
       const activeUpstreamRes = new Set<http.ServerResponse>();
@@ -373,8 +374,10 @@ describe(
         ).rejects.toMatchObject({ code: "ABORTED" });
 
         // Connection error to nonexistent endpoint
+        const missingDir = path.join(dir, "missing");
+        await mkdir(missingDir, { recursive: true });
         const badEp = deriveL1Endpoint(
-          path.join(dir, "missing"),
+          missingDir,
           FAST_WIN_ENDPOINT_DEPS,
         ).endpoint;
         await expect(

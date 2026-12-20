@@ -12,6 +12,7 @@ import {
   visibleConfig,
   type ConfigValue,
 } from "../config.js";
+import { setDaemonShutdownAccepted } from "../daemon.js";
 import type { DaemonHubManager } from "../daemon-hub.js";
 import type { DaemonNdjsonFrame } from "../daemon-protocol.js";
 import {
@@ -318,6 +319,8 @@ export class DaemonHttpRouter {
     const pathname = parsedUrl.pathname;
 
     const isFsCatStream = method === "POST" && pathname === "/v1/swarms/fs/cat";
+    const isDaemonShutdown =
+      method === "POST" && pathname === "/v1/daemon/shutdown";
     const channelStreamMatch =
       method === "GET"
         ? /^\/v1\/runs\/([^/]+)\/channels\/([^/]+)\/stream$/.exec(pathname)
@@ -451,6 +454,10 @@ export class DaemonHttpRouter {
           }),
       );
 
+      if (isDaemonShutdown) {
+        setDaemonShutdownAccepted(response, true);
+      }
+
       if (acceptsNdjson) {
         writeNdjson({ type: "result", data });
         response.end();
@@ -463,6 +470,9 @@ export class DaemonHttpRouter {
         response.end(JSON.stringify(data));
       }
     } catch (cause) {
+      if (isDaemonShutdown) {
+        setDaemonShutdownAccepted(response, false);
+      }
       const { status, payload } = errorToPayload(cause);
       if (acceptsNdjson) {
         writeNdjson({ type: "error", ...payload });

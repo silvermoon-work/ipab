@@ -12,6 +12,7 @@ import {
   rotateDaemonLogIfOversized,
   sameStateDir,
   serveDaemon,
+  setDaemonShutdownAccepted,
   stopDaemon,
   type DaemonApiHandler,
 } from "../src/daemon.js";
@@ -207,6 +208,9 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     "accepted",
     "pending",
     "rejected",
+    "ndjson-error",
+    "ndjson-implicit",
+    "ndjson-accepted",
     "throws",
     "written-throws",
   ] as const)("honors the shutdown API handler's %s response", async (kind) => {
@@ -223,6 +227,26 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
         response.writeHead(503);
         response.write("Shutdown unavailable.");
         throw new Error(`Failed ${token}`);
+      }
+      if (
+        kind === "ndjson-error" ||
+        kind === "ndjson-implicit" ||
+        kind === "ndjson-accepted"
+      ) {
+        if (kind === "ndjson-error") setDaemonShutdownAccepted(response, false);
+        if (kind === "ndjson-accepted")
+          setDaemonShutdownAccepted(response, true);
+        response.writeHead(200, {
+          "content-type": "application/x-ndjson; charset=utf-8",
+        });
+        response.end(
+          `${JSON.stringify(
+            kind === "ndjson-accepted"
+              ? { type: "result", data: { ok: true } }
+              : { type: "error", code: "PAYLOAD_TOO_LARGE", exitCode: 2 },
+          )}\n`,
+        );
+        return true;
       }
       const status = kind === "rejected" ? 409 : kind === "pending" ? 202 : 200;
       response.writeHead(status, { "content-type": "application/json" });
@@ -251,9 +275,21 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     );
     const text = await response.text();
     expect(handler).toHaveBeenCalledOnce();
-    if (kind === "rejected" || kind === "throws" || kind === "written-throws") {
+    if (
+      kind === "rejected" ||
+      kind === "ndjson-error" ||
+      kind === "ndjson-implicit" ||
+      kind === "throws" ||
+      kind === "written-throws"
+    ) {
       expect(response.status).toBe(
-        kind === "rejected" ? 409 : kind === "throws" ? 500 : 503,
+        kind === "rejected"
+          ? 409
+          : kind === "ndjson-error" || kind === "ndjson-implicit"
+            ? 200
+            : kind === "throws"
+              ? 500
+              : 503,
       );
       expect(text).not.toContain(token);
       if (kind === "throws") expect(text).toContain("[redacted]");
@@ -268,7 +304,14 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       ).toBe(200);
     } else {
       expect(response.status).toBe(kind === "pending" ? 202 : 200);
-      expect(JSON.parse(text)).toEqual({ ok: true });
+      if (kind === "ndjson-accepted") {
+        expect(JSON.parse(text.trim())).toEqual({
+          type: "result",
+          data: { ok: true },
+        });
+      } else {
+        expect(JSON.parse(text)).toEqual({ ok: true });
+      }
       if (kind !== "fallback") {
         await vi.waitFor(() => {
           expect(onShutdown).toHaveBeenCalledOnce();

@@ -5389,13 +5389,19 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       const postLarge = (options: {
         chunks: readonly Buffer[];
         contentLength?: number;
+        accept?: string;
       }) =>
-        new Promise<{ status: number; body: string }>((accept, reject) => {
+        new Promise<{
+          status: number;
+          body: string;
+          contentType: string;
+        }>((accept, reject) => {
           let settled = false;
           const headers: Record<string, string | number> = {
             host: `127.0.0.1:${endpoint.port}`,
             authorization: `Bearer ${endpoint.token}`,
             "content-type": "application/json",
+            ...(options.accept ? { accept: options.accept } : {}),
           };
           if (options.contentLength !== undefined) {
             headers["content-length"] = options.contentLength;
@@ -5419,6 +5425,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
                 accept({
                   status: res.statusCode ?? 0,
                   body: Buffer.concat(out).toString("utf8"),
+                  contentType: String(res.headers["content-type"] ?? ""),
                 });
               });
             },
@@ -5435,13 +5442,32 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           if (!req.destroyed) req.end();
         });
 
+      const assertDaemonHealthy = async () => {
+        const statusRes = await rawRequest({
+          port: endpoint.port,
+          path: "/v1/daemon/status",
+          headers: {
+            host: `127.0.0.1:${endpoint.port}`,
+            authorization: `Bearer ${endpoint.token}`,
+          },
+        });
+        expect(statusRes.status).toBe(200);
+        expect(JSON.parse(statusRes.body)).toMatchObject({
+          pid: endpoint.pid,
+        });
+        const inspected = await client.sessions.inspect(sessionId);
+        expect(inspected.session.sessionId).toBe(sessionId);
+        expect(["active", "detached"]).toContain(inspected.session.status);
+        expect(inspected.session.endedAt ?? null).toBeNull();
+      };
+
       const opened = await registry.execSession({ app: refusingAppCid });
       const sessionId = opened.session.sessionId;
       try {
         const limit = 16 * 1024 * 1024;
         const oversize = Buffer.alloc(limit + 1, 32);
 
-        // 1. Fixed Content-Length > 16 MiB -> HTTP 413
+        // 1. Fixed Content-Length > 16 MiB (JSON) -> HTTP 413
         const fixedRes = await postLarge({
           chunks: [oversize],
           contentLength: oversize.byteLength,
@@ -5454,7 +5480,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           phase: "daemon",
         });
 
-        // 2. Chunked transfer encoding > 16 MiB -> HTTP 413
+        // 2. Chunked transfer encoding > 16 MiB (JSON) -> HTTP 413
         const chunkedRes = await postLarge({
           chunks: [
             Buffer.alloc(8 * 1024 * 1024, 32),
@@ -5468,25 +5494,35 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           exitCode: 2,
           phase: "daemon",
         });
-
         expect(shutdownCalls).toBe(0);
+        await assertDaemonHealthy();
 
-        // 3. Daemon status and active session remain alive and accessible
-        const statusRes = await rawRequest({
-          port: endpoint.port,
-          path: "/v1/daemon/status",
-          headers: {
-            host: `127.0.0.1:${endpoint.port}`,
-            authorization: `Bearer ${endpoint.token}`,
-          },
+        // 3. Oversized > 16 MiB with Accept: application/x-ndjson -> NDJSON error frame, NO shutdown!
+        const ndjsonOversizeRes = await postLarge({
+          chunks: [oversize],
+          contentLength: oversize.byteLength,
+          accept: "application/x-ndjson",
         });
-        expect(statusRes.status).toBe(200);
-        const inspected = await client.sessions.inspect(sessionId);
-        expect(inspected.session.sessionId).toBe(sessionId);
-        expect(["active", "detached"]).toContain(inspected.session.status);
-        expect(inspected.session.endedAt ?? null).toBeNull();
+        expect(ndjsonOversizeRes.status).toBe(200);
+        expect(ndjsonOversizeRes.contentType).toContain("application/x-ndjson");
+        expect(
+          ndjsonOversizeRes.body
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as Record<string, unknown>),
+        ).toEqual([
+          {
+            type: "error",
+            code: "PAYLOAD_TOO_LARGE",
+            message: "Request body exceeds maximum allowed size.",
+            exitCode: 2,
+            phase: "daemon",
+          },
+        ]);
+        expect(shutdownCalls).toBe(0);
+        await assertDaemonHealthy();
 
-        // 4. Exact 16 MiB padded valid JSON {} passes body limit and reaches rejecting App (HTTP 409)
+        // 4. Exact 16 MiB padded valid JSON {} passes body limit and reaches rejecting App (JSON HTTP 409)
         const exactBody = Buffer.alloc(limit, 32);
         exactBody[0] = 0x7b; // '{'
         exactBody[limit - 1] = 0x7d; // '}'
@@ -5499,6 +5535,48 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           code: "DAEMON_SHUTDOWN_REJECTED",
         });
         expect(shutdownCalls).toBe(0);
+        await assertDaemonHealthy();
+
+        // 5. Exact 16 MiB padded valid JSON {} with Accept: application/x-ndjson -> NDJSON DAEMON_SHUTDOWN_REJECTED, NO shutdown!
+        const exactNdjsonRes = await postLarge({
+          chunks: [exactBody],
+          contentLength: exactBody.byteLength,
+          accept: "application/x-ndjson",
+        });
+        expect(exactNdjsonRes.status).toBe(200);
+        expect(exactNdjsonRes.contentType).toContain("application/x-ndjson");
+        expect(
+          exactNdjsonRes.body
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as Record<string, unknown>),
+        ).toEqual([
+          expect.objectContaining({
+            type: "error",
+            code: "DAEMON_SHUTDOWN_REJECTED",
+          }),
+        ]);
+        expect(shutdownCalls).toBe(0);
+        await assertDaemonHealthy();
+
+        // 6. Genuine NDJSON shutdown acceptance ({ force: true }) still triggers onShutdown
+        const forceBody = Buffer.from(JSON.stringify({ force: true }), "utf8");
+        const forceNdjsonRes = await postLarge({
+          chunks: [forceBody],
+          contentLength: forceBody.byteLength,
+          accept: "application/x-ndjson",
+        });
+        expect(forceNdjsonRes.status).toBe(200);
+        expect(forceNdjsonRes.contentType).toContain("application/x-ndjson");
+        expect(
+          forceNdjsonRes.body
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as Record<string, unknown>),
+        ).toEqual([{ type: "result", data: { ok: true } }]);
+        await vi.waitFor(() => {
+          expect(shutdownCalls).toBe(1);
+        });
       } finally {
         await registry.killSession(sessionId).catch(() => {});
       }

@@ -3,7 +3,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -111,9 +111,25 @@ export function persistKernelPidFile(
   }
 }
 
-export function clearKernelPidFile(stateDir: string): void {
+export function clearKernelPidFile(
+  stateDir: string,
+  expectedPid?: number,
+): void {
+  const pidPath = path.join(
+    resolveKernelStateDir(stateDir),
+    L1_KERNEL_PID_FILENAME,
+  );
   try {
-    rmSync(path.join(resolveKernelStateDir(stateDir), L1_KERNEL_PID_FILENAME), {
+    if (expectedPid !== undefined) {
+      if (!Number.isInteger(expectedPid) || expectedPid <= 0) {
+        return;
+      }
+      const raw = readFileSync(pidPath, "utf8").trim();
+      if (!/^\d+$/.test(raw) || Number.parseInt(raw, 10) !== expectedPid) {
+        return;
+      }
+    }
+    rmSync(pidPath, {
       force: true,
     });
   } catch {
@@ -330,15 +346,19 @@ export async function ensureKernel(
     spawnState.error = err;
   });
 
+  const clearOwnPidFile = (): void => {
+    if (mode === "detached" && child.pid !== undefined) {
+      clearKernelPidFile(stateDir, child.pid);
+    }
+  };
+
   let stopPromise: Promise<void> | null = null;
   const stopChild = (stopOpts?: { timeoutMs?: number }): Promise<void> => {
     stopPromise ??= stopKernelProcess(child, {
       timeoutMs: stopOpts?.timeoutMs ?? defaultShutdownTimeoutMs,
       platform,
     }).finally(() => {
-      if (mode === "detached") {
-        clearKernelPidFile(stateDir);
-      }
+      clearOwnPidFile();
     });
     return stopPromise;
   };
@@ -349,6 +369,7 @@ export async function ensureKernel(
 
   while (now() < deadline) {
     if (spawnState.error !== null) {
+      clearOwnPidFile();
       throw new Error(
         `Failed to spawn ipab-kernel (${binaryPath}): ${spawnState.error.message}`,
       );
@@ -358,6 +379,7 @@ export async function ensureKernel(
       throw toError(signal.reason, "ensureKernel aborted while waiting.");
     }
     if (child.exitCode !== null || child.signalCode !== null) {
+      clearOwnPidFile();
       if (await isKernelResponsive(client, signal)) {
         const info = await client.kernel.inspect(callOptions);
         return {

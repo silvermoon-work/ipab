@@ -14,6 +14,7 @@ import {
   createScenarioEnvironment,
   createTempRootTracker,
   execIpab,
+  runTrackedScenarioCleanup,
 } from "../../scenarios/harness/env-isolation.mjs";
 import {
   CleanupError,
@@ -552,56 +553,44 @@ test("blocking 2 (first-startup window): discovers and terminates detached kerne
   }
 });
 
-test("blocking 3a: late onRootCreated arriving after cleanup starts/finishes is compensated and recorded as cleanup error", async () => {
-  const lateDirDuringCleanup = await makeTempRoot("b3a-during-");
-  const lateDirAfterCleanup = await makeTempRoot("b3a-after-");
-  const tracker = createTempRootTracker();
+test("blocking 3a: in-flight prepare tracked across cleanup budget surfaces late compensation, timeout, and rm errors directly in report.cleanupError", async () => {
+  const lateDirInBudget = await makeTempRoot("b3a-in-budget-");
+  const lateDirPastBudget = await makeTempRoot("b3a-past-budget-");
+  const lateDirRmFail = await makeTempRoot("b3a-rm-fail-");
 
   try {
+    // 1) prepare settles inside cleanup budget and triggers late root compensation:
+    //    report.cleanupError must be non-null and lateDirInBudget already deleted.
+    const trackerInBudget = createTempRootTracker();
     await assert.rejects(
       () =>
         executeScenarioLifecycle({
-          scenarioId: "b3a-late-root-compensation",
-          budgets: {
-            prepare: 50,
-            run: 5_000,
-            verify: 5_000,
-            cleanup: 5_000,
-          },
-          prepare: async () => {
-            // Simulate a prepare that fails before registering its temp root.
-            throw new Error("simulated-prepare-timeout-before-root-callback");
-          },
+          scenarioId: "b3a-late-root-in-cleanup-budget",
+          budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 500 },
+          settleGraceMs: 20,
+          prepare: () =>
+            trackerInBudget.trackPrepare(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 90));
+              trackerInBudget.onRootCreated(lateDirInBudget);
+              return {};
+            }),
           run: async () => {},
           observe: async () => ({}),
           invariants: () => {},
-          cleanup: async () => {
-            tracker.markCleanupStarted();
-            // Simulate late onRootCreated firing after cleanup has already started.
-            tracker.onRootCreated(lateDirDuringCleanup);
-            const lateErrors = await tracker.waitForCompensations();
-            if (lateErrors.length > 0) {
-              throw new CleanupError(
-                `Scenario cleanup failed: ${lateErrors.join("; ")}`,
-                {
-                  ok: false,
-                  errors: lateErrors,
-                  hostStopAttempted: false,
-                  hostStopExitCode: null,
-                  stoppedPids: [],
-                  killedPids: [],
-                  residualPids: [],
-                  removedRootDir: false,
-                  durationMs: 1,
-                },
-              );
-            }
-            return null;
-          },
+          cleanup: (ctx, { signal }) =>
+            runTrackedScenarioCleanup({
+              ctx,
+              rootTracker: trackerInBudget,
+              cleanupBudgetMs: 500,
+              signal,
+              createCleanupError: (msg, details) =>
+                new CleanupError(msg, details),
+            }),
         }),
       (err) => {
         assert.ok(err instanceof ScenarioExecutionError);
         assert.equal(err.report.failedPhase, "prepare");
+        assert.ok(err.report.cleanupError !== null);
         assert.match(
           String(err.report.cleanupError),
           /Late temporary root directory created after cleanup started/i,
@@ -609,23 +598,118 @@ test("blocking 3a: late onRootCreated arriving after cleanup starts/finishes is 
         return true;
       },
     );
+    await assert.rejects(() => access(lateDirInBudget), /ENOENT/);
 
-    // Late directory created during cleanup must already be removed.
-    await assert.rejects(() => access(lateDirDuringCleanup), /ENOENT/);
+    // 2) prepare still unsettled when cleanup budget expires:
+    //    report.cleanupError must explicitly record the unsettled prepare,
+    //    while background compensation still removes lateDirPastBudget once prepare finishes.
+    const trackerPastBudget = createTempRootTracker();
+    let releaseSlowPrepare = null;
+    const slowPrepareDone = new Promise((resolve) => {
+      releaseSlowPrepare = resolve;
+    });
+    await assert.rejects(
+      () =>
+        executeScenarioLifecycle({
+          scenarioId: "b3a-prepare-exceeds-cleanup-budget",
+          budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 100 },
+          settleGraceMs: 20,
+          prepare: () =>
+            trackerPastBudget.trackPrepare(async () => {
+              await slowPrepareDone;
+              trackerPastBudget.onRootCreated(lateDirPastBudget);
+              return {};
+            }),
+          run: async () => {},
+          observe: async () => ({}),
+          invariants: () => {},
+          cleanup: (ctx, { signal }) =>
+            runTrackedScenarioCleanup({
+              ctx,
+              rootTracker: trackerPastBudget,
+              cleanupBudgetMs: 100,
+              signal,
+              createCleanupError: (msg, details) =>
+                new CleanupError(msg, details),
+            }),
+        }),
+      (err) => {
+        assert.ok(err instanceof ScenarioExecutionError);
+        assert.equal(err.report.failedPhase, "prepare");
+        assert.ok(err.report.cleanupError !== null);
+        assert.match(
+          String(err.report.cleanupError),
+          /In-flight prepare did not settle within cleanup budget/i,
+        );
+        return true;
+      },
+    );
 
-    // Pure in-memory delayed callback arriving even AFTER cleanup has finished.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    tracker.onRootCreated(lateDirAfterCleanup);
-    const allLateErrors = await tracker.waitForCompensations();
+    // Release slow prepare after lifecycle exit and verify background compensation prevents leaks.
+    releaseSlowPrepare();
+    const bgDeadline = Date.now() + 2_000;
+    let removedInBackground = false;
+    while (Date.now() < bgDeadline) {
+      try {
+        await access(lateDirPastBudget);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } catch {
+        removedInBackground = true;
+        break;
+      }
+    }
+    assert.equal(
+      removedInBackground,
+      true,
+      "Background compensation must still remove late temporary root directory to prevent leaks",
+    );
 
-    await assert.rejects(() => access(lateDirAfterCleanup), /ENOENT/);
-    assert.ok(
-      allLateErrors.some((msg) => msg.includes(lateDirAfterCleanup)),
-      `Expected late cleanup error for ${lateDirAfterCleanup}, got: ${JSON.stringify(allLateErrors)}`,
+    // 3) compensating deletion throws error: surfaced directly in report.cleanupError.
+    const trackerRmFail = createTempRootTracker({
+      removeRootFn: async () => {
+        throw new Error("EACCES simulated rm failure");
+      },
+    });
+    await assert.rejects(
+      () =>
+        executeScenarioLifecycle({
+          scenarioId: "b3a-compensation-rm-throws",
+          budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 500 },
+          settleGraceMs: 20,
+          prepare: () =>
+            trackerRmFail.trackPrepare(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 90));
+              trackerRmFail.onRootCreated(lateDirRmFail);
+              return {};
+            }),
+          run: async () => {},
+          observe: async () => ({}),
+          invariants: () => {},
+          cleanup: (ctx, { signal }) =>
+            runTrackedScenarioCleanup({
+              ctx,
+              rootTracker: trackerRmFail,
+              cleanupBudgetMs: 500,
+              signal,
+              createCleanupError: (msg, details) =>
+                new CleanupError(msg, details),
+            }),
+        }),
+      (err) => {
+        assert.ok(err instanceof ScenarioExecutionError);
+        assert.equal(err.report.failedPhase, "prepare");
+        assert.ok(err.report.cleanupError !== null);
+        assert.match(
+          String(err.report.cleanupError),
+          /Failed to compensate late temporary root directory.*EACCES simulated rm failure/i,
+        );
+        return true;
+      },
     );
   } finally {
-    await rm(lateDirDuringCleanup, { recursive: true, force: true });
-    await rm(lateDirAfterCleanup, { recursive: true, force: true });
+    await rm(lateDirInBudget, { recursive: true, force: true });
+    await rm(lateDirPastBudget, { recursive: true, force: true });
+    await rm(lateDirRmFail, { recursive: true, force: true });
   }
 });
 

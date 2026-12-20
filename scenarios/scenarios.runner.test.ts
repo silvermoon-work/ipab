@@ -13,12 +13,12 @@ import {
   CLI_BIN_PATH,
   createScenarioEnvironment,
   createTempRootTracker,
+  runTrackedScenarioCleanup,
   type ScenarioEnvironment,
 } from "./harness/env-isolation.mjs";
 import {
   CleanupError,
   createProcessOwnership,
-  type CleanupResult,
   type ProcessOwnership,
 } from "./harness/process-ownership.mjs";
 
@@ -199,35 +199,36 @@ describe("IPAB Black-box Scenarios", () => {
       await executeScenarioLifecycle<ScenarioContext, unknown>({
         scenarioId: scenario.manifest.id,
         budgets,
-        prepare: async ({ signal }) => {
-          const fixturesDir = path.join(scenario.dir, "fixtures");
-          const envObj = await createScenarioEnvironment({
-            scenarioId: scenario.manifest.id,
-            fixturesDir,
-            signal,
-            onRootCreated: (rootDir) => {
-              rootTracker.onRootCreated(rootDir);
-            },
-            trackChild: (child, label) => {
-              ownershipRef?.trackChild(child, label);
-            },
-          });
-          const ownership = createProcessOwnership({
-            stateDir: envObj.stateDir,
-            rootDir: envObj.rootDir,
-            env: envObj.env,
-            cliBinPath: envObj.cliBinPath,
-          });
-          ownershipRef = ownership;
+        prepare: ({ signal }) =>
+          rootTracker.trackPrepare(async () => {
+            const fixturesDir = path.join(scenario.dir, "fixtures");
+            const envObj = await createScenarioEnvironment({
+              scenarioId: scenario.manifest.id,
+              fixturesDir,
+              signal,
+              onRootCreated: (rootDir) => {
+                rootTracker.onRootCreated(rootDir);
+              },
+              trackChild: (child, label) => {
+                ownershipRef?.trackChild(child, label);
+              },
+            });
+            const ownership = createProcessOwnership({
+              stateDir: envObj.stateDir,
+              rootDir: envObj.rootDir,
+              env: envObj.env,
+              cliBinPath: envObj.cliBinPath,
+            });
+            ownershipRef = ownership;
 
-          return {
-            ...envObj,
-            scenarioDir: scenario.dir,
-            ownership,
-            state: {},
-            signal,
-          };
-        },
+            return {
+              ...envObj,
+              scenarioDir: scenario.dir,
+              ownership,
+              state: {},
+              signal,
+            };
+          }),
         run: async (ctx, helpers) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "run.mjs")).href
@@ -249,56 +250,18 @@ describe("IPAB Black-box Scenarios", () => {
             bindPhaseContext(ctx, "invariants", helpers),
           );
         },
-        cleanup: async (ctx) => {
-          const createdRootDir = rootTracker.markCleanupStarted();
-          const cleanupTimeoutMs =
-            budgets.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup;
-          const owner = ctx?.ownership ?? ownershipRef;
-          let result: CleanupResult | null = null;
-          let primaryError: Error | null = null;
-
-          try {
-            if (owner) {
-              result = await owner.cleanup({ timeoutMs: cleanupTimeoutMs });
-            } else if (createdRootDir) {
-              const fallbackOwnership = createProcessOwnership({
-                rootDir: createdRootDir,
-              });
-              result = await fallbackOwnership.cleanup({
-                timeoutMs: cleanupTimeoutMs,
-              });
-            }
-          } catch (err) {
-            primaryError = err instanceof Error ? err : new Error(String(err));
-            if (err instanceof CleanupError) {
-              result = err.details;
-            }
-          }
-
-          const lateErrors = await rootTracker.waitForCompensations();
-          if (lateErrors.length > 0) {
-            const mergedErrors = [...(result?.errors ?? []), ...lateErrors];
-            throw new CleanupError(
-              `Scenario cleanup failed: ${mergedErrors.join("; ")}`,
-              {
-                ok: false,
-                errors: mergedErrors,
-                hostStopAttempted: result?.hostStopAttempted ?? false,
-                hostStopExitCode: result?.hostStopExitCode ?? null,
-                stoppedPids: result?.stoppedPids ?? [],
-                killedPids: result?.killedPids ?? [],
-                residualPids: result?.residualPids ?? [],
-                removedRootDir: result?.removedRootDir ?? false,
-                durationMs: result?.durationMs ?? 0,
-              },
-            );
-          }
-
-          if (primaryError !== null) {
-            throw primaryError;
-          }
-          return result;
-        },
+        cleanup: (ctx, { signal }) =>
+          runTrackedScenarioCleanup({
+            ctx,
+            ownershipRef,
+            rootTracker,
+            cleanupBudgetMs: budgets.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup,
+            signal,
+            createFallbackOwnership: (rootDir) =>
+              createProcessOwnership({ rootDir }),
+            createCleanupError: (message, details) =>
+              new CleanupError(message, details),
+          }),
       });
     });
   }

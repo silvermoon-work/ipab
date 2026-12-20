@@ -125,6 +125,7 @@ export function formatFailureReport(report) {
 export async function executeScenarioLifecycle({
   scenarioId,
   budgets = {},
+  settleGraceMs = 3_000,
   prepare,
   run,
   observe,
@@ -166,7 +167,7 @@ export async function executeScenarioLifecycle({
   async function timedPhase(phase, budgetMs, fn) {
     const start = Date.now();
     try {
-      return await runWithTimeout(phase, budgetMs, fn);
+      return await runWithTimeout(phase, budgetMs, fn, { settleGraceMs });
     } catch (err) {
       if (failedPhase === null) {
         failedPhase = phase;
@@ -212,6 +213,7 @@ export async function executeScenarioLifecycle({
           "cleanup",
           effectiveBudgets.cleanup,
           (signal) => cleanup(context, { signal, recorder }),
+          { settleGraceMs },
         );
         if (cleanupResult && cleanupResult.ok === false) {
           cleanupError = new Error(

@@ -317,14 +317,19 @@ export async function createScenarioEnvironment({
 }
 
 /**
- * State machine for tracking the temporary root directory created during
- * `prepare`. If `onRootCreated(dir)` arrives after `cleanup` has already
- * started or finished (for example after a prepare timeout settle window),
- * immediately performs compensating deletion and records a cleanup error.
+ * State machine for tracking the temporary root directory and in-flight
+ * `prepare` Promise for a scenario run.
+ * - `trackPrepare(...)` records the active `prepare` Promise so cleanup can
+ *   wait for an unfinished `prepare` within the independent cleanup budget.
+ * - If `onRootCreated(dir)` arrives after `cleanup` has already started or
+ *   finished (for example after a prepare timeout settle window), immediately
+ *   performs compensating deletion and records a cleanup error.
  */
 export function createTempRootTracker({ removeRootFn } = {}) {
   let rootDir = null;
   let cleanupStarted = false;
+  let preparePromise = null;
+  let prepareSettled = false;
   const lateRoots = [];
   const lateErrors = [];
   const pendingCompensations = new Set();
@@ -341,6 +346,23 @@ export function createTempRootTracker({ removeRootFn } = {}) {
       });
     }
   };
+
+  function trackPrepare(fnOrPromise) {
+    prepareSettled = false;
+    const rawPromise =
+      typeof fnOrPromise === "function"
+        ? Promise.resolve().then(() => fnOrPromise())
+        : Promise.resolve(fnOrPromise);
+    preparePromise = rawPromise.then(
+      () => {
+        prepareSettled = true;
+      },
+      () => {
+        prepareSettled = true;
+      },
+    );
+    return rawPromise;
+  }
 
   function onRootCreated(dir) {
     if (typeof dir !== "string" || dir.length === 0) return;
@@ -373,22 +395,192 @@ export function createTempRootTracker({ removeRootFn } = {}) {
     return rootDir;
   }
 
-  async function waitForCompensations() {
-    while (pendingCompensations.size > 0) {
-      await Promise.all([...pendingCompensations]);
+  async function waitWithBudget(waitFn, { timeoutMs, signal } = {}) {
+    if (signal?.aborted) {
+      return false;
     }
-    return [...lateErrors];
+    if (timeoutMs === undefined && !signal) {
+      await waitFn();
+      return true;
+    }
+    if (timeoutMs !== undefined && timeoutMs <= 0) {
+      return false;
+    }
+
+    let timer = null;
+    let onAbort = null;
+    let timedOut = false;
+
+    const budgetPromise = new Promise((resolve) => {
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve("timeout");
+        }, timeoutMs);
+        timer.unref();
+      }
+      if (signal) {
+        onAbort = () => {
+          timedOut = true;
+          resolve("abort");
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    try {
+      const outcome = await Promise.race([
+        waitFn().then(() => "done"),
+        budgetPromise,
+      ]);
+      return outcome === "done" && !timedOut;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  }
+
+  async function waitForCompensations({ timeoutMs, signal } = {}) {
+    const startMs = Date.now();
+    const budgetErrors = [];
+
+    const remainingTimeout = () => {
+      if (timeoutMs === undefined) return undefined;
+      return Math.max(0, timeoutMs - (Date.now() - startMs));
+    };
+
+    if (preparePromise !== null && !prepareSettled) {
+      const settled = await waitWithBudget(() => preparePromise, {
+        timeoutMs: remainingTimeout(),
+        signal,
+      });
+      if (!settled && !prepareSettled) {
+        const budgetLabel =
+          timeoutMs !== undefined ? `${String(timeoutMs)}ms` : "cleanup";
+        budgetErrors.push(
+          `In-flight prepare did not settle within cleanup budget (${budgetLabel}); any late temporary root directory will still be compensated in background`,
+        );
+      }
+    }
+
+    if (pendingCompensations.size > 0) {
+      const drained = await waitWithBudget(
+        async () => {
+          while (pendingCompensations.size > 0) {
+            await Promise.all([...pendingCompensations]);
+          }
+        },
+        {
+          timeoutMs: remainingTimeout(),
+          signal,
+        },
+      );
+      if (!drained && pendingCompensations.size > 0) {
+        const budgetLabel =
+          timeoutMs !== undefined ? `${String(timeoutMs)}ms` : "cleanup";
+        budgetErrors.push(
+          `Compensating deletion for late temporary root directory did not finish within cleanup budget (${budgetLabel})`,
+        );
+      }
+    }
+
+    return [...lateErrors, ...budgetErrors];
   }
 
   return {
+    trackPrepare,
     onRootCreated,
     markCleanupStarted,
     waitForCompensations,
     getRootDir: () => rootDir,
     isCleanupStarted: () => cleanupStarted,
+    isPreparePending: () => preparePromise !== null && !prepareSettled,
     getLateRoots: () => [...lateRoots],
     getLateErrors: () => [...lateErrors],
   };
+}
+
+/**
+ * Execute tracked scenario cleanup within its independent budget:
+ * 1. Marks cleanup started and cleans up primary ownership or fallback rootDir.
+ * 2. Waits within the remaining cleanup budget for any still-in-flight `prepare`
+ *    Promise and any triggered late-root compensating deletions.
+ * 3. Throws a structured CleanupError whenever late roots, compensation
+ *    failures, or unsettled `prepare` occur so the failure is surfaced directly
+ *    in `ScenarioExecutionError.report.cleanupError`.
+ */
+export async function runTrackedScenarioCleanup({
+  ctx = null,
+  ownershipRef = null,
+  rootTracker,
+  cleanupBudgetMs = 15_000,
+  signal,
+  createFallbackOwnership,
+  createCleanupError,
+}) {
+  const cleanupStart = Date.now();
+  const createdRootDir = rootTracker.markCleanupStarted();
+  const owner = ctx?.ownership ?? ownershipRef;
+  let result = null;
+  let primaryError = null;
+
+  try {
+    if (owner) {
+      result = await owner.cleanup({ timeoutMs: cleanupBudgetMs });
+    } else if (
+      createdRootDir &&
+      typeof createFallbackOwnership === "function"
+    ) {
+      const fallbackOwnership = createFallbackOwnership(createdRootDir);
+      result = await fallbackOwnership.cleanup({ timeoutMs: cleanupBudgetMs });
+    }
+  } catch (err) {
+    primaryError = err instanceof Error ? err : new Error(String(err));
+    if (err && typeof err === "object" && "details" in err) {
+      result = err.details;
+    }
+  }
+
+  const elapsedMs = Date.now() - cleanupStart;
+  const safetyMarginMs = Math.min(50, Math.floor(cleanupBudgetMs * 0.2));
+  const remainingMs = Math.max(0, cleanupBudgetMs - elapsedMs - safetyMarginMs);
+  const lateErrors = await rootTracker.waitForCompensations({
+    timeoutMs: remainingMs,
+    signal,
+  });
+
+  if (lateErrors.length > 0) {
+    const mergedErrors = [
+      ...(result?.errors ?? (primaryError ? [primaryError.message] : [])),
+      ...lateErrors,
+    ];
+    const details = {
+      ok: false,
+      errors: mergedErrors,
+      hostStopAttempted: result?.hostStopAttempted ?? false,
+      hostStopExitCode: result?.hostStopExitCode ?? null,
+      stoppedPids: result?.stoppedPids ?? [],
+      killedPids: result?.killedPids ?? [],
+      residualPids: result?.residualPids ?? [],
+      removedRootDir: result?.removedRootDir ?? false,
+      durationMs: Date.now() - cleanupStart,
+    };
+    const message = `Scenario cleanup failed: ${mergedErrors.join("; ")}`;
+    if (typeof createCleanupError === "function") {
+      throw createCleanupError(message, details);
+    }
+    const err = new Error(message);
+    err.name = "CleanupError";
+    err.details = details;
+    throw err;
+  }
+
+  if (primaryError !== null) {
+    throw primaryError;
+  }
+  return result;
 }
 
 /**

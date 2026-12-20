@@ -69,11 +69,16 @@ export declare function parseJsonStdout(
 ): unknown;
 
 export interface TempRootTracker {
+  trackPrepare: <T>(fnOrPromise: (() => Promise<T>) | Promise<T>) => Promise<T>;
   onRootCreated: (dir: string) => void;
   markCleanupStarted: () => string | null;
-  waitForCompensations: () => Promise<string[]>;
+  waitForCompensations: (options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }) => Promise<string[]>;
   getRootDir: () => string | null;
   isCleanupStarted: () => boolean;
+  isPreparePending: () => boolean;
   getLateRoots: () => string[];
   getLateErrors: () => string[];
 }
@@ -81,6 +86,36 @@ export interface TempRootTracker {
 export declare function createTempRootTracker(options?: {
   removeRootFn?: (dir: string) => Promise<void>;
 }): TempRootTracker;
+
+export declare function runTrackedScenarioCleanup<
+  TResult extends {
+    ok: boolean;
+    errors: string[];
+    hostStopAttempted: boolean;
+    hostStopExitCode: number | null;
+    stoppedPids: number[];
+    killedPids: number[];
+    residualPids: Array<{ pid: number; label: string }>;
+    removedRootDir: boolean;
+    durationMs: number;
+  },
+>(options: {
+  ctx?: {
+    readonly ownership?: {
+      cleanup: (opts: { timeoutMs?: number }) => Promise<TResult>;
+    };
+  } | null;
+  ownershipRef?: {
+    cleanup: (opts: { timeoutMs?: number }) => Promise<TResult>;
+  } | null;
+  rootTracker: TempRootTracker;
+  cleanupBudgetMs?: number;
+  signal?: AbortSignal;
+  createFallbackOwnership?: (rootDir: string) => {
+    cleanup: (opts: { timeoutMs?: number }) => Promise<TResult>;
+  };
+  createCleanupError?: (message: string, details: TResult) => Error;
+}): Promise<TResult | null>;
 
 export declare function bindPhaseContext<
   TContext extends {

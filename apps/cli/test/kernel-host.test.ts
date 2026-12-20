@@ -1,17 +1,28 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import {
+  L1_KERNEL_PID_FILENAME,
   buildKernelArgs,
+  clearKernelPidFile,
   createKernelClient,
   deriveKernelEndpoint,
   ensureKernel,
   isKernelResponsive,
+  persistKernelPidFile,
   resolveKernelStateDir,
   stopKernelProcess,
 } from "../src/kernel-host.js";
@@ -519,6 +530,103 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
     });
     expect(stubborn.kill).toHaveBeenNthCalledWith(1, "SIGTERM");
     expect(stubborn.kill).toHaveBeenNthCalledWith(2, "SIGKILL");
+  });
+
+  it("clears own l1-kernel.pid on detached early exit without deleting another live kernel PID", async () => {
+    const root = await mkdtemp(
+      path.join(await realpath(tmpdir()), "ipab-kernel-pidfile-"),
+    );
+    const stateDirEarlyExit = path.join(root, "early-exit");
+    const stateDirTakeover = path.join(root, "takeover");
+    const stateDirDirect = path.join(root, "direct");
+    await mkdir(stateDirEarlyExit, { recursive: true });
+    await mkdir(stateDirTakeover, { recursive: true });
+    await mkdir(stateDirDirect, { recursive: true });
+
+    try {
+      // 1) Detached child exits before ready: its own l1-kernel.pid must not remain.
+      const crashingChild = createFakeChild({ pid: 61_001, withStderr: false });
+      let crashPing = 0;
+      const crashClient = createFakeClient({
+        ping: vi.fn(() => {
+          crashPing += 1;
+          if (crashPing === 2) {
+            crashingChild.exitCode = 1;
+          }
+          return Promise.reject(new Error("ECONNREFUSED"));
+        }),
+      });
+
+      await expect(
+        ensureKernel({
+          stateDir: stateDirEarlyExit,
+          mode: "detached",
+          binaryPath: "/opt/bin/ipab-kernel",
+          deps: {
+            createClient: () => crashClient,
+            spawnProcess: () => crashingChild as unknown as ChildProcess,
+            sleep: noopAsync,
+          },
+        }),
+      ).rejects.toThrow(/exited before becoming ready/);
+
+      await expect(
+        access(path.join(stateDirEarlyExit, L1_KERNEL_PID_FILENAME)),
+      ).rejects.toThrow(/ENOENT/);
+
+      // 2) Detached child exits because another live kernel won the lock and wrote its own PID:
+      // ensureKernel attaches and must NOT delete the winning kernel's l1-kernel.pid.
+      const losingChild = createFakeChild({ pid: 61_002, withStderr: false });
+      const winnerPid = 61_999;
+      const winnerPidPath = path.join(stateDirTakeover, L1_KERNEL_PID_FILENAME);
+      const winnerInfo = sampleKernelInfo("winner-live");
+      let racePing = 0;
+      const raceClient = createFakeClient({
+        ping: vi.fn(async () => {
+          racePing += 1;
+          if (racePing === 1) {
+            throw new Error("not ready yet");
+          }
+          if (racePing === 2) {
+            // Winner writes its own PID file while loser exits before ready.
+            await writeFile(winnerPidPath, `${String(winnerPid)}\n`, "utf8");
+            losingChild.exitCode = 1;
+            throw new Error("loser lost lock");
+          }
+          return {};
+        }),
+        inspect: vi.fn(() => Promise.resolve(winnerInfo)),
+      });
+
+      const attached = await ensureKernel({
+        stateDir: stateDirTakeover,
+        mode: "detached",
+        binaryPath: "/opt/bin/ipab-kernel",
+        deps: {
+          createClient: () => raceClient,
+          spawnProcess: () => losingChild as unknown as ChildProcess,
+          sleep: noopAsync,
+        },
+      });
+      expect(attached.started).toBe(false);
+      expect(attached.info).toEqual(winnerInfo);
+      expect((await readFile(winnerPidPath, "utf8")).trim()).toBe(
+        String(winnerPid),
+      );
+
+      // 3) Direct clearKernelPidFile(stateDir, expectedPid) contract:
+      // preserves foreign PID, ignores invalid expectedPid, removes exact match.
+      const directPidPath = path.join(stateDirDirect, L1_KERNEL_PID_FILENAME);
+      persistKernelPidFile(stateDirDirect, 62_000);
+      clearKernelPidFile(stateDirDirect, 62_001);
+      clearKernelPidFile(stateDirDirect, -1);
+      expect((await readFile(directPidPath, "utf8")).trim()).toBe("62000");
+
+      clearKernelPidFile(stateDirDirect, 62_000);
+      await expect(access(directPidPath)).rejects.toThrow(/ENOENT/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

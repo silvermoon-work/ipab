@@ -58,6 +58,7 @@ export declare function formatFailureReport(report: FailureReport): string;
 export declare function executeScenarioLifecycle<TContext, TObservation>(opts: {
   scenarioId: string;
   budgets?: PhaseBudgets;
+  settleGraceMs?: number;
   prepare: (helpers: PhaseHelpers) => Promise<TContext>;
   run: (ctx: TContext, helpers: PhaseHelpers) => Promise<void>;
   observe: (ctx: TContext, helpers: PhaseHelpers) => Promise<TObservation>;

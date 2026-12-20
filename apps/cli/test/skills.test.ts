@@ -25,6 +25,7 @@ import type * as FileSystem from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { IpfsStore } from "@ipab/ipfs-store";
 import { openBundle } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -43,11 +44,13 @@ import {
   expectedFilesFromEntries,
   manageSkills,
   planSwarmSkillsReadOnly,
+  sanitizeInstallerStderr,
   syncDaemonSkills,
   syncDaemonSwarm,
   requireSkillsNode,
   skillFingerprint,
   parseSkillsLedger,
+  verifyInstallerOutcome,
   type SkillsOptions,
   type SkillsPort,
 } from "../src/skills.js";
@@ -780,6 +783,9 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       "installed",
       "failed",
     ]);
+    expect(first.results[1]?.error).toContain("exit 1");
+    expect(first.results[1]?.error).toContain("interrupted");
+    expect(first.results[1]?.error).not.toContain("Unexpected end of JSON");
     const retried = await manageSkills(
       context,
       swarm,
@@ -789,6 +795,290 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     expect(retried.ok).toBe(true);
     expect(retried.results.map((entry) => entry.status)).toEqual(["recovered"]);
     expect(port.install).toHaveBeenCalledTimes(2);
+  });
+  describe("BUG-034: installer outcome classification and stderr sanitization", () => {
+    it("sanitizes ANSI/control sequences, credentials, tokenized URLs, and bounds oversized stderr tails", () => {
+      expect(
+        sanitizeInstallerStderr("  \r\n\t\u001b[31m\u001b[0m\u0000\u007f  "),
+      ).toBe("");
+      const dirty = [
+        "\u001b[31mQA error\u001b[0m",
+        "\u001b]0;title\u0007",
+        "\u001b]8;;https://evil.test\u001b\\link\u001b]8;;\u001b\\",
+        "\u001bM\u009b32mC1\u009b0m",
+        "bad\u0000\u0007\u007f\u0085text",
+        "https://alice:topsecret@registry.example.test/pkg?token=tok123&x-amz-signature=sig456&keep=ok#access_token=frag789",
+        "Authorization: Bearer super_secret_bearer_token",
+        "Authorization: Basic dXNlcjpwYXNz",
+        "//registry.npmjs.org/:_authToken=npm_1234567890abcdef",
+        "password=my_secret_pw",
+        "ghp_1234567890abcdef github_pat_1234567890_abcdef",
+        "\u001b[31",
+      ].join("\n");
+      const clean = sanitizeInstallerStderr(dirty);
+      expect(clean).toContain("QA error");
+      expect(clean).toContain("link");
+      expect(clean).toContain("C1");
+      expect(clean).toContain("badtext");
+      expect(clean).toContain("keep=ok");
+      expect(clean).not.toContain("\u001b");
+      expect(clean).not.toContain("\u009b");
+      expect(clean).not.toContain("\u0000");
+      expect(clean).not.toContain("\u0007");
+      expect(clean).not.toContain("\u007f");
+      expect(clean).not.toContain("\u0085");
+      expect(clean).not.toContain("\n");
+      expect(clean).not.toContain("topsecret");
+      expect(clean).not.toContain("tok123");
+      expect(clean).not.toContain("sig456");
+      expect(clean).not.toContain("frag789");
+      expect(clean).not.toContain("super_secret_bearer_token");
+      expect(clean).not.toContain("dXNlcjpwYXNz");
+      expect(clean).not.toContain("npm_1234567890abcdef");
+      expect(clean).not.toContain("my_secret_pw");
+      expect(clean).not.toContain("ghp_1234567890abcdef");
+      expect(clean).not.toContain("github_pat_1234567890_abcdef");
+      expect(sanitizeInstallerStderr("unterminated\u001b]0;abc")).toBe(
+        "unterminated",
+      );
+      expect(sanitizeInstallerStderr("lone-esc\u001b")).toBe("lone-esc");
+
+      // Secret straddling the 1,000-char tail boundary must be redacted before slicing.
+      const prefix = "x".repeat(490);
+      const boundarySecret = "https://bob:boundary_secret@example.test/pkg ";
+      const tailMarker = "FINAL_DIAGNOSTIC_MARKER";
+      const oversized = `${prefix}${boundarySecret}${"y".repeat(960)}${tailMarker}`;
+      const bounded = sanitizeInstallerStderr(oversized);
+      expect(bounded.length).toBeLessThanOrEqual(1000);
+      expect(bounded).toContain(tailMarker);
+      expect(bounded).not.toContain("boundary_secret");
+    });
+
+    it("prioritizes 130/143 abort and nonzero exit diagnostics over stdout parsing and fingerprinting", async () => {
+      const targetPath = join(home, ".claude", "skills", "hello");
+      const targetKey =
+        process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+      const expectedFiles = { "SKILL.md": "a".repeat(64) };
+      const plausibleSuccessStdout = JSON.stringify([
+        {
+          name: "hello",
+          status: "installed",
+          path: targetPath,
+          agents: ["claude-code"],
+        },
+      ]);
+
+      for (const interruptCode of [130, 143] as const) {
+        const readFingerprint = vi.fn(() => Promise.resolve(expectedFiles));
+        await expect(
+          verifyInstallerOutcome({
+            installed: {
+              code: interruptCode,
+              stdout: "",
+              stderr: "signal interrupted",
+            },
+            identity: "hello",
+            expectedPathKey: targetKey,
+            expectedAgentName: "claude-code",
+            expectedFiles,
+            readFingerprint,
+          }),
+        ).rejects.toMatchObject({
+          exitCode: interruptCode,
+          code: "ABORTED",
+        });
+        expect(readFingerprint).not.toHaveBeenCalled();
+      }
+
+      // Nonzero exits with empty, malformed, and plausible success stdout all preserve primary failure diagnostics.
+      for (const stdout of ["", "{broken-json", plausibleSuccessStdout]) {
+        const readFingerprint = vi.fn(() =>
+          Promise.reject(new Error("fingerprint should not run on nonzero")),
+        );
+        const attempt = verifyInstallerOutcome({
+          installed: {
+            code: 2,
+            stdout,
+            stderr: "QA partial failure after first agent",
+          },
+          identity: "hello",
+          expectedPathKey: targetKey,
+          expectedAgentName: "claude-code",
+          expectedFiles,
+          readFingerprint,
+        });
+        await expect(attempt).rejects.toThrow("exit 2");
+        await expect(attempt).rejects.toThrow(
+          "QA partial failure after first agent",
+        );
+        await expect(attempt).rejects.toThrow("Pending attribution preserved");
+        await expect(attempt).rejects.not.toThrow("Unexpected end of JSON");
+        expect(readFingerprint).not.toHaveBeenCalled();
+      }
+
+      // Nonzero exit with empty stderr still returns actionable pending/retry guidance without trailing space.
+      const readFingerprintEmpty = vi.fn(() => Promise.resolve(expectedFiles));
+      await expect(
+        verifyInstallerOutcome({
+          installed: { code: 1, stdout: "RAW_STDOUT_SECRET", stderr: "" },
+          identity: "hello",
+          expectedPathKey: targetKey,
+          expectedAgentName: "claude-code",
+          expectedFiles,
+          readFingerprint: readFingerprintEmpty,
+        }),
+      ).rejects.toMatchObject({
+        message:
+          "Official installer failed (exit 1). Pending attribution preserved; retry the same sync.",
+      });
+      expect(readFingerprintEmpty).not.toHaveBeenCalled();
+
+      // Code 0 with malformed JSON or invalid receipt shape translates to a specific invalid-receipt error without dumping raw stdout.
+      for (const badJson of ["", "not-json-RAW_SECRET"]) {
+        const readFingerprint = vi.fn(() => Promise.resolve(expectedFiles));
+        const attempt = verifyInstallerOutcome({
+          installed: { code: 0, stdout: badJson, stderr: "" },
+          identity: "hello",
+          expectedPathKey: targetKey,
+          expectedAgentName: "claude-code",
+          expectedFiles,
+          readFingerprint,
+        });
+        await expect(attempt).rejects.toThrow("malformed JSON");
+        await expect(attempt).rejects.not.toThrow("RAW_SECRET");
+        await expect(attempt).rejects.not.toThrow("Unexpected end of JSON");
+        expect(readFingerprint).not.toHaveBeenCalled();
+      }
+
+      for (const badShape of ["{}", "[]", "[{},{}]", "[null]"]) {
+        const readFingerprint = vi.fn(() => Promise.resolve(expectedFiles));
+        await expect(
+          verifyInstallerOutcome({
+            installed: { code: 0, stdout: badShape, stderr: "" },
+            identity: "hello",
+            expectedPathKey: targetKey,
+            expectedAgentName: "claude-code",
+            expectedFiles,
+            readFingerprint,
+          }),
+        ).rejects.toThrow("invalid receipt");
+        expect(readFingerprint).not.toHaveBeenCalled();
+      }
+
+      // Code 0 with wrong receipt fields rejects before fingerprinting.
+      const badReceipts = [
+        {
+          status: "skipped",
+          name: "hello",
+          path: targetPath,
+          agents: ["claude-code"],
+        },
+        {
+          status: "installed",
+          name: "other",
+          path: targetPath,
+          agents: ["claude-code"],
+        },
+        {
+          status: "installed",
+          name: "hello",
+          path: "relative/path",
+          agents: ["claude-code"],
+        },
+        {
+          status: "installed",
+          name: "hello",
+          path: join(home, "wrong"),
+          agents: ["claude-code"],
+        },
+        {
+          status: "installed",
+          name: "hello",
+          path: targetPath,
+          agents: ["other-agent"],
+        },
+      ];
+      for (const bad of badReceipts) {
+        const readFingerprint = vi.fn(() => Promise.resolve(expectedFiles));
+        await expect(
+          verifyInstallerOutcome({
+            installed: {
+              code: 0,
+              stdout: JSON.stringify([bad]),
+              stderr: "warn detail",
+            },
+            identity: "hello",
+            expectedPathKey: targetKey,
+            expectedAgentName: "claude-code",
+            expectedFiles,
+            readFingerprint,
+          }),
+        ).rejects.toThrow("did not confirm the expected installation (exit 0)");
+        expect(readFingerprint).not.toHaveBeenCalled();
+      }
+
+      // Code 0 with valid receipt but missing or mismatched fingerprint fails without committing.
+      for (const actual of [null, { "SKILL.md": "b".repeat(64) }]) {
+        const readFingerprint = vi.fn(() => Promise.resolve(actual));
+        await expect(
+          verifyInstallerOutcome({
+            installed: {
+              code: 0,
+              stdout: plausibleSuccessStdout,
+              stderr: "checksum note",
+            },
+            identity: "hello",
+            expectedPathKey: targetKey,
+            expectedAgentName: "claude-code",
+            expectedFiles,
+            readFingerprint,
+          }),
+        ).rejects.toThrow("did not produce the expected Skill files (exit 0)");
+        expect(readFingerprint).toHaveBeenCalledOnce();
+      }
+
+      // Exact success returns the verified fingerprint.
+      const readFingerprintOk = vi.fn(() => Promise.resolve(expectedFiles));
+      await expect(
+        verifyInstallerOutcome({
+          installed: { code: 0, stdout: plausibleSuccessStdout, stderr: "" },
+          identity: "hello",
+          expectedPathKey: targetKey,
+          expectedAgentName: "claude-code",
+          expectedFiles,
+          readFingerprint: readFingerprintOk,
+        }),
+      ).resolves.toEqual(expectedFiles);
+      expect(readFingerprintOk).toHaveBeenCalledOnce();
+    });
+
+    it("stops remaining agents immediately on 130/143 abort while keeping earlier committed agent", async () => {
+      const baseInstall = port.install;
+      port.install = vi.fn<SkillsPort["install"]>(
+        async (source, identity, agent, env) => {
+          if (agent === "claude-code")
+            return { code: 130, stdout: "", stderr: "SIGINT" };
+          return baseInstall(source, identity, agent, env);
+        },
+      );
+      const aborted = await manageSkills(
+        context,
+        swarm,
+        {
+          ...options,
+          agents: ["github-copilot", "claude-code", "antigravity"],
+        },
+        port,
+      );
+      expect(aborted.ok).toBe(false);
+      expect(
+        aborted.results.map((entry) => [entry.agent, entry.status]),
+      ).toEqual([
+        ["github-copilot", "installed"],
+        ["claude-code", "failed"],
+      ]);
+      expect(port.install).toHaveBeenCalledTimes(2);
+    });
   });
   it("rejects edits after preview and before the destructive installer boundary", async () => {
     options.yes = false;
@@ -1584,3 +1874,250 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     });
   });
 });
+
+describe(
+  "BUG-034: persisted SQLite/Store ledger two-agent installer failure and retry recovery",
+  { tags: ["release-e2e"] },
+  () => {
+    it("preserves primary stderr diagnostics, pending attribution, and Store retention roots across partial failure and retry without reinstalling agent 1", async () => {
+      const workRoot = resolve(".test-work", `bug034-ledger-${randomUUID()}`);
+      const workHome = join(workRoot, "home");
+      const store = new IpfsStore({
+        backend: "local",
+        dataDir: join(workRoot, "blocks"),
+      });
+      const swarmUrl =
+        "https://example.test/v1/3333333333333333/4444444444444444";
+      try {
+        await mkdir(workHome, { recursive: true });
+        const encoded = await encodeBundleCar(
+          memoryTree(
+            new Map<string, Uint8Array>([
+              [
+                ".bundle.yaml",
+                new TextEncoder().encode(
+                  stringify({
+                    title: "Hello Skill",
+                    description: "Hello Skill",
+                    entry: "SKILL.md",
+                    type: ".bundle-type.yaml",
+                  }),
+                ),
+              ],
+              [
+                ".bundle-type.yaml",
+                new TextEncoder().encode(stringify(skillType)),
+              ],
+              [
+                "SKILL.md",
+                new TextEncoder().encode(
+                  "---\nname: hello\ndescription: Hello persisted\n---\nBody\n",
+                ),
+              ],
+            ]),
+          ),
+        );
+        const blocks: { cid: CID; bytes: Uint8Array }[] = [];
+        try {
+          const reader = await CarBlockIterator.fromIterable(
+            streamChunks(encoded.stream),
+          );
+          for await (const block of reader)
+            blocks.push({ cid: block.cid, bytes: block.bytes });
+        } finally {
+          await encoded.close();
+        }
+        const skillCid = encoded.cid.toString();
+        await store.importBlocks(
+          `seed:${randomUUID()}`,
+          blocks,
+          encoded.cid,
+          "seed-skill",
+        );
+        await store.confirmRetained("seed-skill", [skillCid]);
+        const sourceDir = join(workRoot, "staged-source");
+        await mkdir(sourceDir, { recursive: true });
+        await writeFile(
+          join(sourceDir, "SKILL.md"),
+          "---\nname: hello\ndescription: Hello persisted\n---\nBody\n",
+        );
+        mocks.sources.set(skillCid, sourceDir);
+        mocks.discovered = [
+          {
+            name: "ipab/skills/global/hello",
+            identity: "hello",
+            cid: skillCid,
+            description: "Hello persisted",
+          },
+        ];
+        const supportedAgents: AgentInfo[] = [
+          {
+            id: "github-copilot",
+            name: "GitHub Copilot",
+            projectSkillsDir: ".github/skills",
+            globalSkillsDir: join(workHome, ".copilot", "skills"),
+            universal: true,
+          },
+          {
+            id: "claude-code",
+            name: "Claude Code",
+            projectSkillsDir: ".claude/skills",
+            globalSkillsDir: join(workHome, ".claude", "skills"),
+            universal: false,
+          },
+        ];
+        let failSecond = true;
+        const installCalls: string[] = [];
+        const injectedPort: SkillsPort = {
+          home: workHome,
+          catalog: () =>
+            Promise.resolve({
+              supported: supportedAgents,
+              detected: supportedAgents,
+            }),
+          install: vi.fn<SkillsPort["install"]>(async (src, identity, id) => {
+            installCalls.push(id);
+            if (id === "claude-code" && failSecond) {
+              return {
+                code: 1,
+                stdout: "",
+                stderr: "QA partial failure after first agent",
+              };
+            }
+            const info = supportedAgents.find((entry) => entry.id === id)!;
+            const dest = join(
+              info.universal
+                ? join(workHome, ".agents", "skills")
+                : info.globalSkillsDir!,
+              identity,
+            );
+            await rm(dest, { recursive: true, force: true });
+            await cp(src, dest, { recursive: true });
+            return {
+              code: 0,
+              stdout: JSON.stringify([
+                {
+                  name: identity,
+                  status: "installed",
+                  scope: "global",
+                  path: dest,
+                  agents: [info.name],
+                  mode: "copy",
+                },
+              ]),
+              stderr: "",
+            };
+          }),
+        };
+        const realContext: SwarmContext = {
+          stateDir: join(workRoot, "state"),
+          env: { ...process.env, HOME: workHome, USERPROFILE: workHome },
+          store,
+        };
+        const syncOptions: SkillsOptions = {
+          sync: true,
+          names: [],
+          agents: ["github-copilot", "claude-code"],
+          overrideExisting: false,
+          dryRun: false,
+          yes: true,
+          tty: false,
+          confirm: () => Promise.resolve(false),
+          preview: () => {},
+        };
+
+        const first = await manageSkills(
+          realContext,
+          swarmUrl,
+          syncOptions,
+          injectedPort,
+        );
+        expect(first.ok).toBe(false);
+        expect(
+          first.results.map((entry) => [entry.agent, entry.status]),
+        ).toEqual([
+          ["github-copilot", "installed"],
+          ["claude-code", "failed"],
+        ]);
+        expect(first.results[1]?.error).toContain("exit 1");
+        expect(first.results[1]?.error).toContain(
+          "QA partial failure after first agent",
+        );
+        expect(first.results[1]?.error).toContain(
+          "Pending attribution preserved",
+        );
+        expect(first.results[1]?.error).not.toContain(
+          "Unexpected end of JSON input",
+        );
+        expect(installCalls).toEqual(["github-copilot", "claude-code"]);
+
+        const ledgerAfterFail = parseSkillsLedger(
+          JSON.parse(
+            await readFile(
+              join(workHome, ".ipab", "skills", "installations.json"),
+              "utf8",
+            ),
+          ) as unknown,
+        );
+        const entriesAfterFail = Object.values(ledgerAfterFail.installations);
+        expect(entriesAfterFail).toHaveLength(2);
+        const firstEntry = entriesAfterFail.find((item) =>
+          item.agents.includes("github-copilot"),
+        )!;
+        const secondEntry = entriesAfterFail.find((item) =>
+          item.agents.includes("claude-code"),
+        )!;
+        expect(firstEntry.pending).toBeUndefined();
+        expect(secondEntry.pending).toBeDefined();
+        expect(secondEntry.retentions?.[0]?.roots).toContain(skillCid);
+
+        // Release the temporary seed owner: only Skill install/pending retention keeps the CID alive across GC.
+        await store.recoverOwner("seed-skill", []);
+        await store.reconcile("seed-skill", []);
+        await store.gc();
+        expect((await store.block.get(skillCid)).byteLength).toBeGreaterThan(0);
+
+        failSecond = false;
+        const retried = await manageSkills(
+          realContext,
+          swarmUrl,
+          syncOptions,
+          injectedPort,
+        );
+        expect(retried.ok).toBe(true);
+        expect(
+          retried.results.map((entry) => [entry.agent, entry.status]),
+        ).toEqual([["claude-code", "installed"]]);
+        // First agent was NOT reinstalled on retry.
+        expect(installCalls).toEqual([
+          "github-copilot",
+          "claude-code",
+          "claude-code",
+        ]);
+
+        const ledgerAfterRetry = parseSkillsLedger(
+          JSON.parse(
+            await readFile(
+              join(workHome, ".ipab", "skills", "installations.json"),
+              "utf8",
+            ),
+          ) as unknown,
+        );
+        for (const item of Object.values(ledgerAfterRetry.installations)) {
+          expect(item.pending).toBeUndefined();
+          expect(item.retentions?.[0]?.roots).toEqual([skillCid]);
+        }
+        await store.gc();
+        expect((await store.block.get(skillCid)).byteLength).toBeGreaterThan(0);
+      } finally {
+        await store.close();
+        await rm(workRoot, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 100,
+        });
+      }
+    });
+  },
+);

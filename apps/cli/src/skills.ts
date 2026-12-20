@@ -12,6 +12,7 @@ import { swarmUrl } from "./config.js";
 import type { AgentInfo } from "skills";
 import { HostError, message, object } from "./errors.js";
 import { protectedPath } from "./identity.js";
+import { redactText } from "./redaction.js";
 import type { DaemonSyncSummary } from "./daemon-ui.js";
 import { nodeError, scaffoldFiles } from "./authoring.js";
 import { resolveNpxCommand } from "./path-tools.js";
@@ -51,6 +52,162 @@ interface Ledger {
   installations: Record<string, Installation>;
 }
 const ledgerBytes = 64 * 1024 * 1024;
+const INSTALLER_STDERR_LIMIT = 1000;
+const BASIC_AUTH_PATTERN =
+  /\b(Basic\s+)(?!\[REDACTED\])[A-Za-z0-9+/=._~:-]{4,}/gi;
+const NPM_AUTH_PATTERN =
+  /((?:^|[\s,:;])_auth(?:Token)?\s*=\s*)(?!\[REDACTED\])[^\s,;"'&}#]+/gi;
+const URL_TOKEN_PARAM_PATTERN =
+  /([?&#](?:[A-Za-z0-9_.-]*(?:token|auth|secret|pass(?:word|wd)?|key|sig(?:nature)?|cred(?:ential)?|jwt))=)(?!\[REDACTED\])([^&#\s"'<>]+)/gi;
+const KNOWN_TOKEN_PREFIX_PATTERN =
+  /\b(?:npm_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g;
+
+function stripControlCharacters(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        i += 2;
+        while (i < text.length) {
+          const byte = text.charCodeAt(i);
+          if (byte >= 0x40 && byte <= 0x7e) break;
+          i++;
+        }
+        continue;
+      }
+      if (next === 0x5d) {
+        i += 2;
+        while (i < text.length) {
+          const byte = text.charCodeAt(i);
+          if (byte === 0x07) break;
+          if (byte === 0x1b && text.charCodeAt(i + 1) === 0x5c) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (next >= 0x40 && next <= 0x5f) i++;
+      continue;
+    }
+    if (code === 0x9b) {
+      i++;
+      while (i < text.length) {
+        const byte = text.charCodeAt(i);
+        if (byte >= 0x40 && byte <= 0x7e) break;
+        i++;
+      }
+      continue;
+    }
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += " ";
+      continue;
+    }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue;
+    out += text[i]!;
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+export function sanitizeInstallerStderr(
+  stderr: string,
+  maxChars = INSTALLER_STDERR_LIMIT,
+): string {
+  const cleaned = stripControlCharacters(stderr);
+  if (!cleaned) return "";
+  const preRedacted = cleaned.replace(BASIC_AUTH_PATTERN, "$1[REDACTED]");
+  const redacted = redactText(preRedacted, [], {
+    placeholder: "[REDACTED]",
+    redactLongLines: false,
+  })
+    .replace(NPM_AUTH_PATTERN, "$1[REDACTED]")
+    .replace(URL_TOKEN_PARAM_PATTERN, "$1[REDACTED]")
+    .replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
+  return redacted.length > maxChars
+    ? redacted.slice(-maxChars).trimStart()
+    : redacted;
+}
+
+export interface InstallerOutcomeInput {
+  readonly installed: {
+    readonly code: number;
+    readonly stdout: string;
+    readonly stderr: string;
+  };
+  readonly identity: string;
+  readonly expectedPathKey: string;
+  readonly expectedAgentName: string;
+  readonly expectedFiles: Fingerprint;
+  readonly readFingerprint: () => Promise<Fingerprint | null>;
+}
+
+export async function verifyInstallerOutcome(
+  input: InstallerOutcomeInput,
+): Promise<Fingerprint> {
+  const { installed } = input;
+  if (installed.code === 130 || installed.code === 143) {
+    throw new HostError(
+      "Skill sync interrupted; pending attribution and source content were preserved. Retry the same sync.",
+      installed.code,
+      "ABORTED",
+    );
+  }
+  if (installed.code !== 0) {
+    const detail = sanitizeInstallerStderr(installed.stderr);
+    const suffix = detail ? ` ${detail}` : "";
+    throw new HostError(
+      `Official installer failed (exit ${installed.code}). Pending attribution preserved; retry the same sync.${suffix}`,
+    );
+  }
+  let receipts: unknown;
+  try {
+    receipts = JSON.parse(installed.stdout);
+  } catch {
+    throw new HostError(
+      "Official installer returned an invalid receipt (malformed JSON); pending attribution preserved; retry the same sync.",
+    );
+  }
+  if (!Array.isArray(receipts) || receipts.length !== 1) {
+    throw new HostError(
+      "Official installer returned an invalid receipt; pending attribution preserved; retry the same sync.",
+    );
+  }
+  let receipt: Record<string, unknown>;
+  try {
+    receipt = object(receipts[0], "Official installer receipt");
+  } catch {
+    throw new HostError(
+      "Official installer returned an invalid receipt; pending attribution preserved; retry the same sync.",
+    );
+  }
+  if (
+    receipt.status !== "installed" ||
+    receipt.name !== input.identity ||
+    typeof receipt.path !== "string" ||
+    !isAbsolute(receipt.path) ||
+    pathKey(receipt.path) !== input.expectedPathKey ||
+    !Array.isArray(receipt.agents) ||
+    !receipt.agents.includes(input.expectedAgentName)
+  ) {
+    const detail = sanitizeInstallerStderr(installed.stderr);
+    const suffix = detail ? ` ${detail}` : "";
+    throw new HostError(
+      `Official installer did not confirm the expected installation (exit ${installed.code}). Pending attribution preserved; retry the same sync.${suffix}`,
+    );
+  }
+  const actual = await input.readFingerprint();
+  if (!actual || !equal(actual, input.expectedFiles)) {
+    const detail = sanitizeInstallerStderr(installed.stderr);
+    const suffix = detail ? ` ${detail}` : "";
+    throw new HostError(
+      `Official installer did not produce the expected Skill files (exit ${installed.code}). Pending attribution preserved; retry the same sync.${suffix}`,
+    );
+  }
+  return actual;
+}
 async function saveLedger(directory: string, ledger: Ledger): Promise<void> {
   if (Buffer.byteLength(JSON.stringify(ledger)) > ledgerBytes)
     throw new HostError(
@@ -1439,35 +1596,16 @@ export async function manageSkills(
               agent.id,
               context.env,
             );
-            const actual = await skillFingerprint(agent.path);
-            if ([130, 143].includes(installed.code))
-              throw new HostError(
-                "Skill sync interrupted; pending attribution and source content were preserved. Retry the same sync.",
-                installed.code,
-                "ABORTED",
-              );
-            const receipts: unknown = JSON.parse(installed.stdout);
-            if (!Array.isArray(receipts) || receipts.length !== 1)
-              throw new HostError(
-                "Official installer returned an invalid receipt; pending attribution preserved.",
-              );
-            const receipt = object(receipts[0], "Official installer receipt");
-            if (
-              installed.code !== 0 ||
-              receipt.status !== "installed" ||
-              receipt.name !== skill.identity ||
-              typeof receipt.path !== "string" ||
-              pathKey(receipt.path) !== key ||
-              !Array.isArray(receipt.agents) ||
-              !receipt.agents.includes(
-                supported.find((entry) => entry.id === agent.id)!.name,
-              ) ||
-              !actual ||
-              !equal(actual, expected)
-            )
-              throw new HostError(
-                `Official installer did not confirm the expected installation (exit ${installed.code}). Pending attribution preserved. ${installed.stderr.slice(-1000)}`,
-              );
+            const actual = await verifyInstallerOutcome({
+              installed,
+              identity: skill.identity,
+              expectedPathKey: key,
+              expectedAgentName: supported.find(
+                (entry) => entry.id === agent.id,
+              )!.name,
+              expectedFiles: expected,
+              readFingerprint: () => skillFingerprint(agent.path),
+            });
             await commitInstallation(pending, actual);
             snapshots.set(key, actual);
             agent.status = "current";

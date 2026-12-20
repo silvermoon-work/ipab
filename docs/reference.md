@@ -929,7 +929,13 @@ Skills 子命令需要 Node >=22.20.0；其他 CLI 命令最低环境不变。
 跨来源归属、未选目录、预览后的并发修改及 symlink／junction 仍受保护。
 来源移除不会自动删除本地安装。
 HOME 下受保护 `.ipab/skills` 保存来源配置 URL／Name／CID、文件指纹、
-实际路径／Agents 与 pending 恢复信息；部分失败逐项报告并非零，可重试。
+实际路径／Agents 与 pending 恢复信息；部分失败逐项报告并非零，可重试：
+安装器收到中断退出码（`130`／`143`）时以 `ABORTED` 立即停止后续 Agent 并保留
+pending 归属与源内容；其他非零退出优先保留真实退出码、移除控制字符／凭据／含令牌
+URL 且限长 1000 字符的 stderr 尾部与可重试提示（不会先解析 stdout 回执或被空
+stdout 的 JSON 解析错误掩盖，也不信任非零退出时看似成功的 stdout）；仅退出码为
+`0` 时才解析并校验单条 `installed` 回执及目标目录文件指纹后再提交账本，已成功
+Agent 保留提交状态，重试同一 `skill sync` 仅恢复或补装失败项。
 不会执行 Skill hooks／scripts；明确授权的第三方 installer 有用户权限，
 并非沙箱。子进程设置官方 `DISABLE_TELEMETRY=1`／`DO_NOT_TRACK=1`
 禁用遥测和远程审计，并禁用 npm 生命周期脚本与审计。

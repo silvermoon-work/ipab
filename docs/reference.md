@@ -141,8 +141,9 @@ ipab fs rm PATH [--expect OLD_CID]
   （Bundle 目标附带 `entryFile` 与 `title`；脚本解析路径请使用 `destination`；
   迭代时保留 `targetCid` 作为 `--expect` 基线）。
 - **`fs search`**：按关键字检索当前 Swarm（`--all-swarms` 检索所有已登记
-  Swarm，不能与 `--swarm` 或 `--current` 同用），支持
-  `--prefix`、`--kind`、`--schema`（含
+  Swarm，不能与 `--swarm` 或 `--current` 同用）。`QUERY` 须为 1..256 个字符且
+  不含控制字符（非法 `QUERY` 在连接 Daemon 前即以退出码 `2`／`INVALID_ARGUMENT`
+  拒绝）；支持 `--prefix`、`--kind`、`--schema`（含
   `builtin://schema/<name>`）、`--limit`（1..100）、`--offset` 及 `--refresh` /
   `--no-refresh`。
 - **`fs set`**：直接绑定原始 CID 或 `--source`（本地文件／目录／CAR，或
@@ -411,10 +412,14 @@ parameters:
 `name` 必须是 required string，由 `template render TEMPLATE NAME`
 的 NAME 提供且不能用 `--param name=...`
 覆盖；`description` 必须声明 string 和空字符串默认值。可额外声明最多 64 个参数，
-类型仅 `string`／`number`／`boolean`／`json`，允许 `required` 和 `default`；
-未知、重复、缺少必填参数或错误类型均失败。字符串值原样接受，其他类型必须是合法
-JSON（number 必须有限）；不接受函数、特殊原型键或深度超过 32 的 JSON。
-参数输入总计最多 64 KiB；可选且无默认值的参数为 null。
+类型仅 `string`／`number`／`boolean`／`json`，允许 `required` 和 `default`。
+由于参数声明随所选模板存放，CLI 需先通过 Daemon 解析目标模板再校验调用方传入值；
+未知参数、重复／保留参数名、非法 `KEY=VALUE` 赋值、非法 JSON／类型、输入总计超过
+64 KiB 或缺少必填参数均在渲染前以参数错误退出码 `2`（`INVALID_ARGUMENT`，
+`phase: "arguments"`）拒绝。模板本身声明无效、模板不可用、目标目录不安全／非空及
+文件树／IO 上限等仍保持运行期错误（退出码 `1`）。字符串值原样接受，其他类型必须
+是合法 JSON（number 必须有限）；不接受函数、特殊原型键或深度超过 32 的 JSON。
+可选且无默认值的参数为 null。
 
 `project/` 就是输出目录布局；不渲染文件名。`*.liquid` 使用真实 **LiquidJS**
 渲染后去掉一个 `.liquid` 后缀，如 `project/package.json.liquid` →
@@ -977,7 +982,12 @@ Bundle 生成实际 SKILL.md，自行补充指令和可选
 ## 本机 Daemon 生命周期
 
 CLI 常规命令按需在后台拉起当前 `state-dir` 的单实例 IPAB Daemon，并等待受保护的
-`127.0.0.1` 回环 API 就绪。也可显式控制 Daemon 生命周期：
+`127.0.0.1` 回环 API 就绪。回环 JSON API 请求体上限为 **16 MiB**
+（`16,777,216` 字节）：超过上限的标准 JSON 请求在路由分派前拒绝并返回 HTTP
+`413`（载荷保留
+`code: "PAYLOAD_TOO_LARGE"`、`exitCode: 2`、`phase: "daemon"`）；
+协商为 `application/x-ndjson` 的流式请求保持现有带内错误帧语义。也可显式控制
+Daemon 生命周期：
 
 ```sh
 ipab daemon start    # 后台启动（幂等）

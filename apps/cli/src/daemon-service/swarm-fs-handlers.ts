@@ -27,6 +27,7 @@ import {
   queryLocalSearchIndex,
   validateSearchParams,
 } from "../search-index.js";
+import { validateSearchQuery } from "../search-query.js";
 import { manageSkills, planSwarmSkillsReadOnly } from "../skills.js";
 import {
   listHubGlobalSkills,
@@ -1959,7 +1960,7 @@ export class DaemonSwarmFsHandlers {
       ? swarmsParam
       : [singleSwarm!.trim()];
 
-    const q = optionalString(body, "q") ?? "";
+    const q = validateSearchQuery(body.q);
     const prefix = optionalString(body, "prefix");
     const kind = optionalString(body, "kind") as
       "all" | "bundle" | "dir" | "file" | undefined;

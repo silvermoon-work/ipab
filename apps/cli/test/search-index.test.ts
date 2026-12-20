@@ -3,6 +3,7 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { HostError } from "../src/host-error.js";
 import { State } from "../src/state.js";
 import {
   indexV7UnixfsSwarm,
@@ -11,6 +12,7 @@ import {
   validateSearchParams,
   type SearchApiResponse,
 } from "../src/search-index.js";
+import { validateSearchQuery } from "../src/search-query.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import { content, fixture, importFiles } from "./helpers.js";
 
@@ -68,13 +70,66 @@ describe("search request and response boundaries", { tags: ["unit"] }, () => {
       limit: 100,
       offset: 1_000_000,
     });
-    const invalid: Parameters<typeof validateSearchParams>[0][] = [
+    const invalidQueries: unknown[] = [
+      undefined,
+      null,
+      123,
+      "",
+      "q".repeat(257),
+      "guide\u0000",
+      "guide\n",
+      "guide\t",
+      "guide\u007f",
+      "😀".repeat(129),
+      `${"😀".repeat(128)}a`,
+    ];
+    for (const q of invalidQueries) {
+      let caught: unknown;
+      try {
+        validateSearchQuery(q);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, JSON.stringify(q)).toBeInstanceOf(HostError);
+      expect(caught, JSON.stringify(q)).toMatchObject({
+        message: "Search query must be 1..256 characters without controls.",
+        exitCode: 2,
+        code: "INVALID_ARGUMENT",
+        phase: "arguments",
+      });
+    }
+    for (const validQ of [
+      "a",
+      "x".repeat(256),
+      "😀".repeat(128),
+      "知识",
+      "[]*?",
+      "  Guide  ",
+    ]) {
+      expect(validateSearchQuery(validQ)).toBe(validQ);
+    }
+
+    const invalidQueryParams: Parameters<typeof validateSearchParams>[0][] = [
       {},
       { q: null },
       { q: "" },
       { q: "q".repeat(257) },
       { q: "guide\n" },
       { q: "guide\u007f" },
+      { q: `${"😀".repeat(128)}a` },
+    ];
+    for (const input of invalidQueryParams) {
+      expect(() => validateSearchParams(input), JSON.stringify(input)).toThrow(
+        expect.objectContaining({
+          message: "Search query must be 1..256 characters without controls.",
+          exitCode: 2,
+          code: "INVALID_ARGUMENT",
+          phase: "arguments",
+        }),
+      );
+    }
+
+    const invalidOther: Parameters<typeof validateSearchParams>[0][] = [
       ...[
         "/docs",
         "docs/",
@@ -95,7 +150,7 @@ describe("search request and response boundaries", { tags: ["unit"] }, () => {
         offset,
       })),
     ];
-    for (const input of invalid)
+    for (const input of invalidOther)
       expect(
         () => validateSearchParams(input),
         JSON.stringify(input),

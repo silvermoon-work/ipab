@@ -34,8 +34,9 @@ import {
 import { Ownership } from "../src/history.js";
 import { State } from "../src/state.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "../src/config.js";
+import { HostError } from "../src/host-error.js";
 import { message as formatErrorMessage } from "../src/errors.js";
-import { runCli } from "../src/cli.js";
+import { parse, runCli } from "../src/cli.js";
 import { jsonBundle } from "../src/swarm.js";
 import { exportFsTarget } from "../src/fs-export.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
@@ -1150,4 +1151,50 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       ).not.toBe(0);
     },
   );
+});
+
+describe("fs search query parse guards (BUG-023)", { tags: ["unit"] }, () => {
+  it("rejects empty, oversized, control, and over-boundary surrogate queries with exit 2 / INVALID_ARGUMENT / arguments", () => {
+    for (const bad of [
+      "",
+      "x".repeat(257),
+      "a\u0000b",
+      "a\nb",
+      "a\tb",
+      "a\u007fb",
+      "😀".repeat(129),
+      `${"😀".repeat(128)}a`,
+    ]) {
+      let caught: unknown;
+      try {
+        parse(["fs", "search", bad]);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, JSON.stringify(bad)).toBeInstanceOf(HostError);
+      expect(caught, JSON.stringify(bad)).toMatchObject({
+        message: "Search query must be 1..256 characters without controls.",
+        exitCode: 2,
+        code: "INVALID_ARGUMENT",
+        phase: "arguments",
+      });
+    }
+  });
+
+  it("preserves valid boundary, multibyte, literal metacharacter queries and allows help bypass", () => {
+    for (const valid of [
+      "a",
+      "x".repeat(256),
+      "😀".repeat(128),
+      "知识",
+      "[]*?",
+      "  Keep Case  ",
+    ]) {
+      const parsed = parse(["fs", "search", valid]);
+      expect(parsed.path).toBe("fs search");
+      expect(parsed.positional).toEqual([valid]);
+    }
+    expect(parse(["fs", "search", "", "--help"]).help).toBe(true);
+    expect(parse(["fs", "search", "x".repeat(257), "-h"]).help).toBe(true);
+  });
 });

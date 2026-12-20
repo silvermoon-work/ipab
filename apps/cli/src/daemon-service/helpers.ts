@@ -699,41 +699,43 @@ export function errorToPayload(cause: unknown): {
   }
   if (cause instanceof HostError) {
     const status =
-      cause.exitCode === 2 ||
-      cause.code === "SYNTAX" ||
-      cause.code === "INVALID_ARGUMENT"
-        ? 400
-        : cause.code === "NOT_FOUND" ||
-            cause.code === "SWARM_NOT_FOUND" ||
-            cause.code === "SESSION_NOT_FOUND"
-          ? 404
-          : cause.code === "UNAUTHORIZED"
-            ? 401
-            : cause.code === "FORBIDDEN"
-              ? 403
-              : cause.code === "CAS_CONFLICT" ||
-                  cause.code === "CONFLICT" ||
-                  cause.code === "EDIT_CONFLICT" ||
-                  cause.code === "PATH_CONFLICT" ||
-                  cause.code === "ALIAS_CONFLICT" ||
-                  cause.code === "INVALID_AUTHORITY_EPOCH" ||
-                  cause.code === "NOTE_VERSION_CONFLICT" ||
-                  cause.code === "SESSION_CLOSE_REJECTED" ||
-                  cause.code === "SESSION_CLOSE_TIMEOUT" ||
-                  cause.code === "SESSION_EXITED_ABNORMALLY" ||
-                  cause.code === "DAEMON_SHUTDOWN_REJECTED"
-                ? 409
-                : cause.code === "NOTE_PERSIST_FAILED"
-                  ? cause.details &&
-                    typeof cause.details === "object" &&
-                    cause.details.busy === true
-                    ? 503
-                    : 500
-                  : cause.code === "HUB_UNAVAILABLE"
-                    ? 503
-                    : cause.code === "UNSUPPORTED_OPERATION"
-                      ? 501
-                      : 400;
+      cause.code === "PAYLOAD_TOO_LARGE"
+        ? 413
+        : cause.exitCode === 2 ||
+            cause.code === "SYNTAX" ||
+            cause.code === "INVALID_ARGUMENT"
+          ? 400
+          : cause.code === "NOT_FOUND" ||
+              cause.code === "SWARM_NOT_FOUND" ||
+              cause.code === "SESSION_NOT_FOUND"
+            ? 404
+            : cause.code === "UNAUTHORIZED"
+              ? 401
+              : cause.code === "FORBIDDEN"
+                ? 403
+                : cause.code === "CAS_CONFLICT" ||
+                    cause.code === "CONFLICT" ||
+                    cause.code === "EDIT_CONFLICT" ||
+                    cause.code === "PATH_CONFLICT" ||
+                    cause.code === "ALIAS_CONFLICT" ||
+                    cause.code === "INVALID_AUTHORITY_EPOCH" ||
+                    cause.code === "NOTE_VERSION_CONFLICT" ||
+                    cause.code === "SESSION_CLOSE_REJECTED" ||
+                    cause.code === "SESSION_CLOSE_TIMEOUT" ||
+                    cause.code === "SESSION_EXITED_ABNORMALLY" ||
+                    cause.code === "DAEMON_SHUTDOWN_REJECTED"
+                  ? 409
+                  : cause.code === "NOTE_PERSIST_FAILED"
+                    ? cause.details &&
+                      typeof cause.details === "object" &&
+                      cause.details.busy === true
+                      ? 503
+                      : 500
+                    : cause.code === "HUB_UNAVAILABLE"
+                      ? 503
+                      : cause.code === "UNSUPPORTED_OPERATION"
+                        ? 501
+                        : 400;
     const extraShutdownFields =
       cause.code === "DAEMON_SHUTDOWN_REJECTED" &&
       cause.details &&

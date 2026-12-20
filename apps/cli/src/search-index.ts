@@ -3,6 +3,7 @@ import { CID } from "multiformats/cid";
 import { openBundle } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { HostError, object } from "./errors.js";
+import { hasControlChars, validateSearchQuery } from "./search-query.js";
 import {
   decodeUnixfsDirectory,
   type DecodedUnixfsDirectory,
@@ -83,22 +84,6 @@ export interface IndexSwarmResult {
   deletedSubtrees: number;
 }
 
-function hasControlChars(value: string): boolean {
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    if (code < 32 || code === 127) return true;
-  }
-  return false;
-}
-
-export function validateSearchQuery(q: string): string {
-  if (!q || q.length > 256 || hasControlChars(q))
-    throw new HostError(
-      "Search query must be 1..256 characters without controls.",
-    );
-  return q;
-}
-
 export function validateSearchPrefix(prefix: string): string {
   if (!prefix || prefix.length > 1024 || hasControlChars(prefix))
     throw new HostError(
@@ -157,10 +142,6 @@ export function validateSearchParams(raw: {
   limit?: string | number | null;
   offset?: string | number | null;
 }): ValidatedSearchParams {
-  if (typeof raw.q !== "string")
-    throw new HostError(
-      "Search query must be 1..256 characters without controls.",
-    );
   const q = validateSearchQuery(raw.q);
   const prefix =
     raw.prefix !== undefined && raw.prefix !== null && raw.prefix !== ""

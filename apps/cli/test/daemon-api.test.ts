@@ -4487,10 +4487,21 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       .mockResolvedValue({ matches: [], swarms: [] });
     const unregistered =
       "https://pointer.example/v1/9999999999999999/8888888888888888";
+    await expect(
+      customClient.request("POST", "/v1/swarms/search", {
+        swarms: [unregistered],
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      exitCode: 2,
+      phase: "arguments",
+    });
+    expect(searchSpy).not.toHaveBeenCalled();
     await customClient.request("POST", "/v1/swarms/search", {
       swarms: [unregistered],
+      q: "hello",
     });
-    expect(searchSpy).toHaveBeenLastCalledWith(expect.anything(), "", [
+    expect(searchSpy).toHaveBeenLastCalledWith(expect.anything(), "hello", [
       { cid: unregistered, alias: null },
     ]);
     searchSpy.mockRestore();
@@ -5330,5 +5341,168 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       source: "default",
     });
   });
+
+  it(
+    "returns HTTP 413 PAYLOAD_TOO_LARGE for oversized fixed-length and chunked POSTs while accepting exact 16 MiB JSON (BUG-019)",
+    { tags: ["release-e2e"], timeout: 30_000 },
+    async () => {
+      let shutdownCalls = 0;
+      const { endpoint, client } = await mountDaemon({
+        onShutdown: () => {
+          shutdownCalls += 1;
+        },
+      });
+      const registry = service!.sessionRegistry;
+
+      const refusingAppCid = await makeAppBundle(
+        store!,
+        `
+(async () => {
+  globalThis.ipab.onShutdownRequest(() => ({
+    accepted: false,
+    code: "USER_BUSY",
+    reason: "Busy editing, refusing graceful shutdown.",
+  }));
+  const ch = await globalThis.ipab.openChannel("ipab.mcp");
+  ch.onMessage((msg) => {
+    if (!msg || typeof msg !== "object" || !("id" in msg)) return;
+    if (msg.method === "initialize") {
+      void ch.send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: "refusing-fixture", version: "1.0.0" },
+        },
+      });
+    } else if (msg.method === "tools/list") {
+      void ch.send({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+    } else if (msg.method === "resources/list") {
+      void ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+    }
+  });
+})();
+`,
+      );
+
+      const postLarge = (options: {
+        chunks: readonly Buffer[];
+        contentLength?: number;
+      }) =>
+        new Promise<{ status: number; body: string }>((accept, reject) => {
+          let settled = false;
+          const headers: Record<string, string | number> = {
+            host: `127.0.0.1:${endpoint.port}`,
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          };
+          if (options.contentLength !== undefined) {
+            headers["content-length"] = options.contentLength;
+          } else {
+            headers["transfer-encoding"] = "chunked";
+          }
+          const req = httpRequest(
+            {
+              host: "127.0.0.1",
+              port: endpoint.port,
+              path: "/v1/daemon/shutdown",
+              method: "POST",
+              headers,
+            },
+            (res) => {
+              const out: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => out.push(chunk));
+              res.on("end", () => {
+                if (settled) return;
+                settled = true;
+                accept({
+                  status: res.statusCode ?? 0,
+                  body: Buffer.concat(out).toString("utf8"),
+                });
+              });
+            },
+          );
+          req.on("error", (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+          for (const chunk of options.chunks) {
+            if (!req.destroyed) req.write(chunk);
+          }
+          if (!req.destroyed) req.end();
+        });
+
+      const opened = await registry.execSession({ app: refusingAppCid });
+      const sessionId = opened.session.sessionId;
+      try {
+        const limit = 16 * 1024 * 1024;
+        const oversize = Buffer.alloc(limit + 1, 32);
+
+        // 1. Fixed Content-Length > 16 MiB -> HTTP 413
+        const fixedRes = await postLarge({
+          chunks: [oversize],
+          contentLength: oversize.byteLength,
+        });
+        expect(fixedRes.status).toBe(413);
+        expect(JSON.parse(fixedRes.body)).toEqual({
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request body exceeds maximum allowed size.",
+          exitCode: 2,
+          phase: "daemon",
+        });
+
+        // 2. Chunked transfer encoding > 16 MiB -> HTTP 413
+        const chunkedRes = await postLarge({
+          chunks: [
+            Buffer.alloc(8 * 1024 * 1024, 32),
+            Buffer.alloc(8 * 1024 * 1024 + 1, 32),
+          ],
+        });
+        expect(chunkedRes.status).toBe(413);
+        expect(JSON.parse(chunkedRes.body)).toEqual({
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request body exceeds maximum allowed size.",
+          exitCode: 2,
+          phase: "daemon",
+        });
+
+        expect(shutdownCalls).toBe(0);
+
+        // 3. Daemon status and active session remain alive and accessible
+        const statusRes = await rawRequest({
+          port: endpoint.port,
+          path: "/v1/daemon/status",
+          headers: {
+            host: `127.0.0.1:${endpoint.port}`,
+            authorization: `Bearer ${endpoint.token}`,
+          },
+        });
+        expect(statusRes.status).toBe(200);
+        const inspected = await client.sessions.inspect(sessionId);
+        expect(inspected.session.sessionId).toBe(sessionId);
+        expect(["active", "detached"]).toContain(inspected.session.status);
+        expect(inspected.session.endedAt ?? null).toBeNull();
+
+        // 4. Exact 16 MiB padded valid JSON {} passes body limit and reaches rejecting App (HTTP 409)
+        const exactBody = Buffer.alloc(limit, 32);
+        exactBody[0] = 0x7b; // '{'
+        exactBody[limit - 1] = 0x7d; // '}'
+        const exactRes = await postLarge({
+          chunks: [exactBody],
+          contentLength: exactBody.byteLength,
+        });
+        expect(exactRes.status).toBe(409);
+        expect(JSON.parse(exactRes.body)).toMatchObject({
+          code: "DAEMON_SHUTDOWN_REJECTED",
+        });
+        expect(shutdownCalls).toBe(0);
+      } finally {
+        await registry.killSession(sessionId).catch(() => {});
+      }
+    },
+  );
 });
 import type { JsonRpcMessage } from "@ipab/app-protocol";

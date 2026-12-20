@@ -547,5 +547,57 @@ describe(
       expect(localProbeSpy).toHaveBeenCalledWith("./missing-dir");
       localProbeSpy.mockRestore();
     });
+
+    it("maps oversized split-chunk JSON requests to HTTP 413 without dispatching and keeps NDJSON in-band error framing", async () => {
+      const m = createRouterHostMocks();
+      const half = 8 * 1024 * 1024;
+      const makeOversizeReq = (headers: Record<string, string> = {}) =>
+        Object.assign(
+          Readable.from([Buffer.alloc(half, 32), Buffer.alloc(half + 1, 32)]),
+          {
+            method: "POST",
+            url: "/v1/daemon/shutdown",
+            headers,
+          },
+        ) as unknown as IncomingMessage;
+
+      const jsonRes = createMockRes();
+      await m.router.handleRequest(makeOversizeReq(), jsonRes.res);
+      expect(jsonRes.getStatus()).toBe(413);
+      expect(JSON.parse(jsonRes.getBody())).toEqual({
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Request body exceeds maximum allowed size.",
+        exitCode: 2,
+        phase: "daemon",
+      });
+      expect(m.requestShutdown).not.toHaveBeenCalled();
+      expect(m.host.activeRequests.size).toBe(0);
+
+      const ndjsonRes = createMockRes();
+      await m.router.handleRequest(
+        makeOversizeReq({ accept: "application/x-ndjson" }),
+        ndjsonRes.res,
+      );
+      expect(ndjsonRes.getStatus()).toBe(200);
+      expect(ndjsonRes.headers["content-type"]).toContain(
+        "application/x-ndjson",
+      );
+      const frames = ndjsonRes
+        .getBody()
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(frames).toEqual([
+        {
+          type: "error",
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request body exceeds maximum allowed size.",
+          exitCode: 2,
+          phase: "daemon",
+        },
+      ]);
+      expect(m.requestShutdown).not.toHaveBeenCalled();
+      expect(m.host.activeRequests.size).toBe(0);
+    });
   },
 );

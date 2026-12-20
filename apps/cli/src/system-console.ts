@@ -31,7 +31,8 @@ import {
   readRedactedLogPage,
   type RedactedLogPage,
 } from "./logs.js";
-import { MAX_SEARCH_OFFSET, validateSearchQuery } from "./search-index.js";
+import { MAX_SEARCH_OFFSET } from "./search-index.js";
+import { validateSearchQuery } from "./search-query.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   formatLaunchArgsPreview,

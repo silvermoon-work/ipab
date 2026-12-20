@@ -335,7 +335,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
-    arguments: ["QUERY  Search query string"],
+    arguments: [
+      "QUERY  Search query string (1..256 characters, no control characters)",
+    ],
     options: [
       "--all-swarms   Search across all registered Swarms",
       "--current      Search only the default Swarm (mutually exclusive with --swarm/--all-swarms)",

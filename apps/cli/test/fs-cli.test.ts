@@ -1,7 +1,17 @@
+import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   afterEach,
   beforeAll,
@@ -1010,3 +1020,223 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
     }
   });
 });
+
+function runBuiltCli(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 30_000,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((accept, reject) => {
+    const child = spawn(process.execPath, [resolve("dist/main.js"), ...args], {
+      env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`CLI timed out: ${args.join(" ")}`));
+    }, timeoutMs);
+    timer.unref();
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      accept({
+        code: code ?? 1,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+      });
+    });
+  });
+}
+
+function rawSearchHttp(
+  port: number,
+  token: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; body: string }> {
+  return new Promise((accept, reject) => {
+    const encoded = JSON.stringify(body);
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/v1/swarms/search",
+        method: "POST",
+        headers: {
+          host: `127.0.0.1:${port}`,
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(encoded),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          accept({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(encoded);
+  });
+}
+
+describe(
+  "fs search query validation E2E (BUG-023)",
+  { tags: ["release-e2e"] },
+  () => {
+    it(
+      "rejects invalid queries cold without starting a daemon, rejects via direct JSON API with 400/exit 2, and preserves valid search results",
+      { timeout: 60_000 },
+      async () => {
+        const root = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-fs-search-e2e-"),
+        );
+        const stateDir = join(root, "state");
+        const storeDir = join(root, "store");
+        const homeDir = join(root, "home");
+        await mkdir(homeDir, { recursive: true });
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: homeDir,
+          USERPROFILE: homeDir,
+          IPAB_STATE_DIR: stateDir,
+          IPAB_STORE_DIR: storeDir,
+          IPAB_DAEMON_AUTOSTART: "1",
+          IPAB_NO_OPEN_BROWSER: "1",
+        };
+        delete env.VITEST;
+        const baseFlags = [
+          "--state-dir",
+          stateDir,
+          "--store-data-dir",
+          storeDir,
+        ];
+        try {
+          // 1. Cold parse rejects empty & 257-char query with exit 2 and leaves no daemon endpoint
+          for (const bad of ["", "x".repeat(257)]) {
+            const res = await runBuiltCli(
+              [...baseFlags, "fs", "search", bad, "--json"],
+              env,
+            );
+            expect(res.code, res.stderr).toBe(2);
+            expect(JSON.parse(res.stdout)).toEqual({
+              error: "Search query must be 1..256 characters without controls.",
+              code: "INVALID_ARGUMENT",
+              exitCode: 2,
+              phase: "arguments",
+            });
+          }
+          await expect(
+            stat(join(stateDir, "swarm-daemon", "endpoint.json")),
+          ).rejects.toThrow();
+
+          // 2. Warm daemon with local content
+          const noteFile = join(root, "knowledge.md");
+          await writeFile(noteFile, "# 知识 []*? note\n");
+          const pub = await runBuiltCli(
+            [
+              ...baseFlags,
+              "fs",
+              "set",
+              "notes/knowledge",
+              "--source",
+              noteFile,
+              "--json",
+            ],
+            env,
+          );
+          expect(pub.code, pub.stderr).toBe(0);
+          const beforeStat = JSON.parse(
+            (
+              await runBuiltCli(
+                [...baseFlags, "fs", "stat", "/", "--json"],
+                env,
+              )
+            ).stdout,
+          ) as { cid: string };
+
+          // Warm invalid CLI queries still exit 2 and leave local HEAD unchanged
+          for (const bad of ["", "x".repeat(257)]) {
+            const res = await runBuiltCli(
+              [...baseFlags, "fs", "search", bad, "--json"],
+              env,
+            );
+            expect(res.code, res.stderr).toBe(2);
+            expect(JSON.parse(res.stdout)).toMatchObject({
+              code: "INVALID_ARGUMENT",
+              exitCode: 2,
+              phase: "arguments",
+            });
+          }
+
+          // Direct JSON API invalid queries return HTTP 400 / exitCode 2
+          const ep = JSON.parse(
+            await readFile(
+              join(stateDir, "swarm-daemon", "endpoint.json"),
+              "utf8",
+            ),
+          ) as { port: number; token: string };
+          expect(ep.port).toBeGreaterThan(0);
+          for (const bad of ["", "x".repeat(257)]) {
+            const apiRes = await rawSearchHttp(ep.port, ep.token, {
+              swarm: "local",
+              q: bad,
+            });
+            expect(apiRes.status).toBe(400);
+            expect(JSON.parse(apiRes.body)).toEqual({
+              code: "INVALID_ARGUMENT",
+              message:
+                "Search query must be 1..256 characters without controls.",
+              exitCode: 2,
+              phase: "arguments",
+            });
+          }
+
+          // Local HEAD unchanged
+          const afterStat = JSON.parse(
+            (
+              await runBuiltCli(
+                [...baseFlags, "fs", "stat", "/", "--json"],
+                env,
+              )
+            ).stdout,
+          ) as { cid: string };
+          expect(afterStat.cid).toBe(beforeStat.cid);
+
+          // Valid queries succeed with unchanged result shape
+          for (const q of ["a", "x".repeat(256), "knowledge", "知识", "[]*?"]) {
+            const ok = await runBuiltCli(
+              [...baseFlags, "fs", "search", q, "--json"],
+              env,
+            );
+            expect(ok.code, ok.stderr).toBe(0);
+            const parsed = JSON.parse(ok.stdout) as {
+              matches: unknown[];
+              swarms: unknown[];
+            };
+            expect(Array.isArray(parsed.matches)).toBe(true);
+            expect(Array.isArray(parsed.swarms)).toBe(true);
+          }
+        } finally {
+          await runBuiltCli(
+            [...baseFlags, "daemon", "stop", "--force"],
+            env,
+          ).catch(() => {});
+          await rm(root, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);

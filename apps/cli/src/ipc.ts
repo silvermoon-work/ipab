@@ -39,6 +39,11 @@ import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
 import {
+  beginShutdownSpan,
+  endShutdownSpan,
+  recordShutdownTrace,
+} from "./shutdown-trace.js";
+import {
   requestFrame,
   type BundleInspection,
   type OpenPendingDraftDescriptor,
@@ -49,7 +54,7 @@ import {
 } from "./context.js";
 import {
   CHUNK_BYTES,
-  deriveBundle,
+  deriveBundleWithSchema,
   type DeriveBundleOptions,
   type OutputSpace,
   relativePath,
@@ -231,7 +236,7 @@ export interface ContextHandlerOptions {
     signal: AbortSignal,
   ) => Promise<OpenPendingDraftDescriptor | null>;
   readonly clearOpenDraft?: (signal: AbortSignal) => Promise<void>;
-  readonly onDerivedBundle?: (cid: string) => void;
+  readonly onDerivedBundle?: (cid: string, schemaKey?: string) => void;
   readonly enableChannels?: boolean;
   readonly enableBackgroundRetention?: boolean;
   readonly grantedCapabilities?: ReadonlySet<string>;
@@ -276,7 +281,8 @@ export class ContextHandler {
     | undefined;
   readonly clearOpenDraft?:
     ((signal: AbortSignal) => Promise<void>) | undefined;
-  readonly onDerivedBundle?: ((cid: string) => void) | undefined;
+  readonly onDerivedBundle?:
+    ((cid: string, schemaKey?: string) => void) | undefined;
   readonly enableChannels: boolean;
   readonly enableBackgroundRetention: boolean;
   readonly grantedCapabilities: ReadonlySet<string>;
@@ -647,7 +653,13 @@ export class ContextHandler {
     }
     if (operation === "reportOpenSession") {
       if (!this.reportOpenSession) return null;
+      const t0 = beginShutdownSpan();
       await this.reportOpenSession(args, signal);
+      endShutdownSpan(t0, {
+        operation: "ipc",
+        phase: "reportOpenSession",
+        ok: true,
+      });
       return null;
     }
     if (operation === "getOpenTarget") {
@@ -767,15 +779,21 @@ export class ContextHandler {
           : {}),
         ...(removals !== undefined ? { removals } : {}),
       };
-      const derived = await deriveBundle(
+      const t0 = beginShutdownSpan();
+      const derived = await deriveBundleWithSchema(
         data.inputCid,
         data.replacements,
         this.store,
         this.owner,
         deriveOptions,
       );
-      this.onDerivedBundle?.(derived);
-      return derived;
+      endShutdownSpan(t0, {
+        operation: "ipc",
+        phase: "deriveBundle",
+        ok: true,
+      });
+      this.onDerivedBundle?.(derived.cid, derived.schemaKey);
+      return derived.cid;
     }
     if (
       ["beginOpenSession", "submitBundleResult", "cancelOpenSession"].includes(
@@ -804,7 +822,13 @@ export class ContextHandler {
             this._hasActivatedOpenSession = true;
           } else {
             validSubmission = true;
+            const t0 = beginShutdownSpan();
             await this.output.submitBundleResult(cid, signal);
+            endShutdownSpan(t0, {
+              operation: "ipc",
+              phase: "submitBundleResult",
+              ok: true,
+            });
           }
         }
         signal.throwIfAborted();
@@ -1124,7 +1148,7 @@ export interface ContextServerOptions {
     signal: AbortSignal,
   ) => Promise<OpenPendingDraftDescriptor | null>;
   readonly clearOpenDraft?: (signal: AbortSignal) => Promise<void>;
-  readonly onDerivedBundle?: (cid: string) => void;
+  readonly onDerivedBundle?: (cid: string, schemaKey?: string) => void;
   readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
   readonly retentionHandler?: ContextRetentionHandler;
   readonly grantedCapabilities?: ReadonlySet<string>;
@@ -1288,10 +1312,19 @@ export class ContextServer {
     let settled = false;
     let onAbort: (() => void) | undefined;
     let resolvePromise!: (response: ShutdownResponseFrame | null) => void;
+    const tSend = beginShutdownSpan();
 
     const settle = (response: ShutdownResponseFrame | null) => {
       if (settled) return;
       settled = true;
+      endShutdownSpan(tSend, {
+        ...(this.sessionId !== undefined ? { sessionId: this.sessionId } : {}),
+        requestId: params.requestId,
+        operation: "ipc_shutdown",
+        phase: "response",
+        ok: response !== null,
+        detail: response ? response.decision : "null",
+      });
       if (params.signal && onAbort) {
         params.signal.removeEventListener("abort", onAbort);
       }
@@ -1318,6 +1351,13 @@ export class ContextServer {
       params.signal.addEventListener("abort", onAbort, { once: true });
     }
 
+    recordShutdownTrace({
+      ...(this.sessionId !== undefined ? { sessionId: this.sessionId } : {}),
+      requestId: params.requestId,
+      operation: "ipc_shutdown",
+      phase: "send",
+      detail: `${params.reason}:${String(graceMs)}ms`,
+    });
     this.sendFrame(frame, (error) => {
       if (error) {
         settle(null);

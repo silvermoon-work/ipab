@@ -26,6 +26,7 @@ import {
   type StoreConfiguration,
 } from "@ipab/ipfs-store";
 import { Ownership } from "./history.js";
+import { beginShutdownSpan, endShutdownSpan } from "./shutdown-trace.js";
 import { publicationSource } from "./publish-source.js";
 import { uniqueId, valueCid, type Variable } from "./local-head.js";
 import {
@@ -502,14 +503,40 @@ async function readLocalSwarmHeader(
   return header;
 }
 
+const DEFAULT_RETENTION_SCAN_CONCURRENCY = 6;
+
+export interface CollectLocalSwarmRetentionRootsOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly concurrency?: number | undefined;
+}
+
 export async function collectLocalSwarmRetentionRoots(
   store: IpfsStore,
   headCid: string,
+  options: CollectLocalSwarmRetentionRootsOptions = {},
 ): Promise<string[]> {
-  const roots = new Set<string>([headCid]);
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  const concurrency = Math.max(
+    1,
+    Math.min(
+      16,
+      Math.trunc(options.concurrency ?? DEFAULT_RETENTION_SCAN_CONCURRENCY),
+    ),
+  );
+  const extraRoots = new Set<string>();
+  const queued = new Set<string>();
   const visited = new Set<string>();
+  const queue: string[] = [];
+
+  const enqueue = (cidStr: string): void => {
+    if (!cidStr || queued.has(cidStr)) return;
+    queued.add(cidStr);
+    queue.push(cidStr);
+  };
 
   const inspectEntry = async (cidStr: string): Promise<void> => {
+    signal?.throwIfAborted();
     if (visited.has(cidStr)) return;
     visited.add(cidStr);
     let parsed: CID;
@@ -520,9 +547,10 @@ export async function collectLocalSwarmRetentionRoots(
     }
     if (parsed.code !== dagPb.code) {
       try {
-        await store.block.get(cidStr);
-        roots.add(cidStr);
-      } catch {
+        await store.block.get(cidStr, signal ? { signal } : {});
+        extraRoots.add(cidStr);
+      } catch (cause) {
+        if (signal?.aborted) throw cause;
         // Optional missing block
       }
       return;
@@ -531,9 +559,12 @@ export async function collectLocalSwarmRetentionRoots(
     try {
       shallow = await openBundle(parsed, {
         shallow: true,
-        resolveCid: (cid) => store.block.get(cid.toString()),
+        ...(signal ? { signal } : {}),
+        resolveCid: (cid, readOpts) =>
+          store.block.get(cid.toString(), readOpts),
       });
-    } catch {
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
       return;
     }
     if (shallow.schemaKey === appSchemaCid.toString()) {
@@ -543,33 +574,69 @@ export async function collectLocalSwarmRetentionRoots(
           const source = object(app.source, "source");
           if (typeof source.cid === "string") {
             try {
-              await store.block.get(source.cid);
-              roots.add(source.cid);
-              await inspectEntry(source.cid);
-            } catch {
+              await store.block.get(source.cid, signal ? { signal } : {});
+              extraRoots.add(source.cid);
+              enqueue(source.cid);
+            } catch (cause) {
+              if (signal?.aborted) throw cause;
               // Optional missing source block
             }
           }
         }
-      } catch {
+      } catch (cause) {
+        if (signal?.aborted) throw cause;
         // Ignore unreadable app metadata
       }
     }
   };
 
   try {
+    const tWalk = beginShutdownSpan();
     const parsedHead = CID.parse(headCid);
     const snapshot = await readSwarmRoot(store, parsedHead);
+    signal?.throwIfAborted();
     const walked = await walkUnixfsNames(store, parsedHead, {
       skipRootFiles: swarmRootSkipFiles(snapshot),
     });
+    signal?.throwIfAborted();
+    endShutdownSpan(tWalk, {
+      operation: "local_retention_roots",
+      phase: "walk",
+      count: walked.entries.length,
+      ok: true,
+    });
+    const tInspect = beginShutdownSpan();
     for (const entry of walked.entries) {
-      await inspectEntry(entry.targetCid);
+      enqueue(entry.targetCid);
     }
-  } catch {
+    let nextIndex = 0;
+    const workerCount = Math.min(concurrency, Math.max(1, queue.length));
+    const runWorker = async (): Promise<void> => {
+      while (nextIndex < queue.length) {
+        signal?.throwIfAborted();
+        const cidStr = queue[nextIndex]!;
+        nextIndex += 1;
+        await inspectEntry(cidStr);
+      }
+    };
+    if (queue.length > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    }
+    endShutdownSpan(tInspect, {
+      operation: "local_retention_roots",
+      phase: "inspect_entries",
+      count: visited.size,
+      ok: true,
+    });
+  } catch (cause) {
+    if (signal?.aborted) {
+      signal.throwIfAborted();
+      throw cause;
+    }
     // Fallback to headCid alone if root is unreadable
   }
-  return [...roots];
+  extraRoots.delete(headCid);
+  return [headCid, ...[...extraRoots].sort()];
 }
 
 class StaleLocalSwarmHeadError extends Error {
@@ -632,20 +699,46 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
         etag: `"${record.valueCid}"`,
       };
     },
-    write: async (root, expectedCid) => {
+    write: async (root, expectedCid, _key, signal) => {
+      signal?.throwIfAborted();
       const holdOwner = localSwarmHoldOwner(context.stateDir);
       const valCid = await valueCid({ root });
       const now = new Date().toISOString();
+      const tCollect = beginShutdownSpan();
       const retentionRoots = context.store.supportsRetention
-        ? await collectLocalSwarmRetentionRoots(context.store, root)
+        ? await collectLocalSwarmRetentionRoots(context.store, root, { signal })
         : [root];
+      endShutdownSpan(tCollect, {
+        operation: "local_head_write",
+        phase: "collect_roots",
+        count: retentionRoots.length,
+        ok: true,
+      });
+      signal?.throwIfAborted();
       let retained = false;
       if (context.store.supportsRetention) {
-        await context.store.retain(holdOwner, retentionRoots);
+        const tRetain = beginShutdownSpan();
+        await context.store.retain(
+          holdOwner,
+          retentionRoots,
+          signal ? { signal } : {},
+        );
         retained = true;
+        endShutdownSpan(tRetain, {
+          operation: "local_head_write",
+          phase: "retain",
+          count: retentionRoots.length,
+          ok: true,
+        });
       }
       let swapped: boolean;
+      let abortedBeforeCas = false;
+      const tCas = beginShutdownSpan();
       try {
+        if (signal?.aborted) {
+          abortedBeforeCas = true;
+          signal.throwIfAborted();
+        }
         swapped = withState(context, (state) =>
           state.compareAndSwapLocalSwarmHead(expectedCid, {
             headCid: root,
@@ -655,11 +748,25 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
         );
       } finally {
         if (retained) {
+          const tConfirm = beginShutdownSpan();
           await context.store
             .confirmRetained(holdOwner, retentionRoots)
             .catch(() => {});
+          endShutdownSpan(tConfirm, {
+            operation: "local_head_write",
+            phase: "confirm_retained",
+            ok: true,
+          });
+          if (abortedBeforeCas) {
+            await reconcileLocalSwarmHead(context, holdOwner).catch(() => {});
+          }
         }
       }
+      endShutdownSpan(tCas, {
+        operation: "local_head_write",
+        phase: "cas",
+        ok: swapped,
+      });
       if (!swapped) {
         await reconcileLocalSwarmHead(context, holdOwner).catch(() => {});
         throw new HostError(
@@ -669,9 +776,15 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
           "publication",
         );
       }
+      const tReconcile = beginShutdownSpan();
       await reconcileLocalSwarmHead(context, holdOwner, {
         headCid: root,
         roots: retentionRoots,
+      });
+      endShutdownSpan(tReconcile, {
+        operation: "local_head_write",
+        phase: "reconcile",
+        ok: true,
       });
       return {
         value: { root },
@@ -1063,9 +1176,10 @@ export async function writeNamesHead(
   head: BoundHead,
   root: string,
   cid: string,
+  signal?: AbortSignal,
 ): Promise<Variable> {
   if (isLocalSwarm(url)) {
-    return head.write(root, cid, uniqueId());
+    return head.write(root, cid, uniqueId(), signal);
   }
   throw retiredLegacySwarmError("writing Swarm HEAD");
 }

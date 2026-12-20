@@ -749,5 +749,148 @@ describe(
         ownershipSpy.mockRestore();
       }
     });
+
+    it("BUG-016: cancels local direct-CID fs write after mutex wait before CAS, completes post-CAS refresh/draft metadata coherently, and reuses retained derived-CID schema proofs", async () => {
+      const { KeyedMutex, LOCAL_SWARM_MUTEX_KEY } =
+        await import("../src/daemon-service/helpers.js");
+      const { DaemonSwarmFsHandlers } =
+        await import("../src/daemon-service/swarm-fs-handlers.js");
+      const { createSwarmFs } = await import("../src/swarm-fs-core.js");
+
+      // 1. Mutex contention + abort before acquisition -> never calls setSwarmFsPath!
+      const mutex = new KeyedMutex();
+      let releaseBlocker!: () => void;
+      const blockerStarted = new Promise<void>((r) => {
+        void mutex.run(LOCAL_SWARM_MUTEX_KEY, async () => {
+          r();
+          await new Promise<void>((done) => {
+            releaseBlocker = done;
+          });
+        });
+      });
+      await blockerStarted;
+
+      const withSwarmContext = vi.fn((fn: (ctx: unknown) => Promise<unknown>) =>
+        fn({}),
+      );
+
+      const fsHandlers = new DaemonSwarmFsHandlers({
+        mutex,
+        state: {
+          resolve: (x: string) => x,
+          getSwarmUrl: () => LOCAL_SWARM_URL,
+          localSwarmHead: () => null,
+        },
+        hubManager: {
+          resolve: () => null,
+        },
+        withSwarmContext,
+        invalidateSwarmDirectory: () => {},
+      } as unknown as ConstructorParameters<typeof DaemonSwarmFsHandlers>[0]);
+
+      const sampleCid = CID.createV1(
+        0x70,
+        await sha256.digest(new Uint8Array([1, 2, 3, 4])),
+      ).toString();
+      const waitAbort = new AbortController();
+      const queuedWrite = fsHandlers.handleSwarmFsSet(
+        {
+          kind: "fs",
+          swarm: "local",
+          path: ".ipab/drafts/cids/sample",
+          cid: sampleCid,
+          replace: true,
+        },
+        () => {},
+        waitAbort.signal,
+      );
+      waitAbort.abort(new Error("aborted-in-mutex-queue"));
+      releaseBlocker();
+      await expect(queuedWrite).rejects.toThrow("aborted-in-mutex-queue");
+      expect(withSwarmContext).not.toHaveBeenCalled();
+
+      // 2. Post-CAS cancellation in commitSwarmPaths completes refreshAfterCommit instead of throwing fake abort!
+      const postCasAbort = new AbortController();
+      let refreshCount = 0;
+      const stubSwarmFs = createSwarmFs({
+        pointer: () =>
+          Promise.resolve({
+            read: () =>
+              Promise.resolve({
+                value: { root: sampleCid },
+                cid: "head-1",
+                root: sampleCid,
+                etag: '"head-1"',
+              }),
+            write: () =>
+              Promise.resolve({ value: { root: sampleCid }, cid: "head-2" }),
+          }),
+        writeNamesHead: (_ctx, _url, _head, root) => {
+          // Simulate signal aborting right as HEAD CAS commits
+          postCasAbort.abort(new Error("late-abort-after-cas"));
+          return Promise.resolve({ value: { root }, cid: "head-2" });
+        },
+        readSnapshot: () =>
+          Promise.resolve({
+            version: 7,
+            root: sampleCid,
+            stateBundle: {
+              cid: sampleCid,
+              unixfsRoot: {
+                entryFile: "swarm.json",
+                typeFile: ".bundle-type.yaml",
+              },
+            },
+          } as never),
+        swarmHeader: () => {
+          refreshCount += 1;
+          return Promise.resolve({} as never);
+        },
+        localHeader: () => Promise.resolve(undefined),
+        lazyPrivateSource: () => Promise.resolve(),
+        invalidateSwarmHeader: () => {},
+        missingContent: () => false,
+      });
+
+      await expect(
+        stubSwarmFs.commitSwarmPaths(
+          {
+            store: {
+              supportsRetention: false,
+              put: () => Promise.resolve(),
+              block: {
+                get: () =>
+                  Promise.resolve(new Uint8Array([0x0a, 0x02, 0x08, 0x01])),
+              },
+            },
+            stateDir: "D:\\fake",
+            env: {},
+            diagnostic: () => {},
+          } as never,
+          LOCAL_SWARM_URL,
+          {
+            signal: postCasAbort.signal,
+            refreshAfterCommit: true,
+            plan: () =>
+              Promise.resolve({
+                kind: "commit",
+                operations: [
+                  {
+                    op: "set",
+                    path: ".ipab/drafts/cids/sample",
+                    targetCid: CID.parse(sampleCid),
+                  },
+                ],
+                result: undefined,
+              }),
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: "PIN_STALE",
+        message: expect.stringContaining("HEAD updated") as unknown,
+      });
+      // Refresh completed after HEAD CAS before surfacing PIN_STALE ("HEAD updated").
+      expect(refreshCount).toBe(1);
+    });
   },
 );

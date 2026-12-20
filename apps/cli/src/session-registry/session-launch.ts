@@ -762,6 +762,9 @@ export class SessionLaunchService {
       session.owned = true;
       session.pid = managedApp.pid;
 
+      void managedApp.processExited.then((procExit) => {
+        session.settledProcessExit = procExit;
+      });
       void managedApp.exited.then((exit) => {
         session.settledExit = exit;
         if (

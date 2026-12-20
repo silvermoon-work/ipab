@@ -34,6 +34,7 @@ import {
   validateJsonSchema,
   type DownstreamMcpClient,
   type ManagedDaemonApp,
+  type ManagedDaemonAppExit,
   type SessionRunHost,
 } from "../src/daemon-session-registry.js";
 import { MCP_APPS_MIME_TYPE } from "../src/daemon-mcp-shell.js";
@@ -1013,6 +1014,7 @@ describe(
               web: { url: "http://127.0.0.1:8080/" },
             },
           }),
+          processExited: new Promise(() => {}),
           exited: new Promise(() => {}),
           close: () => Promise.resolve(),
         }),
@@ -1070,6 +1072,7 @@ describe(
               web: { url: "http://127.0.0.1:8080/" },
             },
           }),
+          processExited: new Promise(() => {}),
           exited: new Promise(() => {}),
           close: () => Promise.resolve(),
         }),
@@ -1114,6 +1117,7 @@ describe(
         startManagedApp: () => ({
           pid: 123,
           ready: Promise.reject(new Error("ready failed")),
+          processExited: Promise.resolve({ code: 1, signal: null }),
           exited: Promise.resolve({
             code: 1,
             signal: null,
@@ -1568,6 +1572,7 @@ describe(
         startManagedApp: () => ({
           pid: 1,
           ready: Promise.reject(new Error("ready boom")),
+          processExited: Promise.resolve({ code: 1, signal: null }),
           exited: Promise.resolve({
             code: 1,
             signal: null,
@@ -1960,6 +1965,10 @@ describe(
                 close: () => Promise.resolve(),
               },
             }),
+            processExited: exited.then(({ code, signal }) => ({
+              code,
+              signal,
+            })),
             exited,
             close: () => Promise.resolve(),
             requestStop: () => {},
@@ -2277,6 +2286,10 @@ describe(
                 },
               },
             }),
+            processExited: exited.then(({ code, signal }) => ({
+              code,
+              signal,
+            })),
             exited,
             close: () => Promise.resolve(),
           };
@@ -2488,37 +2501,44 @@ describe(
               },
             });
           },
-          startManagedApp: () => ({
-            pid: 66000,
-            ready: Promise.resolve({
-              version: 1 as const,
-              appCid: FAKE_APP_CID,
-              bundleCid: FAKE_BUNDLE_CID,
-              interfaces: {
-                mcp: {
-                  transport: "streamable-http" as const,
-                  url: "http://127.0.0.1:4399/mcp",
-                },
-              },
-            }),
-            exited: new Promise((res) => {
+          startManagedApp: () => {
+            const exited = new Promise<ManagedDaemonAppExit>((res) => {
               triggers.push(() => {
                 res(exitVariant);
               });
-            }),
-            requestShutdown: (params) => {
-              setTimeout(() => {
-                for (const t of triggers) t();
-              }, 10);
-              return Promise.resolve({
-                version: 1,
-                kind: "lifecycle.shutdown.response",
-                requestId: params.requestId,
-                decision: "accepted",
-              });
-            },
-            close: () => Promise.resolve(),
-          }),
+            });
+            return {
+              pid: 66000,
+              ready: Promise.resolve({
+                version: 1 as const,
+                appCid: FAKE_APP_CID,
+                bundleCid: FAKE_BUNDLE_CID,
+                interfaces: {
+                  mcp: {
+                    transport: "streamable-http" as const,
+                    url: "http://127.0.0.1:4399/mcp",
+                  },
+                },
+              }),
+              processExited: exited.then(({ code, signal }) => ({
+                code,
+                signal,
+              })),
+              exited,
+              requestShutdown: (params) => {
+                setTimeout(() => {
+                  for (const t of triggers) t();
+                }, 10);
+                return Promise.resolve({
+                  version: 1,
+                  kind: "lifecycle.shutdown.response",
+                  requestId: params.requestId,
+                  decision: "accepted",
+                });
+              },
+              close: () => Promise.resolve(),
+            };
+          },
         });
         const sv = (
           await regVar.openSession({ target: FAKE_BUNDLE_CID }, "vp-v")

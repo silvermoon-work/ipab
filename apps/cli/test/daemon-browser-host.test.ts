@@ -390,6 +390,7 @@ async function createChannelMcpApp(options?: {
       endpoint: pair.clientSide,
       metadata: { lifecycle: { kind: "open-v1" } },
     }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     supportsShutdownNegotiation: true,
     requestShutdown: async (params) => {

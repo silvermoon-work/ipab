@@ -18,6 +18,7 @@ import {
 } from "../daemon-hub.js";
 import { HostError, message, syntax } from "../errors.js";
 import { Ownership } from "../history.js";
+import { beginShutdownSpan, endShutdownSpan } from "../shutdown-trace.js";
 import type { HubSwarmEntry } from "../hub-store.js";
 import { formatNameReference, parseNameReference } from "../name-reference.js";
 import {
@@ -1361,16 +1362,24 @@ export class DaemonSwarmFsHandlers {
       }
 
       const url = resolvedSwarmTarget.url;
-      return this.ctx.mutex.run(swarmFsMutexKey(url), () =>
-        this.ctx.withSwarmContext(
+      const tQueue = beginShutdownSpan();
+      return this.ctx.mutex.run(swarmFsMutexKey(url), () => {
+        signal.throwIfAborted();
+        endShutdownSpan(tQueue, {
+          operation: "local_fs_set",
+          phase: "mutex_wait",
+          ok: true,
+        });
+        return this.ctx.withSwarmContext(
           (ctx) =>
             setSwarmFsPath(ctx, url, path, cidInput!, {
               ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
               ...(replace !== undefined ? { replace } : {}),
+              signal,
             }),
           diagnostic,
-        ),
-      );
+        );
+      });
     }
     const swarm = requireSwarmParam(body);
     const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);

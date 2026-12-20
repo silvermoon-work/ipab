@@ -779,6 +779,7 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
             },
           },
         }),
+        processExited: exited.then(({ code, signal }) => ({ code, signal })),
         exited,
         requestShutdown: () => {
           // App accepts shutdown after saving local draft; exits cleanly with NO outputCid

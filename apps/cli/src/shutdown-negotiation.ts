@@ -105,6 +105,68 @@ export function createShutdownCancelFrame(
   };
 }
 
+export type ShutdownTimeoutPhase =
+  "negotiation_response" | "process_exit" | "run_finalization";
+
+export interface ShutdownTimeoutPhaseProjection {
+  readonly processExited: boolean;
+  readonly canForceKill: boolean;
+  readonly allowedActions: readonly ("status" | "retry" | "kill")[];
+  readonly verifiedError: string;
+  readonly httpError: (sessionId: string) => string;
+  readonly mcpText: (sessionId: string) => string;
+  readonly browserError: (sessionId: string) => string;
+}
+
+export function describeShutdownTimeoutPhase(
+  phase: ShutdownTimeoutPhase | null,
+): ShutdownTimeoutPhaseProjection {
+  if (phase === "run_finalization") {
+    return {
+      processExited: true,
+      canForceKill: false,
+      allowedActions: ["status", "retry"],
+      verifiedError:
+        "Application process exited, but host run finalization did not complete within grace period. Inspect status or retry close.",
+      httpError: (sessionId) =>
+        `Session "${sessionId}" process exited, but host run finalization timed out (run_finalization); no force kill needed. Check status or retry "ipab session close ${sessionId}".`,
+      mcpText: (sessionId) =>
+        `Session ${sessionId} process exited, but host run finalization timed out (run_finalization); no force kill needed. Check status or retry session_close.`,
+      browserError: (sessionId) =>
+        `Session "${sessionId}" process exited, but host run finalization timed out; no force kill needed. Check status or retry close.`,
+    };
+  }
+  if (phase === "process_exit") {
+    return {
+      processExited: false,
+      canForceKill: true,
+      allowedActions: ["retry", "kill"],
+      verifiedError:
+        "Application accepted shutdown but did not exit within grace period.",
+      httpError: (sessionId) =>
+        `Session "${sessionId}" timed out during graceful shutdown (process_exit); host did not force kill. Retry or run "ipab session kill ${sessionId}".`,
+      mcpText: (sessionId) =>
+        `Session ${sessionId} timed out during graceful shutdown (process_exit); host did not force kill. Retry or call session_kill to force terminate.`,
+      browserError: (sessionId) =>
+        `Session "${sessionId}" timed out during graceful shutdown (process_exit); host did not force kill.`,
+    };
+  }
+  const label = phase ?? "unknown";
+  return {
+    processExited: false,
+    canForceKill: true,
+    allowedActions: ["retry", "kill"],
+    verifiedError:
+      "Application did not respond to shutdown request within grace period.",
+    httpError: (sessionId) =>
+      `Session "${sessionId}" timed out during graceful shutdown (${label}); host did not force kill. Retry or run "ipab session kill ${sessionId}".`,
+    mcpText: (sessionId) =>
+      `Session ${sessionId} timed out during graceful shutdown (${label}); host did not force kill. Retry or call session_kill to force terminate.`,
+    browserError: (sessionId) =>
+      `Session "${sessionId}" timed out during graceful shutdown (${label}); host did not force kill.`,
+  };
+}
+
 export async function raceWithTimeout<T>(
   work: Promise<T>,
   timeoutMs: number,

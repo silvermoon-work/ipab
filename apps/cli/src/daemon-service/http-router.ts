@@ -30,6 +30,7 @@ import {
   type DaemonTelemetry,
 } from "../daemon-telemetry.js";
 import { HostError, syntax } from "../errors.js";
+import { describeShutdownTimeoutPhase } from "../shutdown-negotiation.js";
 import { recoverInactive } from "../history.js";
 import type { HubSwarmEntry } from "../hub-store.js";
 import { logFiles } from "../logs.js";
@@ -1955,16 +1956,18 @@ export class DaemonHttpRouter {
                 );
               }
               if (neg.outcome === "timed_out") {
+                const projection = describeShutdownTimeoutPhase(
+                  neg.timeoutPhase,
+                );
                 throw new SessionRegistryError(
                   "SESSION_CLOSE_TIMEOUT",
-                  neg.appReason ??
-                    `Session "${id}" timed out during graceful shutdown (${neg.timeoutPhase ?? "unknown"}); host did not force kill. Retry or run "ipab session kill ${id}".`,
+                  neg.appReason ?? projection.httpError(id),
                   {
                     sessionId: id,
                     status: res.status,
                     outcome: neg.outcome,
                     negotiation: neg,
-                    canForceKill: true,
+                    canForceKill: projection.canForceKill,
                   },
                 );
               }

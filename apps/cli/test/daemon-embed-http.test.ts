@@ -332,6 +332,7 @@ async function createMockChannelApp(
   return {
     pid: 43210,
     ready: Promise.resolve({ kind: "channel", endpoint: pair.serverSide }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     close: async () => {
       await pair.serverSide.close("closed");

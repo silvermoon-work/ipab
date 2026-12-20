@@ -52,6 +52,7 @@ import {
   createKernelChannelTransport,
   SessionRegistry,
   type ManagedDaemonApp,
+  type ManagedDaemonAppExit,
   type SessionRunHost,
 } from "../src/daemon-session-registry.js";
 import { HostError } from "../src/host-error.js";
@@ -438,6 +439,7 @@ async function createMockChannelApp(
       endpoint: pair.serverSide,
       ...(opts.lifecycle ? { metadata: { lifecycle: opts.lifecycle } } : {}),
     }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     supportsShutdownNegotiation: true,
     requestShutdown: async (params) => {
@@ -1439,6 +1441,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       readonly cancelled: boolean;
       readonly outputCid: string | null;
     }) => void;
+    const webExit = new Promise<ManagedDaemonAppExit>((res) => {
+      resolveWebExit = res;
+    });
     const webAppManaged: ManagedDaemonApp = {
       pid: 51111,
       ready: Promise.resolve({
@@ -1449,9 +1454,8 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
           web: { url: "http://127.0.0.1:45555/" },
         },
       }),
-      exited: new Promise((res) => {
-        resolveWebExit = res;
-      }),
+      processExited: webExit.then(({ code, signal }) => ({ code, signal })),
+      exited: webExit,
       close: () => {
         resolveWebExit({
           code: 0,

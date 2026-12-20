@@ -331,6 +331,7 @@ async function createMockChannelApp(
       kind: "channel",
       endpoint: pair.clientSide,
     }),
+    processExited: exited.then(({ code, signal }) => ({ code, signal })),
     exited,
     requestShutdown(params) {
       queueMicrotask(() => {

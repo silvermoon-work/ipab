@@ -1077,7 +1077,12 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `1`）。
 - `session close` 发起协商优雅关闭（不接受 `--save` /
   `--discard`，可编辑会话需要保存时应先调用 App 的 `save` 工具，支持可选
-  `--publish TARGET` 将已确认产出发布到目标路径）。
+  `--publish TARGET` 将已确认产出发布到目标路径）。超时返回
+  `SESSION_CLOSE_TIMEOUT`（永不自动强杀）并区分三个 `timeoutPhase`：
+  - `negotiation_response`：应用未在协商宽限期内回复（`canForceKill: true`）；
+  - `process_exit`：应用已接受关闭但子进程未在退出宽限期内退出（`canForceKill: true`）；
+  - `run_finalization`：子进程已退出但宿主仍在完成日志、存储与历史收尾（`processExited: true`、`canForceKill: false`，无需强杀，查询状态或重试
+    `session close` 即可）。
 - `session kill` 跨平台强制终止会话进程树（不保存、不等待优雅退出，终态归因为
   `interrupted`）。
 - `session retain` / `session unretain` 为 Daemon 托管会话声明、续期或撤销有界

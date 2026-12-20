@@ -418,6 +418,10 @@ export interface SessionWaitResult {
 
 export type OpenSessionMetadataReportInput = OpenSessionReport;
 
+import type { ShutdownTimeoutPhase } from "../shutdown-negotiation.js";
+
+export type { ShutdownTimeoutPhase };
+
 export type ShutdownNegotiationOutcome =
   "exited_gracefully" | "rejected" | "timed_out" | "exited_abnormally";
 
@@ -426,7 +430,7 @@ export interface ShutdownNegotiationDetail {
   readonly decision: "accepted" | "rejected" | "unhandled" | "no_response";
   readonly appReason: string | null;
   readonly appCode: string | null;
-  readonly timeoutPhase: "negotiation_response" | "process_exit" | null;
+  readonly timeoutPhase: ShutdownTimeoutPhase | null;
   readonly usedLegacyFallback: boolean;
   readonly exitCode: number | null;
   readonly signal: string | null;
@@ -444,7 +448,7 @@ export interface DaemonShutdownRejectedSession {
   readonly outcome: "rejected" | "timed_out";
   readonly appReason: string | null;
   readonly appCode: string | null;
-  readonly timeoutPhase: "negotiation_response" | "process_exit" | null;
+  readonly timeoutPhase: ShutdownTimeoutPhase | null;
 }
 
 export interface DaemonShutdownResult {
@@ -619,6 +623,12 @@ export interface DownstreamMcpClient {
   close(): Promise<void>;
 }
 
+export interface ManagedDaemonAppProcessExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly spawnError?: string | null;
+}
+
 export interface ManagedDaemonAppExit {
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
@@ -665,6 +675,7 @@ export interface ManagedDaemonAppShutdownParams {
 export interface ManagedDaemonApp {
   readonly pid: number | null;
   readonly ready: Promise<ManagedAppReadyResult>;
+  readonly processExited: Promise<ManagedDaemonAppProcessExit>;
   readonly exited: Promise<ManagedDaemonAppExit>;
   readonly supportsShutdownNegotiation?: boolean;
   readonly hasActivatedOpenSession?: boolean;
@@ -986,6 +997,7 @@ export interface InternalSession {
   dirty: boolean;
   pendingDraft: OpenPendingDraftDescriptor | null;
   managedApp?: ManagedDaemonApp | undefined;
+  settledProcessExit?: ManagedDaemonAppProcessExit | undefined;
   settledExit?: ManagedDaemonAppExit | undefined;
   pendingKillReasonCode: "user_cancelled" | "resource_pressure_killed" | null;
   pendingKillError: string | null;

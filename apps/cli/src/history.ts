@@ -217,6 +217,10 @@ export class Ownership {
     }
     return new Ownership(state, store, owner);
   }
+  hasRetained(root: string): boolean {
+    const current = this.state.hold(this.owner);
+    return current !== undefined && current.roots.includes(root);
+  }
   async retain(roots: string[], signal?: AbortSignal): Promise<void> {
     const current = this.state.hold(this.owner)!;
     const added = roots.filter((root) => !current.roots.includes(root));

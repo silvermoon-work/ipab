@@ -4866,6 +4866,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             },
           },
         }),
+        processExited: exited.then(({ code, signal }) => ({ code, signal })),
         exited,
         requestShutdown: async (params: {
           requestId: string;

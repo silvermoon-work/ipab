@@ -8,6 +8,7 @@ import {
   rename,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
@@ -486,9 +487,12 @@ test(
 
     // cleanupTempFiles skips fresh .pending-*, non-file .pending-*, removes .gc-trash-* and stale .pending-*.
     await writeFile(join(blocksDir, ".gc-trash-old"), "trash");
-    await writeFile(join(blocksDir, ".pending-fresh"), "fresh");
+    const pendingFreshPath = join(blocksDir, ".pending-fresh");
+    await writeFile(pendingFreshPath, "fresh");
     await mkdir(join(blocksDir, ".pending-dir"));
     assert.equal(await store.cleanupTempFiles(signal, 60_000), 1);
+    const staleAt = new Date(Date.now() - 5_000);
+    await utimes(pendingFreshPath, staleAt, staleAt);
     assert.equal(await store.cleanupTempFiles(signal, 0), 1);
     await rm(join(blocksDir, ".pending-dir"), { recursive: true, force: true });
 

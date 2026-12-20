@@ -1,4 +1,4 @@
-import { access, readFile, rm } from "node:fs/promises";
+import { access, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -103,20 +103,43 @@ async function readLockPid(stateDir, filename = "l1-host.lock") {
   return null;
 }
 
-async function readKernelPidFile(stateDir) {
+async function readKernelPidFiles(stateDir) {
+  const results = [];
+  let entries;
   try {
-    const raw = (
-      await readFile(path.join(stateDir, "l1-kernel.pid"), "utf8")
-    ).trim();
-    if (!/^\d+$/.test(raw)) return null;
-    const pid = Number.parseInt(raw, 10);
-    if (Number.isInteger(pid) && pid > 0) {
-      return pid;
-    }
+    entries = await readdir(stateDir);
   } catch {
-    // PID file absent or already removed.
+    return results;
   }
-  return null;
+
+  for (const entry of entries) {
+    const perPidMatch = /^l1-kernel-(\d+)\.pid$/.exec(entry);
+    if (!perPidMatch && entry !== "l1-kernel.pid") {
+      continue;
+    }
+
+    try {
+      const raw = (await readFile(path.join(stateDir, entry), "utf8")).trim();
+      if (/^\d+$/.test(raw)) {
+        const pid = Number.parseInt(raw, 10);
+        if (Number.isInteger(pid) && pid > 0) {
+          results.push({ pid, source: entry });
+          continue;
+        }
+      }
+    } catch {
+      // PID file absent or removed concurrently.
+    }
+
+    if (perPidMatch) {
+      const fallbackPid = Number.parseInt(perPidMatch[1], 10);
+      if (Number.isInteger(fallbackPid) && fallbackPid > 0) {
+        results.push({ pid: fallbackPid, source: entry });
+      }
+    }
+  }
+
+  return results;
 }
 
 async function readSqliteKernelPid(stateDir) {
@@ -211,9 +234,9 @@ export function createProcessOwnership({
       trackPid(workbenchLockPid, "l1-workbench.lock");
     }
 
-    const kernelPidFilePid = await readKernelPidFile(stateDir);
-    if (kernelPidFilePid !== null) {
-      trackPid(kernelPidFilePid, "l1-kernel.pid");
+    const kernelPidFiles = await readKernelPidFiles(stateDir);
+    for (const { pid, source } of kernelPidFiles) {
+      trackPid(pid, source);
     }
 
     const sqliteRes = await readSqliteKernelPid(stateDir);

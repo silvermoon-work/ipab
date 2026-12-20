@@ -3,14 +3,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from "node:child_process";
-import {
-  closeSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -88,24 +81,8 @@ function assertPositiveFinite(value: number, name: string): void {
   }
 }
 
-export const L1_KERNEL_PID_FILENAME = "l1-kernel.pid";
-export const L1_KERNEL_PID_LOCK_FILENAME = "l1-kernel.pid.lock";
-
-const DEFAULT_PID_LOCK_TIMEOUT_MS = 2_000;
-const DEFAULT_PID_LOCK_STALE_MS = 5_000;
-const DEFAULT_PID_LOCK_RETRY_MS = 10;
-const PID_LOCK_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
-
-export interface KernelPidLockOptions {
-  lockTimeoutMs?: number;
-  staleLockMs?: number;
-  retryIntervalMs?: number;
-}
-
-function sleepSync(ms: number): void {
-  if (ms > 0) {
-    Atomics.wait(PID_LOCK_SLEEP_ARRAY, 0, 0, ms);
-  }
+export function formatKernelPidFilename(pid: number): string {
+  return `l1-kernel-${String(pid)}.pid`;
 }
 
 export function resolveKernelStateDir(stateDir: string): string {
@@ -118,119 +95,41 @@ export function resolveKernelStateDir(stateDir: string): string {
   return path.resolve(stateDir);
 }
 
-function withKernelPidFileLock(
-  resolvedStateDir: string,
-  fn: () => void,
-  options?: KernelPidLockOptions,
-): boolean {
-  const lockPath = path.join(resolvedStateDir, L1_KERNEL_PID_LOCK_FILENAME);
-  const lockTimeoutMs = options?.lockTimeoutMs ?? DEFAULT_PID_LOCK_TIMEOUT_MS;
-  const staleLockMs = options?.staleLockMs ?? DEFAULT_PID_LOCK_STALE_MS;
-  const retryIntervalMs = options?.retryIntervalMs ?? DEFAULT_PID_LOCK_RETRY_MS;
-  const deadline = Date.now() + Math.max(0, lockTimeoutMs);
-
-  for (;;) {
-    let fd: number;
-    try {
-      fd = openSync(lockPath, "wx", 0o600);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        // Best-effort: unit tests may inject a virtual ensureDir without a real directory.
-        return false;
-      }
-
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs >= staleLockMs) {
-          rmSync(lockPath, { force: true });
-          continue;
-        }
-      } catch {
-        // Lock disappeared between EEXIST and statSync; retry immediately.
-        continue;
-      }
-
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        return false;
-      }
-      sleepSync(Math.min(retryIntervalMs, remainingMs));
-      continue;
-    }
-
-    try {
-      closeSync(fd);
-    } catch {
-      // Best-effort close before running critical section.
-    }
-
-    try {
-      fn();
-      return true;
-    } catch {
-      // Best-effort when pid file is absent or directory is virtual.
-      return false;
-    } finally {
-      try {
-        rmSync(lockPath, { force: true });
-      } catch {
-        // Best-effort lock release.
-      }
-    }
-  }
-}
-
 export function persistKernelPidFile(
   stateDir: string,
   pid: number | undefined,
-  options?: KernelPidLockOptions,
 ): void {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
     return;
   }
-  const resolvedStateDir = resolveKernelStateDir(stateDir);
-  withKernelPidFileLock(
-    resolvedStateDir,
-    () => {
-      writeFileSync(
-        path.join(resolvedStateDir, L1_KERNEL_PID_FILENAME),
-        `${String(pid)}\n`,
-        "utf8",
-      );
-    },
-    options,
+  const pidPath = path.join(
+    resolveKernelStateDir(stateDir),
+    formatKernelPidFilename(pid),
   );
+  const tmpPath = `${pidPath}.tmp`;
+  try {
+    writeFileSync(tmpPath, `${String(pid)}\n`, "utf8");
+    renameSync(tmpPath, pidPath);
+  } catch {
+    // Best-effort: unit tests may inject a virtual ensureDir without a real directory.
+  }
 }
 
 export function clearKernelPidFile(
   stateDir: string,
-  expectedPid?: number,
-  options?: KernelPidLockOptions,
+  pid: number | undefined,
 ): void {
-  if (
-    expectedPid !== undefined &&
-    (!Number.isInteger(expectedPid) || expectedPid <= 0)
-  ) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
     return;
   }
-  const resolvedStateDir = resolveKernelStateDir(stateDir);
-  withKernelPidFileLock(
-    resolvedStateDir,
-    () => {
-      const pidPath = path.join(resolvedStateDir, L1_KERNEL_PID_FILENAME);
-      if (expectedPid !== undefined) {
-        const raw = readFileSync(pidPath, "utf8").trim();
-        if (!/^\d+$/.test(raw) || Number.parseInt(raw, 10) !== expectedPid) {
-          return;
-        }
-      }
-      rmSync(pidPath, {
-        force: true,
-      });
-    },
-    options,
-  );
+  try {
+    rmSync(
+      path.join(resolveKernelStateDir(stateDir), formatKernelPidFilename(pid)),
+      { force: true },
+    );
+  } catch {
+    // Best-effort when pid file is absent or directory is virtual.
+  }
 }
 
 export function buildKernelArgs(options: KernelProcessArgsOptions): string[] {

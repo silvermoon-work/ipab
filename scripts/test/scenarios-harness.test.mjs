@@ -503,24 +503,46 @@ test("blocking 3: prepare failure after temp root creation still cleans up creat
   await assert.rejects(() => access(createdRootDir), /ENOENT/);
 });
 
-test("blocking 2 (first-startup window): discovers and terminates detached kernel via l1-kernel.pid without l1-host.sqlite", async () => {
+test("blocking 2 (first-startup window): discovers and terminates detached kernels via per-PID l1-kernel-<pid>.pid and legacy l1-kernel.pid without l1-host.sqlite", async () => {
   const rootDir = await makeTempRoot("b2-pidfile-");
   const stateDir = path.join(rootDir, "state");
   await mkdir(stateDir, { recursive: true });
 
-  const detachedKernel = spawn(
-    process.execPath,
-    ["-e", "setInterval(() => {}, 1000);"],
-    { detached: true, stdio: "ignore" },
-  );
-  detachedKernel.unref();
-  const kernelPid = detachedKernel.pid;
-  assert.ok(typeof kernelPid === "number" && isPidAlive(kernelPid));
+  const spawnDetachedSleeper = () => {
+    const child = spawn(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1000);"],
+      { detached: true, stdio: "ignore" },
+    );
+    child.unref();
+    return child;
+  };
 
-  // Simulate first-startup interruption: no l1-host.sqlite, host is dead, only l1-kernel.pid exists.
+  const perPidKernelA = spawnDetachedSleeper();
+  const perPidKernelB = spawnDetachedSleeper();
+  const legacyKernel = spawnDetachedSleeper();
+  const pidA = perPidKernelA.pid;
+  const pidB = perPidKernelB.pid;
+  const legacyPid = legacyKernel.pid;
+  assert.ok(typeof pidA === "number" && isPidAlive(pidA));
+  assert.ok(typeof pidB === "number" && isPidAlive(pidB));
+  assert.ok(typeof legacyPid === "number" && isPidAlive(legacyPid));
+
+  // Simulate first-startup interruption with concurrent per-PID files and legacy l1-kernel.pid:
+  // no l1-host.sqlite, host is dead.
+  await writeFile(
+    path.join(stateDir, `l1-kernel-${String(pidA)}.pid`),
+    `${String(pidA)}\n`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(stateDir, `l1-kernel-${String(pidB)}.pid`),
+    `${String(pidB)}\n`,
+    "utf8",
+  );
   await writeFile(
     path.join(stateDir, "l1-kernel.pid"),
-    `${String(kernelPid)}\n`,
+    `${String(legacyPid)}\n`,
     "utf8",
   );
 
@@ -534,19 +556,22 @@ test("blocking 2 (first-startup window): discovers and terminates detached kerne
     const result = await ownership.cleanup({ timeoutMs: 5_000 });
     assert.equal(result.ok, true);
     assert.equal(result.residualPids.length, 0);
-    assert.ok(
-      result.stoppedPids.includes(kernelPid) ||
-        result.killedPids.includes(kernelPid),
-      `Expected l1-kernel.pid ${String(kernelPid)} to be terminated, got: ${JSON.stringify(result)}`,
-    );
-    assert.equal(isPidAlive(kernelPid), false);
+    for (const pid of [pidA, pidB, legacyPid]) {
+      assert.ok(
+        result.stoppedPids.includes(pid) || result.killedPids.includes(pid),
+        `Expected kernel PID ${String(pid)} to be terminated, got: ${JSON.stringify(result)}`,
+      );
+      assert.equal(isPidAlive(pid), false);
+    }
     await assert.rejects(() => access(rootDir), /ENOENT/);
   } finally {
-    if (isPidAlive(kernelPid)) {
-      try {
-        process.kill(kernelPid, "SIGKILL");
-      } catch {
-        // Ignore if already exited.
+    for (const pid of [pidA, pidB, legacyPid]) {
+      if (typeof pid === "number" && isPidAlive(pid)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Ignore if already exited.
+        }
       }
     }
     await rm(rootDir, { recursive: true, force: true });
@@ -788,84 +813,111 @@ test("blocking 3a-order: cleanup waits for in-flight prepare to settle before de
     await assert.rejects(() => access(registeredDirInBudget), /ENOENT/);
 
     // 2) Root is registered BEFORE cleanup starts; prepare exceeds cleanup budget and
-    //    executes mkdir + writeFile AFTER cleanup exits. Cleanup must fail explicitly
-    //    with report.cleanupError (never ok: true), and background compensation must
-    //    delete the recreated directory once prepare finishes.
+    //    executes mkdir + writeFile AFTER primary cleanup exits. Deterministic barriers
+    //    prove the late directory & marker genuinely exist on disk before prepare settles,
+    //    and that background compensation deletes them completely afterwards.
     const trackerPastBudget = createTempRootTracker();
-    let releaseSlowPrepare = null;
-    const slowPrepareDone = new Promise((resolve) => {
-      releaseSlowPrepare = resolve;
+    let releaseLateWrite = null;
+    const allowLateWrite = new Promise((resolve) => {
+      releaseLateWrite = resolve;
     });
-    await assert.rejects(
-      () =>
-        executeScenarioLifecycle({
-          scenarioId: "b3a-late-mkdir-after-register-past-budget",
-          budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 120 },
-          settleGraceMs: 20,
-          prepare: () =>
-            trackerPastBudget.trackPrepare(async () => {
-              trackerPastBudget.onRootCreated(registeredDirPastBudget);
-              await slowPrepareDone;
-              const lateSubdir = path.join(
-                registeredDirPastBudget,
-                "very-late-subdir",
-              );
-              await mkdir(lateSubdir, { recursive: true });
-              await writeFile(
-                path.join(lateSubdir, "marker.txt"),
-                "recreated-after-cleanup\n",
-                "utf8",
-              );
-              return {};
-            }),
-          run: async () => {},
-          observe: async () => ({}),
-          invariants: () => {},
-          cleanup: (ctx, { signal }) =>
-            runTrackedScenarioCleanup({
-              ctx,
-              rootTracker: trackerPastBudget,
-              cleanupBudgetMs: 120,
-              signal,
-              createFallbackOwnership: (dir) =>
-                createProcessOwnership({
-                  stateDir: path.join(dir, "state"),
-                  rootDir: dir,
-                  execFn: makeHostNotRunningExecFn(),
-                }),
-              createCleanupError: (msg, details) =>
-                new CleanupError(msg, details),
-            }),
-        }),
-      (err) => {
-        assert.ok(err instanceof ScenarioExecutionError);
-        assert.equal(err.report.failedPhase, "prepare");
-        assert.ok(err.report.cleanupError !== null);
-        assert.match(
-          String(err.report.cleanupError),
-          /In-flight prepare did not settle within cleanup budget/i,
-        );
-        return true;
-      },
-    );
+    let notifyLateWriteDone = null;
+    const lateWriteDone = new Promise((resolve) => {
+      notifyLateWriteDone = resolve;
+    });
+    let releasePrepareFinish = null;
+    const allowPrepareFinish = new Promise((resolve) => {
+      releasePrepareFinish = resolve;
+    });
+    const lateSubdir = path.join(registeredDirPastBudget, "very-late-subdir");
+    const lateMarker = path.join(lateSubdir, "marker.txt");
 
-    releaseSlowPrepare();
-    const bgDeadline = Date.now() + 2_000;
-    let removedInBackground = false;
-    while (Date.now() < bgDeadline) {
-      try {
-        await access(registeredDirPastBudget);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      } catch {
-        removedInBackground = true;
-        break;
+    try {
+      await assert.rejects(
+        () =>
+          executeScenarioLifecycle({
+            scenarioId: "b3a-late-mkdir-after-register-past-budget",
+            budgets: { prepare: 30, run: 5_000, verify: 5_000, cleanup: 120 },
+            settleGraceMs: 20,
+            prepare: () =>
+              trackerPastBudget.trackPrepare(async () => {
+                trackerPastBudget.onRootCreated(registeredDirPastBudget);
+                await allowLateWrite;
+                await mkdir(lateSubdir, { recursive: true });
+                await writeFile(
+                  lateMarker,
+                  "recreated-after-cleanup\n",
+                  "utf8",
+                );
+                notifyLateWriteDone();
+                await allowPrepareFinish;
+                return {};
+              }),
+            run: async () => {},
+            observe: async () => ({}),
+            invariants: () => {},
+            cleanup: (ctx, { signal }) =>
+              runTrackedScenarioCleanup({
+                ctx,
+                rootTracker: trackerPastBudget,
+                cleanupBudgetMs: 120,
+                signal,
+                createFallbackOwnership: (dir) =>
+                  createProcessOwnership({
+                    stateDir: path.join(dir, "state"),
+                    rootDir: dir,
+                    execFn: makeHostNotRunningExecFn(),
+                  }),
+                createCleanupError: (msg, details) =>
+                  new CleanupError(msg, details),
+              }),
+          }),
+        (err) => {
+          assert.ok(err instanceof ScenarioExecutionError);
+          assert.equal(err.report.failedPhase, "prepare");
+          assert.ok(err.report.cleanupError !== null);
+          assert.match(
+            String(err.report.cleanupError),
+            /In-flight prepare did not settle within cleanup budget/i,
+          );
+          return true;
+        },
+      );
+
+      // Step 1: Primary cleanup has completed and deleted registeredDirPastBudget.
+      await assert.rejects(() => access(registeredDirPastBudget), /ENOENT/);
+
+      // Step 2: Release prepare to recreate the late directory and marker file, then
+      // await the barrier and assert both genuinely exist on disk before prepare settles.
+      releaseLateWrite();
+      await lateWriteDone;
+      await access(lateSubdir);
+      await access(lateMarker);
+
+      // Step 3: Release prepare to settle, then verify background compensation removes
+      // the recreated directory and marker file completely.
+      releasePrepareFinish();
+      const bgDeadline = Date.now() + 2_000;
+      let removedInBackground = false;
+      while (Date.now() < bgDeadline) {
+        try {
+          await access(registeredDirPastBudget);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        } catch {
+          removedInBackground = true;
+          break;
+        }
       }
+      assert.equal(
+        removedInBackground,
+        true,
+        "Background compensation must delete recreated rootDir after late prepare settles",
+      );
+      await assert.rejects(() => access(lateMarker), /ENOENT/);
+    } finally {
+      releaseLateWrite?.();
+      releasePrepareFinish?.();
     }
-    assert.equal(
-      removedInBackground,
-      true,
-      "Background compensation must delete recreated rootDir after late prepare settles",
-    );
   } finally {
     await rm(registeredDirInBudget, { recursive: true, force: true });
     await rm(registeredDirPastBudget, { recursive: true, force: true });

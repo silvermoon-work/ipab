@@ -363,14 +363,17 @@ export class L1KernelWatchdog {
       this.options.shutdownTimeoutMs ??
       DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
+    let stoppedPid: number | undefined;
     if (this.child) {
       const target = this.child;
+      stoppedPid = target.pid;
       this.child = null;
       await this.stopProcess(target, {
         timeoutMs,
         platform: this.platform,
       });
     } else if (this.attachedPid !== null && this.attachedIdentity !== null) {
+      stoppedPid = this.attachedPid;
       await this.stopAttachedKernel(
         this.attachedPid,
         this.attachedIdentity,
@@ -380,7 +383,7 @@ export class L1KernelWatchdog {
 
     this.attachedPid = null;
     this.attachedIdentity = null;
-    clearKernelPidFile(this.stateDir);
+    clearKernelPidFile(this.stateDir, stoppedPid);
     this.options.callbacks?.onKernelPidChanged?.(null, null);
     this.state = "stopped";
   }
@@ -565,7 +568,7 @@ export class L1KernelWatchdog {
     while (this.now() < deadline) {
       if (spawnState.error !== null) {
         this.child = null;
-        clearKernelPidFile(this.stateDir);
+        clearKernelPidFile(this.stateDir, child.pid);
         throw new Error(
           `Failed to spawn ipab-kernel (${binaryPath}): ${spawnState.error.message}`,
         );
@@ -576,7 +579,7 @@ export class L1KernelWatchdog {
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         this.child = null;
-        clearKernelPidFile(this.stateDir);
+        clearKernelPidFile(this.stateDir, child.pid);
         throw new Error(
           `ipab-kernel exited before ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)}).`,
         );
@@ -617,7 +620,7 @@ export class L1KernelWatchdog {
       timeoutMs: this.options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
       platform: this.platform,
     });
-    clearKernelPidFile(this.stateDir);
+    clearKernelPidFile(this.stateDir, target.pid);
   }
 
   private shouldStopLoop(signal: AbortSignal): boolean {
@@ -686,10 +689,11 @@ export class L1KernelWatchdog {
         this.attachedPid = null;
         this.attachedIdentity = null;
       } else {
+        const exitedPid = this.child?.pid ?? this.attachedPid ?? undefined;
         this.child = null;
         this.attachedPid = null;
         this.attachedIdentity = null;
-        clearKernelPidFile(this.stateDir);
+        clearKernelPidFile(this.stateDir, exitedPid);
         this.options.callbacks?.onExited?.(probe.exitCode, probe.signalCode);
       }
 

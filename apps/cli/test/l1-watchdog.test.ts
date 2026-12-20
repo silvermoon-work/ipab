@@ -8,7 +8,7 @@ import {
   type KernelInfo,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
-import { L1_KERNEL_PID_FILENAME } from "../src/kernel-host.js";
+import { formatKernelPidFilename } from "../src/kernel-host.js";
 import {
   computeRestartBackoffMs,
   L1KernelWatchdog,
@@ -863,11 +863,11 @@ describe(
       );
     });
 
-    it("persists l1-kernel.pid immediately upon detached spawn and removes it on stop()", async () => {
+    it("persists per-PID l1-kernel-<pid>.pid immediately upon detached spawn and removes it on stop()", async () => {
       const workBase = path.resolve(".test-work", "l1-watchdog-pidfile");
       await mkdir(workBase, { recursive: true });
       const stateDir = await mkdtemp(path.join(workBase, "state-"));
-      const pidFilePath = path.join(stateDir, L1_KERNEL_PID_FILENAME);
+      const pidFilePath = path.join(stateDir, formatKernelPidFilename(51515));
 
       try {
         const fakeChild = createFakeChild(51515);

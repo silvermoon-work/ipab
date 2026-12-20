@@ -125,6 +125,7 @@ import {
   requireString,
   resolveOpenDraftTarget,
   storeFactoryFor,
+  tryParseCid,
   type ActiveRunSession,
   type BuiltinContent,
   type OpenDraftTarget,
@@ -855,12 +856,31 @@ export class DaemonRunsCoordinator {
             ) {
               failure = failure.cause;
             }
-            if (
-              named ||
-              !targetSwarm ||
-              !(failure instanceof ContentError) ||
-              failure.code !== "missing_block"
-            ) {
+            const isMissingBlock =
+              failure instanceof ContentError &&
+              failure.code === "missing_block";
+            if (!named && isMissingBlock && refSwarmTarget?.kind === "hub") {
+              const bareCid = tryParseCid(
+                reference.trim().replace(/^ipfs:\/\//i, ""),
+              );
+              if (bareCid) {
+                reqSignal.throwIfAborted();
+                await this.ctx.hubManager.bridgeCidToStore(
+                  refSwarmTarget.entry,
+                  bareCid,
+                  store,
+                  { signal: reqSignal },
+                );
+                reqSignal.throwIfAborted();
+                resolved = await doResolve(undefined);
+                reqSignal.throwIfAborted();
+                return {
+                  ...resolved,
+                  swarm: refSwarmTarget.url,
+                };
+              }
+            }
+            if (named || !targetSwarm || !isMissingBlock) {
               throw cause;
             }
             reqSignal.throwIfAborted();
@@ -1359,12 +1379,39 @@ export class DaemonRunsCoordinator {
         }
       };
 
+      const ensureCidAvailable =
+        selectedSwarmTarget?.kind === "hub"
+          ? async (
+              cid: string,
+              reqSignal: AbortSignal,
+              options?: { readonly force?: boolean },
+            ): Promise<void> => {
+              reqSignal.throwIfAborted();
+              const canonical = CID.parse(cid).toV1().toString();
+              if (!options?.force) {
+                try {
+                  await store.block.get(canonical, { signal: reqSignal });
+                  return;
+                } catch {
+                  reqSignal.throwIfAborted();
+                }
+              }
+              await this.ctx.hubManager.bridgeCidToStore(
+                selectedSwarmTarget.entry,
+                canonical,
+                store,
+                { signal: reqSignal },
+              );
+            }
+          : undefined;
+
       const handler = new ContextHandler({
         store,
         owner,
         output,
         appCid,
         resolveBundleReference: resolveBundleRef,
+        ...(ensureCidAvailable !== undefined ? { ensureCidAvailable } : {}),
         supportedTypes: app.supportedSchemas,
         ...(consoleHandlers !== undefined ? { consoleHandlers } : {}),
         reportOpenSession,
@@ -3088,14 +3135,34 @@ export class DaemonRunsCoordinator {
         ),
       readStaticContentNode: async (path, options) => {
         const store = await this.ctx.getStore();
+        const readOpts = options?.signal ? { signal: options.signal } : {};
         try {
-          return await store.read(
-            path,
-            options?.signal ? { signal: options.signal } : {},
-          );
+          return await store.read(path, readOpts);
         } catch (cause) {
           if (options?.signal?.aborted) {
             throw cause;
+          }
+          const runId = options?.runId;
+          const active = runId ? this.ctx.activeRuns.get(runId) : undefined;
+          const rootCid = path.split("/")[0];
+          if (
+            active &&
+            !active.finished &&
+            active.handler.ensureCidAvailable &&
+            rootCid &&
+            tryParseCid(rootCid)
+          ) {
+            const bridgeSignal = options?.signal
+              ? AbortSignal.any([options.signal, active.controller.signal])
+              : active.controller.signal;
+            try {
+              await active.handler.ensureCidAvailable(rootCid, bridgeSignal);
+              return await store.read(path, readOpts);
+            } catch (retryCause) {
+              if (options?.signal?.aborted) {
+                throw retryCause;
+              }
+            }
           }
           return null;
         }
@@ -3103,7 +3170,19 @@ export class DaemonRunsCoordinator {
       retainStaticContentCid: async (runId, cid, signal) => {
         const active = this.ctx.activeRuns.get(runId);
         if (!active || active.finished) return;
-        await active.owner.retain([cid], signal);
+        const bridgeSignal = signal
+          ? AbortSignal.any([signal, active.controller.signal])
+          : active.controller.signal;
+        try {
+          await active.owner.retain([cid], signal);
+        } catch (cause) {
+          signal?.throwIfAborted();
+          if (!active.handler.ensureCidAvailable) throw cause;
+          await active.handler.ensureCidAvailable(cid, bridgeSignal, {
+            force: true,
+          });
+          await active.owner.retain([cid], signal);
+        }
       },
       resolveOpenTarget: (params) => this.resolveOpenTargetForReuse(params),
       prepareRun: async (params) => {
@@ -3179,6 +3258,9 @@ export class DaemonRunsCoordinator {
           fatal: options.fatal,
           ...(h.resolveBundleReference !== undefined
             ? { resolveBundleReference: h.resolveBundleReference }
+            : {}),
+          ...(h.ensureCidAvailable !== undefined
+            ? { ensureCidAvailable: h.ensureCidAvailable }
             : {}),
           ...(h.supportedTypes !== undefined
             ? { supportedTypes: h.supportedTypes }

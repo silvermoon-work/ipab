@@ -2413,6 +2413,25 @@ export class DaemonHubManager {
             );
           }
         }
+        let sourceAlreadyInStore = false;
+        if (params.source !== undefined && params.sourceStore) {
+          let parsedSourceCid: string | undefined;
+          try {
+            parsedSourceCid = CID.parse(params.source).toV1().toString();
+          } catch {
+            // Local file/directory/CAR source path; blocks will be built into hub-cache.
+          }
+          if (
+            parsedSourceCid !== undefined &&
+            (await storeHasBlock(
+              params.sourceStore,
+              parsedSourceCid,
+              params.signal,
+            ))
+          ) {
+            sourceAlreadyInStore = true;
+          }
+        }
         const target =
           params.source !== undefined
             ? { source: params.source }
@@ -2423,6 +2442,29 @@ export class DaemonHubManager {
           ...(params.sourceStore ? { sourceStore: params.sourceStore } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
+        if (
+          params.source !== undefined &&
+          params.sourceStore &&
+          !sourceAlreadyInStore
+        ) {
+          const { store: hubStore, blockClient } = client.createHubStore();
+          try {
+            await copyReachableBlocks(
+              hubStore,
+              params.sourceStore,
+              CID.parse(result.cid).toV1(),
+              params.signal,
+              {
+                prefetchBlocks: (cids, opts) =>
+                  blockClient.prefetchBlocks(cids, opts),
+                hardlinkFromDir: this.cacheDir,
+                targetDataDir: params.sourceStore.configuration.dataDir,
+              },
+            );
+          } finally {
+            await hubStore.close();
+          }
+        }
         return {
           ...result,
           swarm: entry.url,

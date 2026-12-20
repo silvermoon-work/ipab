@@ -2173,6 +2173,188 @@ describe(
       await handlerWithCh.close();
     });
 
+    it("bridges missing blocks via ensureCidAvailable across get, read, readBlock, deriveBundle, beginOpenSession, and partial-DAG retain retry", async () => {
+      const source = await fixture();
+      const testOutput = new OutputSpace(
+        work.store,
+        owner,
+        "ensure-cid-output",
+      );
+      const sig = new AbortController().signal;
+      try {
+        const noteSchema = {
+          contentType: "application/json",
+          schema: {
+            type: "object",
+            properties: { body: { type: "string" } },
+            required: ["body"],
+          },
+        };
+        const bundleA = await importFiles(source.store, {
+          ".bundle.yaml":
+            "title: Remote A\ndescription: A\nentry: data.json\ntype: type.json\n",
+          "type.json": JSON.stringify(noteSchema),
+          "data.json": JSON.stringify({ body: "hello-a" }),
+        });
+        const bundleB = await importFiles(source.store, {
+          ".bundle.yaml":
+            "title: Remote B\ndescription: B\nentry: data.json\ntype: type.json\n",
+          "type.json": JSON.stringify(noteSchema),
+          "data.json": JSON.stringify({ body: "hello-b" }),
+        });
+        const standaloneBlock = await importFiles(source.store, {
+          "only.txt": "raw-leaf-content",
+        });
+
+        const copyDagFromSource = async (
+          root: string,
+          opts?: { readonly skipChild?: string },
+        ): Promise<void> => {
+          const seen = new Set<string>();
+          const walk = async (cidStr: string): Promise<void> => {
+            const cid = CID.parse(cidStr).toV1();
+            const key = cid.toString();
+            if (seen.has(key) || opts?.skipChild === key) return;
+            seen.add(key);
+            const bytes = await source.store.block.get(key);
+            await work.store.put(cid, bytes);
+            const node = await source.store.read(key);
+            if (node.type === "directory") {
+              for await (const entry of node.entries()) {
+                await walk(entry.cid.toV1().toString());
+              }
+            }
+          };
+          await walk(root);
+        };
+
+        // Find data.json child CID of bundleB so we can simulate root present + missing child block.
+        const dirB = await source.store.read(bundleB);
+        let dataJsonCidB = "";
+        if (dirB.type === "directory") {
+          for await (const entry of dirB.entries()) {
+            if (entry.name === "data.json") {
+              dataJsonCidB = entry.cid.toV1().toString();
+            }
+          }
+        }
+        expect(dataJsonCidB).not.toBe("");
+
+        const calls: Array<{ cid: string; force: boolean }> = [];
+        const ensureCidAvailable = vi.fn(
+          async (
+            cid: string,
+            signal: AbortSignal,
+            options?: { readonly force?: boolean },
+          ) => {
+            signal.throwIfAborted();
+            const canonical = CID.parse(cid).toV1().toString();
+            calls.push({ cid: canonical, force: Boolean(options?.force) });
+            if (canonical === bundleA) {
+              await copyDagFromSource(bundleA);
+              return;
+            }
+            if (canonical === bundleB) {
+              // First non-force attempt leaves data.json missing to trigger partial-DAG retain retry.
+              await copyDagFromSource(
+                bundleB,
+                options?.force ? undefined : { skipChild: dataJsonCidB },
+              );
+              return;
+            }
+            if (canonical === standaloneBlock) {
+              await copyDagFromSource(standaloneBlock);
+              return;
+            }
+            throw new Error("remote_not_found");
+          },
+        );
+
+        const handler = new ContextHandler({
+          store: work.store,
+          owner,
+          output: testOutput,
+          appCid,
+          ensureCidAvailable,
+        });
+
+        // 1. Bare-CID get bridges bundleA on demand.
+        const dirRes = (await handler.handle(
+          "get",
+          { target: bundleA },
+          sig,
+        )) as { type: string; cid: string; entries: Array<{ name: string }> };
+        expect(dirRes.type).toBe("directory");
+        expect(dirRes.cid).toBe(bundleA);
+        expect(dirRes.entries.map((e) => e.name).sort()).toEqual([
+          ".bundle.yaml",
+          "data.json",
+          "type.json",
+        ]);
+
+        // 2. Partial DAG (root present, child missing) retries with force=true and succeeds on read.
+        const readId = (await handler.handle(
+          "read",
+          { rootCid: bundleB, path: "data.json" },
+          sig,
+        )) as number;
+        const chunks: Uint8Array[] = [];
+        for (;;) {
+          const chunk = (await handler.handle(
+            "pull",
+            readId,
+            sig,
+          )) as Uint8Array | null;
+          if (!chunk) break;
+          chunks.push(chunk);
+        }
+        expect(JSON.parse(Buffer.concat(chunks).toString("utf8"))).toEqual({
+          body: "hello-b",
+        });
+        expect(calls.some((c) => c.cid === bundleB && c.force === true)).toBe(
+          true,
+        );
+
+        // 3. readBlock bridges missing block on demand.
+        const rawBytes = (await handler.handle(
+          "readBlock",
+          { cid: standaloneBlock, maxBytes: 65536 },
+          sig,
+        )) as Uint8Array;
+        expect(rawBytes.byteLength).toBeGreaterThan(0);
+
+        // 4. deriveBundle and beginOpenSession bridge/tolerate CIDs without breaking validation.
+        const derivedCid = (await handler.handle(
+          "deriveBundle",
+          {
+            inputCid: bundleA,
+            replacements: {
+              "data.json": new TextEncoder().encode(
+                JSON.stringify({ body: "derived-a" }),
+              ),
+            },
+          },
+          sig,
+        )) as string;
+        expect(CID.parse(derivedCid).toV1().toString()).toBe(derivedCid);
+        expect(
+          await handler.handle("beginOpenSession", { inputCid: bundleB }, sig),
+        ).toBeNull();
+
+        // 5. Unknown CID still surfaces standard missing_block / retention_unfinished failure.
+        const missingCid = await importFiles(source.store, {
+          "ghost.txt": "never-bridged",
+        });
+        await expect(
+          handler.handle("get", { target: missingCid }, sig),
+        ).rejects.toThrow(/missing_block|Retention hints are unfinished/i);
+
+        await handler.close();
+      } finally {
+        await source.cleanup();
+      }
+    });
+
     it("covers createContext getOpenTarget and saveOpenTarget response validation and error mapping", async () => {
       let nextReply: { result?: unknown; error?: string; errorCode?: string } =
         { result: null };

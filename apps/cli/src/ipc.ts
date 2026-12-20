@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import type { IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, type IpfsStore } from "@ipab/ipfs-store";
 import { openBundle } from "@ipab/bundle";
 import {
   IPAB_ABI_VERSION,
@@ -64,6 +64,17 @@ import type { Ownership } from "./history.js";
 export type { KernelChannelEndpoint, KernelChannelHandler };
 
 const MAX_DIR_RESPONSE_BYTES = 1_048_576;
+
+function hasMissingBlockCause(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== undefined; depth++) {
+    if (current instanceof ContentError && current.code === "missing_block") {
+      return true;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
 const DIRECTORY_ENTRY_READ_CONCURRENCY = 8;
 const MAX_HOST_RETENTION_TTL_MS = 604_800_000;
 
@@ -211,6 +222,11 @@ export interface ContextHandlerOptions {
     signal: AbortSignal,
     swarm?: string,
   ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
+  readonly ensureCidAvailable?: (
+    cid: string,
+    signal: AbortSignal,
+    options?: { readonly force?: boolean },
+  ) => Promise<void>;
   readonly supportedTypes?: ReadonlySet<string>;
   readonly consoleHandlers?: ContextConsoleHandlers;
   readonly reportOpenSession?: (
@@ -253,6 +269,13 @@ export class ContextHandler {
         signal: AbortSignal,
         swarm?: string,
       ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>)
+    | undefined;
+  readonly ensureCidAvailable?:
+    | ((
+        cid: string,
+        signal: AbortSignal,
+        options?: { readonly force?: boolean },
+      ) => Promise<void>)
     | undefined;
   readonly supportedTypes?: ReadonlySet<string> | undefined;
   readonly consoleHandlers?: ContextConsoleHandlers | undefined;
@@ -304,6 +327,7 @@ export class ContextHandler {
     this.output = options.output;
     this.appCid = options.appCid;
     this.resolveBundleReference = options.resolveBundleReference;
+    this.ensureCidAvailable = options.ensureCidAvailable;
     this.supportedTypes = options.supportedTypes;
     this.consoleHandlers = options.consoleHandlers;
     this.reportOpenSession = options.reportOpenSession;
@@ -346,12 +370,43 @@ export class ContextHandler {
     return [...caps];
   }
 
+  private async ensureCidInStore(
+    cid: string,
+    signal: AbortSignal,
+    force = false,
+  ): Promise<void> {
+    if (!this.ensureCidAvailable) return;
+    try {
+      await this.ensureCidAvailable(
+        cid,
+        signal,
+        force ? { force: true } : undefined,
+      );
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+
   private async retainIfNotShallowRoot(
     root: string,
     signal: AbortSignal,
     retainCids: readonly string[],
   ): Promise<void> {
     if (this.shallowRoots.has(root)) return;
+    if (this.ensureCidAvailable) {
+      const toEnsure = new Set<string>();
+      if (!this.retainedRoots.has(root) && !this.retainedCids.has(root)) {
+        toEnsure.add(root);
+      }
+      for (const cid of retainCids) {
+        if (!this.retainedCids.has(cid)) {
+          toEnsure.add(cid);
+        }
+      }
+      for (const cid of toEnsure) {
+        await this.ensureCidInStore(cid, signal);
+      }
+    }
     if (!this.retainedRoots.has(root)) {
       let isV7Root: boolean;
       try {
@@ -373,7 +428,18 @@ export class ContextHandler {
     }
     const missing = retainCids.filter((cid) => !this.retainedCids.has(cid));
     if (missing.length > 0) {
-      await this.owner.retain(missing, signal);
+      try {
+        await this.owner.retain(missing, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!this.ensureCidAvailable || !hasMissingBlockCause(error)) {
+          throw error;
+        }
+        for (const cid of missing) {
+          await this.ensureCidInStore(cid, signal, true);
+        }
+        await this.owner.retain(missing, signal);
+      }
       signal.throwIfAborted();
       for (const cid of missing) {
         this.retainedCids.add(cid);
@@ -743,7 +809,15 @@ export class ContextHandler {
       const cid = CID.parse(data.cid);
       if (cid.toV1().toString() !== data.cid)
         throw new HostError("Block reads require an exact canonical CID.");
-      const bytes = await this.store.block.get(data.cid, { signal });
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.store.block.get(data.cid, { signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!this.ensureCidAvailable) throw error;
+        await this.ensureCidInStore(data.cid, signal);
+        bytes = await this.store.block.get(data.cid, { signal });
+      }
       signal.throwIfAborted();
       if (bytes.byteLength > data.maxBytes)
         throw new HostError("Block exceeds the requested read limit.");
@@ -779,6 +853,17 @@ export class ContextHandler {
           : {}),
         ...(removals !== undefined ? { removals } : {}),
       };
+      if (this.ensureCidAvailable) {
+        let canonicalInput: string | undefined;
+        try {
+          canonicalInput = CID.parse(data.inputCid).toV1().toString();
+        } catch {
+          // Let deriveBundleWithSchema validate and report invalid CIDs.
+        }
+        if (canonicalInput) {
+          await this.ensureCidInStore(canonicalInput, signal);
+        }
+      }
       const t0 = beginShutdownSpan();
       const derived = await deriveBundleWithSchema(
         data.inputCid,
@@ -813,6 +898,17 @@ export class ContextHandler {
             throw error;
           }
           if (operation === "beginOpenSession") {
+            if (this.ensureCidAvailable) {
+              let canonicalInput: string | undefined;
+              try {
+                canonicalInput = CID.parse(cid).toV1().toString();
+              } catch {
+                // Let beginOpenSession validate and report invalid CIDs.
+              }
+              if (canonicalInput) {
+                await this.ensureCidInStore(canonicalInput, signal);
+              }
+            }
             await this.output.beginOpenSession(
               cid,
               signal,
@@ -1123,6 +1219,11 @@ export interface ContextServerOptions {
     signal: AbortSignal,
     swarm?: string,
   ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
+  readonly ensureCidAvailable?: (
+    cid: string,
+    signal: AbortSignal,
+    options?: { readonly force?: boolean },
+  ) => Promise<void>;
   readonly supportedTypes?: ReadonlySet<string>;
   readonly consoleHandlers?: ContextConsoleHandlers;
   readonly reportOpenSession?: (
@@ -1231,6 +1332,9 @@ export class ContextServer {
       appCid: options.appCid,
       ...(options.resolveBundleReference !== undefined
         ? { resolveBundleReference: options.resolveBundleReference }
+        : {}),
+      ...(options.ensureCidAvailable !== undefined
+        ? { ensureCidAvailable: options.ensureCidAvailable }
         : {}),
       ...(options.supportedTypes !== undefined
         ? { supportedTypes: options.supportedTypes }

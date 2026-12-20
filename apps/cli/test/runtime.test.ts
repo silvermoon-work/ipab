@@ -1,15 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { writeFile, readFile, access, unlink, watch } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  mkdir,
+  writeFile,
+  readFile,
+  access,
+  unlink,
+  watch,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema } from "@ipab/bundle";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
+import { importer } from "ipfs-unixfs-importer";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { State, createAssociation } from "../src/state.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { appDescription } from "../src/app-definition.js";
+import { sessionResourcePath } from "../src/app-session.js";
 import {
   bytes,
   OutputSpace,
@@ -783,6 +792,187 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       expect(result.stdout.length).toBe(0);
       expect(state.runs()[0]?.appExitCode, result.stderr).toBeNull();
     }, 30000);
+
+    it("BUG-020: rejects malformed App session declarations across unchecked CAR, directory, CID, and name on exec and open before running authored code", async () => {
+      const marker = join(work.root, "bug020-marker.txt");
+      const target = await content(work.store, { note: "hello" });
+      const encodedTargetSchema = await encodeSchema(target.definition);
+      const supportedCar = schemaCar(
+        [encodedTargetSchema.cid],
+        [encodedTargetSchema],
+      );
+      const appScript = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "CODE_EXECUTED"); process.exit(0);`;
+
+      const buildAppFiles = (
+        sessionDeclaration?: string,
+      ): Record<string, string | Uint8Array> => ({
+        ".bundle.yaml": JSON.stringify({
+          title: "Bug020 App",
+          entry: "app.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify(appSchema),
+        "app.json": JSON.stringify({
+          name: "Bug020 App",
+          version: "1.0.0",
+          description: "",
+          entry: "resources/app.cjs",
+          supportedSchemas: "resources/supported.car",
+        }),
+        "resources/app.cjs": appScript,
+        "resources/supported.car": supportedCar,
+        ...(sessionDeclaration !== undefined
+          ? { [sessionResourcePath]: sessionDeclaration }
+          : {}),
+      });
+
+      const writeRawCar = async (
+        files: Record<string, string | Uint8Array>,
+        filePath: string,
+      ): Promise<string> => {
+        const blocks: { cid: CID; bytes: Uint8Array }[] = [];
+        let root: CID | undefined;
+        for await (const item of importer(
+          Object.entries(files).map(([path, body]) => ({
+            path,
+            content:
+              typeof body === "string" ? new TextEncoder().encode(body) : body,
+          })),
+          {
+            put(cid, block) {
+              if (!(block instanceof Uint8Array)) {
+                throw new Error("Expected Uint8Array block");
+              }
+              blocks.push({ cid, bytes: block });
+              return Promise.resolve(cid);
+            },
+          },
+          { cidVersion: 1, rawLeaves: true, wrapWithDirectory: true },
+        )) {
+          root = item.cid;
+        }
+        if (!root) throw new Error("Expected raw CAR root");
+        await writeFile(filePath, schemaCar([root], blocks));
+        return root.toString();
+      };
+
+      const writeAppDir = async (
+        files: Record<string, string | Uint8Array>,
+        dirPath: string,
+      ): Promise<void> => {
+        for (const [rel, body] of Object.entries(files)) {
+          const full = join(dirPath, rel);
+          await mkdir(dirname(full), { recursive: true });
+          await writeFile(full, body);
+        }
+      };
+
+      // Positive execution control: valid canonical session declaration executes authored code
+      const validCarPath = join(work.root, "valid-app.car");
+      await writeRawCar(
+        buildAppFiles('{"version":1,"singleton":false}\n'),
+        validCarPath,
+      );
+      const positive = await work.subprocess(
+        ["--state-dir", work.stateDir, "exec", "--wait", validCarPath],
+        config,
+      );
+      expect(positive.code, positive.stderr).toBe(0);
+      expect(await readFile(marker, "utf8")).toBe("CODE_EXECUTED");
+      await unlink(marker);
+
+      // Build unchecked malformed CARs (string "yes" and version 2) and malformed directory
+      const badYesFiles = buildAppFiles('{"version":1,"singleton":"yes"}\n');
+      const badV2Files = buildAppFiles('{"version":2,"singleton":true}\n');
+      const badYesCar = join(work.root, "bad-yes.car");
+      const badV2Car = join(work.root, "bad-v2.car");
+      const badDir = join(work.root, "bad-app-dir");
+      await writeRawCar(badYesFiles, badYesCar);
+      await writeRawCar(badV2Files, badV2Car);
+      await writeAppDir(badYesFiles, badDir);
+
+      // Also import bad-yes directly into store (explicit CID) and bind as local Swarm app name
+      const badCid = await importFiles(work.store, badYesFiles);
+      const fsSetRes = await work.subprocess(
+        [
+          "--state-dir",
+          work.stateDir,
+          "fs",
+          "set",
+          "ipab/apps/bad-session-app",
+          badCid,
+          "--swarm",
+          "local",
+          "--json",
+        ],
+        config,
+      );
+      expect(fsSetRes.code, fsSetRes.stderr).toBe(0);
+
+      const assertRejectedWithoutExecution = async (args: string[]) => {
+        const res = await work.subprocess(
+          ["--state-dir", work.stateDir, ...args],
+          config,
+        );
+        expect(res.code, res.stderr).toBe(1);
+        const parsed = JSON.parse(res.stdout.toString("utf8")) as {
+          error?: string;
+          code?: string;
+          phase?: string;
+          exitCode?: number;
+        };
+        expect(parsed).toMatchObject({
+          code: "APP_SESSION_INVALID",
+          phase: "validation",
+          exitCode: 1,
+        });
+        await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      };
+
+      // Exec via unchecked CAR (string "yes" & version 2), directory, explicit CID, and Swarm name
+      await assertRejectedWithoutExecution([
+        "exec",
+        "--no-browser",
+        "--json",
+        badYesCar,
+      ]);
+      await assertRejectedWithoutExecution([
+        "exec",
+        "--no-browser",
+        "--json",
+        badV2Car,
+      ]);
+      await assertRejectedWithoutExecution([
+        "exec",
+        "--no-browser",
+        "--json",
+        badDir,
+      ]);
+      await assertRejectedWithoutExecution([
+        "exec",
+        "--no-browser",
+        "--json",
+        badCid,
+      ]);
+      await assertRejectedWithoutExecution([
+        "exec",
+        "--no-browser",
+        "--json",
+        "bad-session-app",
+      ]);
+
+      // Open (with compatible supported type) via unchecked CAR, directory, explicit CID, and Swarm name
+      for (const appRef of [badYesCar, badDir, badCid, "bad-session-app"]) {
+        await assertRejectedWithoutExecution([
+          "open",
+          target.root,
+          "--app",
+          appRef,
+          "--no-browser",
+          "--json",
+        ]);
+      }
+    }, 60_000);
     it.each(["other/app.cjs", "resources/app.js"])(
       "enforces Node entry paths outside the structural schema: %s",
       async (entry) => {

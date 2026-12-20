@@ -29,6 +29,7 @@ import { HostError } from "../src/host-error.js";
 import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
+  listHubSwarms,
   saveHubSwarm,
   setDefaultHubSwarmAlias,
 } from "../src/hub-store.js";
@@ -3734,6 +3735,228 @@ describe(
       await client.swarms.sync({ swarm: "team" });
       await hub.close();
       await checkMatrix();
+    }, 30_000);
+
+    it("BUG-021: stock CLI refuses reserved local alias on swarm join/connect without mutating registry, permits valid work retry, and preserves exit 3 ALIAS_CONFLICT", async () => {
+      // Registry A: isolated authorized client for reserved-alias rejection + valid "work" retry
+      const ctxA = await setupDaemonAndHub({ publishEndpoint: true });
+
+      const runCliA = async (args: string[]) => {
+        const { io, out, err } = makeCliIo();
+        const code = await runCli(
+          ["--state-dir", ctxA.memberState, ...args],
+          io,
+          ctxA.memberEnv,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      // Pre-approve member identity on Hub so connect would succeed if alias were accepted
+      const memberIdentity = await accountIdentity(ctxA.memberEnv, true);
+      const preReqA = await ctxA.hub.engine.createJoinRequest(
+        memberIdentity.publicKey,
+        "127.0.0.1",
+        { name: "Authorized Member" },
+      );
+      await ctxA.hub.engine.reviewJoinRequest(ctxA.initialized.owner, {
+        requestId: preReqA.requestId,
+        decision: "approve",
+      });
+
+      const pendingBefore = await ctxA.hub.engine.listJoinRequests(
+        ctxA.initialized.owner,
+      );
+
+      // Stock CLI swarm connect & join with exact and padded "local" must exit 1 / RESERVED_SWARM_ALIAS / hub
+      for (const args of [
+        [
+          "swarm",
+          "connect",
+          ctxA.hub.url,
+          "--owner-key",
+          ctxA.initialized.owner,
+          "--alias",
+          "local",
+          "--json",
+        ],
+        [
+          "swarm",
+          "connect",
+          ctxA.hub.url,
+          "--owner-key",
+          ctxA.initialized.owner,
+          "--alias",
+          "  local  ",
+          "--json",
+        ],
+        [
+          "swarm",
+          "join",
+          ctxA.hub.url,
+          "--owner-key",
+          ctxA.initialized.owner,
+          "--alias",
+          "local",
+          "--name",
+          "Authorized Member",
+          "--json",
+        ],
+      ]) {
+        const res = await runCliA(args);
+        expect(res.code, res.err).toBe(1);
+        const body = JSON.parse(res.out) as {
+          error?: string;
+          code?: string;
+          phase?: string;
+          exitCode?: number;
+        };
+        expect(body).toMatchObject({
+          code: "RESERVED_SWARM_ALIAS",
+          phase: "hub",
+          exitCode: 1,
+        });
+      }
+
+      // Zero Hub registry mutation and zero Hub join requests submitted
+      expect(await listHubSwarms(ctxA.memberState)).toEqual([]);
+      expect(
+        await ctxA.hub.engine.listJoinRequests(ctxA.initialized.owner),
+      ).toEqual(pendingBefore);
+
+      // Valid retry with --alias work succeeds on the same pinned Hub
+      const okConnect = await runCliA([
+        "swarm",
+        "connect",
+        ctxA.hub.url,
+        "--owner-key",
+        ctxA.initialized.owner,
+        "--alias",
+        "work",
+        "--json",
+      ]);
+      expect(okConnect.code, okConnect.err).toBe(0);
+      expect(JSON.parse(okConnect.out)).toMatchObject({
+        alias: "work",
+        swarmId: ctxA.initialized.swarmId,
+      });
+      const registered = await listHubSwarms(ctxA.memberState);
+      expect(registered.map((e) => e.alias)).toEqual(["work"]);
+
+      // Registry B: independent registry verifying different owner and changed swarmId retain exit 3 / ALIAS_CONFLICT
+      const ctxB = await setupDaemonAndHub({ publishEndpoint: true });
+      const runCliB = async (args: string[]) => {
+        const { io, out, err } = makeCliIo();
+        const code = await runCli(
+          ["--state-dir", ctxB.memberState, ...args],
+          io,
+          ctxB.memberEnv,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+      const memberB = await accountIdentity(ctxB.memberEnv, true);
+      const preReqB = await ctxB.hub.engine.createJoinRequest(
+        memberB.publicKey,
+        "127.0.0.1",
+        { name: "Member B" },
+      );
+      await ctxB.hub.engine.reviewJoinRequest(ctxB.initialized.owner, {
+        requestId: preReqB.requestId,
+        decision: "approve",
+      });
+      const firstConnect = await runCliB([
+        "swarm",
+        "connect",
+        ctxB.hub.url,
+        "--owner-key",
+        ctxB.initialized.owner,
+        "--alias",
+        "work",
+        "--json",
+      ]);
+      expect(firstConnect.code, firstConnect.err).toBe(0);
+
+      // Different owner on same alias -> exit 3 ALIAS_CONFLICT
+      const otherOwnerHome = join(ctxB.root, "other-owner-home");
+      const otherOwner = await accountIdentity(
+        { HOME: otherOwnerHome, USERPROFILE: otherOwnerHome },
+        true,
+      );
+      const otherOwnerConflict = await runCliB([
+        "swarm",
+        "connect",
+        ctxB.hub.url,
+        "--owner-key",
+        otherOwner.publicKey,
+        "--alias",
+        "work",
+        "--json",
+      ]);
+      expect(otherOwnerConflict.code, otherOwnerConflict.err).toBe(3);
+      const otherBody = JSON.parse(otherOwnerConflict.out) as {
+        error?: string;
+        code?: string;
+        exitCode?: number;
+      };
+      expect(otherBody).toMatchObject({
+        code: "ALIAS_CONFLICT",
+        exitCode: 3,
+      });
+
+      // Same owner, different Hub swarmId on same alias -> exit 3 ALIAS_CONFLICT
+      const secondHubDir = join(ctxB.root, "second-hub-same-owner");
+      const secondHubInit = await initHub({
+        hubDir: secondHubDir,
+        name: "Second Same-Owner Hub",
+        ownerIdentity: ctxB.ownerIdentity,
+      });
+      const secondHub = await startHubServer({
+        hubDir: secondHubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => secondHub.close());
+      const preReqB2 = await secondHub.engine.createJoinRequest(
+        memberB.publicKey,
+        "127.0.0.1",
+        { name: "Member B" },
+      );
+      await secondHub.engine.reviewJoinRequest(ctxB.initialized.owner, {
+        requestId: preReqB2.requestId,
+        decision: "approve",
+      });
+      // Advance secondHub seq past hub1 so HubClient verification completes and saveHubSwarm enforces swarmId ALIAS_CONFLICT
+      const extraReq = await secondHub.engine.createJoinRequest(
+        otherOwner.publicKey,
+        "127.0.0.1",
+        { name: "Extra" },
+      );
+      await secondHub.engine.reviewJoinRequest(ctxB.initialized.owner, {
+        requestId: extraReq.requestId,
+        decision: "approve",
+      });
+
+      const changedIdConflict = await runCliB([
+        "swarm",
+        "connect",
+        secondHub.url,
+        "--owner-key",
+        ctxB.initialized.owner,
+        "--swarm-id",
+        secondHubInit.swarmId,
+        "--alias",
+        "work",
+        "--json",
+      ]);
+      expect(changedIdConflict.code, changedIdConflict.err).toBe(3);
+      const changedIdBody = JSON.parse(changedIdConflict.out) as {
+        error?: string;
+        code?: string;
+        exitCode?: number;
+      };
+      expect(changedIdBody).toMatchObject({
+        code: "ALIAS_CONFLICT",
+        exitCode: 3,
+      });
     }, 30_000);
   },
 );

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { LOCAL_SWARM_ALIAS } from "./config.js";
 import { HostError } from "./host-error.js";
 
 const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
@@ -215,15 +216,28 @@ export function isValidHubSwarmAlias(value: string): boolean {
   return value.length > 0 && value.length <= 64 && !/[\s/\\]/.test(value);
 }
 
-function normalizeEntry(raw: HubSwarmEntry): HubSwarmEntry {
-  const alias = raw.alias.trim();
+export function normalizeHubRegistrationAlias(raw: string): string {
+  const alias = raw.trim();
+  if (alias === LOCAL_SWARM_ALIAS) {
+    throw new HostError(
+      `Swarm alias "${LOCAL_SWARM_ALIAS}" is reserved for the built-in local Swarm. Choose another --alias.`,
+      1,
+      "RESERVED_SWARM_ALIAS",
+      "hub",
+    );
+  }
   if (!isValidHubSwarmAlias(alias)) {
     throw new HostError(
-      `Invalid Hub Swarm alias "${raw.alias}".`,
+      `Invalid Hub Swarm alias "${raw}".`,
       2,
       "INVALID_ARGUMENT",
     );
   }
+  return alias;
+}
+
+function normalizeEntry(raw: HubSwarmEntry): HubSwarmEntry {
+  const alias = normalizeHubRegistrationAlias(raw.alias);
   const url = normalizeStoreHubUrl(raw.url);
   const owner = raw.owner.trim();
   if (!owner) {

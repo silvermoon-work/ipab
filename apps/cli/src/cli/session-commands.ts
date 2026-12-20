@@ -1,12 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { HostError, syntax, type RestartPolicy } from "@ipab/host-client";
-import {
-  formatOsServiceSpecHuman,
-  generateOsServiceSpec,
-  L1Host,
-  parseOsServicePlatform,
-} from "@ipab/host";
 import { appInspect, bindingResolve } from "../kernel-content.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
@@ -101,6 +95,7 @@ export async function runSessionCommand(
         : {}),
       ...(backgroundIdleTtlMs !== undefined ? { backgroundIdleTtlMs } : {}),
     };
+    const { L1Host } = await import("@ipab/host");
     const host = new L1Host({
       stateDir,
       env,
@@ -156,6 +151,11 @@ export async function runSessionCommand(
   }
 
   if (cmd === "host service-spec") {
+    const {
+      formatOsServiceSpecHuman,
+      generateOsServiceSpec,
+      parseOsServicePlatform,
+    } = await import("@ipab/host");
     const stateDir = resolveLocalStateDir();
     const platformRaw =
       typeof parsed.options.platform === "string"

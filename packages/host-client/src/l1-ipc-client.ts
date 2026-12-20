@@ -5,8 +5,10 @@ import http, {
 import type { Readable } from "node:stream";
 import type { L1HostStatusResponse, OpenBytes } from "./host-api.js";
 import {
+  HostProtocolError,
   MAX_ERROR_RESPONSE_BYTES,
   parseHostFailureEnvelope,
+  parseStrictJson,
 } from "./host-failure.js";
 import type {
   ActivityView,
@@ -133,25 +135,31 @@ function throwErrorFromResponse(
   statusCode: number,
   headers: IncomingHttpHeaders,
 ): never {
-  // 1. Preserve valid L0 ABI §8 Failure envelopes verbatim as HostFailureError.
-  if (body.length <= MAX_ERROR_RESPONSE_BYTES) {
-    const apiErr = parseHostFailureEnvelope(body, statusCode, headers);
-    if (apiErr) {
-      throw apiErr;
-    }
-  }
-
-  let parsed: Record<string, unknown>;
+  // 1. Strictly parse JSON within the 16 KiB ABI error envelope limit (rejects duplicate keys, BOM, etc.).
+  let rawParsed: unknown;
   try {
-    parsed = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
-  } catch {
+    rawParsed = parseStrictJson(body, MAX_ERROR_RESPONSE_BYTES);
+  } catch (err) {
+    const reason = err instanceof HostProtocolError ? `: ${err.message}` : "";
     throw new L1IpcError(
       "BAD_GATEWAY",
-      `L1 IPC returned malformed error response (${String(statusCode)}).`,
+      `L1 IPC returned malformed error response (${String(statusCode)})${reason}.`,
       502,
     );
   }
 
+  // 2. Preserve valid L0 ABI §8 Failure envelopes verbatim as HostFailureError.
+  const apiErr = parseHostFailureEnvelope(body, statusCode, headers);
+  if (apiErr) {
+    throw apiErr;
+  }
+
+  const parsed =
+    rawParsed !== null &&
+    typeof rawParsed === "object" &&
+    !Array.isArray(rawParsed)
+      ? (rawParsed as Record<string, unknown>)
+      : {};
   const errObj = parsed.error as Record<string, unknown> | undefined;
   const code = typeof errObj?.code === "string" ? errObj.code : "IPC_ERROR";
   const message =
@@ -294,10 +302,13 @@ export class L1IpcClient {
           ...(options?.signal ? { signal: options.signal } : {}),
         },
         (res) => {
-          void readBoundedResponse(res, MAX_IPC_BODY_BYTES).then(
+          const status = res.statusCode ?? 500;
+          const maxBytes =
+            status >= 400 ? MAX_ERROR_RESPONSE_BYTES : MAX_IPC_BODY_BYTES;
+          void readBoundedResponse(res, maxBytes).then(
             (buf) => {
               resolve({
-                statusCode: res.statusCode!,
+                statusCode: status,
                 headers: res.headers,
                 body: buf,
               });

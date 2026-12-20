@@ -101,6 +101,26 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
           );
           return;
         }
+        if (url === "/v1/dup-key-error") {
+          res.writeHead(404, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(
+            '{"error":{"code":"content.notFound","message":"a","message":"b","detail":null}}',
+          );
+          return;
+        }
+        if (url === "/v1/oversized-error-17k") {
+          res.writeHead(400, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "protocol.invalidRequest",
+                message: "x".repeat(17 * 1024),
+                detail: null,
+              },
+            }),
+          );
+          return;
+        }
         if (url === "/v1/abrupt-close") {
           res.writeHead(200, { "Content-Length": "100" });
           res.write("part", () => {
@@ -146,6 +166,21 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
         await expect(
           client.requestJson("GET", "/v1/abi-error"),
         ).rejects.toBeInstanceOf(HostFailureError);
+        const dupErr = await client
+          .requestJson("GET", "/v1/dup-key-error")
+          .catch((e: unknown) => e);
+        expect(dupErr).not.toBeInstanceOf(HostFailureError);
+        expect(dupErr).toBeInstanceOf(L1IpcError);
+        expect(dupErr).toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+        const over17kErr = await client
+          .requestJson("GET", "/v1/oversized-error-17k")
+          .catch((e: unknown) => e);
+        expect(over17kErr).not.toBeInstanceOf(HostFailureError);
+        expect(over17kErr).toBeInstanceOf(L1IpcError);
+        expect(over17kErr).toMatchObject({
+          code: "RESPONSE_TOO_LARGE",
+          statusCode: 502,
+        });
         await expect(
           client.requestJson("GET", "/v1/abrupt-close"),
         ).rejects.toThrow(/closed before completion|socket hang up|aborted/i);

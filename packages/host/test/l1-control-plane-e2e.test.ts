@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { SseFrameParser, type KernelSseEvent } from "@ipab/kernel-client";
 import { describe, expect, it } from "vitest";
 import { L1Host, withL1HostClient } from "../src/l1-host.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
@@ -403,6 +404,54 @@ describe(
               contractVersion: 123,
             }),
           ).rejects.toMatchObject({ code: "INVALID_INPUT", statusCode: 400 });
+
+          // 4b. Strict SSE ABI E2E using @ipab/kernel-client SseFrameParser over real L1Host IPC
+          const beforeSse = await client.content.snapshot();
+          const uploaded = await client.uploadFile(
+            Buffer.from("host-sse-abi-check", "utf8"),
+          );
+          const evStream = await client.openEvents({
+            topics: ["content.headChanged"],
+            sessions: ["*"],
+            lastEventId: beforeSse.cursor,
+          });
+          const sseParser = new SseFrameParser();
+          const parsedEvents: KernelSseEvent[] = [];
+          const sseReader = (async () => {
+            for await (const chunk of evStream.bytes) {
+              const events = sseParser.push(
+                chunk instanceof Uint8Array ? chunk : Buffer.from(chunk),
+              );
+              for (const ev of events) {
+                parsedEvents.push(ev);
+                if (ev.event === "content.headChanged") {
+                  evStream.cancel();
+                  return;
+                }
+              }
+            }
+          })();
+          const committed = await client.content.commit({
+            expectedHead: null,
+            changes: [
+              {
+                kind: "bind",
+                path: "/host-sse-ping",
+                cid: uploaded.cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          await sseReader;
+          const headEv = parsedEvents.find(
+            (e) => e.event === "content.headChanged",
+          );
+          expect(headEv).toBeDefined();
+          expect(headEv?.id).toBe(committed.cursor);
+          expect(headEv?.data).toEqual({
+            previousHead: beforeSse.headCid,
+            headCid: committed.headCid,
+          });
 
           // 5. Orderly shutdown via /v1/host/shutdown closes L1 IPC cleanly
           const shutdownRes = await client.hostShutdown();

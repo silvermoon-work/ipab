@@ -6,7 +6,7 @@ export const MEDIA_TYPE_OCTET_STREAM = "application/octet-stream";
 export const MEDIA_TYPE_CAR_V1 = "application/vnd.ipld.car; version=1";
 export const MEDIA_TYPE_SSE = "text/event-stream";
 
-const MAX_EVENT_FILTER_ENTRIES = 64;
+export const MAX_EVENT_FILTER_ENTRIES = 128;
 
 export class L1IpcError extends Error {
   readonly code: string;

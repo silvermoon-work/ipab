@@ -335,7 +335,7 @@ export interface WorkbenchConnectionOptions {
   ) => WorkbenchClient;
   readonly createLocalHost?: (
     options: LocalHostStartOptions,
-  ) => LocalHostHandle;
+  ) => LocalHostHandle | Promise<LocalHostHandle>;
 }
 
 const DEFAULT_REMOTE_RESOLVER: RemoteWorkbenchResolver = {
@@ -487,7 +487,7 @@ export async function withWorkbench<T>(
       : {}),
   };
 
-  const host: LocalHostHandle = options.createLocalHost(hostOptions);
+  const host: LocalHostHandle = await options.createLocalHost(hostOptions);
 
   try {
     await host.start();

@@ -1,6 +1,197 @@
 import type { IncomingHttpHeaders } from "node:http";
 
-export const MAX_ERROR_RESPONSE_BYTES = 64 * 1024;
+export const MAX_ERROR_RESPONSE_BYTES = 16 * 1024;
+
+/**
+ * Protocol/transport framing error distinct from a valid typed `HostFailureError`.
+ * Structurally compatible with `@ipab/kernel-client`'s `KernelProtocolError`.
+ */
+export class HostProtocolError extends Error {
+  readonly httpStatus: number | undefined;
+
+  constructor(message: string, httpStatus?: number) {
+    super(message);
+    this.name = "HostProtocolError";
+    this.httpStatus = httpStatus;
+  }
+}
+
+function assertNoDuplicateKeys(text: string): void {
+  const len = text.length;
+  let i = 0;
+
+  function skipWs(): void {
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function readString(): string {
+    const start = i;
+    i += 1; // opening '"'
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c === 0x5c) {
+        i += 2;
+      } else if (c === 0x22) {
+        i += 1;
+        const value = JSON.parse(text.slice(start, i)) as string;
+        if (/[\uD800-\uDFFF]/u.test(value)) {
+          throw new HostProtocolError(
+            "Invalid Unicode surrogate in JSON string",
+          );
+        }
+        return value;
+      } else {
+        i += 1;
+      }
+    }
+    throw new HostProtocolError("Unterminated JSON string");
+  }
+
+  function scanValue(): void {
+    skipWs();
+    if (i >= len) {
+      throw new HostProtocolError("Unexpected end of JSON input");
+    }
+    const c = text.charCodeAt(i);
+    if (c === 0x7b) {
+      i += 1;
+      skipWs();
+      const keys = new Set<string>();
+      if (i < len && text.charCodeAt(i) === 0x7d) {
+        i += 1;
+        return;
+      }
+      while (i < len) {
+        skipWs();
+        if (text.charCodeAt(i) !== 0x22) {
+          throw new HostProtocolError("Expected string key in JSON object");
+        }
+        const key = readString();
+        if (keys.has(key)) {
+          throw new HostProtocolError(`Duplicate JSON object key: "${key}"`);
+        }
+        keys.add(key);
+        skipWs();
+        if (text.charCodeAt(i) !== 0x3a) {
+          throw new HostProtocolError("Expected ':' after JSON object key");
+        }
+        i += 1;
+        scanValue();
+        skipWs();
+        const sep = text.charCodeAt(i);
+        if (sep === 0x2c) {
+          i += 1;
+        } else if (sep === 0x7d) {
+          i += 1;
+          return;
+        } else {
+          throw new HostProtocolError("Expected ',' or '}' in JSON object");
+        }
+      }
+      throw new HostProtocolError("Unterminated JSON object");
+    }
+    if (c === 0x5b) {
+      i += 1;
+      skipWs();
+      if (i < len && text.charCodeAt(i) === 0x5d) {
+        i += 1;
+        return;
+      }
+      while (i < len) {
+        scanValue();
+        skipWs();
+        const sep = text.charCodeAt(i);
+        if (sep === 0x2c) {
+          i += 1;
+        } else if (sep === 0x5d) {
+          i += 1;
+          return;
+        } else {
+          throw new HostProtocolError("Expected ',' or ']' in JSON array");
+        }
+      }
+      throw new HostProtocolError("Unterminated JSON array");
+    }
+    if (c === 0x22) {
+      readString();
+      return;
+    }
+    const start = i;
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      if (
+        ch === 0x20 ||
+        ch === 0x09 ||
+        ch === 0x0a ||
+        ch === 0x0d ||
+        ch === 0x2c ||
+        ch === 0x5d ||
+        ch === 0x7d
+      ) {
+        break;
+      }
+      i += 1;
+    }
+    if (c === 0x2d || (c >= 0x30 && c <= 0x39)) {
+      const num = Number(text.slice(start, i));
+      if (
+        !Number.isFinite(num) ||
+        (Number.isInteger(num) && !Number.isSafeInteger(num))
+      ) {
+        throw new HostProtocolError("Non-finite or unsafe JSON number");
+      }
+    }
+  }
+
+  scanValue();
+  skipWs();
+  if (i !== len) {
+    throw new HostProtocolError("Trailing characters after JSON value");
+  }
+}
+
+/**
+ * Strict JSON parser for ABI wire envelopes: rejects oversized payloads,
+ * UTF-8 BOM, invalid UTF-8, duplicate object keys, lone surrogates, unsafe integers,
+ * and malformed JSON.
+ */
+export function parseStrictJson(
+  raw: Buffer | Uint8Array | string,
+  maxBytes = MAX_ERROR_RESPONSE_BYTES,
+): unknown {
+  const buf =
+    typeof raw === "string" ? Buffer.from(raw, "utf8") : Buffer.from(raw);
+  if (buf.byteLength > maxBytes) {
+    throw new HostProtocolError(
+      `JSON payload exceeds limit (${String(buf.byteLength)} > ${String(maxBytes)} bytes)`,
+    );
+  }
+  if (
+    buf.byteLength >= 3 &&
+    buf[0] === 0xef &&
+    buf[1] === 0xbb &&
+    buf[2] === 0xbf
+  ) {
+    throw new HostProtocolError("UTF-8 BOM is forbidden in ABI JSON payloads");
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    assertNoDuplicateKeys(text);
+    return JSON.parse(text) as unknown;
+  } catch (err) {
+    if (err instanceof HostProtocolError) throw err;
+    throw new HostProtocolError(
+      `Malformed JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 export const HOST_ABI_ERROR_CODES = [
   "protocol.invalidRequest",
@@ -214,13 +405,9 @@ export function parseHostFailureEnvelope(
   httpStatus: number,
   headers: IncomingHttpHeaders,
 ): HostFailureError | null {
-  if (raw.byteLength > MAX_ERROR_RESPONSE_BYTES) {
-    return null;
-  }
   let parsed: unknown;
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
-    parsed = JSON.parse(text) as unknown;
+    parsed = parseStrictJson(raw, MAX_ERROR_RESPONSE_BYTES);
   } catch {
     return null;
   }

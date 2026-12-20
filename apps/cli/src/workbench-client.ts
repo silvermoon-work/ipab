@@ -12,7 +12,6 @@ import {
   type WorkbenchMode,
   type WorkbenchTarget,
 } from "@ipab/host-client";
-import { L1Host } from "@ipab/host";
 
 export {
   createL1WorkbenchClient,
@@ -28,9 +27,10 @@ export {
   type WorkbenchTarget,
 };
 
-function defaultCreateLocalHost(
+async function defaultCreateLocalHost(
   hostOptions: LocalHostStartOptions,
-): LocalHostHandle {
+): Promise<LocalHostHandle> {
+  const { L1Host } = await import("@ipab/host");
   const instance = new L1Host(hostOptions);
   return {
     get endpoint() {

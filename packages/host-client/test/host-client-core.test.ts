@@ -6,12 +6,15 @@ import {
   HostApiError,
   HostError,
   HostFailureError,
+  HostProtocolError,
   isHostFailureError,
   isL1TransportUnavailableError,
   L1IpcError,
   MAX_ERROR_RESPONSE_BYTES,
+  MAX_EVENT_FILTER_ENTRIES,
   object,
   parseHostFailureEnvelope,
+  parseStrictJson,
   pathConflictError,
   syntax,
 } from "../src/index.js";
@@ -353,6 +356,38 @@ describe(
       expect(buildEventsQuery(["content.headChanged"], ["*"])).toBe(
         "topics=content.headChanged&sessions=*",
       );
+      expect(MAX_EVENT_FILTER_ENTRIES).toBe(128);
+
+      // ABI §6 event filter count boundaries: 64, 65, 128 allowed; 129 rejected
+      for (const count of [64, 65, 128]) {
+        const topics = Array.from(
+          { length: count },
+          (_, idx) => `t${String(idx)}`,
+        );
+        const sessions = Array.from(
+          { length: count },
+          (_, idx) => `s${String(idx)}`,
+        );
+        const q = buildEventsQuery(topics, sessions);
+        expect(q).toBe(
+          `topics=${topics.join(",")}&sessions=${sessions.join(",")}`,
+        );
+      }
+      const topics129 = Array.from(
+        { length: 129 },
+        (_, idx) => `t${String(idx)}`,
+      );
+      const sessions129 = Array.from(
+        { length: 129 },
+        (_, idx) => `s${String(idx)}`,
+      );
+      expect(() => buildEventsQuery(topics129, ["*"])).toThrow(
+        /topics filter must contain 1\.\.=128 entries/,
+      );
+      expect(() => buildEventsQuery(["*"], sessions129)).toThrow(
+        /sessions filter must contain 1\.\.=128 entries/,
+      );
+
       expect(() => buildEventsQuery([], ["*"])).toThrow(/topics filter/);
       expect(() => buildEventsQuery(["*"], [])).toThrow(/sessions filter/);
       expect(() => buildEventsQuery(["bad,topic"], ["*"])).toThrow(
@@ -361,6 +396,98 @@ describe(
       expect(() => buildEventsQuery(["*"], ["bad&sess"])).toThrow(
         /Invalid sessions/,
       );
+    });
+
+    it("enforces 16 KiB error response limit and strict JSON duplicate-key rejection", () => {
+      expect(MAX_ERROR_RESPONSE_BYTES).toBe(16_384);
+
+      // Valid strict JSON exercising nested objects, arrays, escapes, numbers, booleans, null
+      expect(
+        parseStrictJson(
+          '{"a":1,"b":-2.5,"c":[true,false,null,{},[]],"d":"he\\"llo\\n"}',
+        ),
+      ).toEqual({
+        a: 1,
+        b: -2.5,
+        c: [true, false, null, {}, []],
+        d: 'he"llo\n',
+      });
+
+      // Exact 16 KiB (16,384 bytes) ABI failure envelope succeeds
+      const prefix = '{"error":{"code":"protocol.invalidRequest","message":"';
+      const suffix = '","detail":null}}';
+      const padLen = MAX_ERROR_RESPONSE_BYTES - prefix.length - suffix.length;
+      const exact16KiB = Buffer.from(
+        `${prefix}${"a".repeat(padLen)}${suffix}`,
+        "utf8",
+      );
+      expect(exact16KiB.byteLength).toBe(16_384);
+      const parsed16KiB = parseHostFailureEnvelope(exact16KiB, 400, {});
+      expect(parsed16KiB).toBeInstanceOf(HostFailureError);
+      expect(parsed16KiB?.code).toBe("protocol.invalidRequest");
+
+      // 16 KiB + 1 byte and 17 KiB rejected with HostProtocolError / null envelope
+      const over16KiB = Buffer.from(
+        `${prefix}${"a".repeat(padLen + 1)}${suffix}`,
+        "utf8",
+      );
+      expect(over16KiB.byteLength).toBe(16_385);
+      expect(() => parseStrictJson(over16KiB)).toThrow(HostProtocolError);
+      expect(parseHostFailureEnvelope(over16KiB, 400, {})).toBeNull();
+
+      const over17KiB = Buffer.from(
+        `${prefix}${"a".repeat(17 * 1024)}${suffix}`,
+        "utf8",
+      );
+      expect(over17KiB.byteLength).toBeGreaterThan(17 * 1024);
+      expect(() => parseStrictJson(over17KiB)).toThrow(HostProtocolError);
+      expect(parseHostFailureEnvelope(over17KiB, 400, {})).toBeNull();
+
+      // Duplicate object keys rejected as HostProtocolError and never accepted as HostFailureError
+      expect(() => parseStrictJson('{"message":"a","message":"b"}')).toThrow(
+        HostProtocolError,
+      );
+      const dupKeyFailure = Buffer.from(
+        '{"error":{"code":"content.notFound","message":"a","message":"b","detail":null}}',
+        "utf8",
+      );
+      expect(() => parseStrictJson(dupKeyFailure)).toThrow(HostProtocolError);
+      expect(parseHostFailureEnvelope(dupKeyFailure, 404, {})).toBeNull();
+
+      // UTF-8 BOM, lone surrogates, unsafe integers, and syntax errors rejected as HostProtocolError
+      const bomPayload = Buffer.concat([
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        Buffer.from(
+          '{"error":{"code":"content.notFound","message":"m","detail":null}}',
+          "utf8",
+        ),
+      ]);
+      expect(() => parseStrictJson(bomPayload)).toThrow(HostProtocolError);
+      expect(parseHostFailureEnvelope(bomPayload, 404, {})).toBeNull();
+
+      const badInputs = [
+        "",
+        '"unterminated',
+        '{"k":"\\uD800"}',
+        "{1:2}",
+        '{"a" 1}',
+        '{"a":1 "b":2}',
+        '{"a":1',
+        "[1 2]",
+        "[1",
+        "9007199254740993",
+        "1e999",
+        "{} trailing",
+        "tru",
+      ];
+      for (const bad of badInputs) {
+        expect(() => parseStrictJson(bad), `should reject: ${bad}`).toThrow(
+          HostProtocolError,
+        );
+      }
+      const protoErr = new HostProtocolError("bad", 400);
+      expect(protoErr.name).toBe("HostProtocolError");
+      expect(protoErr.httpStatus).toBe(400);
     });
   },
 );

@@ -41,14 +41,17 @@ function resolveLocalModule(
 function extractRuntimeEdges(files: readonly string[]): {
   staticEdges: Map<string, Set<string>>;
   combinedEdges: Map<string, Set<string>>;
+  staticExternalImports: Map<string, Set<string>>;
 } {
   const fileSet = new Set(files);
   const staticEdges = new Map<string, Set<string>>();
   const combinedEdges = new Map<string, Set<string>>();
+  const staticExternalImports = new Map<string, Set<string>>();
 
   for (const file of files) {
     staticEdges.set(file, new Set());
     combinedEdges.set(file, new Set());
+    staticExternalImports.set(file, new Set());
   }
 
   for (const file of files) {
@@ -79,14 +82,13 @@ function extractRuntimeEdges(files: readonly string[]): {
             }
           }
           if (hasRuntime && ts.isStringLiteral(node.moduleSpecifier)) {
-            const target = resolveLocalModule(
-              file,
-              node.moduleSpecifier.text,
-              fileSet,
-            );
+            const spec = node.moduleSpecifier.text;
+            const target = resolveLocalModule(file, spec, fileSet);
             if (target) {
               staticEdges.get(file)!.add(target);
               combinedEdges.get(file)!.add(target);
+            } else if (!spec.startsWith(".")) {
+              staticExternalImports.get(file)!.add(spec);
             }
           }
         }
@@ -103,14 +105,13 @@ function extractRuntimeEdges(files: readonly string[]): {
             );
           }
           if (hasRuntime) {
-            const target = resolveLocalModule(
-              file,
-              node.moduleSpecifier.text,
-              fileSet,
-            );
+            const spec = node.moduleSpecifier.text;
+            const target = resolveLocalModule(file, spec, fileSet);
             if (target) {
               staticEdges.get(file)!.add(target);
               combinedEdges.get(file)!.add(target);
+            } else if (!spec.startsWith(".")) {
+              staticExternalImports.get(file)!.add(spec);
             }
           }
         }
@@ -135,7 +136,37 @@ function extractRuntimeEdges(files: readonly string[]): {
     visit(sourceFile);
   }
 
-  return { staticEdges, combinedEdges };
+  return { staticEdges, combinedEdges, staticExternalImports };
+}
+
+function collectStaticTransitiveExternalImports(
+  entryFile: string,
+  staticEdges: ReadonlyMap<string, ReadonlySet<string>>,
+  staticExternalImports: ReadonlyMap<string, ReadonlySet<string>>,
+): Map<string, string[]> {
+  const visited = new Set<string>();
+  const queue: string[] = [entryFile];
+  const found = new Map<string, string[]>();
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+
+    for (const ext of staticExternalImports.get(current) ?? []) {
+      const importers = found.get(ext) ?? [];
+      importers.push(relative(srcDir, current).replace(/\\/g, "/"));
+      found.set(ext, importers);
+    }
+
+    for (const next of staticEdges.get(current) ?? []) {
+      if (!visited.has(next)) {
+        queue.push(next);
+      }
+    }
+  }
+
+  return found;
 }
 
 function findCircularSccs(
@@ -213,10 +244,11 @@ describe("apps/cli/src runtime module graph", { tags: ["unit"] }, () => {
   );
 
   it(
-    "enforces Stage Two package boundary: apps/cli/src has zero direct @ipab/kernel or @ipab/kernel-client imports and MCP/content stay decoupled from @ipab/host",
+    "enforces Stage Two package boundary: apps/cli/src has zero direct @ipab/kernel, @ipab/kernel-client, or node:sqlite imports, and MCP/client/content static runtime transitive closures never load @ipab/host",
     { timeout: 30_000 },
     () => {
       const files = collectTsFiles(srcDir);
+      const { staticEdges, staticExternalImports } = extractRuntimeEdges(files);
       const manifest = JSON.parse(
         readFileSync(resolve(srcDir, "../package.json"), "utf8"),
       ) as {
@@ -228,14 +260,28 @@ describe("apps/cli/src runtime module graph", { tags: ["unit"] }, () => {
       expect(manifest.dependencies?.["@ipab/host"]).toBe("workspace:*");
       expect(manifest.dependencies?.["@ipab/host-client"]).toBe("workspace:*");
 
-      const hostFreeFiles = new Set([
+      const forbiddenGlobally = (spec: string) =>
+        spec === "@ipab/kernel" ||
+        spec.startsWith("@ipab/kernel/") ||
+        spec === "@ipab/kernel-client" ||
+        spec.startsWith("@ipab/kernel-client/") ||
+        spec === "node:sqlite";
+
+      const forbiddenInStaticClosure = (spec: string) =>
+        forbiddenGlobally(spec) ||
+        spec === "@ipab/host" ||
+        spec.startsWith("@ipab/host/");
+
+      const hostFreeEntries = [
         resolve(srcDir, "cli.ts"),
         resolve(srcDir, "l1-mcp.ts"),
         resolve(srcDir, "kernel-content.ts"),
+        resolve(srcDir, "workbench-client.ts"),
         resolve(srcDir, "cli", "fs-commands.ts"),
         resolve(srcDir, "cli", "catalog-commands.ts"),
-      ]);
+      ];
 
+      // 1. Direct import check across all apps/cli/src files (static + dynamic)
       for (const file of files) {
         const text = readFileSync(file, "utf8");
         const sourceFile = ts.createSourceFile(
@@ -267,18 +313,24 @@ describe("apps/cli/src runtime module graph", { tags: ["unit"] }, () => {
 
         for (const spec of specifiers) {
           expect(
-            spec === "@ipab/kernel" ||
-              spec.startsWith("@ipab/kernel/") ||
-              spec === "@ipab/kernel-client" ||
-              spec.startsWith("@ipab/kernel-client/"),
+            forbiddenGlobally(spec),
             `${relative(srcDir, file)} must not import ${spec}`,
           ).toBe(false);
-          if (hostFreeFiles.has(file)) {
-            expect(
-              spec === "@ipab/host" || spec.startsWith("@ipab/host/"),
-              `${relative(srcDir, file)} must not import ${spec}`,
-            ).toBe(false);
-          }
+        }
+      }
+
+      // 2. Static runtime transitive closure check for MCP / pure client / content entries
+      for (const entry of hostFreeEntries) {
+        const transitiveExternals = collectStaticTransitiveExternalImports(
+          entry,
+          staticEdges,
+          staticExternalImports,
+        );
+        for (const [spec, importers] of transitiveExternals) {
+          expect(
+            forbiddenInStaticClosure(spec),
+            `Static runtime transitive closure of ${relative(srcDir, entry)} must not import ${spec} (imported by: ${importers.join(", ")})`,
+          ).toBe(false);
         }
       }
     },

@@ -485,6 +485,7 @@ describe(
         serverT2.onclose = prevCloseSpy;
         const runPromise2 = runL1McpStdio({
           stateDir,
+          ...(endpointDeps ? { endpointDeps } : {}),
           transport: serverT2,
         });
         const mcpClient2 = new Client({

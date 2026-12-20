@@ -174,9 +174,16 @@ describe(
           received: {},
         });
 
-        // Binding a second L1IpcServer to the same active endpoint rejects via onError
+        // Exercise L1IpcServer.start() error rejection via onError:
+        // on Windows, binding a second server to the active named pipe fails with EADDRINUSE;
+        // on POSIX, L1IpcServer unlinks stale socket paths before bind, so use an overlong sun_path
+        // to trigger a synchronous listen error without clobbering the active server's socket.
+        const badEndpoint =
+          process.platform === "win32"
+            ? endpoint
+            : path.join(tmpdir(), `${"a".repeat(200)}.sock`);
         const dupServer = new L1IpcServer({
-          endpoint,
+          endpoint: badEndpoint,
           verifyDirectory: false,
           handler: () => Promise.resolve({}),
         });
@@ -250,7 +257,10 @@ describe(
 
         // Non-envelope 500 JSON response falls back to IPC_ERROR with default message
         const fallbackDir = await mkdtemp(path.join(tmpdir(), "ipab-l1-fb-"));
-        const fallbackEp = deriveL1Endpoint(fallbackDir).endpoint;
+        const fallbackEp = deriveL1Endpoint(
+          fallbackDir,
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
         const rawSrv = http.createServer((_req, res) => {
           const buf = Buffer.from("{}", "utf8");
           res.writeHead(500, {

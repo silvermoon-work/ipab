@@ -211,4 +211,26 @@ describe("apps/cli/src runtime module graph", { tags: ["unit"] }, () => {
       expect(sccs).toEqual([]);
     },
   );
+
+  it(
+    "enforces Phase C workbench boundary: CLI commands and MCP never import kernel-host directly",
+    { timeout: 30_000 },
+    () => {
+      const files = collectTsFiles(srcDir);
+      const { combinedEdges } = extractRuntimeEdges(files);
+      const kernelHostFile = resolve(srcDir, "kernel-host.ts");
+      const guardedFiles = [
+        resolve(srcDir, "cli.ts"),
+        resolve(srcDir, "l1-mcp.ts"),
+        resolve(srcDir, "cli", "direct-commands.ts"),
+        resolve(srcDir, "cli", "fs-commands.ts"),
+        resolve(srcDir, "cli", "catalog-commands.ts"),
+        resolve(srcDir, "cli", "session-commands.ts"),
+      ];
+      for (const file of guardedFiles) {
+        const deps = combinedEdges.get(file);
+        expect(deps?.has(kernelHostFile)).toBe(false);
+      }
+    },
+  );
 });

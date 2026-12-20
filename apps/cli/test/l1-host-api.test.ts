@@ -1,0 +1,516 @@
+import { Readable } from "node:stream";
+import {
+  KernelApiError,
+  KernelProtocolError,
+  type KernelClient,
+} from "@ipab/kernel-client";
+import { describe, expect, it, vi } from "vitest";
+import { HostApiError, type HostCallContext } from "../src/host-api.js";
+import {
+  ActivityManagerError,
+  type L1ActivityManager,
+} from "../src/l1-activity-manager.js";
+import {
+  HandoffNoteError,
+  type L1HandoffNoteService,
+} from "../src/l1-handoff-note.js";
+import { createL1HostApi } from "../src/l1-host-api.js";
+import {
+  ServiceManagerError,
+  type L1ServiceManager,
+} from "../src/l1-service-manager.js";
+import { L1StoreError } from "../src/l1-store.js";
+
+function makeCtx(signal?: AbortSignal): HostCallContext {
+  return {
+    source: "local",
+    signal: signal ?? new AbortController().signal,
+  };
+}
+
+function createDeps(overrides?: {
+  isStopping?: () => boolean;
+  getKernelClient?: () => KernelClient;
+  getDeviceId?: () => string;
+}) {
+  const kernelClient = {
+    endpoint: "mock://kernel",
+    kernel: {
+      inspect: vi.fn().mockResolvedValue({
+        headCid: "bafyhead1",
+        cursor: "boot1:42",
+        abiVersion: "1.0.0",
+        implementation: { name: "ipab-kernel", version: "0.3.0" },
+        deviceId: "dev-1",
+      }),
+    },
+    content: {
+      inspect: vi.fn().mockResolvedValue({
+        rootCid: "bafyhead1",
+        cid: "bafynode1",
+        node: { kind: "file", size: "5" },
+      }),
+      list: vi.fn().mockResolvedValue({
+        rootCid: "bafyhead1",
+        cid: "bafyhead1",
+        entries: [],
+        next: null,
+      }),
+      probe: vi.fn().mockResolvedValue({
+        states: ["complete", "missing"],
+        protectedUntil: "2026-12-20T01:00:00Z",
+      }),
+      commit: vi.fn().mockResolvedValue({
+        previousHead: "bafyhead1",
+        headCid: "bafyhead2",
+        cursor: "boot1:43",
+      }),
+    },
+    trust: {
+      inspect: vi.fn().mockResolvedValue({
+        root: "k1",
+        generation: "1",
+        epoch: "1",
+        roster: null,
+      }),
+      evaluate: vi.fn().mockResolvedValue({
+        trusted: true,
+        epoch: "1",
+        barrier: "b1",
+      }),
+      list: vi.fn().mockResolvedValue({
+        epoch: "1",
+        records: [],
+        next: null,
+        revision: "1",
+      }),
+      install: vi.fn().mockResolvedValue({
+        root: "k1",
+        generation: "2",
+        epoch: "1",
+        roster: "jws",
+      }),
+      apply: vi.fn().mockResolvedValue({ changed: true }),
+    },
+    uploadFile: vi.fn().mockResolvedValue({
+      cid: "bafyfile",
+      protectedUntil: "2026-12-20T01:00:00Z",
+    }),
+    uploadCar: vi.fn().mockResolvedValue({
+      cid: "bafycar",
+      protectedUntil: "2026-12-20T01:00:00Z",
+    }),
+    downloadFile: vi.fn().mockResolvedValue({
+      status: 200,
+      rootCid: "bafyhead1",
+      nodeCid: "bafyfile",
+      etag: '"bafyfile"',
+      acceptRanges: "bytes",
+      contentLength: 5,
+      contentRange: null,
+      stream: Readable.from([Buffer.from("hello")]),
+    }),
+    downloadCar: vi.fn().mockResolvedValue({
+      rootCid: "bafyhead1",
+      nodeCid: "bafycar",
+      stream: Readable.from([Buffer.from("carbytes")]),
+    }),
+  } as unknown as KernelClient;
+
+  const svcSpies = {
+    register: vi.fn().mockReturnValue({ service: { serviceId: "s1" } }),
+    list: vi.fn().mockReturnValue([]),
+    inspect: vi.fn().mockReturnValue({ service: { serviceId: "s1" } }),
+    enable: vi.fn().mockResolvedValue({ service: { serviceId: "s1" } }),
+    authorize: vi.fn().mockResolvedValue({ service: { serviceId: "s1" } }),
+    disable: vi.fn().mockResolvedValue({ service: { serviceId: "s1" } }),
+    start: vi.fn().mockResolvedValue({ service: { serviceId: "s1" } }),
+    stop: vi.fn().mockResolvedValue({ service: { serviceId: "s1" } }),
+    restart: vi.fn().mockResolvedValue({ service: { serviceId: "s1" } }),
+    update: vi.fn().mockReturnValue({ service: { serviceId: "s1" } }),
+    remove: vi.fn().mockResolvedValue({ serviceId: "s1", removed: true }),
+    resetFailed: vi.fn().mockReturnValue({ service: { serviceId: "s1" } }),
+  };
+  const serviceManager = svcSpies as unknown as L1ServiceManager;
+
+  const actSpies = {
+    open: vi
+      .fn()
+      .mockResolvedValue({ activityId: "a1", disposition: "created" }),
+    list: vi.fn().mockReturnValue([]),
+    inspect: vi.fn().mockReturnValue({ activity: { activityId: "a1" } }),
+    attach: vi.fn().mockReturnValue({ attachmentId: "att1" }),
+    heartbeat: vi.fn().mockReturnValue({ attachmentId: "att1" }),
+    detach: vi.fn().mockReturnValue({
+      attachmentId: "att1",
+      activityId: "a1",
+      remainingAttachments: 0,
+    }),
+    suspend: vi.fn().mockResolvedValue({ activity: { activityId: "a1" } }),
+    kill: vi.fn().mockResolvedValue({ activity: { activityId: "a1" } }),
+    request: vi.fn().mockResolvedValue({ data: "AQID" }),
+    notify: vi.fn().mockResolvedValue(undefined),
+    readLogs: vi.fn().mockResolvedValue({
+      first: "0",
+      next: "0",
+      end: "0",
+      data: "",
+      cursor: "b:1",
+    }),
+  };
+  const activityManager = actSpies as unknown as L1ActivityManager;
+
+  const noteSpies = {
+    get: vi.fn().mockReturnValue({ activityId: "a1", version: 1, text: "hi" }),
+    set: vi.fn().mockReturnValue({
+      note: { activityId: "a1", version: 2, text: "next" },
+      idempotentReplay: false,
+    }),
+    history: vi.fn().mockReturnValue([{ version: 1, text: "hi" }]),
+  };
+  const handoffNote = noteSpies as unknown as L1HandoffNoteService;
+
+  const requestShutdown = vi.fn();
+  const openEventStream = vi.fn().mockResolvedValue({
+    bytes: Readable.from([Buffer.from("event: events.checkpoint\n\n")]),
+    cancel: vi.fn(),
+  });
+  const openCarWithRange = vi.fn().mockResolvedValue({
+    rootCid: "bafyhead1",
+    nodeCid: "bafycar",
+    bytes: Readable.from([Buffer.from("car-range")]),
+    cancel: vi.fn(),
+  });
+
+  const api = createL1HostApi({
+    getStatus: () => ({
+      stateDir: "/tmp/s",
+      stateHash: "h1",
+      endpoint: "mock://l1",
+      workbenchRunId: "wb-1",
+      deviceId: "dev-1",
+      kernel: null,
+      watchdog: {
+        state: "healthy",
+        stateDir: "/tmp/s",
+        endpoint: "mock://kernel",
+        pid: 123,
+        info: null,
+        restartCount: 0,
+        shutdownFence: false,
+      },
+      trustUnavailable: false,
+      shutdownFence: false,
+      gateway: {
+        enabled: false,
+        state: "disabled",
+        reason: null,
+        listening: false,
+      },
+    }),
+    requestShutdown,
+    isStopping: overrides?.isStopping ?? (() => false),
+    getKernelClient: overrides?.getKernelClient ?? (() => kernelClient),
+    getDeviceId: overrides?.getDeviceId ?? (() => "dev-1"),
+    serviceManager,
+    activityManager,
+    handoffNote,
+    openEventStream,
+    openCarWithRange,
+  });
+
+  return {
+    api,
+    kernelClient,
+    svcSpies,
+    actSpies,
+    noteSpies,
+    requestShutdown,
+    openEventStream,
+    openCarWithRange,
+  };
+}
+
+describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
+  it("delegates host, services, activities, notes, trust, content, and events once per call", async () => {
+    const {
+      api,
+      kernelClient,
+      svcSpies,
+      actSpies,
+      noteSpies,
+      requestShutdown,
+      openEventStream,
+      openCarWithRange,
+    } = createDeps();
+    const ctx = makeCtx();
+
+    expect((await api.host.status(ctx)).deviceId).toBe("dev-1");
+    expect(await api.host.shutdown(ctx)).toEqual({ stopping: true });
+    expect(requestShutdown).toHaveBeenCalledTimes(1);
+
+    // Services
+    await api.services.register({ serviceId: "s1", appCid: "bafy" }, ctx);
+    await api.services.list(ctx);
+    await api.services.inspect("s1", ctx);
+    await api.services.enable("s1", ctx);
+    await api.services.authorize("s1", ctx);
+    await api.services.disable("s1", ctx);
+    await api.services.start("s1", ctx);
+    await api.services.stop("s1", ctx);
+    await api.services.restart("s1", ctx);
+    await api.services.update("s1", { restartPolicy: "always" }, ctx);
+    await api.services.remove("s1", ctx);
+    await api.services.resetFailed("s1", ctx);
+    expect(svcSpies.register).toHaveBeenCalledTimes(1);
+    expect(svcSpies.authorize).toHaveBeenCalledTimes(1);
+
+    // Activities
+    await api.activities.open({ appCid: "bafy" }, ctx);
+    await api.activities.list(ctx);
+    await api.activities.inspect("a1", ctx);
+    await api.activities.attach({ activityId: "a1", participantId: "p1" }, ctx);
+    await api.activities.heartbeat({ attachmentId: "att1" }, ctx);
+    await api.activities.detach("att1", ctx);
+    await api.activities.suspend("a1", ctx);
+    await api.activities.kill("a1", ctx);
+    await api.activities.request(
+      { activityId: "a1", payload: { data: "AQ==" } },
+      ctx,
+    );
+    await api.activities.notify(
+      { activityId: "a1", payload: { data: "AQ==" } },
+      ctx,
+    );
+    await api.activities.logs(
+      { activityId: "a1", offset: null, limit: 10 },
+      ctx,
+    );
+    expect(actSpies.open).toHaveBeenCalledTimes(1);
+
+    // Notes
+    await api.notes.get("a1", ctx);
+    await api.notes.set(
+      {
+        activityId: "a1",
+        expectedVersion: 1,
+        text: "next",
+        operationId: "op1",
+      },
+      ctx,
+    );
+    await api.notes.history("a1", ctx);
+    expect(noteSpies.set).toHaveBeenCalledTimes(1);
+
+    // Trust defaults to bound deviceId, honors explicit deviceId
+    await api.trust.inspect(ctx);
+    await api.trust.evaluate({ appCid: "bafy" }, ctx);
+    expect(kernelClient.trust.evaluate).toHaveBeenCalledWith(
+      { appCid: "bafy", deviceId: "dev-1" },
+      { signal: ctx.signal },
+    );
+    await api.trust.evaluate({ appCid: "bafy", deviceId: "dev-2" }, ctx);
+    expect(kernelClient.trust.evaluate).toHaveBeenCalledWith(
+      { appCid: "bafy", deviceId: "dev-2" },
+      { signal: ctx.signal },
+    );
+    await api.trust.list(
+      { appCid: "bafy", deviceId: null, after: null, limit: 10 },
+      ctx,
+    );
+    await api.trust.install({ roster: "jws" }, ctx);
+    await api.trust.apply({ decision: "jws" }, ctx);
+
+    // Content
+    expect(await api.content.snapshot(ctx)).toEqual({
+      headCid: "bafyhead1",
+      cursor: "boot1:42",
+    });
+    await api.content.inspect({ target: { root: null, path: "/" } }, ctx);
+    await api.content.list(
+      { target: { root: null, path: "/" }, after: null, limit: 10 },
+      ctx,
+    );
+    await api.content.probe({ cids: ["c1", "c2"] }, ctx);
+    await api.content.commit({ expectedHead: null, changes: [] }, ctx);
+
+    // putFile / putCar with non-Readable AsyncIterable and Readable
+    async function* gen() {
+      await Promise.resolve();
+      yield new Uint8Array([1, 2, 3]);
+    }
+    await api.content.putFile(gen(), ctx);
+    await api.content.putCar(Readable.from([Buffer.from("car")]), ctx);
+
+    // getFile / getCar + cancel idempotency
+    const fileRead = await api.content.getFile(
+      { root: null, path: "/a" },
+      "bytes=0-3",
+      ctx,
+    );
+    fileRead.cancel();
+    fileRead.cancel();
+    const carRead = await api.content.getCar({ root: null, path: "/a" }, ctx);
+    carRead.cancel();
+    carRead.cancel();
+    await api.content.getCar({ root: null, path: "/a" }, ctx, "bytes=0-3");
+    expect(openCarWithRange).toHaveBeenCalledTimes(1);
+
+    // Events
+    await api.openEvents({ topics: "*", sessions: "*" }, ctx);
+    expect(openEventStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces shutdown fence, allows offline status/stop/notes when L0 is unreachable, and fetches fresh kernel client on recovery", async () => {
+    let stopping = false;
+    let currentDevice = "dev-1";
+    let kernelDown = true;
+    const client1 = {
+      endpoint: "mock://k1",
+      kernel: {
+        inspect: vi.fn().mockResolvedValue({
+          headCid: "h1",
+          cursor: "b1:1",
+          deviceId: "dev-1",
+        }),
+      },
+    } as unknown as KernelClient;
+    const client2 = {
+      endpoint: "mock://k2",
+      kernel: {
+        inspect: vi.fn().mockResolvedValue({
+          headCid: "h2",
+          cursor: "b2:1",
+          deviceId: "dev-2",
+        }),
+      },
+    } as unknown as KernelClient;
+
+    let activeClient = client1;
+    const { api } = createDeps({
+      isStopping: () => stopping,
+      getDeviceId: () => currentDevice,
+      getKernelClient: () => {
+        if (kernelDown)
+          throw new HostApiError("KERNEL_DOWN", "L0 unreachable", 503);
+        return activeClient;
+      },
+    });
+    const ctx = makeCtx();
+
+    // While L0 is unreachable, status/shutdown/notes.get/notes.history still work
+    expect((await api.host.status(ctx)).deviceId).toBe("dev-1");
+    expect((await api.notes.get("a1", ctx)).text).toBe("hi");
+    expect((await api.notes.history("a1", ctx)).entries).toHaveLength(1);
+    await expect(api.content.snapshot(ctx)).rejects.toMatchObject({
+      code: "KERNEL_DOWN",
+      statusCode: 503,
+    });
+
+    // After recovery, fresh client is fetched per call
+    kernelDown = false;
+    expect(await api.content.snapshot(ctx)).toEqual({
+      headCid: "h1",
+      cursor: "b1:1",
+    });
+    activeClient = client2;
+    currentDevice = "dev-2";
+    expect(await api.content.snapshot(ctx)).toEqual({
+      headCid: "h2",
+      cursor: "b2:1",
+    });
+
+    // Shutdown fence rejects new work, still permits status/shutdown
+    stopping = true;
+    await expect(api.services.list(ctx)).rejects.toMatchObject({
+      code: "HOST_STOPPING",
+      statusCode: 503,
+    });
+    await expect(api.content.snapshot(ctx)).rejects.toMatchObject({
+      code: "HOST_STOPPING",
+      statusCode: 503,
+    });
+    expect((await api.host.status(ctx)).deviceId).toBe("dev-1");
+    expect(await api.host.shutdown(ctx)).toEqual({ stopping: true });
+  });
+
+  it("preserves KernelApiError verbatim and maps domain/protocol/unknown errors accurately", async () => {
+    const { api, kernelClient, svcSpies, actSpies, noteSpies } = createDeps();
+    const ctx = makeCtx();
+
+    const apiErr = new KernelApiError({
+      code: "content.pathConflict",
+      message: "path conflict",
+      httpStatus: 409,
+      detail: { kind: "path", index: 1, actual: null },
+    });
+    vi.mocked(kernelClient.content.commit).mockRejectedValueOnce(apiErr);
+    await expect(
+      api.content.commit({ expectedHead: null, changes: [] }, ctx),
+    ).rejects.toBe(apiErr);
+
+    vi.mocked(kernelClient.content.inspect).mockRejectedValueOnce(
+      new KernelProtocolError("bad frame", 502),
+    );
+    await expect(
+      api.content.inspect({ target: { root: null, path: "/" } }, ctx),
+    ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+
+    svcSpies.inspect.mockImplementationOnce(() => {
+      throw new ServiceManagerError("SERVICE_NOT_FOUND", "missing", {
+        serviceId: "s1",
+      });
+    });
+    await expect(api.services.inspect("s1", ctx)).rejects.toMatchObject({
+      code: "SERVICE_NOT_FOUND",
+      statusCode: 404,
+      details: { serviceId: "s1" },
+    });
+
+    actSpies.inspect.mockImplementationOnce(() => {
+      throw new ActivityManagerError("ACTIVITY_NOT_FOUND", "missing");
+    });
+    await expect(api.activities.inspect("a1", ctx)).rejects.toMatchObject({
+      code: "ACTIVITY_NOT_FOUND",
+      statusCode: 404,
+    });
+
+    noteSpies.set.mockImplementationOnce(() => {
+      throw new HandoffNoteError("note_conflict", "stale", {
+        currentVersion: 5,
+        currentText: "existing",
+      });
+    });
+    await expect(
+      api.notes.set(
+        {
+          activityId: "a1",
+          expectedVersion: 1,
+          text: "x",
+          operationId: "op",
+        },
+        ctx,
+      ),
+    ).rejects.toMatchObject({
+      code: "note_conflict",
+      statusCode: 409,
+      details: { currentVersion: 5 },
+    });
+
+    svcSpies.list.mockImplementationOnce(() => {
+      throw new L1StoreError("NOT_FOUND", "row missing");
+    });
+    await expect(api.services.list(ctx)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      statusCode: 404,
+    });
+
+    svcSpies.list.mockImplementationOnce(() => {
+      throw new Error("boom");
+    });
+    await expect(api.services.list(ctx)).rejects.toMatchObject({
+      code: "INTERNAL_ERROR",
+      statusCode: 500,
+    });
+  });
+});

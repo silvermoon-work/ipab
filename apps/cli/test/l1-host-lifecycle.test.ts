@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -12,6 +12,10 @@ import {
   type Process,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
+import {
+  diagnoseGatewayConfig,
+  GatewayLifecycle,
+} from "../src/gateway-controller.js";
 import { L1ActivityManager } from "../src/l1-activity-manager.js";
 import type { DeriveL1EndpointDeps } from "../src/l1-endpoint.js";
 import { L1Host } from "../src/l1-host.js";
@@ -708,6 +712,7 @@ describe(
           appCid: SAMPLE_APP_CID,
           restartPolicy: "always",
         });
+        await client1.serviceAuthorize("svc-stopped");
         await client1.serviceEnable("svc-stopped");
         await client1.serviceStart("svc-stopped");
         await client1.serviceStop("svc-stopped");
@@ -717,6 +722,7 @@ describe(
           appCid: SAMPLE_APP_CID,
           restartPolicy: "always",
         });
+        await client1.serviceAuthorize("svc-running");
         await client1.serviceEnable("svc-running");
         await client1.serviceStart("svc-running");
 
@@ -998,13 +1004,14 @@ describe(
       });
 
       try {
-        await host.start();
+        await host.start(new AbortController().signal);
         const client = new L1IpcClient({ endpoint: host.getEndpoint() });
         await client.serviceRegister({
           serviceId: "svc-single",
           appCid: SAMPLE_APP_CID,
           restartPolicy: "on-failure",
         });
+        await client.serviceAuthorize("svc-single");
         await client.serviceEnable("svc-single");
         await client.serviceStart("svc-single");
 
@@ -1058,9 +1065,259 @@ describe(
         );
         expect(maxRunningSeen).toBe(1);
         expect(sessionSeq).toBe(2);
+
+        // Start a maintenance tick and stop while it is in-flight to cover teardown wait
+        const inFlightTick = host.runMaintenanceTick();
+        await host.stop();
+        await inFlightTick;
       } finally {
         sseQueue.close();
         await host.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
+
+    it("isolates optional GatewayController lifecycle, config diagnostics, timeouts, late completions, and repeated stop (PC-11)", async () => {
+      const stateDir = await mkdtemp(path.join(tmpdir(), "ipab-gw-iso-"));
+      const cfgPath = path.join(stateDir, "config.json");
+      try {
+        // 1. Default absent config -> disabled
+        expect((await diagnoseGatewayConfig(stateDir)).status).toEqual({
+          enabled: false,
+          state: "disabled",
+          reason: null,
+          listening: false,
+        });
+
+        // 2. Truncated JSON -> CONFIG_JSON_INVALID
+        await writeFile(cfgPath, "{bad", "utf8");
+        expect((await diagnoseGatewayConfig(stateDir)).status).toEqual({
+          enabled: null,
+          state: "unavailable",
+          reason: "CONFIG_JSON_INVALID",
+          listening: false,
+        });
+
+        // 3. Enabled without port -> PORT_REQUIRED
+        await writeFile(
+          cfgPath,
+          JSON.stringify({ "gateway.enabled": true }),
+          "utf8",
+        );
+        expect((await diagnoseGatewayConfig(stateDir)).status).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "PORT_REQUIRED",
+          listening: false,
+        });
+
+        // 4. Enabled with port, without identityRef -> IDENTITY_REQUIRED
+        await writeFile(
+          cfgPath,
+          JSON.stringify({
+            "gateway.enabled": true,
+            "gateway.port": 43117,
+          }),
+          "utf8",
+        );
+        expect((await diagnoseGatewayConfig(stateDir)).status).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "IDENTITY_REQUIRED",
+          listening: false,
+        });
+
+        // 5. All valid without controller -> C5_NOT_IMPLEMENTED (zero network)
+        await writeFile(
+          cfgPath,
+          JSON.stringify({
+            "gateway.enabled": true,
+            "gateway.host": "127.0.0.1",
+            "gateway.port": 43117,
+            "gateway.identityRef": "ref:qa",
+          }),
+          "utf8",
+        );
+        const noCtrl = new GatewayLifecycle();
+        expect(noCtrl.getStatus().reason).toBe("INITIALIZING");
+        await noCtrl.startAsync(stateDir);
+        expect(noCtrl.getStatus()).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "C5_NOT_IMPLEMENTED",
+          listening: false,
+        });
+        expect(JSON.stringify(noCtrl.getStatus())).not.toContain("ref:qa");
+        await noCtrl.stop();
+        await noCtrl.stop(); // idempotent
+
+        // 6. Injected controller: sync throw -> GATEWAY_FAILED
+        const syncThrow = new GatewayLifecycle({
+          controller: {
+            start: () => {
+              throw new Error("EADDRINUSE ref:qa");
+            },
+            stop: vi.fn(),
+          },
+        });
+        await syncThrow.startAsync(stateDir);
+        expect(syncThrow.getStatus()).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "GATEWAY_FAILED",
+          listening: false,
+        });
+        await syncThrow.stop();
+
+        // 7. Injected controller: async reject -> GATEWAY_FAILED
+        const asyncReject = new GatewayLifecycle({
+          controller: {
+            start: () => Promise.reject(new Error("EADDRINUSE")),
+            stop: vi.fn(),
+          },
+        });
+        await asyncReject.startAsync(stateDir);
+        expect(asyncReject.getStatus()).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "GATEWAY_FAILED",
+          listening: false,
+        });
+        await asyncReject.stop();
+
+        // 8. Injected controller: timeout -> GATEWAY_TIMEOUT, and late completion still stops late resource
+        let resolveLate!: () => void;
+        const lateStop = vi.fn();
+        const timedOut = new GatewayLifecycle({
+          initTimeoutMs: 40,
+          stopTimeoutMs: 100,
+          controller: {
+            start: () =>
+              new Promise<void>((resolve) => {
+                resolveLate = resolve;
+              }),
+            stop: lateStop,
+          },
+        });
+        await timedOut.startAsync(stateDir);
+        expect(timedOut.getStatus()).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "GATEWAY_TIMEOUT",
+          listening: false,
+        });
+        // Late resolution after timeout + stop reclaims resource via stop()
+        await timedOut.stop();
+        resolveLate();
+        await new Promise((r) => setTimeout(r, 40));
+        expect(lateStop).toHaveBeenCalledTimes(1);
+
+        // 9. Injected controller: custom status(), throwing status(), and stop() while active
+        let throwStatus = false;
+        const activeStop = vi.fn().mockResolvedValue(undefined);
+        const activeCtrl = new GatewayLifecycle({
+          controller: {
+            start: () => Promise.resolve(),
+            status: () => {
+              if (throwStatus) throw new Error("status crash");
+              return {
+                enabled: true,
+                state: "unavailable",
+                reason: "CUSTOM_REASON",
+                listening: false,
+              };
+            },
+            stop: activeStop,
+          },
+        });
+        await activeCtrl.startAsync(stateDir);
+        expect(activeCtrl.getStatus()).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "CUSTOM_REASON",
+          listening: false,
+        });
+        throwStatus = true;
+        expect(activeCtrl.getStatus()).toEqual({
+          enabled: true,
+          state: "unavailable",
+          reason: "GATEWAY_FAILED",
+          listening: false,
+        });
+        await activeCtrl.stop();
+        expect(activeStop).toHaveBeenCalledTimes(1);
+
+        // 10. L1Host starts cleanly even when injected controller fails, serving local IPC without restarting kernel
+        const sseQueue = new EventBroadcaster<KernelSseEvent>();
+        const mockKernelClient = {
+          endpoint: "mock://kernel-gw",
+          kernel: {
+            ping: vi.fn().mockResolvedValue({}),
+            inspect: vi.fn().mockResolvedValue({
+              headCid: "bafyhead",
+              abiVersion: "1.0.0",
+              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              deviceId: "dev-gw",
+              cursor: "boot-gw:1",
+            }),
+          },
+          session: {
+            list: vi
+              .fn()
+              .mockResolvedValue({ cursor: "boot-gw:1", processes: [] }),
+          },
+          trust: {
+            evaluate: vi
+              .fn()
+              .mockResolvedValue({ trusted: true, epoch: "1", barrier: "b1" }),
+          },
+          subscribeEvents: vi.fn((opts: { signal?: AbortSignal }) =>
+            sseQueue.subscribe(opts.signal),
+          ),
+        } as unknown as KernelClient;
+
+        const host = new L1Host({
+          stateDir,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          ...(FAST_WIN_ENDPOINT_DEPS
+            ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+            : {}),
+          gatewayOptions: {
+            initTimeoutMs: 50,
+            controller: {
+              start: () => Promise.reject(new Error("EADDRINUSE")),
+              stop: vi.fn(),
+            },
+          },
+          watchdogOptions: {
+            deps: {
+              deriveEndpoint: () => "mock://kernel-gw",
+              spawnProcess: () => createFakeChildProcess(),
+              createClient: () => mockKernelClient,
+              stopProcess: () => Promise.resolve(),
+            },
+          },
+        });
+        try {
+          await host.start();
+          await host.waitForGatewayInit();
+          expect(host.getHostApi()).toBeDefined();
+          const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+          const st = await ipc.hostStatus();
+          expect(st.watchdog.state).toBe("healthy");
+          expect(st.watchdog.restartCount).toBe(0);
+          expect(st.gateway).toEqual({
+            enabled: true,
+            state: "unavailable",
+            reason: "GATEWAY_FAILED",
+            listening: false,
+          });
+        } finally {
+          sseQueue.close();
+          await host.stop();
+        }
+      } finally {
         await rm(stateDir, { recursive: true, force: true });
       }
     });

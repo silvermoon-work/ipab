@@ -263,10 +263,31 @@ export class L1ServiceManager {
   ): Promise<ServiceView> {
     return this.withServiceLock(serviceId, async () => {
       const { service, runtime } = this.requireService(serviceId);
-      const verdict = await this.evaluateTrustForGrant(
-        service.appCid,
-        options.signal,
+      const gate = await verifyLaunchGates(
+        this.store,
+        this.client,
+        {
+          ownerKind: "service",
+          ownerId: serviceId,
+          deviceId: this.deviceId,
+          appCid: service.appCid,
+          argv: service.argvTemplate,
+          contractVersion: service.contractVersion,
+        },
+        options,
       );
+      if (!gate.allowed) {
+        if (gate.reason === "trust_unavailable") {
+          throw new ServiceManagerError("TRUST_UNAVAILABLE", gate.message, {
+            reason: gate.reason,
+          });
+        }
+        throw new ServiceManagerError(
+          "TRUST_DENIED",
+          `${gate.message} Run "ipab service authorize ${serviceId}" first.`,
+          { reason: gate.reason },
+        );
+      }
       this.store.transaction(() => {
         this.store.upsertService({
           serviceId: service.serviceId,
@@ -276,16 +297,6 @@ export class L1ServiceManager {
           contractVersion: service.contractVersion,
           enabled: true,
           desired: service.desired,
-        });
-        this.store.createLaunchGrant({
-          ownerKind: "service",
-          ownerId: service.serviceId,
-          deviceId: this.deviceId,
-          appCid: service.appCid,
-          argv: service.argvTemplate,
-          contractVersion: service.contractVersion,
-          approvedEpoch: verdict.epoch,
-          approvedBarrier: verdict.barrier,
         });
         if (runtime.status === "blocked_trust") {
           this.store.updateServiceRuntime(service.serviceId, {

@@ -1,0 +1,382 @@
+import { Readable } from "node:stream";
+import {
+  KernelApiError,
+  KernelProtocolError,
+  type KernelClient,
+  type Target,
+} from "@ipab/kernel-client";
+import {
+  HostApiError,
+  type CarRead,
+  type EventFilter,
+  type HostApi,
+  type HostCallContext,
+  type L1HostStatusResponse,
+  type OpenBytes,
+} from "./host-api.js";
+import {
+  openKernelCarWithRange,
+  openKernelEventStream,
+} from "./kernel-event-source.js";
+import {
+  ActivityManagerError,
+  type L1ActivityManager,
+} from "./l1-activity-manager.js";
+import {
+  HandoffNoteError,
+  type L1HandoffNoteService,
+} from "./l1-handoff-note.js";
+import {
+  ServiceManagerError,
+  type L1ServiceManager,
+} from "./l1-service-manager.js";
+import { L1StoreError } from "./l1-store.js";
+
+const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
+  note_conflict: 409,
+  idempotency_conflict: 409,
+  activity_not_found: 404,
+  invalid_input: 400,
+  SERVICE_NOT_FOUND: 404,
+  SERVICE_EXISTS: 409,
+  CIRCUIT_OPEN: 409,
+  TRUST_DENIED: 403,
+  TRUST_UNAVAILABLE: 503,
+  RECONCILING: 503,
+  INVALID_INPUT: 400,
+  ACTIVITY_NOT_FOUND: 404,
+  ATTACHMENT_NOT_FOUND: 404,
+  SINGLETON_FORCE_NEW_REJECTED: 409,
+  ACTIVITY_NOT_RUNNING: 409,
+  SESSION_NOT_RUNNING: 409,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  VERSION_CONFLICT: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+};
+
+/**
+ * Translate L1 domain errors into `HostApiError` while preserving L0 `KernelApiError` verbatim.
+ */
+export function mapDomainError(err: unknown): never {
+  if (err instanceof KernelApiError) {
+    throw err;
+  }
+  if (err instanceof HostApiError) {
+    throw err;
+  }
+  if (err instanceof KernelProtocolError) {
+    throw new HostApiError("BAD_GATEWAY", err.message, 502);
+  }
+  if (
+    err instanceof HandoffNoteError ||
+    err instanceof ServiceManagerError ||
+    err instanceof ActivityManagerError
+  ) {
+    const status = DOMAIN_ERROR_STATUS[err.code] ?? 400;
+    throw new HostApiError(
+      err.code,
+      err.message,
+      status,
+      err.details ? { ...err.details } : undefined,
+    );
+  }
+  if (err instanceof L1StoreError) {
+    throw new HostApiError(
+      err.code,
+      err.message,
+      DOMAIN_ERROR_STATUS[err.code] ?? 400,
+    );
+  }
+  throw new HostApiError(
+    "INTERNAL_ERROR",
+    err instanceof Error ? err.message : String(err),
+    500,
+  );
+}
+
+export interface L1HostApiDeps {
+  readonly getStatus: () => L1HostStatusResponse;
+  readonly requestShutdown: () => void;
+  readonly isStopping: () => boolean;
+  readonly getKernelClient: () => KernelClient;
+  readonly getDeviceId: () => string;
+  readonly serviceManager: L1ServiceManager;
+  readonly activityManager: L1ActivityManager;
+  readonly handoffNote: L1HandoffNoteService;
+  readonly openEventStream?: (
+    endpoint: string,
+    filter: EventFilter,
+    signal: AbortSignal,
+  ) => Promise<OpenBytes>;
+  readonly openCarWithRange?: (
+    endpoint: string,
+    target: Target,
+    range: string,
+    signal: AbortSignal,
+  ) => Promise<CarRead>;
+}
+
+function toReadable(source: AsyncIterable<Uint8Array>): Readable {
+  if (source instanceof Readable) {
+    return source;
+  }
+  return Readable.from(source, { objectMode: false });
+}
+
+/**
+ * Pure semantic implementation of `HostApi` with explicit constructor dependencies.
+ * Zero Node HTTP objects, zero path routing, zero CLI formatting, zero disk target paths.
+ */
+export function createL1HostApi(deps: L1HostApiDeps): HostApi {
+  const openEventsFn = deps.openEventStream ?? openKernelEventStream;
+  const openCarRangeFn = deps.openCarWithRange ?? openKernelCarWithRange;
+
+  const assertNotStopping = (): void => {
+    if (deps.isStopping()) {
+      throw new HostApiError(
+        "HOST_STOPPING",
+        "L1 host is shutting down and cannot accept new work.",
+        503,
+      );
+    }
+  };
+
+  const guard = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+    try {
+      return await fn();
+    } catch (err) {
+      mapDomainError(err);
+    }
+  };
+
+  const guardWork = <T>(fn: () => Promise<T> | T): Promise<T> =>
+    guard(() => {
+      assertNotStopping();
+      return fn();
+    });
+
+  return {
+    host: {
+      status: () => guard(() => deps.getStatus()),
+      shutdown: () =>
+        guard(() => {
+          deps.requestShutdown();
+          return { stopping: true as const };
+        }),
+    },
+
+    services: {
+      register: (input) => guardWork(() => deps.serviceManager.register(input)),
+      list: () => guardWork(() => ({ services: deps.serviceManager.list() })),
+      inspect: (serviceId) =>
+        guardWork(() => deps.serviceManager.inspect(serviceId)),
+      enable: (serviceId) =>
+        guardWork(() => deps.serviceManager.enable(serviceId)),
+      authorize: (serviceId) =>
+        guardWork(() => deps.serviceManager.authorize(serviceId)),
+      disable: (serviceId) =>
+        guardWork(() => deps.serviceManager.disable(serviceId)),
+      start: (serviceId) =>
+        guardWork(() => deps.serviceManager.start(serviceId)),
+      stop: (serviceId) => guardWork(() => deps.serviceManager.stop(serviceId)),
+      restart: (serviceId) =>
+        guardWork(() => deps.serviceManager.restart(serviceId)),
+      update: (serviceId, patch) =>
+        guardWork(() => deps.serviceManager.update(serviceId, patch)),
+      remove: (serviceId) =>
+        guardWork(() => deps.serviceManager.remove(serviceId)),
+      resetFailed: (serviceId) =>
+        guardWork(() => deps.serviceManager.resetFailed(serviceId)),
+    },
+
+    activities: {
+      open: (input, ctx) =>
+        guardWork(() =>
+          deps.activityManager.open({ ...input, signal: ctx.signal }),
+        ),
+      list: () =>
+        guardWork(() => ({ activities: deps.activityManager.list() })),
+      inspect: (activityId) =>
+        guardWork(() => deps.activityManager.inspect(activityId)),
+      attach: (input) =>
+        guardWork(() =>
+          deps.activityManager.attach(
+            input.activityId,
+            input.participantId,
+            input.leaseTtlMs,
+          ),
+        ),
+      heartbeat: (input) =>
+        guardWork(() =>
+          deps.activityManager.heartbeat(input.attachmentId, input.leaseTtlMs),
+        ),
+      detach: (attachmentId) =>
+        guardWork(() => deps.activityManager.detach(attachmentId)),
+      suspend: (activityId) =>
+        guardWork(() => deps.activityManager.suspend(activityId)),
+      kill: (activityId) =>
+        guardWork(() => deps.activityManager.kill(activityId)),
+      request: (input) =>
+        guardWork(() =>
+          deps.activityManager.request(
+            input.activityId,
+            input.payload,
+            input.timeoutMilliseconds,
+          ),
+        ),
+      notify: (input) =>
+        guardWork(async () => {
+          await deps.activityManager.notify(input.activityId, input.payload);
+          return {};
+        }),
+      logs: (input) =>
+        guardWork(() =>
+          deps.activityManager.readLogs(input.activityId, {
+            ...(input.offset !== undefined ? { offset: input.offset } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          }),
+        ),
+    },
+
+    notes: {
+      // Notes remain locally readable offline without requiring L0.
+      get: (activityId) => guard(() => deps.handoffNote.get(activityId)),
+      set: (input) =>
+        guardWork(() =>
+          deps.handoffNote.set(
+            input.activityId,
+            input.expectedVersion,
+            input.text,
+            input.operationId,
+            input.author,
+          ),
+        ),
+      history: (activityId) =>
+        guard(() => ({ entries: deps.handoffNote.history(activityId) })),
+    },
+
+    trust: {
+      inspect: (ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().trust.inspect({ signal: ctx.signal }),
+        ),
+      evaluate: (input, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().trust.evaluate(
+            {
+              appCid: input.appCid,
+              deviceId: input.deviceId ?? deps.getDeviceId(),
+            },
+            { signal: ctx.signal },
+          ),
+        ),
+      list: (input, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().trust.list(input, { signal: ctx.signal }),
+        ),
+      install: (input, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().trust.install(input, { signal: ctx.signal }),
+        ),
+      apply: (input, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().trust.apply(input, { signal: ctx.signal }),
+        ),
+    },
+
+    content: {
+      snapshot: (ctx) =>
+        guardWork(async () => {
+          const info = await deps
+            .getKernelClient()
+            .kernel.inspect({ signal: ctx.signal });
+          return { headCid: info.headCid, cursor: info.cursor };
+        }),
+      inspect: (req, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().content.inspect(req, { signal: ctx.signal }),
+        ),
+      list: (req, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().content.list(req, { signal: ctx.signal }),
+        ),
+      probe: (req, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().content.probe(req, { signal: ctx.signal }),
+        ),
+      commit: (req, ctx) =>
+        guardWork(() =>
+          deps.getKernelClient().content.commit(req, { signal: ctx.signal }),
+        ),
+      putFile: (source, ctx) =>
+        guardWork(() =>
+          deps
+            .getKernelClient()
+            .uploadFile(toReadable(source), { signal: ctx.signal }),
+        ),
+      putCar: (source, ctx) =>
+        guardWork(() =>
+          deps
+            .getKernelClient()
+            .uploadCar(toReadable(source), { signal: ctx.signal }),
+        ),
+      getFile: (target, range, ctx) =>
+        guardWork(async () => {
+          const download = await deps.getKernelClient().downloadFile({
+            target,
+            ...(range !== undefined ? { range } : {}),
+            signal: ctx.signal,
+          });
+          let cancelled = false;
+          return {
+            status: download.status,
+            rootCid: download.rootCid,
+            nodeCid: download.nodeCid,
+            etag: download.etag,
+            acceptRanges: download.acceptRanges,
+            contentLength: download.contentLength,
+            contentRange: download.contentRange,
+            bytes: download.stream,
+            cancel: () => {
+              if (cancelled) return;
+              cancelled = true;
+              download.stream.destroy();
+            },
+          };
+        }),
+      getCar: (target, ctx, range) =>
+        guardWork(async () => {
+          const client = deps.getKernelClient();
+          if (range !== undefined) {
+            return await openCarRangeFn(
+              client.endpoint,
+              target,
+              range,
+              ctx.signal,
+            );
+          }
+          const download = await client.downloadCar({
+            target,
+            signal: ctx.signal,
+          });
+          let cancelled = false;
+          return {
+            rootCid: download.rootCid,
+            nodeCid: download.nodeCid,
+            bytes: download.stream,
+            cancel: () => {
+              if (cancelled) return;
+              cancelled = true;
+              download.stream.destroy();
+            },
+          };
+        }),
+    },
+
+    openEvents: (filter: EventFilter, ctx: HostCallContext) =>
+      guardWork(() =>
+        openEventsFn(deps.getKernelClient().endpoint, filter, ctx.signal),
+      ),
+  };
+}

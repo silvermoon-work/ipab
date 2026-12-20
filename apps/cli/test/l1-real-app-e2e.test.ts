@@ -277,6 +277,7 @@ describe(
             appCid: echoCid,
             restartPolicy: "on-failure",
           });
+          await client.serviceAuthorize("svc-echo");
           await client.serviceEnable("svc-echo");
           const svcStarted = await client.serviceStart("svc-echo");
           expect(svcStarted.runtime.status).toBe("running");
@@ -491,10 +492,14 @@ describe(
             });
           }
 
-          // Still missing grant -> start denied until enable/authorize
+          // Still missing grant -> both enable and start denied until explicit authorize
+          await expect(client.serviceEnable("svc-gate")).rejects.toMatchObject({
+            code: "TRUST_DENIED",
+          });
           await expect(client.serviceStart("svc-gate")).rejects.toMatchObject({
             code: "TRUST_DENIED",
           });
+          await client.serviceAuthorize("svc-gate");
           await client.serviceEnable("svc-gate");
           expect((await client.serviceStart("svc-gate")).runtime.status).toBe(
             "running",
@@ -507,6 +512,7 @@ describe(
             appCid: crashCid,
             restartPolicy: "on-failure",
           });
+          await client.serviceAuthorize("svc-crash");
           await client.serviceEnable("svc-crash");
           await client.serviceStart("svc-crash");
           await waitFor(
@@ -818,6 +824,7 @@ describe(
             appCid: echoCid,
             restartPolicy: "on-failure",
           });
+          await client.serviceAuthorize("svc-keep");
           await client.serviceEnable("svc-keep");
           const keepView1 = await client.serviceStart("svc-keep");
           expect(keepView1.runtime.status).toBe("running");
@@ -829,6 +836,7 @@ describe(
             appCid: echoCid,
             restartPolicy: "on-failure",
           });
+          await client.serviceAuthorize("svc-stopped");
           await client.serviceEnable("svc-stopped");
           await client.serviceStart("svc-stopped");
           await client.serviceStop("svc-stopped");

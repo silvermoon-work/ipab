@@ -1,11 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import {
-  computeSidHash,
-  computeStateHash,
-  type KernelClient,
-} from "@ipab/kernel-client";
+import { computeSidHash, computeStateHash } from "@ipab/kernel-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it, vi } from "vitest";
@@ -13,8 +9,9 @@ import {
   deriveL1Endpoint,
   type DeriveL1EndpointDeps,
 } from "../src/l1-endpoint.js";
-import { L1IpcError, L1IpcServer, type L1IpcClient } from "../src/l1-ipc.js";
+import { L1IpcError, L1IpcServer } from "../src/l1-ipc.js";
 import { createL1McpServer, runL1McpStdio } from "../src/l1-mcp.js";
+import type { WorkbenchClient } from "../src/workbench-client.js";
 
 function parseToolJson(result: unknown): unknown {
   const items = (result as { content: { type: string; text: string }[] })
@@ -24,9 +21,10 @@ function parseToolJson(result: unknown): unknown {
   return JSON.parse(items[0]!.text);
 }
 
-function createMockL1Client() {
+function createMockWorkbenchClient() {
+  const rootCid = "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+  const fileCid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
   const client = {
-    endpoint: "mock://l1-mcp",
     hostStatus: vi.fn().mockResolvedValue({
       stateDir: "/mock/state",
       stateHash: "hash-1",
@@ -37,6 +35,12 @@ function createMockL1Client() {
       watchdog: { state: "healthy" },
       trustUnavailable: false,
       shutdownFence: false,
+      gateway: {
+        enabled: false,
+        state: "disabled",
+        reason: null,
+        listening: false,
+      },
     }),
     serviceList: vi.fn().mockResolvedValue({ services: [{ id: "svc-1" }] }),
     serviceInspect: vi
@@ -81,59 +85,56 @@ function createMockL1Client() {
     trustEvaluate: vi
       .fn()
       .mockResolvedValue({ trusted: true, epoch: "1", barrier: "b1" }),
-  };
-  return client;
-}
-
-function createMockKernelClient(): KernelClient {
-  const rootCid = "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
-  const fileCid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-  return {
     content: {
+      snapshot: vi.fn().mockResolvedValue({ headCid: rootCid, cursor: "b:1" }),
       inspect: vi.fn().mockResolvedValue({
         rootCid,
         cid: rootCid,
         node: {
           kind: "directory",
-          entries: 2,
+          entries: "2",
+          invalidManifest: false,
         },
       }),
       list: vi.fn().mockResolvedValue({
         rootCid,
         cid: rootCid,
         entries: [
-          { name: "readme.md", kind: "file", cid: fileCid, size: 12 },
-          { name: ".hidden", kind: "file", cid: fileCid, size: 3 },
+          { name: "readme.md", kind: "file", cid: fileCid },
+          { name: ".hidden", kind: "file", cid: fileCid },
         ],
         next: null,
       }),
+      probe: vi.fn(),
+      commit: vi.fn(),
     },
-  } as unknown as KernelClient;
+  };
+  return client;
 }
 
 describe(
   "l1-mcp control shell tools and stdio runner",
   { tags: ["mock"] },
   () => {
-    it("registers 16 L1 tools without withKernel and 18 tools with withKernel, and executes every tool", async () => {
-      const mockL1 = createMockL1Client();
+    it("unconditionally registers all 18 tools on a single WorkbenchClient and executes every tool", async () => {
+      const mockL1 = createMockWorkbenchClient();
 
-      // 1. Without withKernel: exactly 16 tools (fs_ls / fs_stat omitted)
-      const serverNoKernel = createL1McpServer({
-        l1Client: mockL1 as unknown as L1IpcClient,
+      const server = createL1McpServer({
+        client: mockL1 as unknown as WorkbenchClient,
       });
-      const [clientT0, serverT0] = InMemoryTransport.createLinkedPair();
-      const mcpClient0 = new Client({
-        name: "test-client-0",
-        version: "1.0.0",
-      });
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "test-client", version: "1.0.0" });
       await Promise.all([
-        serverNoKernel.connect(serverT0),
-        mcpClient0.connect(clientT0),
+        server.connect(serverTransport),
+        mcpClient.connect(clientTransport),
       ]);
+
       try {
-        const { tools } = await mcpClient0.listTools();
+        const { tools } = await mcpClient.listTools();
         expect(tools.map((t) => t.name).sort()).toEqual([
+          "fs_ls",
+          "fs_stat",
           "host_status",
           "service_authorize",
           "service_inspect",
@@ -151,31 +152,6 @@ describe(
           "trust_evaluate",
           "trust_inspect",
         ]);
-      } finally {
-        await mcpClient0.close();
-        await serverNoKernel.close();
-      }
-
-      // 2. With withKernel: all 18 tools registered and invoked with normal + optional args
-      const mockKernel = createMockKernelClient();
-      const withKernel = <T>(
-        fn: (client: KernelClient) => Promise<T>,
-      ): Promise<T> => fn(mockKernel);
-      const server = createL1McpServer({
-        l1Client: mockL1 as unknown as L1IpcClient,
-        withKernel,
-      });
-      const [clientTransport, serverTransport] =
-        InMemoryTransport.createLinkedPair();
-      const mcpClient = new Client({ name: "test-client", version: "1.0.0" });
-      await Promise.all([
-        server.connect(serverTransport),
-        mcpClient.connect(clientTransport),
-      ]);
-
-      try {
-        const { tools } = await mcpClient.listTools();
-        expect(tools).toHaveLength(18);
 
         // Host
         expect(
@@ -471,12 +447,12 @@ describe(
       });
 
       try {
-        const mockKernel = createMockKernelClient();
         const runPromise = runL1McpStdio({
-          stateDir,
-          env: process.env,
-          ...(endpointDeps ? { endpointDeps } : {}),
-          withKernel: (fn) => fn(mockKernel),
+          target: { kind: "local", stateDir },
+          workbenchOptions: {
+            env: process.env,
+            ...(endpointDeps ? { endpointDeps } : {}),
+          },
           transport: serverTransport,
         });
 
@@ -491,13 +467,15 @@ describe(
         await serverTransport.close();
         await runPromise;
 
-        // Also exercise runL1McpStdio without optional env / withKernel and with a pre-existing transport.onclose handler
+        // Also exercise runL1McpStdio with a pre-existing transport.onclose handler and verify all 18 tools are registered
         const [clientT2, serverT2] = InMemoryTransport.createLinkedPair();
         const prevCloseSpy = vi.fn();
         serverT2.onclose = prevCloseSpy;
         const runPromise2 = runL1McpStdio({
-          stateDir,
-          ...(endpointDeps ? { endpointDeps } : {}),
+          target: { kind: "local", stateDir },
+          workbenchOptions: {
+            ...(endpointDeps ? { endpointDeps } : {}),
+          },
           transport: serverT2,
         });
         const mcpClient2 = new Client({
@@ -506,10 +484,52 @@ describe(
         });
         await mcpClient2.connect(clientT2);
         const { tools } = await mcpClient2.listTools();
-        expect(tools).toHaveLength(16);
+        expect(tools).toHaveLength(18);
         await mcpClient2.close();
         await runPromise2;
         expect(prevCloseSpy).toHaveBeenCalled();
+
+        // ISS-024: stdin EOF resolves runL1McpStdio cleanly even if transport does not emit onclose
+        const { PassThrough } = await import("node:stream");
+        const fakeStdin = new PassThrough();
+        const [clientT3, serverT3] = InMemoryTransport.createLinkedPair();
+        const runPromise3 = runL1McpStdio({
+          target: { kind: "local", stateDir },
+          workbenchOptions: {
+            ...(endpointDeps ? { endpointDeps } : {}),
+          },
+          transport: serverT3,
+          stdin: fakeStdin,
+        });
+        const mcpClient3 = new Client({
+          name: "stdio-test-client-3",
+          version: "1.0.0",
+        });
+        await mcpClient3.connect(clientT3);
+        const st3 = await mcpClient3.callTool({
+          name: "host_status",
+          arguments: {},
+        });
+        expect(parseToolJson(st3)).toMatchObject({ deviceId: "dev-stdio" });
+        fakeStdin.resume();
+        fakeStdin.end();
+        await runPromise3;
+        await mcpClient3.close().catch(() => {});
+
+        // Already-ended stdin resolves immediately without hanging
+        const endedStdin = new PassThrough();
+        endedStdin.end();
+        endedStdin.resume();
+        await new Promise<void>((r) => endedStdin.once("end", r));
+        const [, serverT4] = InMemoryTransport.createLinkedPair();
+        await runL1McpStdio({
+          target: { kind: "local", stateDir },
+          workbenchOptions: {
+            ...(endpointDeps ? { endpointDeps } : {}),
+          },
+          transport: serverT4,
+          stdin: endedStdin,
+        });
       } finally {
         await ipcServer.stop();
         await rm(stateDir, { recursive: true, force: true });

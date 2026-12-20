@@ -1,18 +1,13 @@
+import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
 import {
-  KernelApiError,
-  type KernelClient,
-  type KernelInfo,
-  type Payload,
-  type TrustApplyRequest,
-  type TrustInstallRequest,
-  type TrustListRequest,
-} from "@ipab/kernel-client";
+  GatewayLifecycle,
+  type GatewayLifecycleOptions,
+} from "./gateway-controller.js";
+import type { HostApi, L1HostStatusResponse } from "./host-api.js";
 import { resolveKernelStateDir } from "./kernel-host.js";
 import {
-  ActivityManagerError,
   L1ActivityManager,
   type L1ActivityManagerOptions,
-  type OpenActivityInput,
 } from "./l1-activity-manager.js";
 import {
   acquireWorkbenchLock,
@@ -21,26 +16,12 @@ import {
   type L1EndpointInfo,
   type WorkbenchLockHandle,
 } from "./l1-endpoint.js";
-import { HandoffNoteError, L1HandoffNoteService } from "./l1-handoff-note.js";
-import {
-  L1IpcClient,
-  L1IpcError,
-  L1IpcServer,
-  type L1HostStatusResponse,
-} from "./l1-ipc.js";
+import { L1HandoffNoteService } from "./l1-handoff-note.js";
+import { createL1HostApi } from "./l1-host-api.js";
+import { L1IpcClient, L1IpcError, L1IpcServer } from "./l1-ipc.js";
 import { L1Reconciler, parseCursor } from "./l1-reconciler.js";
-import {
-  L1ServiceManager,
-  ServiceManagerError,
-  type RegisterServiceInput,
-  type UpdateServiceInput,
-} from "./l1-service-manager.js";
-import {
-  getL1StorePath,
-  L1Store,
-  L1StoreError,
-  type RunRecord,
-} from "./l1-store.js";
+import { L1ServiceManager } from "./l1-service-manager.js";
+import { getL1StorePath, L1Store, type RunRecord } from "./l1-store.js";
 import {
   L1TrustMonitor,
   type L1TrustMonitorOptions,
@@ -60,6 +41,7 @@ export interface L1HostOptions {
   readonly maintenanceIntervalMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
   readonly endpointDeps?: DeriveL1EndpointDeps;
+  readonly gatewayOptions?: GatewayLifecycleOptions;
   readonly activityOptions?: Partial<
     Pick<
       L1ActivityManagerOptions,
@@ -74,50 +56,6 @@ export interface L1HostOptions {
   >;
 }
 
-function reqStr(body: Record<string, unknown>, field: string): string {
-  const val = body[field];
-  if (typeof val !== "string" || !val.trim()) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      `Field "${field}" must be a nonempty string.`,
-      400,
-    );
-  }
-  return val;
-}
-
-function optStr(
-  body: Record<string, unknown>,
-  field: string,
-): string | undefined {
-  const val = body[field];
-  if (val === undefined || val === null) return undefined;
-  if (typeof val !== "string") {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      `Field "${field}" must be a string.`,
-      400,
-    );
-  }
-  return val;
-}
-
-function optStrArray(
-  body: Record<string, unknown>,
-  field: string,
-): string[] | undefined {
-  const val = body[field];
-  if (val === undefined) return undefined;
-  if (!Array.isArray(val) || !val.every((v) => typeof v === "string")) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      `Field "${field}" must be a string array.`,
-      400,
-    );
-  }
-  return val;
-}
-
 function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -126,63 +64,8 @@ function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
   return out as Partial<T>;
 }
 
-const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
-  note_conflict: 409,
-  idempotency_conflict: 409,
-  activity_not_found: 404,
-  invalid_input: 400,
-  SERVICE_NOT_FOUND: 404,
-  SERVICE_EXISTS: 409,
-  CIRCUIT_OPEN: 409,
-  TRUST_DENIED: 403,
-  TRUST_UNAVAILABLE: 503,
-  RECONCILING: 503,
-  INVALID_INPUT: 400,
-  ACTIVITY_NOT_FOUND: 404,
-  ATTACHMENT_NOT_FOUND: 404,
-  SINGLETON_FORCE_NEW_REJECTED: 409,
-  ACTIVITY_NOT_RUNNING: 409,
-  SESSION_NOT_RUNNING: 409,
-  NOT_FOUND: 404,
-  CONFLICT: 409,
-  VERSION_CONFLICT: 409,
-  IDEMPOTENCY_CONFLICT: 409,
-};
-
-function mapDomainError(err: unknown): L1IpcError {
-  if (err instanceof L1IpcError) return err;
-  if (
-    err instanceof HandoffNoteError ||
-    err instanceof ServiceManagerError ||
-    err instanceof ActivityManagerError
-  ) {
-    const status = DOMAIN_ERROR_STATUS[err.code] ?? 400;
-    return new L1IpcError(
-      err.code,
-      err.message,
-      status,
-      err.details ? { ...err.details } : undefined,
-    );
-  }
-  if (err instanceof L1StoreError) {
-    return new L1IpcError(
-      err.code,
-      err.message,
-      DOMAIN_ERROR_STATUS[err.code] ?? 400,
-    );
-  }
-  if (err instanceof KernelApiError) {
-    return new L1IpcError(err.code, err.message, err.httpStatus || 502);
-  }
-  return new L1IpcError(
-    "INTERNAL_ERROR",
-    err instanceof Error ? err.message : String(err),
-    500,
-  );
-}
-
 /**
- * Unified L1 host shell runtime aggregating:
+ * Unified L1 host shell composition root aggregating:
  * - Workbench lock & independent L1 SQLite store
  * - L0 `ipab-kernel` Watchdog
  * - Reconciler (Snapshot + Cursor)
@@ -190,7 +73,8 @@ function mapDomainError(err: unknown): L1IpcError {
  * - Service Manager (`systemd`-style)
  * - ActivityManager (headless interactive sessions + LRU + single 5s `session.stop`)
  * - Handoff Note service (version CAS + append-only history)
- * - Local UDS / Windows Named Pipe HTTP/1.1 JSON IPC server (zero TCP, zero Web host)
+ * - Optional isolated GatewayController lifecycle slot (zero TCP by default)
+ * - Semantic HostApi + local UDS / Windows Named Pipe HTTP/1.1 IPC server
  */
 export class L1Host {
   readonly stateDir: string;
@@ -205,6 +89,9 @@ export class L1Host {
   private serviceManager: L1ServiceManager | null = null;
   private activityManager: L1ActivityManager | null = null;
   private handoffNote: L1HandoffNoteService | null = null;
+  private gatewayLifecycle: GatewayLifecycle | null = null;
+  private gatewayInitPromise: Promise<void> | null = null;
+  private hostApi: HostApi | null = null;
   private ipcServer: L1IpcServer | null = null;
   private kernelInfo: KernelInfo | null = null;
   private started = false;
@@ -243,6 +130,17 @@ export class L1Host {
       throw new Error("L1Host has not been started.");
     }
     return this.watchdog.getClient();
+  }
+
+  getHostApi(): HostApi {
+    if (!this.hostApi) {
+      throw new Error("L1Host has not been started.");
+    }
+    return this.hostApi;
+  }
+
+  waitForGatewayInit(): Promise<void> {
+    return this.gatewayInitPromise ?? Promise.resolve();
   }
 
   async start(signal?: AbortSignal): Promise<L1HostStatusResponse> {
@@ -382,17 +280,45 @@ export class L1Host {
       });
       this.lastRecoveredBoot = store.getWorkspace()?.kernelBoot ?? boot;
 
-      this.handoffNote = new L1HandoffNoteService(store);
+      const handoffNote = new L1HandoffNoteService(store);
+      this.handoffNote = handoffNote;
+
+      const gatewayLifecycle = new GatewayLifecycle(
+        this.options.gatewayOptions,
+      );
+      this.gatewayLifecycle = gatewayLifecycle;
+
+      const hostApi = createL1HostApi({
+        getStatus: () => this.getStatus(),
+        requestShutdown: () => {
+          setImmediate(() => {
+            void this.stop();
+          });
+        },
+        isStopping: () => this.isStopping(),
+        getKernelClient: () => this.watchdog!.getClient(),
+        getDeviceId: () => this.kernelInfo!.deviceId,
+        serviceManager,
+        activityManager,
+        handoffNote,
+      });
+      this.hostApi = hostApi;
 
       const ipcServer = new L1IpcServer({
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
-        handler: (method, routePath, body) =>
-          this.dispatchRoute(method, routePath, body),
+        hostApi,
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;
       this.started = true;
+
+      // Isolated gateway initialization runs strictly AFTER local IPC is ready.
+      const gatewayInit = gatewayLifecycle.startAsync(this.stateDir);
+      this.gatewayInitPromise = gatewayInit;
+      if (!this.options.gatewayOptions?.controller) {
+        await gatewayInit;
+      }
 
       const maintenanceIntervalMs =
         this.options.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS;
@@ -432,6 +358,12 @@ export class L1Host {
       watchdog: this.watchdog.getStatus(),
       trustUnavailable: this.trustMonitor?.isTrustUnavailable() ?? false,
       shutdownFence: workspace?.shutdownFence ?? false,
+      gateway: this.gatewayLifecycle?.getStatus() ?? {
+        enabled: null,
+        state: "unavailable",
+        reason: "INITIALIZING",
+        listening: false,
+      },
     };
   }
 
@@ -457,8 +389,8 @@ export class L1Host {
 
   /**
    * Orderly shutdown with shutdown fence:
-   * 1. Persist shutdownFence = true
-   * 2. Close L1 IPC server
+   * 1. Persist shutdownFence = true & abort/stop optional GatewayController
+   * 2. Close L1 IPC server (aborting active streams/SSE with bounded drain)
    * 3. Stop all running services & activities via single 5s L0 `session.stop`
    * 4. Stop TrustMonitor, Reconciler, and Watchdog (L0 process)
    * 5. Close SQLite store & release workbench lock
@@ -631,20 +563,33 @@ export class L1Host {
           // Ignore individual teardown errors so every subsystem still cleans up.
         }
       };
+      if (this.gatewayLifecycle) {
+        const target = this.gatewayLifecycle;
+        this.gatewayLifecycle = null;
+        this.gatewayInitPromise = null;
+        await safeRun(() => target.stop());
+      }
       if (this.bootRecoveryInFlight) {
-        const pendingRecovery = this.bootRecoveryInFlight.promise;
-        await safeRun(() => pendingRecovery);
+        try {
+          await this.bootRecoveryInFlight.promise;
+        } catch {
+          // Ignore teardown recovery errors.
+        }
       }
       this.lastRecoveredBoot = null;
       if (this.maintenanceInFlight) {
-        const pending = this.maintenanceInFlight;
-        await safeRun(() => pending);
+        try {
+          await this.maintenanceInFlight;
+        } catch {
+          // Ignore teardown maintenance errors.
+        }
       }
       if (this.ipcServer) {
         const target = this.ipcServer;
         this.ipcServer = null;
         await safeRun(() => target.stop());
       }
+      this.hostApi = null;
       if (this.serviceManager) {
         const target = this.serviceManager;
         this.serviceManager = null;
@@ -685,205 +630,6 @@ export class L1Host {
       this.resolveStopWaiters();
     }
   }
-
-  private async dispatchRoute(
-    method: string,
-    routePath: string,
-    body: Record<string, unknown>,
-  ): Promise<unknown> {
-    try {
-      if (method === "GET" && routePath === "/v1/host/status") {
-        return this.getStatus();
-      }
-      if (method === "POST" && routePath === "/v1/host/shutdown") {
-        setImmediate(() => {
-          void this.stop();
-        });
-        return { stopping: true };
-      }
-
-      if (method !== "POST") {
-        throw new L1IpcError(
-          "METHOD_NOT_ALLOWED",
-          `Unsupported method ${method} for ${routePath}.`,
-          405,
-        );
-      }
-
-      const svc = this.serviceManager!;
-      const act = this.activityManager!;
-      const note = this.handoffNote!;
-      const client = this.watchdog!.getClient();
-
-      switch (routePath) {
-        // ── Services ──
-        case "/v1/services/register": {
-          const input = {
-            serviceId: reqStr(body, "serviceId"),
-            appCid: reqStr(body, "appCid"),
-            ...compact({
-              argvTemplate: optStrArray(body, "argvTemplate"),
-              restartPolicy: optStr(body, "restartPolicy"),
-              contractVersion: optStr(body, "contractVersion"),
-            }),
-          } as RegisterServiceInput;
-          return svc.register(input);
-        }
-        case "/v1/services/list":
-          return { services: svc.list() };
-        case "/v1/services/inspect":
-          return svc.inspect(reqStr(body, "serviceId"));
-        case "/v1/services/enable":
-          return await svc.enable(reqStr(body, "serviceId"));
-        case "/v1/services/authorize":
-          return await svc.authorize(reqStr(body, "serviceId"));
-        case "/v1/services/disable":
-          return await svc.disable(reqStr(body, "serviceId"));
-        case "/v1/services/start":
-          return await svc.start(reqStr(body, "serviceId"));
-        case "/v1/services/stop":
-          return await svc.stop(reqStr(body, "serviceId"));
-        case "/v1/services/restart":
-          return await svc.restart(reqStr(body, "serviceId"));
-        case "/v1/services/update": {
-          const serviceId = reqStr(body, "serviceId");
-          const patch = compact({
-            appCid: optStr(body, "appCid"),
-            argvTemplate: optStrArray(body, "argvTemplate"),
-            restartPolicy: optStr(body, "restartPolicy"),
-            contractVersion: optStr(body, "contractVersion"),
-          }) as UpdateServiceInput;
-          return svc.update(serviceId, patch);
-        }
-        case "/v1/services/remove":
-          return await svc.remove(reqStr(body, "serviceId"));
-        case "/v1/services/reset-failed":
-          return svc.resetFailed(reqStr(body, "serviceId"));
-
-        // ── Activities ──
-        case "/v1/activities/open": {
-          const openInput = {
-            appCid: reqStr(body, "appCid"),
-            stableAppIdentity: optStr(body, "stableAppIdentity"),
-            targetId: typeof body.targetId === "string" ? body.targetId : null,
-            canonicalTargetIdentity:
-              typeof body.canonicalTargetIdentity === "string"
-                ? body.canonicalTargetIdentity
-                : null,
-            argv: optStrArray(body, "argv"),
-            contractVersion: optStr(body, "contractVersion"),
-            singleton: Boolean(body.singleton),
-            forceNew: Boolean(body.forceNew),
-            participantId: optStr(body, "participantId"),
-            leaseTtlMs:
-              typeof body.leaseTtlMs === "number" ? body.leaseTtlMs : undefined,
-          } as OpenActivityInput;
-          return await act.open(openInput);
-        }
-        case "/v1/activities/list":
-          return { activities: act.list() };
-        case "/v1/activities/inspect":
-          return act.inspect(reqStr(body, "activityId"));
-        case "/v1/activities/attach":
-          return act.attach(
-            reqStr(body, "activityId"),
-            reqStr(body, "participantId"),
-            typeof body.leaseTtlMs === "number" ? body.leaseTtlMs : undefined,
-          );
-        case "/v1/activities/heartbeat":
-          return act.heartbeat(
-            reqStr(body, "attachmentId"),
-            typeof body.leaseTtlMs === "number" ? body.leaseTtlMs : undefined,
-          );
-        case "/v1/activities/detach":
-          return act.detach(reqStr(body, "attachmentId"));
-        case "/v1/activities/suspend":
-          return await act.suspend(reqStr(body, "activityId"));
-        case "/v1/activities/kill":
-          return await act.kill(reqStr(body, "activityId"));
-        case "/v1/activities/request":
-          return await act.request(
-            reqStr(body, "activityId"),
-            body.payload as Payload,
-            typeof body.timeoutMilliseconds === "number"
-              ? body.timeoutMilliseconds
-              : undefined,
-          );
-        case "/v1/activities/notify":
-          await act.notify(reqStr(body, "activityId"), body.payload as Payload);
-          return {};
-        case "/v1/activities/logs":
-          return await act.readLogs(
-            reqStr(body, "activityId"),
-            compact({
-              offset: typeof body.offset === "string" ? body.offset : null,
-              limit: typeof body.limit === "number" ? body.limit : undefined,
-            }) as { offset?: string | null; limit?: number },
-          );
-
-        // ── Handoff Notes ──
-        case "/v1/notes/get":
-          return note.get(reqStr(body, "activityId"));
-        case "/v1/notes/set": {
-          const activityId = reqStr(body, "activityId");
-          const operationId = reqStr(body, "operationId");
-          const expectedVersion =
-            typeof body.expectedVersion === "number"
-              ? body.expectedVersion
-              : -1;
-          const text =
-            body.text === null
-              ? null
-              : typeof body.text === "string"
-                ? body.text
-                : (() => {
-                    throw new L1IpcError(
-                      "INVALID_INPUT",
-                      'Field "text" must be a string or null.',
-                      400,
-                    );
-                  })();
-          const author = optStr(body, "author");
-          return note.set(
-            activityId,
-            expectedVersion,
-            text,
-            operationId,
-            author,
-          );
-        }
-        case "/v1/notes/history":
-          return { entries: note.history(reqStr(body, "activityId")) };
-
-        // ── Trust ──
-        case "/v1/trust/inspect":
-          return await client.trust.inspect();
-        case "/v1/trust/evaluate": {
-          const appCid = reqStr(body, "appCid");
-          const deviceId =
-            optStr(body, "deviceId") ?? this.kernelInfo!.deviceId;
-          return await client.trust.evaluate({ appCid, deviceId });
-        }
-        case "/v1/trust/list":
-          return await client.trust.list(body as unknown as TrustListRequest);
-        case "/v1/trust/install":
-          return await client.trust.install(
-            body as unknown as TrustInstallRequest,
-          );
-        case "/v1/trust/apply":
-          return await client.trust.apply(body as unknown as TrustApplyRequest);
-
-        default:
-          throw new L1IpcError(
-            "NOT_FOUND",
-            `Unknown L1 IPC route "${routePath}".`,
-            404,
-          );
-      }
-    } catch (err) {
-      throw mapDomainError(err);
-    }
-  }
 }
 
 /**
@@ -913,12 +659,13 @@ export async function withL1HostClient<T>(
   options: L1HostOptions,
   fn: (client: L1IpcClient) => Promise<T>,
 ): Promise<T> {
-  const existingClient = new L1IpcClient({
-    stateDir: options.stateDir,
-    ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
-  });
+  let existingClient: L1IpcClient | null = null;
   let connected = false;
   try {
+    existingClient = new L1IpcClient({
+      stateDir: options.stateDir,
+      ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
+    });
     await existingClient.hostStatus({ signal: AbortSignal.timeout(1_500) });
     connected = true;
   } catch (err) {
@@ -926,7 +673,7 @@ export async function withL1HostClient<T>(
       throw err;
     }
   }
-  if (connected) {
+  if (connected && existingClient) {
     return await fn(existingClient);
   }
 

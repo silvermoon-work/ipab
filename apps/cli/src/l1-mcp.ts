@@ -1,18 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { KernelClient } from "@ipab/kernel-client";
 import { z } from "zod";
 import { fsLs, fsStat, parseKernelTarget } from "./kernel-content.js";
-import type { DeriveL1EndpointDeps } from "./l1-endpoint.js";
-import { withL1HostClient } from "./l1-host.js";
-import type { L1IpcClient } from "./l1-ipc.js";
+import {
+  withWorkbench,
+  type WorkbenchClient,
+  type WorkbenchConnectionOptions,
+  type WorkbenchTarget,
+} from "./workbench-client.js";
 
 export interface CreateL1McpServerOptions {
-  readonly l1Client: L1IpcClient;
-  readonly withKernel?: <T>(
-    fn: (client: KernelClient) => Promise<T>,
-  ) => Promise<T>;
+  readonly client: WorkbenchClient;
 }
 
 function jsonToolResult(data: unknown): {
@@ -24,13 +23,13 @@ function jsonToolResult(data: unknown): {
 }
 
 /**
- * Create the 0.3.0 MCP control shell backed exclusively by L1 IPC (`L1IpcClient`)
- * and L0 `kernel-content` (zero 0.2.x legacy routes, zero TCP/Web host).
+ * Create the 0.3.0 MCP control shell backed exclusively by a single `WorkbenchClient`
+ * (all 18 tools unconditionally registered, zero raw KernelClient escape hatch).
  */
 export function createL1McpServer(
   options: CreateL1McpServerOptions,
 ): McpServer {
-  const { l1Client, withKernel } = options;
+  const { client } = options;
   const server = new McpServer({
     name: "ipab-l1-host",
     version: "0.3.0",
@@ -41,7 +40,7 @@ export function createL1McpServer(
     {
       description: "Inspect L1 host shell and L0 kernel watchdog status.",
     },
-    async () => jsonToolResult(await l1Client.hostStatus()),
+    async () => jsonToolResult(await client.hostStatus()),
   );
 
   server.registerTool(
@@ -50,7 +49,7 @@ export function createL1McpServer(
       description:
         "List registered resident services and their runtime states.",
     },
-    async () => jsonToolResult(await l1Client.serviceList()),
+    async () => jsonToolResult(await client.serviceList()),
   );
 
   server.registerTool(
@@ -60,7 +59,7 @@ export function createL1McpServer(
       inputSchema: { serviceId: z.string().min(1) },
     },
     async ({ serviceId }) =>
-      jsonToolResult(await l1Client.serviceInspect(serviceId)),
+      jsonToolResult(await client.serviceInspect(serviceId)),
   );
 
   server.registerTool(
@@ -71,7 +70,7 @@ export function createL1McpServer(
       inputSchema: { serviceId: z.string().min(1) },
     },
     async ({ serviceId }) =>
-      jsonToolResult(await l1Client.serviceAuthorize(serviceId)),
+      jsonToolResult(await client.serviceAuthorize(serviceId)),
   );
 
   server.registerTool(
@@ -82,7 +81,7 @@ export function createL1McpServer(
       inputSchema: { serviceId: z.string().min(1) },
     },
     async ({ serviceId }) =>
-      jsonToolResult(await l1Client.serviceStart(serviceId)),
+      jsonToolResult(await client.serviceStart(serviceId)),
   );
 
   server.registerTool(
@@ -93,7 +92,7 @@ export function createL1McpServer(
       inputSchema: { serviceId: z.string().min(1) },
     },
     async ({ serviceId }) =>
-      jsonToolResult(await l1Client.serviceStop(serviceId)),
+      jsonToolResult(await client.serviceStop(serviceId)),
   );
 
   server.registerTool(
@@ -101,7 +100,7 @@ export function createL1McpServer(
     {
       description: "List interactive activities and their active attachments.",
     },
-    async () => jsonToolResult(await l1Client.activityList()),
+    async () => jsonToolResult(await client.activityList()),
   );
 
   server.registerTool(
@@ -111,7 +110,7 @@ export function createL1McpServer(
       inputSchema: { activityId: z.string().min(1) },
     },
     async ({ activityId }) =>
-      jsonToolResult(await l1Client.activityInspect(activityId)),
+      jsonToolResult(await client.activityInspect(activityId)),
   );
 
   server.registerTool(
@@ -129,7 +128,7 @@ export function createL1McpServer(
     },
     async (args) =>
       jsonToolResult(
-        await l1Client.activityOpen({
+        await client.activityOpen({
           appCid: args.appCid,
           ...(args.targetId !== undefined ? { targetId: args.targetId } : {}),
           ...(args.singleton !== undefined
@@ -151,7 +150,7 @@ export function createL1McpServer(
       inputSchema: { activityId: z.string().min(1) },
     },
     async ({ activityId }) =>
-      jsonToolResult(await l1Client.activitySuspend(activityId)),
+      jsonToolResult(await client.activitySuspend(activityId)),
   );
 
   server.registerTool(
@@ -161,7 +160,7 @@ export function createL1McpServer(
       inputSchema: { activityId: z.string().min(1) },
     },
     async ({ activityId }) =>
-      jsonToolResult(await l1Client.activityKill(activityId)),
+      jsonToolResult(await client.activityKill(activityId)),
   );
 
   server.registerTool(
@@ -170,8 +169,7 @@ export function createL1McpServer(
       description: "Read the current versioned handoff note for an activity.",
       inputSchema: { activityId: z.string().min(1) },
     },
-    async ({ activityId }) =>
-      jsonToolResult(await l1Client.noteGet(activityId)),
+    async ({ activityId }) => jsonToolResult(await client.noteGet(activityId)),
   );
 
   server.registerTool(
@@ -189,7 +187,7 @@ export function createL1McpServer(
     },
     async (args) =>
       jsonToolResult(
-        await l1Client.noteSet({
+        await client.noteSet({
           activityId: args.activityId,
           expectedVersion: args.expectedVersion,
           text: args.text,
@@ -206,7 +204,7 @@ export function createL1McpServer(
       inputSchema: { activityId: z.string().min(1) },
     },
     async ({ activityId }) =>
-      jsonToolResult(await l1Client.noteHistory(activityId)),
+      jsonToolResult(await client.noteHistory(activityId)),
   );
 
   server.registerTool(
@@ -214,7 +212,7 @@ export function createL1McpServer(
     {
       description: "Inspect the L0 trust authority state.",
     },
-    async () => jsonToolResult(await l1Client.trustInspect()),
+    async () => jsonToolResult(await client.trustInspect()),
   );
 
   server.registerTool(
@@ -229,94 +227,178 @@ export function createL1McpServer(
     },
     async ({ appCid, deviceId }) =>
       jsonToolResult(
-        await l1Client.trustEvaluate({
+        await client.trustEvaluate({
           appCid,
           ...(deviceId !== undefined ? { deviceId } : {}),
         }),
       ),
   );
 
-  if (withKernel) {
-    server.registerTool(
-      "fs_ls",
-      {
-        description: "List entries at a path in the local IPAB content tree.",
-        inputSchema: {
-          target: z.string().optional(),
-          all: z.boolean().optional(),
-          recursive: z.boolean().optional(),
-        },
+  server.registerTool(
+    "fs_ls",
+    {
+      description: "List entries at a path in the IPAB content tree.",
+      inputSchema: {
+        target: z.string().optional(),
+        all: z.boolean().optional(),
+        recursive: z.boolean().optional(),
       },
-      async ({ target, all, recursive }) => {
-        const parsedTarget = parseKernelTarget(target, {
-          allowRoot: true,
-          allowEmpty: true,
-        });
-        const entries = await withKernel((client) =>
-          fsLs(client, parsedTarget, {
-            all: Boolean(all),
-            recursive: Boolean(recursive),
-          }),
-        );
-        return jsonToolResult({ entries });
-      },
-    );
+    },
+    async ({ target, all, recursive }) => {
+      const parsedTarget = parseKernelTarget(target, {
+        allowRoot: true,
+        allowEmpty: true,
+      });
+      const entries = await fsLs(client, parsedTarget, {
+        all: Boolean(all),
+        recursive: Boolean(recursive),
+      });
+      return jsonToolResult({ entries });
+    },
+  );
 
-    server.registerTool(
-      "fs_stat",
-      {
-        description:
-          "Inspect metadata of a path or CID in the IPAB content tree.",
-        inputSchema: {
-          target: z.string().optional(),
-        },
+  server.registerTool(
+    "fs_stat",
+    {
+      description:
+        "Inspect metadata of a path or CID in the IPAB content tree.",
+      inputSchema: {
+        target: z.string().optional(),
       },
-      async ({ target }) => {
-        const parsedTarget = parseKernelTarget(target, {
-          allowRoot: true,
-          allowEmpty: true,
-        });
-        const stat = await withKernel((client) => fsStat(client, parsedTarget));
-        return jsonToolResult(stat);
-      },
-    );
-  }
+    },
+    async ({ target }) => {
+      const parsedTarget = parseKernelTarget(target, {
+        allowRoot: true,
+        allowEmpty: true,
+      });
+      const stat = await fsStat(client, parsedTarget);
+      return jsonToolResult(stat);
+    },
+  );
 
   return server;
 }
 
-/**
- * Run the stdio MCP server connected to the L1 host IPC endpoint.
- */
-export async function runL1McpStdio(options: {
-  readonly stateDir: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly endpointDeps?: DeriveL1EndpointDeps;
-  readonly withKernel?: <T>(
-    fn: (client: KernelClient) => Promise<T>,
-  ) => Promise<T>;
+export interface McpStdinStream {
+  once(event: "end" | "close", listener: () => void): unknown;
+  off(event: "end" | "close", listener: () => void): unknown;
+  readonly readableEnded?: boolean;
+  readonly destroyed?: boolean;
+}
+
+export interface RunL1McpStdioOptions {
+  readonly target: WorkbenchTarget;
+  readonly workbenchOptions?: WorkbenchConnectionOptions;
   readonly transport?: Transport;
-}): Promise<void> {
-  await withL1HostClient(
-    {
-      stateDir: options.stateDir,
-      ...(options.env ? { env: options.env } : {}),
-      ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
-    },
-    async (l1Client) => {
-      const server = createL1McpServer({
-        l1Client,
-        ...(options.withKernel ? { withKernel: options.withKernel } : {}),
-      });
+  readonly stdin?: McpStdinStream;
+  readonly closeTimeoutMs?: number;
+  readonly withWorkbenchFn?: typeof withWorkbench;
+}
+
+/**
+ * Run the stdio MCP server holding a single `WorkbenchClient` scope from before
+ * `server.connect` until stdin EOF, transport close, or error (including close races).
+ */
+export async function runL1McpStdio(
+  options: RunL1McpStdioOptions,
+): Promise<void> {
+  const openScope = options.withWorkbenchFn ?? withWorkbench;
+  const closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
+  await openScope(
+    options.target,
+    "ensure",
+    async (client) => {
+      const server = createL1McpServer({ client });
       const transport = options.transport ?? new StdioServerTransport();
-      await server.connect(transport);
-      await new Promise<void>((resolve) => {
-        const prevOnClose = transport.onclose;
-        transport.onclose = () => {
-          prevOnClose?.();
-          resolve();
-        };
+      const stdinStream: McpStdinStream | undefined =
+        options.stdin ?? (options.transport ? undefined : process.stdin);
+
+      const prevTransportOnClose = transport.onclose;
+      const prevTransportOnError = transport.onerror;
+      let prevCloseCalled = false;
+      const notifyPrevClose = () => {
+        if (prevCloseCalled) return;
+        prevCloseCalled = true;
+        prevTransportOnClose?.();
+      };
+
+      let closed = false;
+      let resolveClosed: (() => void) | null = null;
+      const donePromise = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
       });
+      const markDone = () => {
+        if (closed) return;
+        closed = true;
+        notifyPrevClose();
+        resolveClosed?.();
+      };
+
+      const prevServerOnClose = server.server.onclose;
+      server.server.onclose = () => {
+        prevServerOnClose?.();
+        markDone();
+      };
+      const prevServerOnError = server.server.onerror;
+      server.server.onerror = (err) => {
+        prevServerOnError?.(err);
+        markDone();
+      };
+
+      transport.onclose = () => {
+        markDone();
+      };
+      transport.onerror = (err) => {
+        prevTransportOnError?.(err);
+        markDone();
+      };
+
+      if (stdinStream) {
+        stdinStream.once("end", markDone);
+        stdinStream.once("close", markDone);
+        if (stdinStream.readableEnded || stdinStream.destroyed) {
+          markDone();
+        }
+      }
+
+      const isClosed = () => closed;
+      try {
+        await server.connect(transport);
+        const connectedOnClose = transport.onclose;
+        transport.onclose = () => {
+          connectedOnClose();
+          markDone();
+        };
+        const connectedOnError = transport.onerror;
+        transport.onerror = (err) => {
+          connectedOnError(err);
+          markDone();
+        };
+        if (
+          stdinStream &&
+          (stdinStream.readableEnded || stdinStream.destroyed)
+        ) {
+          markDone();
+        }
+        if (!isClosed()) {
+          await donePromise;
+        }
+      } finally {
+        if (stdinStream) {
+          stdinStream.off("end", markDone);
+          stdinStream.off("close", markDone);
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          server.close().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, closeTimeoutMs);
+            timer.unref();
+          }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+      }
     },
+    options.workbenchOptions,
   );
 }

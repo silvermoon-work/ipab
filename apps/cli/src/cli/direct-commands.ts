@@ -6,9 +6,11 @@ import {
   configKey,
   effectiveConfig,
   parseValue,
+  readBundleConfig,
   readUserConfig,
-  writeUserConfig,
+  updateUserConfigKey,
 } from "../config.js";
+import { HostError } from "../host-error.js";
 import {
   bundleImportKernel,
   bundleInspectKernel,
@@ -34,9 +36,20 @@ function looksLikeLocalPath(target: string): boolean {
 export async function runDirectCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
-  const { parsed, io, env, stateDir, emit, withKernel, first, second } = ctx;
+  const {
+    parsed,
+    io,
+    env,
+    target,
+    resolveLocalStateDir,
+    emit,
+    withWorkbench,
+    first,
+    second,
+  } = ctx;
 
   if (parsed.path === "doctor") {
+    const stateDir = resolveLocalStateDir();
     const { doctorDevice, doctorText } = await import("../doctor.js");
     const result = await doctorDevice(stateDir, env, {
       fix: Boolean(parsed.options.fix),
@@ -49,9 +62,10 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "bundle build") {
+    const stateDir = resolveLocalStateDir();
     const { buildBundle } = await import("../authoring.js");
-    const userConfig = await readUserConfig(stateDir);
-    const items = effectiveConfig(userConfig, parsed.flags, env);
+    const bundleConfig = await readBundleConfig(stateDir);
+    const items = effectiveConfig(bundleConfig, parsed.flags, env);
     const defaultOutputDir = String(
       items.find((i) => i.key === "bundle.outputDir")?.value ?? "dist",
     );
@@ -73,31 +87,58 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "bundle assemble") {
-    const { assembleBundle } = await import("../assembly.js");
-    const userConfig = await readUserConfig(stateDir);
-    const items = effectiveConfig(userConfig, parsed.flags, env);
-    const defaultOutputDir = String(
-      items.find((i) => i.key === "bundle.outputDir")?.value ?? "dist",
-    );
-    const built = await assembleBundle(first ?? ".", {
-      ...(typeof parsed.options.output === "string"
-        ? { output: parsed.options.output }
-        : {}),
-      outputDir:
-        typeof parsed.options["output-dir"] === "string"
-          ? parsed.options["output-dir"]
-          : defaultOutputDir,
-      replace: Boolean(parsed.options.replace),
-    });
     if (parsed.options["no-import"]) {
+      const stateDir = resolveLocalStateDir();
+      const { assembleBundle } = await import("../assembly.js");
+      const bundleConfig = await readBundleConfig(stateDir);
+      const items = effectiveConfig(bundleConfig, parsed.flags, env);
+      const defaultOutputDir = String(
+        items.find((i) => i.key === "bundle.outputDir")?.value ?? "dist",
+      );
+      const built = await assembleBundle(first ?? ".", {
+        ...(typeof parsed.options.output === "string"
+          ? { output: parsed.options.output }
+          : {}),
+        outputDir:
+          typeof parsed.options["output-dir"] === "string"
+            ? parsed.options["output-dir"]
+            : defaultOutputDir,
+        replace: Boolean(parsed.options.replace),
+      });
       emit(
         built,
         `Assembled ${built.kind} (${built.cid}) → ${built.output} (${storageBytes(built.bytes)})`,
       );
       return 0;
     }
-    const imported = await withKernel((client) =>
-      bundleImportKernel(client, built.output),
+
+    const { built, imported } = await withWorkbench(
+      "ensure",
+      async (client) => {
+        const { assembleBundle } = await import("../assembly.js");
+        const defaultOutputDir =
+          target.kind === "local"
+            ? String(
+                effectiveConfig(
+                  await readBundleConfig(target.stateDir),
+                  parsed.flags,
+                  env,
+                ).find((i) => i.key === "bundle.outputDir")?.value ?? "dist",
+              )
+            : (env.IPAB_BUNDLE_OUTPUT_DIR ?? "dist");
+        const assembled = await assembleBundle(first ?? ".", {
+          ...(typeof parsed.options.output === "string"
+            ? { output: parsed.options.output }
+            : {}),
+          outputDir:
+            typeof parsed.options["output-dir"] === "string"
+              ? parsed.options["output-dir"]
+              : defaultOutputDir,
+          replace: Boolean(parsed.options.replace),
+        });
+        const imp = await bundleImportKernel(client, assembled.output);
+        return { built: assembled, imported: imp };
+      },
     );
     emit(
       { ...built, imported },
@@ -107,10 +148,19 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "bundle inspect") {
-    const target = first!;
-    if (looksLikeLocalPath(target)) {
+    const inspectTarget = first!;
+    if (looksLikeLocalPath(inspectTarget)) {
+      if (target.kind === "remote") {
+        throw new HostError(
+          `Inspecting local path "${inspectTarget}" is local-only and cannot be used with --remote "${target.name}".`,
+          1,
+          "LOCAL_ONLY",
+          "target",
+          { targetKind: "remote", name: target.name, command: parsed.path },
+        );
+      }
       const { inspectBundle } = await import("../authoring.js");
-      const result = await inspectBundle(target);
+      const result = await inspectBundle(inspectTarget);
       emit(
         result,
         [
@@ -129,11 +179,11 @@ export async function runDirectCommand(
       );
       return 0;
     }
-    const kernelTarget = parseKernelTarget(target, {
+    const kernelTarget = parseKernelTarget(inspectTarget, {
       allowRoot: true,
       allowEmpty: false,
     });
-    const result = await withKernel((client) =>
+    const result = await withWorkbench("ensure", (client) =>
       bundleInspectKernel(client, kernelTarget),
     );
     emit(
@@ -156,7 +206,7 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "bundle import") {
-    const result = await withKernel((client) =>
+    const result = await withWorkbench("ensure", (client) =>
       bundleImportKernel(client, first!),
     );
     emit(
@@ -167,6 +217,7 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "config list") {
+    const stateDir = resolveLocalStateDir();
     const userConfig = await readUserConfig(stateDir);
     const items = effectiveConfig(userConfig, parsed.flags, env);
     emit(
@@ -185,6 +236,7 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "config get") {
+    const stateDir = resolveLocalStateDir();
     const key = configKey(first!);
     const userConfig = await readUserConfig(stateDir);
     const items = effectiveConfig(userConfig, parsed.flags, env);
@@ -197,11 +249,10 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "config set") {
+    const stateDir = resolveLocalStateDir();
     const key = configKey(first!);
     const parsedVal = parseValue(key, second!, true);
-    const userConfig = await readUserConfig(stateDir);
-    userConfig[key] = parsedVal;
-    await writeUserConfig(stateDir, userConfig);
+    await updateUserConfigKey(stateDir, key, parsedVal);
     emit(
       { key, value: parsedVal },
       `${key} = ${parsedVal === null ? "null" : String(parsedVal)}`,
@@ -210,10 +261,9 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "config unset") {
+    const stateDir = resolveLocalStateDir();
     const key = configKey(first!);
-    const userConfig = await readUserConfig(stateDir);
-    delete userConfig[key];
-    await writeUserConfig(stateDir, userConfig);
+    await updateUserConfigKey(stateDir, key, undefined);
     emit({ key, unset: true }, `Unset ${key}`);
     return 0;
   }

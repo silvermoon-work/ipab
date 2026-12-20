@@ -1,6 +1,9 @@
-import { createReadStream } from "node:fs";
-import { lstat, mkdir, open, readdir } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { link, lstat, mkdir, readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import type { Readable } from "node:stream";
 import {
   blockLength,
   createWriter,
@@ -10,13 +13,25 @@ import { CarBlockIterator } from "@ipld/car/iterator";
 import * as dagPb from "@ipld/dag-pb";
 import {
   KernelApiError,
+  type Availability,
   type ByteRange,
   type Condition,
+  type ContentCommitRequest,
+  type ContentCommitResponse,
+  type ContentInspectRequest,
+  type ContentListRequest,
+  type ContentProbeRequest,
+  type DownloadCarOptions,
+  type DownloadCarResult,
+  type DownloadFileOptions,
+  type DownloadFileResult,
   type Entry,
   type Inspection,
   type KernelClient,
   type Manifest,
   type NodeKind,
+  type Page,
+  type Receipt,
   type Target,
 } from "@ipab/kernel-client";
 import { openBundle, type EntryValidation } from "@ipab/bundle";
@@ -64,6 +79,40 @@ const MAX_SEGMENT_BYTES = 255;
 
 export interface KernelContentOptions {
   readonly signal?: AbortSignal;
+}
+
+/**
+ * Narrow content-plane client interface satisfied by both `WorkbenchClient` and `KernelClient`.
+ */
+export interface ContentClient {
+  readonly content: {
+    readonly inspect: (
+      req: ContentInspectRequest,
+      options?: KernelContentOptions,
+    ) => Promise<Inspection>;
+    readonly list: (
+      req: ContentListRequest,
+      options?: KernelContentOptions,
+    ) => Promise<Page>;
+    readonly probe: (
+      req: ContentProbeRequest,
+      options?: KernelContentOptions,
+    ) => Promise<Availability>;
+    readonly commit: (
+      req: ContentCommitRequest,
+      options?: KernelContentOptions,
+    ) => Promise<ContentCommitResponse>;
+  };
+  uploadFile(
+    source: Readable | Buffer | Uint8Array,
+    options?: KernelContentOptions,
+  ): Promise<Receipt>;
+  uploadCar(
+    source: Readable | Buffer | Uint8Array,
+    options?: KernelContentOptions,
+  ): Promise<Receipt>;
+  downloadFile(options: DownloadFileOptions): Promise<DownloadFileResult>;
+  downloadCar(options: DownloadCarOptions): Promise<DownloadCarResult>;
 }
 
 export interface ProbeUploadResult {
@@ -173,6 +222,11 @@ export function mapKernelError(cause: unknown, context?: string): never {
   if (cause instanceof HostError) throw cause;
   if (cause instanceof KernelApiError) {
     const prefix = context ? `${context}: ` : "";
+    const meta: Record<string, unknown> = {
+      status: cause.httpStatus,
+      kernelCode: cause.code,
+      detail: cause.detail,
+    };
     if (
       cause.code === "content.headConflict" ||
       cause.code === "content.pathConflict"
@@ -187,6 +241,8 @@ export function mapKernelError(cause: unknown, context?: string): never {
         `${prefix}CAS conflict (${cause.code}): ${cause.message}${detailText}`,
         1,
         "CONFLICT",
+        "state",
+        meta,
       );
     }
     if (cause.code === "content.notFound") {
@@ -194,6 +250,8 @@ export function mapKernelError(cause: unknown, context?: string): never {
         `${prefix}Not found: ${cause.message}`,
         1,
         "NOT_FOUND",
+        "state",
+        meta,
       );
     }
     if (cause.code === "content.wrongKind") {
@@ -201,12 +259,16 @@ export function mapKernelError(cause: unknown, context?: string): never {
         `${prefix}Wrong node kind: ${cause.message}`,
         1,
         "WRONG_KIND",
+        "state",
+        meta,
       );
     }
     throw new HostError(
       `${prefix}${cause.code}: ${cause.message}`,
       1,
       cause.code,
+      "state",
+      meta,
     );
   }
   throw cause;
@@ -351,7 +413,7 @@ function dagPbChildren(cid: CID, bytes: Uint8Array): CID[] {
  * local Bundle CARs) are automatically excluded.
  */
 export async function uploadCarWithProbe(
-  client: KernelClient,
+  client: ContentClient,
   rootCidInput: CID,
   blocks: ReadonlyMap<string, Uint8Array>,
   options: KernelContentOptions = {},
@@ -656,7 +718,7 @@ async function buildDirectoryBlocks(
 // ── fs ls / stat / cat / get / set / rm ───────────────────────────────────────
 
 export async function fsLs(
-  client: KernelClient,
+  client: ContentClient,
   target: Target,
   options: KernelContentOptions & {
     readonly all?: boolean;
@@ -788,7 +850,7 @@ function inspectionToStat(
 }
 
 export async function fsStat(
-  client: KernelClient,
+  client: ContentClient,
   target: Target,
   options: KernelContentOptions = {},
 ): Promise<KernelFsStatResult> {
@@ -802,7 +864,7 @@ export async function fsStat(
 }
 
 export async function fsCat(
-  client: KernelClient,
+  client: ContentClient,
   target: Target,
   options: KernelContentOptions & {
     readonly entry?: boolean;
@@ -1031,8 +1093,51 @@ function extractUnixfsDirectoryFiles(
   return files;
 }
 
+async function commitExclusiveTempFile(
+  tempPath: string,
+  destination: string,
+): Promise<void> {
+  try {
+    // Hard-link fails with EEXIST atomically if destination already exists on both POSIX and Windows.
+    await link(tempPath, destination);
+    await unlink(tempPath).catch(() => {});
+  } catch (cause) {
+    if (nodeError(cause, "EEXIST")) {
+      throw new HostError(
+        `Download destination already exists: ${destination}`,
+        1,
+        "DESTINATION_EXISTS",
+      );
+    }
+    // Fallback if filesystem doesn't support hard links (EXDEV/EPERM/ENOTSUP): verify absence then rename.
+    if (
+      nodeError(cause, "EPERM") ||
+      nodeError(cause, "ENOTSUP") ||
+      nodeError(cause, "EXDEV")
+    ) {
+      let exists = false;
+      try {
+        await lstat(destination);
+        exists = true;
+      } catch (statErr) {
+        if (!nodeError(statErr, "ENOENT")) throw statErr;
+      }
+      if (exists) {
+        throw new HostError(
+          `Download destination already exists: ${destination}`,
+          1,
+          "DESTINATION_EXISTS",
+        );
+      }
+      await rename(tempPath, destination);
+      return;
+    }
+    throw cause;
+  }
+}
+
 export async function fsGet(
-  client: KernelClient,
+  client: ContentClient,
   target: Target,
   options: KernelContentOptions & { readonly output?: string } = {},
 ): Promise<KernelFsGetResult> {
@@ -1046,29 +1151,61 @@ export async function fsGet(
         options.output ?? deriveSingleFileName(target.path, inspection.cid),
       );
       await assertNoSymlinkAncestors(destination, true);
-      await mkdir(dirname(destination), { recursive: true });
+      // Fast-fail before streaming if destination already exists.
+      try {
+        await lstat(destination);
+        throw new HostError(
+          `Download destination already exists: ${destination}`,
+          1,
+          "DESTINATION_EXISTS",
+        );
+      } catch (statErr) {
+        if (!nodeError(statErr, "ENOENT")) throw statErr;
+      }
+
+      const parentDir = dirname(destination);
+      await mkdir(parentDir, { recursive: true });
+      const tempPath = join(
+        parentDir,
+        `.ipab-get-${String(process.pid)}-${randomBytes(6).toString("hex")}.part`,
+      );
+
       const download = await client.downloadFile({
         target: { root: inspection.cid, path: "/" },
         ...(options.signal ? { signal: options.signal } : {}),
       });
-      const bytes = await readStreamToBuffer(download.stream, options.signal);
-      let handle;
+
+      let bytesWritten = 0;
+      const writer = createWriteStream(tempPath, { flags: "wx" });
       try {
-        handle = await open(destination, "wx");
-      } catch (cause) {
-        if (nodeError(cause, "EEXIST")) {
+        await pipeline(
+          async function* () {
+            for await (const chunk of download.stream) {
+              options.signal?.throwIfAborted();
+              const buf =
+                chunk instanceof Uint8Array
+                  ? chunk
+                  : Buffer.from(chunk as string);
+              bytesWritten += buf.byteLength;
+              yield buf;
+            }
+          },
+          writer,
+          ...(options.signal ? [{ signal: options.signal }] : []),
+        );
+        if (bytesWritten !== download.contentLength) {
           throw new HostError(
-            `Download destination already exists: ${destination}`,
+            `Incomplete file download: expected ${String(download.contentLength)} bytes, received ${String(bytesWritten)}.`,
             1,
-            "DESTINATION_EXISTS",
+            "INCOMPLETE_DOWNLOAD",
           );
         }
-        throw cause;
-      }
-      try {
-        await handle.writeFile(bytes);
-      } finally {
-        await handle.close();
+        await commitExclusiveTempFile(tempPath, destination);
+      } catch (err) {
+        download.stream.destroy();
+        writer.destroy();
+        await unlink(tempPath).catch(() => {});
+        throw err;
       }
       return {
         rootCid: inspection.rootCid,
@@ -1076,7 +1213,7 @@ export async function fsGet(
         kind,
         destination,
         filesWritten: 1,
-        bytesWritten: bytes.byteLength,
+        bytesWritten,
       };
     }
 
@@ -1123,7 +1260,7 @@ export async function fsGet(
 }
 
 async function resolveAndUploadSource(
-  client: KernelClient,
+  client: ContentClient,
   source: string,
   options: KernelContentOptions = {},
 ): Promise<{ cid: string; upload: ProbeUploadResult | null }> {
@@ -1210,7 +1347,7 @@ async function resolveAndUploadSource(
 }
 
 export async function fsSet(
-  client: KernelClient,
+  client: ContentClient,
   rawPath: string,
   source: string,
   options: KernelContentOptions & {
@@ -1258,7 +1395,7 @@ export async function fsSet(
 }
 
 export async function fsRm(
-  client: KernelClient,
+  client: ContentClient,
   rawPath: string,
   options: KernelContentOptions & {
     readonly expect?: string;
@@ -1297,7 +1434,7 @@ export async function fsRm(
 // ── bundle inspect / import on kernel ─────────────────────────────────────────
 
 export async function bundleInspectKernel(
-  client: KernelClient,
+  client: ContentClient,
   target: Target,
   options: KernelContentOptions = {},
 ): Promise<InspectResult> {
@@ -1343,7 +1480,7 @@ export async function bundleInspectKernel(
 }
 
 export async function bundleImportKernel(
-  client: KernelClient,
+  client: ContentClient,
   source: string,
   options: KernelContentOptions = {},
 ): Promise<ImportResult> {
@@ -1437,7 +1574,7 @@ function assertCatalogSegment(name: string, label: string): string {
 }
 
 export async function appList(
-  client: KernelClient,
+  client: ContentClient,
   options: KernelContentOptions = {},
 ): Promise<readonly KernelAppSummary[]> {
   let listing: KernelFsListResult;
@@ -1471,7 +1608,7 @@ export async function appList(
 }
 
 export async function appInspect(
-  client: KernelClient,
+  client: ContentClient,
   ref: string,
   options: KernelContentOptions = {},
 ): Promise<KernelAppDetail> {
@@ -1543,7 +1680,7 @@ export async function appInspect(
 }
 
 export async function appSet(
-  client: KernelClient,
+  client: ContentClient,
   name: string,
   source: string,
   options: KernelContentOptions & {
@@ -1557,7 +1694,7 @@ export async function appSet(
 }
 
 export async function appRm(
-  client: KernelClient,
+  client: ContentClient,
   name: string,
   options: KernelContentOptions & {
     readonly expect?: string;
@@ -1569,7 +1706,7 @@ export async function appRm(
 }
 
 export async function bindingList(
-  client: KernelClient,
+  client: ContentClient,
   options: KernelContentOptions = {},
 ): Promise<readonly KernelBindingSummary[]> {
   let listing: KernelFsListResult;
@@ -1595,7 +1732,7 @@ export async function bindingList(
 }
 
 export async function bindingInspect(
-  client: KernelClient,
+  client: ContentClient,
   schemaCidInput: string,
   options: KernelContentOptions = {},
 ): Promise<KernelBindingSummary> {
@@ -1611,7 +1748,7 @@ export async function bindingInspect(
 }
 
 export async function bindingSet(
-  client: KernelClient,
+  client: ContentClient,
   schemaCidInput: string,
   appRef: string,
   options: KernelContentOptions & {
@@ -1648,7 +1785,7 @@ export async function bindingSet(
 }
 
 export async function bindingRm(
-  client: KernelClient,
+  client: ContentClient,
   schemaCidInput: string,
   options: KernelContentOptions & {
     readonly expect?: string;
@@ -1660,7 +1797,7 @@ export async function bindingRm(
 }
 
 export async function bindingResolve(
-  client: KernelClient,
+  client: ContentClient,
   targetOrSchemaCid: string,
   options: KernelContentOptions = {},
 ): Promise<KernelBindingResolution> {

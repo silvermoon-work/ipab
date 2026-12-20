@@ -1,0 +1,455 @@
+import { createHash } from "node:crypto";
+import http from "node:http";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import {
+  computeSidHash,
+  computeStateHash,
+  KernelApiError,
+  type KernelClient,
+} from "@ipab/kernel-client";
+import { describe, expect, it, vi } from "vitest";
+import { fsGet, type ContentClient } from "../src/kernel-content.js";
+import {
+  deriveL1Endpoint,
+  type DeriveL1EndpointDeps,
+} from "../src/l1-endpoint.js";
+import { createL1HostApi } from "../src/l1-host-api.js";
+import { parseContentTargetQuery } from "../src/l1-ipc-stream.js";
+import { L1IpcClient, L1IpcServer } from "../src/l1-ipc.js";
+
+const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
+  process.platform === "win32"
+    ? {
+        deriveKernelEndpointFn: (dir) =>
+          `\\\\.\\pipe\\ipab-${computeSidHash("test-sid")}-${computeStateHash(dir)}`,
+        canonicalize: (dir) => dir,
+      }
+    : undefined;
+
+function sha256(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+async function drainReadable(stream: Readable): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.from(chunk as Uint8Array));
+  }
+  return Buffer.concat(chunks);
+}
+
+describe(
+  "L1 IPC binary streams, Range, early rejection, cancellation, and atomic fsGet (PC-07/08)",
+  { tags: ["mock"] },
+  () => {
+    it("strictly parses content target queries (+ stays +, rejects duplicates and bad encodings)", () => {
+      expect(parseContentTargetQuery("?root=head&path=%2Fa%2Bb")).toEqual({
+        root: null,
+        path: "/a+b",
+      });
+      expect(parseContentTargetQuery("?root=bafy123&path=%2F")).toEqual({
+        root: "bafy123",
+        path: "/",
+      });
+      expect(() => parseContentTargetQuery("")).toThrow();
+      expect(() =>
+        parseContentTargetQuery("?root=head&root=head&path=%2F"),
+      ).toThrow();
+      expect(() =>
+        parseContentTargetQuery("?root=head&path=%2F&path=%2Fa"),
+      ).toThrow();
+      expect(() => parseContentTargetQuery("?root=head&path=%ZZ")).toThrow();
+    });
+
+    it("streams >3 MiB File & CAR uploads/downloads, Range 206/416/400, early 4xx reject, and cleans up active streams on cancel & stop", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-stream-"));
+      const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
+
+      // 3 MiB + 257 bytes deterministic non-repeating payload
+      const bigLen = 3 * 1024 * 1024 + 257;
+      const bigPayload = Buffer.alloc(bigLen);
+      for (let i = 0; i < bigLen; i++) {
+        bigPayload[i] = (i * 31 + (i >> 8)) & 0xff;
+      }
+      const bigHash = sha256(bigPayload);
+
+      let uploadedHash = "";
+      const activePausedStreams: PassThrough[] = [];
+      let cancelCalled = false;
+
+      const uploadCarSpy = vi.fn(async (src: Readable) => {
+        const h = createHash("sha256");
+        for await (const c of src) {
+          h.update(c as Uint8Array);
+        }
+        return {
+          cid: `bafycar-${h.digest("hex").slice(0, 8)}`,
+          protectedUntil: "2026-12-20T05:00:00Z",
+        };
+      });
+
+      const kernelClient = {
+        endpoint: "mock://kernel",
+        uploadFile: vi.fn(async (src: Readable) => {
+          const h = createHash("sha256");
+          for await (const c of src) {
+            h.update(c as Uint8Array);
+          }
+          uploadedHash = h.digest("hex");
+          return {
+            cid: "bafybigfile",
+            protectedUntil: "2026-12-20T05:00:00Z",
+          };
+        }),
+        uploadCar: uploadCarSpy,
+        downloadFile: vi.fn(
+          (opts: {
+            target: { root: string | null; path: string };
+            range?: string;
+          }) => {
+            if (opts.target.path === "/slow") {
+              const pt = new PassThrough();
+              activePausedStreams.push(pt);
+              pt.on("close", () => {
+                cancelCalled = true;
+              });
+              pt.write(Buffer.from("first-chunk"));
+              return Promise.resolve({
+                status: 200 as const,
+                rootCid: "bafyhead",
+                nodeCid: "bafyslow",
+                etag: '"bafyslow"',
+                acceptRanges: "bytes",
+                contentLength: 1024,
+                contentRange: null,
+                stream: pt,
+              });
+            }
+            if (opts.range === `bytes=${String(bigLen)}-`) {
+              return Promise.reject(
+                new KernelApiError({
+                  code: "content.unsatisfiedRange",
+                  message: "range not satisfiable",
+                  httpStatus: 416,
+                  detail: null,
+                  contentRange: `bytes */${String(bigLen)}`,
+                }),
+              );
+            }
+            if (opts.range === "bytes=0-1,2-3") {
+              return Promise.reject(
+                new KernelApiError({
+                  code: "protocol.invalidRange",
+                  message: "multi-range unsupported",
+                  httpStatus: 400,
+                  detail: null,
+                }),
+              );
+            }
+            if (opts.range === "bytes=1024-4095") {
+              const slice = bigPayload.subarray(1024, 4096);
+              return Promise.resolve({
+                status: 206 as const,
+                rootCid: "bafyhead",
+                nodeCid: "bafybigfile",
+                etag: '"bafybigfile"',
+                acceptRanges: "bytes",
+                contentLength: slice.length,
+                contentRange: `bytes 1024-4095/${String(bigLen)}`,
+                stream: Readable.from([slice]),
+              });
+            }
+            // Stream bigPayload in 64 KiB chunks
+            function* chunks() {
+              for (let off = 0; off < bigPayload.length; off += 65536) {
+                yield bigPayload.subarray(off, off + 65536);
+              }
+            }
+            return Promise.resolve({
+              status: 200 as const,
+              rootCid: "bafyhead",
+              nodeCid: "bafybigfile",
+              etag: '"bafybigfile"',
+              acceptRanges: "bytes",
+              contentLength: bigLen,
+              contentRange: null,
+              stream: Readable.from(chunks()),
+            });
+          },
+        ),
+        downloadCar: vi.fn(() =>
+          Promise.resolve({
+            rootCid: "bafyhead",
+            nodeCid: "bafycarroot",
+            stream: Readable.from([bigPayload.subarray(0, 128 * 1024)]),
+          }),
+        ),
+      } as unknown as KernelClient;
+
+      const hostApi = createL1HostApi({
+        getStatus: () => ({
+          stateDir: dir,
+          stateHash: "h1",
+          endpoint,
+          workbenchRunId: "wb-1",
+          deviceId: "dev-1",
+          kernel: null,
+          watchdog: {
+            state: "healthy",
+            stateDir: dir,
+            endpoint: "mock://kernel",
+            pid: 1,
+            info: null,
+            restartCount: 0,
+            shutdownFence: false,
+          },
+          trustUnavailable: false,
+          shutdownFence: false,
+          gateway: {
+            enabled: false,
+            state: "disabled",
+            reason: null,
+            listening: false,
+          },
+        }),
+        requestShutdown: vi.fn(),
+        isStopping: () => false,
+        getKernelClient: () => kernelClient,
+        getDeviceId: () => "dev-1",
+        serviceManager: {} as never,
+        activityManager: {} as never,
+        handoffNote: {} as never,
+      });
+
+      const server = new L1IpcServer({
+        endpoint,
+        verifyDirectory: false,
+        hostApi,
+      });
+      await server.start();
+      const client = new L1IpcClient({ endpoint });
+
+      try {
+        // 1. >3 MiB File upload (chunked stream) & fixed-length Buffer
+        const receipt1 = await client.uploadFile(
+          Readable.from([
+            bigPayload.subarray(0, 1024 * 1024),
+            bigPayload.subarray(1024 * 1024),
+          ]),
+        );
+        expect(receipt1.cid).toBe("bafybigfile");
+        expect(uploadedHash).toBe(bigHash);
+
+        const receipt2 = await client.uploadFile(bigPayload);
+        expect(receipt2.cid).toBe("bafybigfile");
+        expect(uploadedHash).toBe(bigHash);
+
+        // 2. >3 MiB File download with + path encoding
+        const dlFull = await client.downloadFile({
+          target: { root: null, path: "/a+b" },
+        });
+        expect(dlFull.status).toBe(200);
+        expect(dlFull.contentLength).toBe(bigLen);
+        expect(dlFull.etag).toBe('"bafybigfile"');
+        expect(sha256(await drainReadable(dlFull.stream))).toBe(bigHash);
+
+        // 3. Range 206, 416 (+ Content-Range), 400
+        const dlRange = await client.downloadFile({
+          target: { root: null, path: "/a+b" },
+          range: { start: 1024, end: 4095 },
+        });
+        expect(dlRange.status).toBe(206);
+        expect(dlRange.contentRange).toBe(`bytes 1024-4095/${String(bigLen)}`);
+        expect(dlRange.contentLength).toBe(3072);
+        expect(
+          (await drainReadable(dlRange.stream)).equals(
+            bigPayload.subarray(1024, 4096),
+          ),
+        ).toBe(true);
+
+        await expect(
+          client.downloadFile({
+            target: { root: null, path: "/a+b" },
+            range: `bytes=${String(bigLen)}-`,
+          }),
+        ).rejects.toMatchObject({
+          code: "content.unsatisfiedRange",
+          httpStatus: 416,
+          contentRange: `bytes */${String(bigLen)}`,
+        });
+
+        await expect(
+          client.downloadFile({
+            target: { root: null, path: "/a+b" },
+            range: "bytes=0-1,2-3",
+          }),
+        ).rejects.toMatchObject({
+          code: "protocol.invalidRange",
+          httpStatus: 400,
+        });
+
+        // 4. CAR upload & download + wrong media type 415 + early 4xx rejection
+        const carReceipt = await client.uploadCar(
+          bigPayload.subarray(0, 65536),
+        );
+        expect(carReceipt.cid).toContain("bafycar-");
+
+        const carDl = await client.downloadCar({
+          target: { root: "bafycarroot", path: "/" },
+        });
+        expect(carDl.rootCid).toBe("bafyhead");
+        expect(carDl.nodeCid).toBe("bafycarroot");
+        expect((await drainReadable(carDl.stream)).length).toBe(128 * 1024);
+
+        // Wrong media type on /v1/content/car -> 415
+        const badMediaStatus = await new Promise<number>((resolve, reject) => {
+          const req = http.request(
+            {
+              socketPath: endpoint,
+              method: "POST",
+              path: "/v1/content/car",
+              headers: {
+                Host: "localhost",
+                "Content-Type": "application/octet-stream",
+                "Content-Length": "4",
+              },
+              agent: false,
+            },
+            (res) => {
+              res.resume();
+              res.on("end", () => {
+                resolve(res.statusCode ?? 0);
+              });
+            },
+          );
+          req.on("error", reject);
+          req.end("1234");
+        });
+        expect(badMediaStatus).toBe(415);
+
+        // Early 4xx rejection while uploading stream preserves KernelApiError cleanly
+        uploadCarSpy.mockRejectedValueOnce(
+          new KernelApiError({
+            code: "content.invalidGraph",
+            message: "truncated car",
+            httpStatus: 422,
+            detail: null,
+          }),
+        );
+        const slowSource = new Readable({
+          read() {
+            this.push(Buffer.alloc(4096, 1));
+          },
+        });
+        await expect(client.uploadCar(slowSource)).rejects.toMatchObject({
+          code: "content.invalidGraph",
+          httpStatus: 422,
+        });
+
+        // 5. Client mid-stream cancel cleans up upstream & active registry returns to 0
+        //    while sibling status call succeeds concurrently
+        const slowDl = await client.downloadFile({
+          target: { root: null, path: "/slow" },
+        });
+        expect(server.getActiveRequestCount()).toBe(1);
+        expect((await client.hostStatus()).deviceId).toBe("dev-1");
+        slowDl.stream.destroy();
+        await new Promise((r) => setTimeout(r, 80));
+        expect(cancelCalled).toBe(true);
+        expect(server.getActiveRequestCount()).toBe(0);
+        for (const s of activePausedStreams) s.destroy();
+
+        // 6. Active stream present during server.stop() drains cleanly without hanging
+        const hangingDl = await client.downloadFile({
+          target: { root: null, path: "/slow" },
+        });
+        expect(server.getActiveRequestCount()).toBe(1);
+        await server.stop();
+        expect(server.getActiveRequestCount()).toBe(0);
+        hangingDl.stream.destroy();
+      } finally {
+        await server.stop();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("fsGet writes single files via exclusive temp file and cleans up on error without overwriting existing files", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-fsget-atomic-"));
+      try {
+        const dest = path.join(dir, "out.bin");
+        const existing = path.join(dir, "existing.bin");
+        await writeFile(existing, "original", "utf8");
+
+        const makeClient = (
+          streamFactory: () => Readable,
+          contentLength: number,
+        ): ContentClient => ({
+          content: {
+            inspect: vi.fn().mockResolvedValue({
+              rootCid: "bafyroot",
+              cid: "bafyfile",
+              node: { kind: "file", size: String(contentLength) },
+            }),
+            list: vi.fn(),
+            probe: vi.fn(),
+            commit: vi.fn(),
+          },
+          uploadFile: vi.fn(),
+          uploadCar: vi.fn(),
+          downloadFile: vi.fn().mockResolvedValue({
+            status: 200,
+            rootCid: "bafyroot",
+            nodeCid: "bafyfile",
+            etag: '"bafyfile"',
+            acceptRanges: "bytes",
+            contentLength,
+            contentRange: null,
+            stream: streamFactory(),
+          }),
+          downloadCar: vi.fn(),
+        });
+
+        // 1. Successful atomic write
+        const res = await fsGet(
+          makeClient(() => Readable.from([Buffer.from("hello-world")]), 11),
+          { root: null, path: "/out.bin" },
+          { output: dest },
+        );
+        expect(res.bytesWritten).toBe(11);
+        expect(await readFile(dest, "utf8")).toBe("hello-world");
+
+        // 2. Existing destination is rejected without overwriting
+        await expect(
+          fsGet(
+            makeClient(() => Readable.from([Buffer.from("new")]), 3),
+            { root: null, path: "/existing.bin" },
+            { output: existing },
+          ),
+        ).rejects.toMatchObject({ code: "DESTINATION_EXISTS" });
+        expect(await readFile(existing, "utf8")).toBe("original");
+
+        // 3. Truncated / errored stream leaves zero .part files and no target file
+        const brokenTarget = path.join(dir, "broken.bin");
+        await expect(
+          fsGet(
+            makeClient(
+              () => Readable.from([Buffer.from("short")]),
+              100, // expects 100 bytes, receives 5 -> INCOMPLETE_DOWNLOAD
+            ),
+            { root: null, path: "/broken.bin" },
+            { output: brokenTarget },
+          ),
+        ).rejects.toMatchObject({ code: "INCOMPLETE_DOWNLOAD" });
+
+        const files = await readdir(dir);
+        expect(files.filter((f) => f.endsWith(".part"))).toEqual([]);
+        expect(files).not.toContain("broken.bin");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  },
+);

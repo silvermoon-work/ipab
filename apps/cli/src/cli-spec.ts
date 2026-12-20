@@ -161,7 +161,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--all        Include hidden entries starting with '.'",
       "--recursive  Recursively list subdirectories",
     ],
-    examples: ["ipab fs ls", "ipab fs ls /docs --recursive --json"],
+    examples: ["ipab fs ls /", "ipab fs ls /docs --recursive --json"],
   },
   "fs stat": {
     path: "fs stat",
@@ -175,7 +175,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     arguments: [
       "TARGET  Optional tree path (/path) or ipfs://<cid>[/<subpath>] (default: /)",
     ],
-    examples: ["ipab fs stat /notes/readme.md", "ipab fs stat / --json"],
+    examples: [
+      "ipab fs stat /notes/readme.md",
+      "ipab fs stat / --json",
+      "ipab --remote lab fs stat /",
+    ],
   },
   "fs cat": {
     path: "fs cat",
@@ -649,7 +653,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     path: "service enable",
     usage: "ipab service enable SERVICE_ID",
     summary:
-      "Authorize and enable a service for full workbench boot auto-start",
+      "Enable an authorized service for full workbench boot auto-start (requires prior service authorize)",
     booleans: [],
     values: [],
     repeatableValues: [],
@@ -1003,14 +1007,14 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsJson: false,
-    examples: ["ipab mcp"],
+    examples: ["ipab mcp", "ipab --remote lab mcp"],
   },
 };
 
 export function renderHelp(path = ""): string | undefined {
   if (!path) {
     const lines = [
-      "Usage: ipab [--state-dir PATH] [--json] COMMAND [ARGS...]",
+      "Usage: ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]",
       "",
       "IPAB (InterPlanetary Artifact Bench) CLI backed by ipab-kernel.",
     ];
@@ -1023,10 +1027,16 @@ export function renderHelp(path = ""): string | undefined {
     lines.push(
       "",
       "Global options:",
-      "  --state-dir PATH  Override IPAB state directory",
+      "  --state-dir PATH  Override local IPAB state directory (mutually exclusive with --remote)",
+      "  --remote NAME     Target a named remote workbench (mutually exclusive with --state-dir)",
       "  --json            Emit machine-readable JSON output",
       "  -h, --help        Show help for a command",
       "  -V, --version     Show CLI version",
+      "",
+      "Examples:",
+      "  ipab fs ls /",
+      "  ipab --remote lab fs stat /",
+      "  ipab --remote lab mcp",
     );
     return lines.join("\n");
   }

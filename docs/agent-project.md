@@ -18,14 +18,23 @@
     （`reduceSingleLeafToSelf: false`、`shardSplitThresholdBytes: 262_144`），
     并由 Golden Vectors 测试守护字节级一致性。
   - **L1 宿主壳（`apps/cli`）**：通过本地 UDS / Windows Named Pipe（零 TCP、
-    零 Web 宿主、零 Bearer Token）对外提供控制面，包含独立 7 表 SQLite 存储
+    零 Web 宿主、零 Bearer Token）对外提供统一语义化 `HostApi`（`host-api.ts` /
+    `l1-host-api.ts`）与受管本地 IPC 控制面（`l1-ipc-routes.ts` /
+    `l1-ipc-stream.ts` / `l1-ipc.ts`），CLI 各命令与 18 工具 stdio MCP 控制壳
+    统一经单一 `WorkbenchClient`（`workbench-client.ts`，支持 `--remote NAME`
+    显式选路且与 `--state-dir` 互斥）访问本地受管内容面（snapshot / inspect /
+    list / probe / commit / File & CAR 流式上传下载）、独立 SSE 事件透传
+    （`kernel-event-source.ts` `/v1/events`）、独立 7 表 SQLite 存储
     （`l1-store.ts`）、Kernel Watchdog（`l1-watchdog.ts`）、Trust 止损
     监控（`l1-trust-monitor.ts`）、Snapshot/Cursor 对账器（`l1-reconciler.ts`）、
     仿 `systemd` 常驻服务编排（`l1-service-manager.ts`）、仿 `ActivityManager`
     无 UI 会话治理（`l1-activity-manager.ts`）、版本 CAS `Handoff Note`
-    （`l1-handoff-note.ts`）、stdio MCP 控制壳（`l1-mcp.ts`）与三平台只读 OS
-    托管配置生成器（`l1-os-service.ts` / `ipab host service-spec`，覆盖
-    macOS `launchd`、Linux `systemd --user` 与 Windows SCM）。
+    （`l1-handoff-note.ts`）、扁平配置与只读诊断（`config.ts`，`gateway.enabled`
+    默认 `false`）、可选隔离 `GatewayController`
+    生命周期槽（`gateway-controller.ts`，
+    默认零网络监听）与三平台只读 OS 托管配置生成器（`l1-os-service.ts` /
+    `ipab host service-spec`，覆盖 macOS `launchd`、Linux `systemd --user`
+    与 Windows SCM）。
 - **依赖剥离与边界收口**：
   - 已从 `apps/cli` 彻底剥离 `skill`（`skills@1.9.1`）、`template`
     （`liquidjs`）与 `app-authoring`/`prebuild`（`esbuild`），并清理

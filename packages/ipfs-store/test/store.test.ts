@@ -14,6 +14,14 @@ import { ContentBlocks } from "../src/dag.js";
 import { IpfsStore } from "../src/index.js";
 import { Retention } from "../src/retention.js";
 
+// Lazy loading is covered separately in gateway-loading.test.ts;
+// pre-warm Helia ESM modules at top-level so test timeouts do not include cold Vite transforms.
+await Promise.all([
+  import("@helia/http"),
+  import("@helia/block-brokers"),
+  import("@helia/routers"),
+]);
+
 async function bytes(store: IpfsStore, cid: string, signal?: AbortSignal) {
   const node = await store.read(cid, signal ? { signal } : {});
   assert.ok(node.type === "file" || node.type === "raw");
@@ -1422,7 +1430,7 @@ test(
 );
 
 test(
-  "IpfsStore validates constructor limits, content ranges, retention capacity, prepare limits, and gateway hints without default gateway",
+  "IpfsStore validates constructor limits, content ranges, retention capacity, and prepare limits",
   { tags: ["mock"] },
   async (t) => {
     const directory = resolve(".cache", `store-edge-${randomUUID()}`);
@@ -1527,14 +1535,17 @@ test(
       assert.match(String(error.cause), /DAG depth capacity exceeded/);
       return true;
     });
+  },
+);
+
+test(
+  "IpfsStore resolves gateway hints without default gateway",
+  { tags: ["mock"] },
+  async (t) => {
+    const directory = resolve(".cache", `store-hint-${randomUUID()}`);
+    t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
 
     // Gateway hints work even when IpfsStore has no default gateway configured.
-    // Lazy loading is covered separately; HTTP deadlines must not include module transforms.
-    await Promise.all([
-      import("@helia/http"),
-      import("@helia/block-brokers"),
-      import("@helia/routers"),
-    ]);
     const remoteBytes = Buffer.from("fetched-via-hint-only");
     const remoteCid = CID.createV1(0x55, await sha256.digest(remoteBytes));
     const server = createServer((_req, res) => {

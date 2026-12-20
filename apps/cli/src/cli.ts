@@ -1,11 +1,17 @@
 import { readFile } from "node:fs/promises";
-import type { KernelClient } from "@ipab/kernel-client";
+import { KernelApiError } from "@ipab/kernel-client";
 import { stateLocation } from "./config.js";
 import { HostError, object } from "./host-error.js";
-import { withKernelClient } from "./kernel-content.js";
 import type { DeriveL1EndpointDeps } from "./l1-endpoint.js";
-import { isL1TransportUnavailableError, withL1HostClient } from "./l1-host.js";
-import { L1IpcClient, L1IpcError } from "./l1-ipc.js";
+import { L1IpcError, type L1IpcClient } from "./l1-ipc.js";
+import {
+  createL1WorkbenchClient,
+  withWorkbench as defaultWithWorkbench,
+  type WorkbenchClient,
+  type WorkbenchConnectionOptions,
+  type WorkbenchMode,
+  type WorkbenchTarget,
+} from "./workbench-client.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
 import type { CliCommandContext } from "./cli/context.js";
 import { runDirectCommand } from "./cli/direct-commands.js";
@@ -17,9 +23,37 @@ import { runSessionCommand } from "./cli/session-commands.js";
 export { help, parse, processIO, type IO, type Parsed };
 
 export interface RunCliOptions {
-  readonly kernelClient?: KernelClient;
+  readonly workbenchClient?: WorkbenchClient;
   readonly l1Client?: L1IpcClient;
   readonly l1EndpointDeps?: DeriveL1EndpointDeps;
+  readonly workbenchOptions?: WorkbenchConnectionOptions;
+  readonly withWorkbench?: typeof defaultWithWorkbench;
+}
+
+const LOCAL_ONLY_COMMANDS = new Set([
+  "host run",
+  "host service-spec",
+  "config list",
+  "config get",
+  "config set",
+  "config unset",
+  "doctor",
+  "bundle build",
+]);
+
+function assertLocalTarget(
+  target: WorkbenchTarget,
+  commandPath: string,
+): asserts target is { readonly kind: "local"; readonly stateDir: string } {
+  if (target.kind === "remote") {
+    throw new HostError(
+      `Command "${commandPath}" is local-only and cannot be used with --remote "${target.name}". Omit --remote to run against the local workbench.`,
+      1,
+      "LOCAL_ONLY",
+      "target",
+      { targetKind: "remote", name: target.name, command: commandPath },
+    );
+  }
 }
 
 async function performCli(
@@ -54,69 +88,60 @@ async function performCli(
       return 0;
     }
 
-    const stateDir = stateLocation(parsed.flags, env).path;
+    // Select target strictly BEFORE stateLocation, reading local config, packing, probing, locking, or MCP connect.
+    const target: WorkbenchTarget =
+      parsed.flags.remote !== undefined
+        ? { kind: "remote", name: parsed.flags.remote }
+        : { kind: "local", stateDir: stateLocation(parsed.flags, env).path };
+
+    if (LOCAL_ONLY_COMMANDS.has(parsed.path)) {
+      assertLocalTarget(target, parsed.path);
+    }
+
+    const resolveLocalStateDir = (): string => {
+      assertLocalTarget(target, parsed.path);
+      return target.stateDir;
+    };
+
     const emit = (result: unknown, human: string): void => {
       io.out(parsed.flags.json ? JSON.stringify(result) : human);
     };
-    const withKernel = <T>(
-      fn: (client: KernelClient) => Promise<T>,
-    ): Promise<T> => {
-      if (options.kernelClient) {
-        return fn(options.kernelClient);
-      }
-      return withKernelClient({ stateDir, env }, (client) => fn(client));
+
+    const workbenchOptions: WorkbenchConnectionOptions = {
+      env,
+      ...(options.l1EndpointDeps
+        ? { endpointDeps: options.l1EndpointDeps }
+        : {}),
+      ...options.workbenchOptions,
     };
-    const withL1 = <T>(fn: (client: L1IpcClient) => Promise<T>): Promise<T> => {
-      if (options.l1Client) {
-        return fn(options.l1Client);
-      }
-      return withL1HostClient(
-        {
-          stateDir,
-          env,
-          ...(options.l1EndpointDeps
-            ? { endpointDeps: options.l1EndpointDeps }
-            : {}),
-        },
-        (client) => fn(client),
-      );
-    };
-    const withDirectL1 = async <T>(
-      fn: (client: L1IpcClient) => Promise<T>,
+
+    const injectedClient =
+      options.workbenchClient ??
+      (options.l1Client
+        ? createL1WorkbenchClient(options.l1Client)
+        : undefined);
+
+    const openWorkbench = options.withWorkbench ?? defaultWithWorkbench;
+
+    const withWorkbench = <T>(
+      mode: WorkbenchMode,
+      fn: (client: WorkbenchClient) => Promise<T>,
     ): Promise<T> => {
-      const client =
-        options.l1Client ??
-        new L1IpcClient({
-          stateDir,
-          ...(options.l1EndpointDeps
-            ? { endpointDeps: options.l1EndpointDeps }
-            : {}),
-        });
-      try {
-        return await fn(client);
-      } catch (err) {
-        if (isL1TransportUnavailableError(err)) {
-          throw new HostError(
-            `L1 host is not running for state directory "${stateDir}".`,
-            1,
-            "HOST_NOT_RUNNING",
-            "state",
-            { stateDir, endpoint: client.endpoint },
-          );
-        }
-        throw err;
+      if (injectedClient && target.kind === "local") {
+        return fn(injectedClient);
       }
+      return openWorkbench(target, mode, fn, workbenchOptions);
     };
 
     const ctx: CliCommandContext = {
       parsed,
       io,
       env,
-      stateDir,
+      target,
+      resolveLocalStateDir,
       emit,
-      withKernel,
-      withL1,
-      withDirectL1,
+      withWorkbench,
+      workbenchOptions,
       first: parsed.positional[0],
       second: parsed.positional[1],
     };
@@ -135,6 +160,23 @@ async function performCli(
 
     throw new HostError(`Unhandled command "${parsed.path}".`);
   } catch (cause) {
+    if (cause instanceof KernelApiError) {
+      if (jsonOutput) {
+        io.out(
+          JSON.stringify({
+            error: {
+              code: cause.code,
+              message: cause.message,
+              detail: cause.detail,
+              status: cause.httpStatus,
+            },
+          }),
+        );
+      } else {
+        io.err(`Error: ${cause.code}: ${cause.message}`);
+      }
+      return 1;
+    }
     if (cause instanceof L1IpcError) {
       if (jsonOutput) {
         io.out(
@@ -142,6 +184,7 @@ async function performCli(
             error: {
               code: cause.code,
               message: cause.message,
+              status: cause.statusCode,
               ...(cause.details ? { details: cause.details } : {}),
             },
           }),

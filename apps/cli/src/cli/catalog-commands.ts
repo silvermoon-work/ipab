@@ -19,10 +19,10 @@ import { printable, shortCid, table } from "./format.js";
 export async function runCatalogCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
-  const { parsed, emit, withKernel, first, second } = ctx;
+  const { parsed, emit, withWorkbench, first, second } = ctx;
 
   if (parsed.path === "app list") {
-    const apps = await withKernel((client) => appList(client));
+    const apps = await withWorkbench("ensure", (client) => appList(client));
     emit(
       { appPath: KERNEL_APPS_PATH, apps },
       table(
@@ -40,7 +40,9 @@ export async function runCatalogCommand(
   }
 
   if (parsed.path === "app inspect") {
-    const app = await withKernel((client) => appInspect(client, first!));
+    const app = await withWorkbench("ensure", (client) =>
+      appInspect(client, first!),
+    );
     const lines = [
       `Name: ${printable(app.name)}`,
       ...(app.path ? [`Path: ${app.path}`] : []),
@@ -69,7 +71,7 @@ export async function runCatalogCommand(
       typeof parsed.options["expected-head"] === "string"
         ? parsed.options["expected-head"]
         : undefined;
-    const result = await withKernel((client) =>
+    const result = await withWorkbench("ensure", (client) =>
       appSet(client, first!, second!, {
         replace: Boolean(parsed.options.replace),
         ...(expect !== undefined ? { expect } : {}),
@@ -89,7 +91,7 @@ export async function runCatalogCommand(
       typeof parsed.options["expected-head"] === "string"
         ? parsed.options["expected-head"]
         : undefined;
-    const result = await withKernel((client) =>
+    const result = await withWorkbench("ensure", (client) =>
       appRm(client, first!, {
         ...(expect !== undefined ? { expect } : {}),
         ...(expectedHead !== undefined ? { expectedHead } : {}),
@@ -100,7 +102,9 @@ export async function runCatalogCommand(
   }
 
   if (parsed.path === "binding list") {
-    const bindings = await withKernel((client) => bindingList(client));
+    const bindings = await withWorkbench("ensure", (client) =>
+      bindingList(client),
+    );
     emit(
       { bindingPath: KERNEL_BINDINGS_PATH, bindings },
       table(
@@ -117,7 +121,7 @@ export async function runCatalogCommand(
   }
 
   if (parsed.path === "binding inspect") {
-    const binding = await withKernel((client) =>
+    const binding = await withWorkbench("ensure", (client) =>
       bindingInspect(client, first!),
     );
     emit(
@@ -141,7 +145,7 @@ export async function runCatalogCommand(
       typeof parsed.options["expected-head"] === "string"
         ? parsed.options["expected-head"]
         : undefined;
-    const result = await withKernel((client) =>
+    const result = await withWorkbench("ensure", (client) =>
       bindingSet(client, first!, second!, {
         replace: Boolean(parsed.options.replace),
         ...(expect !== undefined ? { expect } : {}),
@@ -161,7 +165,7 @@ export async function runCatalogCommand(
       typeof parsed.options["expected-head"] === "string"
         ? parsed.options["expected-head"]
         : undefined;
-    const result = await withKernel((client) =>
+    const result = await withWorkbench("ensure", (client) =>
       bindingRm(client, first!, {
         ...(expect !== undefined ? { expect } : {}),
         ...(expectedHead !== undefined ? { expectedHead } : {}),
@@ -172,7 +176,7 @@ export async function runCatalogCommand(
   }
 
   if (parsed.path === "binding resolve") {
-    const resolution = await withKernel((client) =>
+    const resolution = await withWorkbench("ensure", (client) =>
       bindingResolve(client, first!),
     );
     emit(

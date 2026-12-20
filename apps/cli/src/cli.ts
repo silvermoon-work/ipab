@@ -16,6 +16,7 @@ import {
 import { getDefaultHubSwarmAlias } from "./hub-store.js";
 import { HostError, object, syntax } from "./host-error.js";
 import { parseNameReference } from "./name-reference.js";
+import { admitStateStorageRoot } from "./state-storage.js";
 import { parseFsReadTarget } from "./swarm-fs-path.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
 import type { CliCommandContext } from "./cli/context.js";
@@ -85,6 +86,7 @@ async function performCli(
     }
 
     // ---- All remaining commands go through local Daemon HTTP loopback API ----
+    await admitStateStorageRoot(stateDir, env);
     cliHandle = await openCliClient(
       stateDir,
       env,

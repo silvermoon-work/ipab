@@ -60,9 +60,27 @@ Store）。`--swarm URL_OR_ALIAS` 与 `--json` 为命令级选项，放在子命
 
 `ipab doctor` 只读检查本机状态、身份、Swarm 登记、随包 IPAB Skill 与可选的
 `system-console`（核对 `local` Swarm 的 `ipab/apps/console` 安装状态、本地
-`console.cid` 特权信任锚一致性与根块可用性），不修改文件也不启动 Daemon。
-`ipab doctor --fix [--yes]` 经授权后补齐缺失状态并全局安装或更新随包 IPAB
-Skill（来源标记为 `bundled:ipab`，不覆盖自定义内容或 Swarm 管理的 Skill）。
+`console.cid` 特权信任锚一致性与根块可用性），不修改文件也不启动 Daemon：
+
+- **WAL 快照校验与隔离回放**：读取 `state.sqlite`（及 Retention / Diagnostics
+  SQLite）前，在未由 SQLite 打开源文件的前提下对稳定捕获的缓冲
+  区逐帧校验主库页大小、WAL 头魔数（`0x377f0682`／`0x377f0683`）、版本与
+  滚动校验和、帧盐值／校验和与提交页数边界；仅忽略已验证提交之后经证明的
+  旧世代回收尾帧，仅将已验证已提交前缀写入临时私有副本并通过
+  `PRAGMA wal_checkpoint(PASSIVE)` 与页数核验回放成功，再执行 `quick_check`
+  与配置检查（绝不在源目录创建 `-shm` 或回退读取陈旧主库）。稳定损坏返回
+  不可修复的 `invalid`；并发变更、非空回滚日志或无已验证提交的歧义尾帧返回
+  `blocked`（`STATE_SNAPSHOT_BUSY`）；两者均以退出码 `1` 结束并将
+  `system-console` 标记为 `not-checked`。
+- **只读旧版未标记状态识别（不隐式收编）**：只读 `ipab doctor` 在完成与完整
+  检查同等的位置、允许布局、属主与私有权限／Windows ACL 校验后，可在隔离已验
+  证快照上识别同时包含规范 `identity`／`holds` 普通数据表及可读
+  `config`／`swarms` 表的旧版未标记状态目录，并以显式只读旧版诊断报告最新配
+  置（不写 `.ipab-state-v1` 标记、不修改权限／ACL、不缓存为受管根）。
+  `ipab doctor --fix [--yes]` 始终走严格已标记校验：对已有未标记目录拒绝收编
+  与其他修复，对缺失状态目录则保持经授权后的正常创建及随包 IPAB Skill
+  安装／更新（来源标记为 `bundled:ipab`，不覆盖自定义内容或 Swarm 管理的
+  Skill）。
 
 ```sh
 pnpm link-cli
@@ -1052,7 +1070,15 @@ Daemon 内修改或重置后**免重启即刻生效于下一次本地缺块**（
 `flag > env > user > default`。
 状态目录由 `--state-dir` / `IPAB_STATE_DIR` 引导；Content Store 数据目录由
 `--store-data-dir` / `IPAB_STORE_DIR` 引导（用于沙箱隔离，无需依赖未公开的
-`TASK_CONTENT_CONFIG`）。同一客户端实例内的并发冷启动请求共享单次端点解析与
+`TASK_CONTENT_CONFIG`）。常规 CLI 命令（含冷启动与已预热 Daemon 复用）在探活或
+拉起 Daemon 之前及独立 `State` 打开路径中，均会对已存在的状态根目录执行只读、有
+界、逐名先判定的顶层布局准入检查（仅放行受管文件／子目录名，并对并发 Hub 登记
+写入产生的精确瞬态 `hub-swarms.json.lock` 与 `hub-swarms.json.<uuid>.tmp` 做
+有界复检后要求恢复干净列表，绝不放行通配 `.tmp` 或遗留文件）；遇到未知或保留名
+称（如 `unknown-child`、`NUL`）立即以退出码 `1` 与 `UNSAFE_STATE_STORAGE` 拒
+绝，不接触目标子项、不拉起 Daemon、不自动修复或收编。完整跨条目属主／ACL、SQLite
+快照及环境健康诊断仍由 `ipab doctor`
+承担。同一客户端实例内的并发冷启动请求共享单次端点解析与
 Daemon 拉起（避免重复启动或矛盾诊断）；Daemon 首次自启提示严格输出到 `stderr`
 （绝不污染 `--json` 标准输出）。冷启动就绪轮询采用单调时钟与 30 秒上限（并在
 截止时刻执行末次已认证 `/health` 校验）；启动各阶段耗时与失败时的脱敏启动摘要

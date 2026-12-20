@@ -39,6 +39,10 @@ vi.mock("../src/identity.js", async (original) => ({
 vi.mock("../src/state-storage.js", async (original) => ({
   ...(await original<typeof StateStorage>()),
   verifyStateStorage: ports.verify,
+  verifyStateStorageForDoctor: (directory: string, env?: NodeJS.ProcessEnv) => {
+    ports.verify(directory, env);
+    return "marked" as const;
+  },
   prepareStateStorage: ports.prepare,
   openStateStorage: ports.prepare,
 }));

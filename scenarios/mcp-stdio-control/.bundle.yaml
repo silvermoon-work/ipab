@@ -1,0 +1,6 @@
+title: MCP Stdio Control Bridge Scenario
+description:
+  Verify real `ipab mcp` stdio transport cleanliness, 18-tool discovery, core
+  read/control tool calls, structured error handling, and clean process exit.
+entry: scenario.yaml
+type: .bundle-type.yaml

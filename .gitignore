@@ -5,6 +5,7 @@ node_modules/
 *.tsbuildinfo
 .turbo/
 .release-artifacts/
+.eval-reports/
 .env
 .env.*
 !.env.example

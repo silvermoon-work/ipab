@@ -272,7 +272,12 @@ export class L1Host {
         deviceId: info.deviceId,
       });
       this.trustMonitor = trustMonitor;
-      trustMonitor.start();
+      try {
+        await trustMonitor.scanOnce(signal);
+      } catch {
+        // Non-fatal initial probe; background SSE/sweep loops will continue.
+      }
+      trustMonitor.start({ skipInitialScan: true });
 
       await serviceManager.reconcileBoot(lock.workbenchRunId, {
         modeOverride: bootMode,

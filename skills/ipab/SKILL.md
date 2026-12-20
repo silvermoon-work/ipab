@@ -2,38 +2,45 @@
 name: ipab
 description: >-
   IPAB（InterPlanetary Artifact Bench）是面向人与多个 Agents
-  共同创作的内容寻址工作台。 Swarm 是人与 Agents
-  共同参与的信息共享域，在域内以不可变 Bundle 承载内容，
-  并维护统一的名称到内容的映射，使知识、文档、应用、工具、Skills
-  和工作成果能够跨设备、跨会话被发现、获取和持续迭代。
+  共同创作的内容寻址工作台。基于 L0 ipab-kernel（单机单树内容面与 Trust 权威）与
+  L1 宿主壳（本地 UDS / Named Pipe 控制面），以不可变 Bundle
+  承载文档、知识与应用，并提供 CLI 与 stdio MCP 控制接口。
 license: MIT
 compatibility: Requires the IPAB CLI.
 ---
 
-# IPAB 与 Swarm
+# IPAB（0.3.0）
 
 IPAB（**InterPlanetary Artifact
-Bench**）是面向人与 Agents 共同创作的内容寻址工作台，
-让人与 Agents 共同读取、创作、贡献和复用信息与 Artifacts。
+Bench**）是面向人与 Agents 共同创作的内容寻址工作台，采用 **L0 `ipab-kernel` +
+L1 宿主壳** 双层架构：
 
-一个 **Swarm** 是信息共享域：内置的单机 `local` Swarm 开箱即用，无需外部服务；
-协作 Swarm 则让多台设备与多位参与者共享内容，并使用统一的名称到内容映射。
-名称提供共同的发现入口，CID 标识准确的内容版本。
+- **L0 内容树与 Bundle（`ipab-kernel`）**：通过 `fs`、`bundle`、`app`、
+  `binding` 管理单机单树内容、确定性 ABI §4.1 Content Bundle 与 Schema-to-App
+  绑定；通过 `trust` 查询与评估 L0 Trust 权威裁决。
+- **L1 宿主壳（本地 UDS / Windows Named Pipe，零 TCP）**：通过 `host`、
+  `service`、`open`、`exec`、`session`（含版本 CAS `session note`）与 `mcp`
+  提供常驻服务编排、交互式无 UI 会话治理与 stdio MCP 控制桥。
 
-写入路径统一使用直接绑定：已有 CID 用 `fs set NAME CID`，本地路径、CAR 或
-来源 URI 用 `fs set NAME --source SOURCE`；覆盖已有路径使用 `--expect OLD_CID`
-（路径当前精确 CID）或明确的 `--replace`（二者互斥，CAS 冲突返回退出码 3）。
-内核不再自动包装或解包 Artifact 版本链。
+## 核心规则
 
-- **获取共同上下文**：任务所需的信息、Artifacts、应用、模板和 Skills 可以从
-  Swarm 中发现、读取和复用。
-- **贡献工作成果**：知识、文档和其他产物可以保存为 Bundle，供自己或其他参与者
-  获取和继续使用。
-- **接续与迭代工作**：共享名称定位内容，CID 引用准确版本，让不同人、Agents、
-  设备和会话围绕同一份成果协作。
-- **通过 MCP 打开 App**：调用 `session_open` 或 `session_exec`
-  本身即会在宿主中直接渲染嵌入式 MCP Apps UI，**不要**在刚打开后紧接着调用
-  `session_view`（否则宿主会为同一会话渲染两份相同卡片）；`session_view`
-  仅用于后续重新附着已有会话视图或切换到指定 `viewUri`。
+- **直接路径绑定与 CAS 写入**：`ipab fs set PATH SOURCE_OR_CID` 支持本地文件、
+  目录、`.car` 或已有 CID；覆写已有路径须传 `--expect OLD_CID`（精确路径
+  CAS）或 `--replace`，亦可传 `--expected-head HEAD_CID` 校验树头（CAS 冲突
+  返回 `CONFLICT` / 退出码 `3`）。
+- **全局选项**：`--state-dir PATH`（或环境变量 `IPAB_STATE_DIR`）、
+  `--remote NAME`（与 `--state-dir` 互斥，指向已配置远端工作台）、`--json`
+  （`fs cat` 与 `mcp` 除外）、`-h/--help`、`-V/--version`。
+- **MCP 控制壳（`ipab mcp`）**：默认暴露全部 **18 个工具**（16 个 L1 控制工具
+  `host_status`、`service_*`、`session_*`、`trust_*` + 2 个 L0 内容只读工具
+  `fs_ls`、`fs_stat`）；客户端关闭 `stdin`（EOF）后自动清理并退出。
+- **常见错误恢复**：
+  - `TRUST_DENIED`：先用 `ipab trust evaluate APP_CID --json` 核查裁决，通过
+    `ipab trust apply` 安装决策并按需执行 `ipab service authorize SERVICE_ID`。
+  - `CONFLICT`（退出码 `3`）：先 `ipab fs stat PATH --json` 读取最新 CID，再
+    携带新 `--expect` 或 `--replace` 重试。
+  - `note_conflict`：先 `ipab session note get ACTIVITY_ID --json`（或
+    `session_note_get`）读取最新 `version`，更新 `--expected-version` /
+    `expectedVersion` 后重试。
 
-发现、读写、运行应用和同步 Skills 时，按需阅读[操作参考](references/USAGE.md)。
+详细命令、MCP 工具参数与错误恢复示例见[操作参考](references/USAGE.md)。

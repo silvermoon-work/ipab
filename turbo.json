@@ -38,6 +38,24 @@
       "env": ["VITEST_MAX_WORKERS"],
       "outputs": ["coverage/**"]
     },
+    "@ipab/cli#test": {
+      "dependsOn": ["build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/skills/ipab/**"],
+      "env": ["VITEST_MAX_WORKERS"],
+      "outputs": []
+    },
+    "@ipab/cli#test-ci": {
+      "dependsOn": ["build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/skills/ipab/**"],
+      "env": ["VITEST_MAX_WORKERS"],
+      "outputs": []
+    },
+    "@ipab/cli#test-coverage": {
+      "dependsOn": ["build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/skills/ipab/**"],
+      "env": ["VITEST_MAX_WORKERS"],
+      "outputs": ["coverage/**"]
+    },
     "lint-package": {
       "outputs": []
     },

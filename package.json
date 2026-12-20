@@ -22,7 +22,7 @@
     "check": "run-s check-prepare check-static lint test-ci",
     "check-ci": "run-s check-prepare check-static lint test-ci",
     "check-prepare": "run-p format-check build",
-    "check-release": "run-s check-prepare check-static lint test-coverage test-package-smoke",
+    "check-release": "run-s check-prepare check-static lint test-scripts test-coverage test-package-smoke",
     "check-static": "run-p lint-package typecheck",
     "clean": "rimraf --glob \"{dist,coverage,.turbo,.test-work,.cache,.release-artifacts,*.tsbuildinfo}\" \"{apps,packages}/*/{dist,coverage,.turbo,.test-work,.cache,*.tsbuildinfo}\"",
     "format": "prettier --write .",
@@ -33,9 +33,12 @@
     "lint-package": "turbo run lint-package",
     "link-cli": "node scripts/link-cli.mjs",
     "prepare": "node scripts/prepare.mjs",
-    "test": "turbo run test --concurrency=1",
-    "test-ci": "turbo run test-ci --concurrency=2",
+    "test": "turbo run test --concurrency=1 && pnpm run test-scripts",
+    "test-ci": "turbo run test-ci --concurrency=2 && pnpm run test-scripts",
+    "test-e2e": "node scripts/run-scenarios.mjs --suite full-journey",
+    "test-e2e-core": "node scripts/run-scenarios.mjs --suite core-regression",
     "test-package-smoke": "package-smoke --verify scripts/package-smoke.mjs",
+    "test-scripts": "node --test scripts/test/*.test.mjs",
     "test-coverage": "turbo run test-coverage --concurrency=1",
     "typecheck": "tsc --noEmit --project tsconfig.json && turbo run typecheck"
   },
@@ -44,6 +47,7 @@
     "@ipab/mcp-apps-sdk": "catalog:",
     "@ipab/open-sdk": "catalog:",
     "@ipab/web-app-sdk": "catalog:",
+    "@modelcontextprotocol/sdk": "catalog:",
     "@silvermoon-work/devtool.package-smoke": "0.1.0",
     "@silvermoon-work/devtool.publish-gate": "0.2.0",
     "@types/node": "catalog:",
@@ -59,6 +63,7 @@
     "typescript-eslint": "catalog:",
     "vite": "catalog:",
     "vitest": "catalog:",
+    "yaml": "catalog:",
     "zod": "catalog:"
   }
 }

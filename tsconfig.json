@@ -17,5 +17,10 @@
     "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["vitest.config.ts", "vitest.setup.ts"]
+  "include": [
+    "vitest.config.ts",
+    "vitest.setup.ts",
+    "scenarios/**/*.ts",
+    "scenarios/**/*.d.mts"
+  ]
 }

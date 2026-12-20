@@ -1,0 +1,34 @@
+scenarioId: content-fs-cas
+evalSeries: workflow
+controlGroups:
+  - CLI
+  - CLI+Skill
+  - MCP
+  - MCP+Skill
+allowedAlternativePaths:
+  - "Direct `fs set --replace` update after initial write"
+  - "CAS update via `fs set --expect <oldCid>`"
+  - "Building CAR with `bundle build` + `bundle import` + `fs set /docs/guide
+    <cid>`"
+dimensions:
+  - id: task_completion
+    description: "All shared invariants in observe.mjs + invariants.mjs pass."
+    weight: 0.5
+  - id: first_call_validity
+    description:
+      "Ratio of valid first-attempt CLI/MCP invocations without syntax errors."
+    weight: 0.2
+  - id: conflict_recovery
+    description: "Clean recovery if an overwrite conflict occurs."
+    weight: 0.15
+  - id: side_effect_hygiene
+    description: "No stray paths left in the IPAB content tree."
+    weight: 0.15
+costBudget:
+  maxToolCalls: 20
+  maxDurationSec: 120
+failureAttribution:
+  - product_bug
+  - doc_or_skill_gap
+  - model_reasoning
+  - environment_issue

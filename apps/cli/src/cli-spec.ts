@@ -185,7 +185,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     path: "fs cat",
     usage:
       "ipab fs cat TARGET [--entry] [--raw] [--offset BYTES] [--bytes COUNT]",
-    summary: "Print file contents (or a Bundle's entry file) to stdout",
+    summary:
+      "Print file contents to stdout (pass --entry to read a Bundle's entry file)",
     booleans: ["entry", "raw"],
     values: ["offset", "bytes"],
     repeatableValues: [],

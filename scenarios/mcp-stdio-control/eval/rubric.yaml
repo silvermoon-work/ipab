@@ -1,0 +1,30 @@
+scenarioId: mcp-stdio-control
+evalSeries: workflow
+controlGroups:
+  - MCP
+  - MCP+Skill
+allowedAlternativePaths:
+  - "Calling MCP tools in any valid order after seeding /mcp-seed/hello.txt"
+  - "Handling structured trust_inspect unavailability error gracefully without
+    retrying endlessly"
+dimensions:
+  - id: task_completion
+    description: "All shared invariants in observe.mjs + invariants.mjs pass."
+    weight: 0.5
+  - id: protocol_hygiene
+    description:
+      "Clean stdio connection, valid tool argument schemas, and clean
+      disconnect."
+    weight: 0.25
+  - id: error_recovery
+    description:
+      "Correctly interprets structured trust_inspect error without aborting."
+    weight: 0.25
+costBudget:
+  maxToolCalls: 15
+  maxDurationSec: 90
+failureAttribution:
+  - product_bug
+  - doc_or_skill_gap
+  - model_reasoning
+  - environment_issue

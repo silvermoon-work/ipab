@@ -158,8 +158,9 @@
      首项失败即停）与 `turbo`；代码包直接调用 `tsc`、`vitest`、`publint`，不
      新增仅作命令转发的 `scripts/<same-name>.mjs` 包装脚本。
    - 根 `scripts/` 仅保留具实际项目逻辑的脚本：顶层入口 `install-hooks.mjs`、
-     `link-cli.mjs`、`package-smoke.mjs`、`prepare.mjs`，以及共享发布分支门禁
-     `scripts/lib/publish-gate.mjs`（单元测试均置于 `scripts/test/`）。
+     `link-cli.mjs`、`package-smoke.mjs`、`prepare.mjs`、`run-scenarios.mjs`，
+     以及共享发布分支门禁 `scripts/lib/publish-gate.mjs`（单元测试均置于
+     `scripts/test/`）。
    - `prepare.mjs` 在 `pnpm install` 期间采用**软安装模式**：在 `CI` 环境、非
      Git 目录、已配置自定义 `core.hooksPath` 或存在第三方 `pre-push` 时输出
      提示 warning 并退出 `0`，不阻断依赖安装；显式执行 `pnpm install-hooks`
@@ -181,11 +182,43 @@
   `turbo.json` 仅保留实际使用的任务（`//#lint-workspace`、`build`、`typecheck`、
   `test`、`test-ci`、`test-coverage`、`lint-package`），不含已退役 Kubo 变量或
   零包死任务；`.gitattributes` 统一文本文件 LF。
-- 每个测试（或纯同类 suite）必须显式标记 `unit`、`mock` 或 `release-e2e`：
-  - `unit`：隔离解析、校验、内存数据结构与本地适配器；
+- **0.3.0 测试基线与演进范围**：
+  - 0.3.0 测试体系演进与覆盖率基线聚焦 **目标保留四包**：`@ipab/app-protocol`、
+    `@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/cli`。
+  - TS `@ipab/ipfs-store` 与 `@ipab/hub`、`@ipab/hub-protocol` 已退出主仓源码与
+    0.3.0 发布（Hub 行为保护与维护留在 `release/0.2.0` 分支），不为这三包保留
+    或补建测试基线。
+- **三层测试架构**：
+  - **Tier 1（白盒与静态契约）**：
+    - **1A. Unit / Mock**：纯内存逻辑、参数解析、Schema 校验、错误码映射、状态机
+      边界与外部端口 Mock（计入逐包四项 90% 覆盖率）；
+    - **1B. 进程内静态文档/协议契约**：通过进程内真实 MCP Client `tools/list`
+      （单一 `WorkbenchClient` 无条件暴露的全部 18 工具）与 `cli-spec.ts`
+      权威规范校验 `skills/ipab/SKILL.md` 与 `references/USAGE.md`
+      的命令、选项与
+      MCP 工具名真实存在，禁止正则解析 TS 源码（计入包内覆盖率）；
+    - **1C. 工程脚本测试**：`scripts/test/` 下的仓库工程脚本契约测试（使用
+      `node:test`，通过根 `pnpm test-scripts` 接入 `test-ci`、`test` 与
+      `check-release`，非交付包不计入包覆盖率）；
+    - **1D. 包内组件集成测试**：包内源码与受控组件协作（允许临时磁盘、受控本地
+      SQLite/适配器，不依赖用户环境，由包内 Vitest 计入逐包四项 90% 覆盖率；禁止
+      为冲“纯 Mock 90%”堆砌脆弱 Mock）。
+  - **Tier 2（黑盒 E2E 与交付 Smoke）**：
+    - 自包含目录态 IPAB Scenario Bundles（`scenarios/`，含精选回归集
+      `core-regression` 与完整产品旅程集
+      `full-journey`，不计入包内源码覆盖率）；
+    - 交付物隔离安装 Smoke（`scripts/package-smoke.mjs`，仅通过公开 `exports` 与
+      `bin` 验证）。
+  - **Tier 3（黑盒 Agent Evaluation）**：
+    - 基于 Scenario Bundle 的新用户冷启动（`onboarding`）与日常工作流
+      （`workflow`）Rubrics 对照评估；CLI/MCP 变更时局部运行以优化文档与
+      `--help`，发版前全量运行并产出人工评审报告，**不以非确定性 LLM 分数自动
+      阻断发布**（发现的确定性缺陷回流为 Tier 1/2 测试）。
+- 每个包内 Vitest 测试（或纯同类 suite）必须显式标记 `unit`、`mock` 或
+  `release-e2e`：
+  - `unit`：隔离解析、校验、内存数据结构、静态契约与受控本地适配器；
   - `mock`：替换外部进程、网络或存储端口（spy 后继续真实执行不算 mock）；
-  - `release-e2e`：真实 `tsc`/`esbuild`/`Vite` 构建、子进程执行、HTTP 服务、
-    SQLite 持久保留与恢复。
+  - `release-e2e`：真实构建、子进程执行、服务/守护进程与持久恢复。
     禁止删断言、放宽 90% 门槛、将 E2E 伪标为 `unit`/`mock`
     或排除源码来换取通过。
 - CLI 集成测试夹具在清理前须先终止并等待自身进程树与在途操作完成，再关闭

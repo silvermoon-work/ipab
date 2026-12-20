@@ -1,0 +1,4 @@
+title: Scenario Guide
+description: Sample IPAB Content Bundle for content-fs-cas scenario.
+entry: README.md
+type: .bundle-type.yaml

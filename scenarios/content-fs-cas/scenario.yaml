@@ -1,0 +1,15 @@
+id: content-fs-cas
+suites:
+  - core-regression
+  - full-journey
+mode: dual
+evalSeries: workflow
+platforms:
+  - darwin
+  - linux
+  - win32
+budgets:
+  prepare: 15000
+  run: 45000
+  verify: 20000
+  cleanup: 15000

@@ -302,6 +302,9 @@ importers:
       '@ipab/web-app-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.2
+      '@modelcontextprotocol/sdk':
+        specifier: 'catalog:'
+        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
       '@silvermoon-work/devtool.package-smoke':
         specifier: 0.1.0
         version: 0.1.0(patch_hash=e0dbfec55637beeaaea601be21e1aaf59221b0a13375774db904fd66d2213428)
@@ -347,6 +350,9 @@ importers:
       vitest:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
       zod:
         specifier: 'catalog:'
         version: 4.6.7

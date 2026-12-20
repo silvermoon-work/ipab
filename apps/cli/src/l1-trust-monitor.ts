@@ -224,11 +224,13 @@ export class L1TrustMonitor {
     return this.trustUnavailable;
   }
 
-  start(): void {
+  start(options?: { readonly skipInitialScan?: boolean }): void {
     if (this.abortController) return;
     const ac = new AbortController();
     this.abortController = ac;
-    void this.triggerScan();
+    if (!options?.skipInitialScan) {
+      void this.triggerScan();
+    }
     this.backgroundTasks = [
       this.runEventLoop(ac.signal),
       this.runFullSweepLoop(ac.signal),
@@ -321,6 +323,22 @@ export class L1TrustMonitor {
     const killedSessionIds: string[] = [];
     const revokedGrantIds: string[] = [];
     let anyUnavailable = false;
+
+    if (
+      evaluatedAppCids.length === 0 &&
+      !signal?.aborted &&
+      typeof this.client.trust.inspect === "function"
+    ) {
+      try {
+        await this.client.trust.inspect(signal ? { signal } : undefined);
+      } catch (err) {
+        if (isTrustUnavailableError(err)) {
+          anyUnavailable = true;
+        } else {
+          throw err;
+        }
+      }
+    }
 
     for (const appCid of evaluatedAppCids) {
       if (signal?.aborted) break;

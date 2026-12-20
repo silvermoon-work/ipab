@@ -237,9 +237,15 @@ export function createL1McpServer(
   server.registerTool(
     "fs_ls",
     {
-      description: "List entries at a path in the IPAB content tree.",
+      description:
+        "List entries in a directory path (or ipfs:// CID directory) in the local IPAB content tree. Requires a directory target (default: /); use fs_stat to inspect a single file or Bundle.",
       inputSchema: {
-        target: z.string().optional(),
+        target: z
+          .string()
+          .optional()
+          .describe(
+            "Directory path (e.g. /docs) or ipfs://<cid>[/<subpath>] directory target (default: /). Must be a directory, not a file.",
+          ),
         all: z.boolean().optional(),
         recursive: z.boolean().optional(),
       },
@@ -261,9 +267,14 @@ export function createL1McpServer(
     "fs_stat",
     {
       description:
-        "Inspect metadata of a path or CID in the IPAB content tree.",
+        "Inspect metadata of a file, directory, Bundle, or CID in the IPAB content tree.",
       inputSchema: {
-        target: z.string().optional(),
+        target: z
+          .string()
+          .optional()
+          .describe(
+            "Tree path (/path) or ipfs://<cid>[/<subpath>] (default: /).",
+          ),
       },
     },
     async ({ target }) => {

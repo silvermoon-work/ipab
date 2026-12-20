@@ -777,5 +777,68 @@ describe(
         store.close();
       }
     });
+
+    it("probes trust.inspect when there are no active runs or grants and reflects trust.unavailable accurately", async () => {
+      const store = new L1Store(":memory:");
+      try {
+        const inspect = vi.fn();
+        const client = {
+          trust: { evaluate: vi.fn(), inspect },
+          session: { kill: vi.fn() },
+          subscribeEvents: vi.fn(),
+        } as unknown as Pick<
+          KernelClient,
+          "trust" | "session" | "subscribeEvents"
+        >;
+
+        const onTrustUnavailableChanged = vi.fn();
+        const monitor = new L1TrustMonitor({
+          store,
+          client,
+          deviceId: "dev-1",
+          onTrustUnavailableChanged,
+        });
+
+        // 1. Without --trust-root, trust.inspect returns 503 trust.unavailable
+        inspect.mockRejectedValueOnce(
+          new KernelApiError({
+            code: "trust.unavailable",
+            message: "trust root public key is not configured",
+            httpStatus: 503,
+            detail: null,
+          }),
+        );
+        const unavail = await monitor.scanOnce();
+        expect(unavail.evaluatedAppCids).toEqual([]);
+        expect(unavail.trustUnavailable).toBe(true);
+        expect(monitor.isTrustUnavailable()).toBe(true);
+        expect(onTrustUnavailableChanged).toHaveBeenLastCalledWith(true);
+
+        // 2. Once trust authority becomes available, trustUnavailable flips back to false
+        inspect.mockResolvedValueOnce({
+          root: "r1",
+          generation: "1",
+          epoch: "1",
+          roster: null,
+        });
+        const avail = await monitor.scanOnce();
+        expect(avail.trustUnavailable).toBe(false);
+        expect(monitor.isTrustUnavailable()).toBe(false);
+        expect(onTrustUnavailableChanged).toHaveBeenLastCalledWith(false);
+
+        // 3. Non-unavailable errors from trust.inspect are rethrown
+        inspect.mockRejectedValueOnce(
+          new KernelApiError({
+            code: "protocol.invalidRequest",
+            message: "bad",
+            httpStatus: 400,
+            detail: null,
+          }),
+        );
+        await expect(monitor.scanOnce()).rejects.toThrow(KernelApiError);
+      } finally {
+        store.close();
+      }
+    });
   },
 );

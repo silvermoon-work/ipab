@@ -10,6 +10,7 @@ export default tseslint.config(
       "**/.test-work/**",
       "**/.cache/**",
       "**/.content-*/**",
+      ".eval-reports/**",
       ".turbo/**",
     ],
   },

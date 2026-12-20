@@ -2933,6 +2933,403 @@ describe(
         "ui/notifications/tool-result",
       ]);
     });
+
+    it("regression: refreshes stale frameUrl via session_ui_fetch after session switch, upgrades missing frameUrl, ignores idle-neutralization errors, and recovers via retry/Reload", async () => {
+      vi.useFakeTimers();
+
+      const STALE_FRAME_URL = `${VALID_FRAME_URL}?viewGrant=expired-grant`;
+      const FRESH_FRAME_URL = `${VALID_FRAME_URL}?viewGrant=fresh-grant`;
+      const errors: string[] = [];
+      const fallbacks: SessionHostFallbackState[] = [];
+
+      const rig = createDualModeHost(
+        (req) => {
+          if (req.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: {},
+            };
+          }
+          if (
+            req.method === "tools/call" &&
+            req.params.name === "session_ui_fetch"
+          ) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: '<html><script type="module" src="./assets/index.js"></script></html>',
+                },
+              ],
+              structuredContent: {
+                html: '<html><script type="module" src="./assets/index.js"></script></html>',
+                sessionId: "s-switch",
+                viewUri: "ui://wiki/view",
+                webUrl: "http://127.0.0.1:62439/ui/sessions/s-switch",
+                frameUrl: FRESH_FRAME_URL,
+              },
+            };
+          }
+          return {};
+        },
+        {
+          // Exercise default 8000ms httpFallbackTimeoutMs (no override).
+          mountTimeoutMs: 10_000,
+          onError: (msg) => errors.push(msg),
+          onFallback: (fb) => fallbacks.push(fb),
+        },
+      );
+
+      // retry() before any target is a safe no-op.
+      rig.ctrl.retry();
+      expect(rig.srcs).toEqual([]);
+
+      const startP = rig.ctrl.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startP;
+
+      // 1. Replay historical tool-result carrying a stale viewGrant frameUrl.
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "s-switch",
+              viewUri: "ui://wiki/view",
+              frameUrl: STALE_FRAME_URL,
+              webUrl: "http://127.0.0.1:62439/ui/sessions/s-switch",
+            },
+          },
+        },
+        rig.outer,
+      );
+      expect(rig.srcs).toEqual([STALE_FRAME_URL]);
+
+      // Default HTTP timeout is 8000ms (must NOT prematurely fall back at 2500ms or 7999ms).
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(rig.srcs).toEqual([STALE_FRAME_URL]);
+      expect(rig.srcdocs).toEqual([]);
+
+      // At 8000ms -> neutralizes stale HTTP iframe, fetches refreshed frameUrl, and mounts it over HTTP (NOT srcdoc).
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rig.srcs).toEqual([
+        STALE_FRAME_URL,
+        "about:blank",
+        FRESH_FRAME_URL,
+      ]);
+      expect(rig.srcdocs).toEqual([]);
+      expect(rig.ctrl.getState().mountMode).toBe("http");
+
+      // Refreshed HTTP frame initializes cleanly with zero error state.
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: "fresh-init",
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        rig.innerWindow,
+      );
+      rig.ctrl.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        rig.innerWindow,
+      );
+      expect(errors).toEqual([]);
+      expect(fallbacks.at(-1)?.degraded).toBe(false);
+
+      // 2. Initial mount without frameUrl automatically upgrades to HTTP using session_ui_fetch frameUrl.
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "s-no-frame",
+              viewUri: "ui://wiki/view",
+            },
+          },
+        },
+        rig.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rig.srcs.at(-1)).toBe(FRESH_FRAME_URL);
+      expect(rig.ctrl.getState().mountMode).toBe("http");
+
+      // 3. Transient iframe error retries once over HTTP even when session_ui_fetch returns the same frameUrl;
+      //    a second timeout does NOT loop infinitely and falls back to srcdoc -> degraded, then retry() recovers.
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "s-transient",
+              viewUri: "ui://wiki/view",
+              frameUrl: FRESH_FRAME_URL,
+            },
+          },
+        },
+        rig.outer,
+      );
+      expect(rig.srcs.at(-1)).toBe(FRESH_FRAME_URL);
+      rig.ctrl.reportFrameError();
+      await vi.advanceTimersByTimeAsync(0);
+      // Retried over HTTP after transient error (about:blank -> FRESH_FRAME_URL).
+      expect(rig.srcs.slice(-2)).toEqual(["about:blank", FRESH_FRAME_URL]);
+      expect(rig.srcdocs).toEqual([]);
+
+      // If the single automatic HTTP retry also times out, fall back to srcdoc (bounded, no loop).
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(rig.srcdocs).toHaveLength(1);
+      expect(rig.ctrl.getState().mountMode).toBe("srcdoc");
+
+      // Srcdoc times out -> degraded state; manual retry() fetches fresh frameUrl and recovers over HTTP.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fallbacks.at(-1)?.degraded).toBe(true);
+      expect(errors.length).toBeGreaterThan(0);
+
+      rig.ctrl.retry();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rig.srcs.at(-1)).toBe(FRESH_FRAME_URL);
+      expect(rig.ctrl.getState().mountMode).toBe("http");
+      rig.ctrl.dispose();
+
+      // 4. Stale iframe error arriving while about:blank neutralization / session_ui_fetch is in flight is ignored.
+      const manualErrors: string[] = [];
+      const manual = createDualModeHost(() => undefined, {
+        manualOuterResponses: true,
+        httpFallbackTimeoutMs: 2_500,
+        onError: (msg) => manualErrors.push(msg),
+      });
+      const mStart = manual.ctrl.start();
+      const mInit = manual.recorded.find(
+        (r) => r.origin === "outer" && r.message.method === "ui/initialize",
+      )!.message;
+      manual.ctrl.handleMessage(
+        { jsonrpc: "2.0", id: mInit.id, result: { hostContext: {} } },
+        manual.outer,
+      );
+      await mStart;
+
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "s-race",
+              viewUri: "ui://wiki/view",
+              frameUrl: STALE_FRAME_URL,
+            },
+          },
+        },
+        manual.outer,
+      );
+      // Timeout enters idle fetch state (about:blank sent, session_ui_fetch still in flight).
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(manual.ctrl.getState().mountMode).toBe("idle");
+      expect(manual.ctrl.getState().mounted).toBe(false);
+
+      // Delayed iframe error from old HTTP navigation must be ignored, not degrade the view.
+      manual.ctrl.reportFrameError();
+      expect(manualErrors).toEqual([]);
+
+      const mFetch = manual.recorded.find(
+        (r) =>
+          r.origin === "outer" &&
+          r.message.method === "tools/call" &&
+          (r.message.params as { name?: string } | undefined)?.name ===
+            "session_ui_fetch",
+      )!.message;
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: mFetch.id,
+          result: {
+            structuredContent: {
+              html: "<html>wiki</html>",
+              sessionId: "s-race",
+              viewUri: "ui://wiki/view",
+              frameUrl: FRESH_FRAME_URL,
+            },
+          },
+        },
+        manual.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(manual.srcs.at(-1)).toBe(FRESH_FRAME_URL);
+      expect(manual.ctrl.getState().mountMode).toBe("http");
+      expect(manualErrors).toEqual([]);
+      manual.ctrl.dispose();
+
+      // 5. Inline rendered HTML shell: stale frameUrl refresh + Reload button recovery.
+      const shellHtml = renderSessionHostShellHtml();
+      expect(shellHtml).toContain('id="ipab-shell-reload"');
+      const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(shellHtml);
+      expect(scriptMatch).not.toBeNull();
+
+      const winListeners = new Map<string, (ev: unknown) => void>();
+      const frameListeners = new Map<string, () => void>();
+      const reloadListeners = new Map<string, () => void>();
+      const inlineSrcs: string[] = [];
+      let fetchMode: "fresh-http" | "srcdoc-only" = "fresh-http";
+      const inlineInner = { postMessage: vi.fn() };
+      const inlineFrame = {
+        contentWindow: inlineInner,
+        srcdoc: "",
+        set src(url: string) {
+          inlineSrcs.push(url);
+        },
+        get src() {
+          return inlineSrcs.at(-1) ?? "";
+        },
+        addEventListener(type: string, fn: () => void) {
+          frameListeners.set(type, fn);
+        },
+        removeAttribute: vi.fn(),
+      };
+      const reloadBtn = {
+        hidden: true,
+        addEventListener(type: string, fn: () => void) {
+          reloadListeners.set(type, fn);
+        },
+      };
+      const statusEl = { className: "", textContent: "" };
+      const fallbackEl = { hidden: true };
+      const fallbackHint = { hidden: true };
+      const webLink = { hidden: true, href: "", removeAttribute: vi.fn() };
+      const webUrlEl = { hidden: true, textContent: "" };
+      const inlineElements: Record<string, unknown> = {
+        "ipab-app-frame": inlineFrame,
+        "ipab-shell-status": statusEl,
+        "ipab-shell-fallback": fallbackEl,
+        "ipab-shell-fallback-hint": fallbackHint,
+        "ipab-shell-reload": reloadBtn,
+        "ipab-shell-web": webLink,
+        "ipab-shell-web-url": webUrlEl,
+      };
+      const inlineParent = {
+        postMessage(msg: unknown) {
+          const rec = msg as Record<string, unknown>;
+          if (rec.method === "ui/initialize" && rec.id !== undefined) {
+            queueMicrotask(() => {
+              winListeners.get("message")?.({
+                source: inlineParent,
+                data: {
+                  jsonrpc: "2.0",
+                  id: rec.id,
+                  result: { hostContext: {} },
+                },
+              });
+            });
+          } else if (
+            rec.method === "tools/call" &&
+            (rec.params as { name?: string } | undefined)?.name ===
+              "session_ui_fetch"
+          ) {
+            queueMicrotask(() => {
+              winListeners.get("message")?.({
+                source: inlineParent,
+                data: {
+                  jsonrpc: "2.0",
+                  id: rec.id,
+                  result: {
+                    structuredContent: {
+                      html: "<html>wiki</html>",
+                      viewUri: "ui://wiki/view",
+                      webUrl: "http://127.0.0.1:62439/ui/sessions/s-inline",
+                      ...(fetchMode === "fresh-http"
+                        ? { frameUrl: FRESH_FRAME_URL }
+                        : {}),
+                    },
+                  },
+                },
+              });
+            });
+          }
+        },
+      };
+      runInNewContext(scriptMatch![1]!, {
+        URL,
+        Map,
+        Promise,
+        setTimeout,
+        clearTimeout,
+        window: {
+          parent: inlineParent,
+          addEventListener(type: string, fn: (ev: unknown) => void) {
+            winListeners.set(type, fn);
+          },
+        },
+        document: {
+          getElementById(id: string) {
+            return inlineElements[id];
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Stale frameUrl times out at 8000ms -> fetches fresh frameUrl and mounts it over HTTP.
+      winListeners.get("message")?.({
+        source: inlineParent,
+        data: {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "s-inline",
+              viewUri: "ui://wiki/view",
+              frameUrl: STALE_FRAME_URL,
+            },
+          },
+        },
+      });
+      expect(inlineSrcs).toEqual([STALE_FRAME_URL]);
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(inlineSrcs).toEqual([
+        STALE_FRAME_URL,
+        "about:blank",
+        FRESH_FRAME_URL,
+      ]);
+
+      // Force fallback to srcdoc + timeout to verify Reload button visibility and recovery.
+      fetchMode = "srcdoc-only";
+      await vi.advanceTimersByTimeAsync(8_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(statusEl.textContent).toContain("Embedded App UI is unavailable");
+      expect(reloadBtn.hidden).toBe(false);
+
+      // Clicking Reload fetches fresh frameUrl, remounts HTTP, and hides Reload once initialized.
+      fetchMode = "fresh-http";
+      reloadListeners.get("click")?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(inlineSrcs.at(-1)).toBe(FRESH_FRAME_URL);
+      winListeners.get("message")?.({
+        source: inlineInner,
+        data: {
+          jsonrpc: "2.0",
+          id: "inline-reload-init",
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+      });
+      winListeners.get("message")?.({
+        source: inlineInner,
+        data: {
+          jsonrpc: "2.0",
+          method: "ui/notifications/initialized",
+        },
+      });
+      expect(reloadBtn.hidden).toBe(true);
+      expect(fallbackEl.hidden).toBe(true);
+      expect(statusEl.textContent).toBe("");
+    });
   },
 );
 

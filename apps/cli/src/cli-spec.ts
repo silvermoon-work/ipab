@@ -421,10 +421,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "single",
     acceptsJson: true,
     arguments: [
-      "CONTENT  Swarm path, ipab:// URI, ipfs:// URI, CID, or local path",
+      "CONTENT  ipab:// URI, ipfs://<CID> URI, bare CID, Swarm path (with explicit --swarm), or local path",
     ],
     options: [
-      "--app APP      Override the bound App (App name in ipab/apps/<name>, CID, ipab:// URI, or local path)",
+      "--app APP      Override the bound App (App name in ipab/apps/<name>, CID, ipab:// URI, ipfs://<CID> URI, or local path)",
       "--new          Start a new session instead of reusing an existing one",
       "--wait         Wait for the session to exit (Ctrl-C detaches)",
       "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",
@@ -436,8 +436,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab open ipab://local/docs/spec.bundle",
+      "ipab open docs/spec.bundle --swarm local",
+      "ipab open ipfs://<CID> --no-browser",
       "ipab open ./demo.car --app ./viewer.car --no-browser",
-      "ipab open /reports/q4 --swarm team --wait",
     ],
   },
   exec: {

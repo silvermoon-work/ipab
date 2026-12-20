@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { resolveLocalBundleInput } from "../authoring.js";
-import { isBuiltinReference } from "../builtin-uri.js";
+import { classifyOpenDocumentTarget } from "../open-document-target.js";
 import {
   configKey,
   effectiveConfig,
@@ -33,7 +33,6 @@ import { HostError, syntax } from "../errors.js";
 import { recoverInactive } from "../history.js";
 import type { HubSwarmEntry } from "../hub-store.js";
 import { logFiles } from "../logs.js";
-import { parseNameReference } from "../name-reference.js";
 import type {
   SessionNoteHistoryOrder,
   SessionNoteHistoryParams,
@@ -69,7 +68,6 @@ import {
   requireString,
   requireSwarmParam,
   storeFactoryFor,
-  tryParseCid,
   type ActiveRunSession,
   type DaemonCardPreviewBatchItem,
 } from "./helpers.js";
@@ -1487,32 +1485,34 @@ export class DaemonHttpRouter {
           const newSession = optionalBoolean(body, "newSession");
           const raw = optionalBoolean(body, "raw");
           const log = optionalBoolean(body, "log");
+          const classified = classifyOpenDocumentTarget(target, {
+            swarmExplicit,
+          });
           // Daemon is Swarm-neutral: if target is a Swarm path without an embedded swarm,
           // require explicit `swarm` unless target is a CID, builtin, or local file/dir.
           if (!swarm) {
-            const named = parseNameReference(target);
-            if (named && !named.swarm) {
+            if (classified.kind === "swarm-uri" && !classified.swarm) {
               syntax(
                 "Explicit swarm parameter is required when opening an ipab:/// path without an embedded swarm.",
               );
             }
+            if (classified.kind === "swarm-relative") {
+              syntax(
+                "Explicit swarm parameter is required when opening a Swarm path without an embedded swarm.",
+              );
+            }
             if (
-              !named &&
-              !isBuiltinReference(target) &&
-              !target.startsWith("ipfs://") &&
-              !tryParseCid(target)
+              classified.kind === "explicit-local-path" ||
+              classified.kind === "ambiguous-root-path" ||
+              classified.kind === "relative-local-path"
             ) {
               let isLocalBundle = false;
               try {
                 isLocalBundle = Boolean(await resolveLocalBundleInput(target));
               } catch (cause) {
-                const looksExplicitLocalPath =
-                  target.startsWith(".") ||
-                  target.startsWith("/") ||
-                  target.startsWith("\\") ||
-                  /^[A-Za-z]:[\\/]/.test(target);
                 if (
-                  looksExplicitLocalPath ||
+                  classified.kind === "explicit-local-path" ||
+                  classified.kind === "ambiguous-root-path" ||
                   !(cause instanceof HostError) ||
                   !cause.message.includes("does not exist")
                 ) {

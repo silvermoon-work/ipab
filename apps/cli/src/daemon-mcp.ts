@@ -823,9 +823,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         target: {
           type: "string",
-          description: "Bundle CID, ipab:// URI, or local directory path.",
+          description:
+            "Open document target: ipab:// URI, ipfs://<CID> Bundle URI, bare CID, Swarm path (when swarm is explicitly provided), or local Bundle directory / .car path.",
         },
-        swarm: { type: "string", description: "Optional Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional explicit Swarm alias or URL. When provided, ordinary relative paths (e.g. notes/a) resolve directly in that Swarm instead of probing the local working directory.",
+        },
         app: {
           type: "string",
           description:

@@ -198,9 +198,19 @@ target URI write-back.
   `aborted`, `crashed`, or `closing`) already matches it, the Daemon reuses /
   attaches to that existing Session instead of spawning a duplicate process and
   reports `reused: true` (concurrent opens for the same key are coalesced):
-  - **Swarm URI (`ipab://<swarm>/<path>`)**: normalized Swarm URL + normalized
-    path + resolved App CID.
-  - **Bare Content Bundle CID**: normalized CID + resolved App CID.
+  - **Swarm URI (`ipab://<swarm>/<path>`) & explicit-Swarm path
+    (`<path> --swarm <swarm>` / `session_open({ target: "<path>", swarm })`)**:
+    normalized Swarm URL + normalized path + resolved App CID. Ordinary safe
+    relative paths with an explicit `--swarm` / `swarm` resolve directly in that
+    Swarm before any cwd lookup and normalize to the exact same canonical
+    `ipab://` URI and reuse key; omitting `--swarm` keeps caller-cwd local
+    snapshot semantics (use `./<path>` or `.\<path>` to force a local snapshot
+    even when `--swarm` is also supplied for App resolution).
+  - **Immutable Content Bundle CID (`<CID>` or `ipfs://<CID>`)**: canonical
+    CIDv1 + resolved App CID (`openTarget: null`, no Swarm write-back, distinct
+    from any named URI key even when bytes match). `ipfs://<CID>` accepts a
+    Bundle root CID only (subpaths, trailing slashes, queries, and fragments are
+    rejected with exit code `2` / `INVALID_ARGUMENT`).
   - **Local directory / `.car`**: normalized absolute path + snapshot Bundle
     CID + resolved App CID (modifying local files produces a new snapshot CID
     and starts a fresh Session).

@@ -1043,7 +1043,7 @@ describe(
       expect(opened.tools).toEqual([]);
       expect(runHost.prepared[0]).toMatchObject({
         origin: "open",
-        targetCid: "resolved:my-target",
+        targetCid: "ipab:///my-target",
       });
 
       // Capacity reached
@@ -1052,6 +1052,38 @@ describe(
       );
 
       await reg.shutdown();
+
+      // Explicit local paths still delegate to resolveTarget
+      const regLocal = new SessionRegistry({
+        stateDir,
+        maxSessions: 2,
+        runHost,
+        resolveTarget: (input) => Promise.resolve(`resolved:${input}`),
+        startManagedApp: () => ({
+          pid: 5556,
+          ready: Promise.resolve({
+            version: 1,
+            appCid:
+              "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            bundleCid: FAKE_BUNDLE_CID,
+            interfaces: {
+              web: { url: "http://127.0.0.1:8080/" },
+            },
+          }),
+          exited: new Promise(() => {}),
+          close: () => Promise.resolve(),
+        }),
+      });
+      await regLocal.openSession({
+        target: "./my-local-target",
+        app: "my-app",
+        swarm: "local",
+      });
+      expect(runHost.prepared[1]).toMatchObject({
+        origin: "open",
+        targetCid: "resolved:./my-local-target",
+      });
+      await regLocal.shutdown();
     });
 
     it("cleans up on startManagedApp throw, ready rejection, and prepareRun failure", async () => {

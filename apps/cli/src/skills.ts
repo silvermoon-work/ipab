@@ -12,6 +12,7 @@ import { swarmUrl } from "./config.js";
 import type { AgentInfo } from "skills";
 import { HostError, message, object } from "./errors.js";
 import { protectedPath } from "./identity.js";
+import { redactText } from "./redaction.js";
 import type { DaemonSyncSummary } from "./daemon-ui.js";
 import { nodeError, scaffoldFiles } from "./authoring.js";
 import { resolveNpxCommand } from "./path-tools.js";
@@ -51,6 +52,205 @@ interface Ledger {
   installations: Record<string, Installation>;
 }
 const ledgerBytes = 64 * 1024 * 1024;
+const INSTALLER_STDERR_LIMIT = 1000;
+const BASIC_AUTH_PATTERN =
+  /\b(Basic\s+)(?!\[REDACTED\])[A-Za-z0-9+/=._~:-]{4,}/gi;
+const NPM_AUTH_PATTERN =
+  /((?:^|[\s,:;])_auth(?:Token)?\s*=\s*)(?!\[REDACTED\])[^\s,;"'&}#]+/gi;
+const EXTRA_CREDENTIAL_KEY_NAME =
+  "(?:[A-Za-z0-9_.-]*(?:secret|token|password|passwd|passphrase|credentials?|cookie)|[A-Za-z0-9_.-]*(?:api|access|secret|private|signing|auth|client|master|encryption)[_-]?key|proxy[_-]?authorization)";
+const EXTRA_JSON_CREDENTIAL_KV_PATTERN = new RegExp(
+  `("${EXTRA_CREDENTIAL_KEY_NAME}"\\s*:\\s*")(?!(?:(?:Bearer|Basic)\\s+)?\\[(?:REDACTED|redacted)\\])((?:\\\\.|[^"\\\\])+)(")`,
+  "gi",
+);
+const EXTRA_CREDENTIAL_KV_PATTERN = new RegExp(
+  `((?:(?<![A-Za-z0-9_.-])|--?)${EXTRA_CREDENTIAL_KEY_NAME}\\s*[:=]\\s*)(?!(?:Bearer|Basic)\\s+)(?!"\\[(?:REDACTED|redacted)\\]")(?:'(?!\\[(?:REDACTED|redacted)\\])(?:\\\\.|[^'\\\\])*'|"(?!\\[(?:REDACTED|redacted)\\])(?:\\\\.|[^"\\\\])*"|(?!\\[(?:REDACTED|redacted)\\])[^\\s,;"'&}#]+)`,
+  "gi",
+);
+const CLI_FLAG_CREDENTIAL_PATTERN =
+  /((?<![A-Za-z0-9_.-])--[A-Za-z0-9_-]*(?:secret|token|password|passwd|passphrase|credentials?|api[_-]?key)\s+)(?!-)(?!\[(?:REDACTED|redacted)\])(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s"'&}#]+)/gi;
+const URL_PARAM_SEGMENT_PATTERN = /([?&#;])([^?&#;\s"'<>]+)=([^&#;\s"'<>]*)/g;
+const SENSITIVE_URL_PARAM_KEY_PATTERN =
+  /(?:^|[_.\s-])(?:secret|token|password|passwd|pass|passphrase|credentials?|cookie|auth|key|sig(?:nature)?|jwt|bearer|sas)(?:$|[_.\s-])|(?:secret|token|password|passwd|passphrase|credentials?|cookie|auth|key|signature|jwt)$/i;
+const KNOWN_TOKEN_PREFIX_PATTERN =
+  /\b(?:npm_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g;
+
+function decodeParamKey(rawKey: string): string {
+  let current = rawKey.replace(/\+/g, " ");
+  for (let pass = 0; pass < 2; pass++) {
+    const decoded = current.replace(
+      /%([0-9a-fA-F]{2})/g,
+      (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return current;
+}
+
+function redactUrlParams(text: string): string {
+  return text.replace(
+    URL_PARAM_SEGMENT_PATTERN,
+    (full, delim: string, rawKey: string, rawValue: string) => {
+      if (!rawValue) return full;
+      const decodedKey = decodeParamKey(rawKey);
+      return SENSITIVE_URL_PARAM_KEY_PATTERN.test(decodedKey)
+        ? `${delim}${rawKey}=[REDACTED]`
+        : full;
+    },
+  );
+}
+
+function stripControlCharacters(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        i += 2;
+        while (i < text.length) {
+          const byte = text.charCodeAt(i);
+          if (byte >= 0x40 && byte <= 0x7e) break;
+          i++;
+        }
+        continue;
+      }
+      if (next === 0x5d) {
+        i += 2;
+        while (i < text.length) {
+          const byte = text.charCodeAt(i);
+          if (byte === 0x07) break;
+          if (byte === 0x1b && text.charCodeAt(i + 1) === 0x5c) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (next >= 0x40 && next <= 0x5f) i++;
+      continue;
+    }
+    if (code === 0x9b) {
+      i++;
+      while (i < text.length) {
+        const byte = text.charCodeAt(i);
+        if (byte >= 0x40 && byte <= 0x7e) break;
+        i++;
+      }
+      continue;
+    }
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += " ";
+      continue;
+    }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue;
+    out += text[i]!;
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+export function sanitizeInstallerStderr(
+  stderr: string,
+  maxChars = INSTALLER_STDERR_LIMIT,
+): string {
+  const cleaned = stripControlCharacters(stderr);
+  if (!cleaned) return "";
+  const preRedacted = redactUrlParams(
+    cleaned.replace(BASIC_AUTH_PATTERN, "$1[REDACTED]"),
+  );
+  const redacted = redactText(preRedacted, [], {
+    placeholder: "[REDACTED]",
+    redactLongLines: false,
+  })
+    .replace(EXTRA_JSON_CREDENTIAL_KV_PATTERN, "$1[REDACTED]$3")
+    .replace(EXTRA_CREDENTIAL_KV_PATTERN, "$1[REDACTED]")
+    .replace(CLI_FLAG_CREDENTIAL_PATTERN, "$1[REDACTED]")
+    .replace(NPM_AUTH_PATTERN, "$1[REDACTED]")
+    .replace(KNOWN_TOKEN_PREFIX_PATTERN, "[REDACTED]");
+  return redacted.length > maxChars
+    ? redacted.slice(-maxChars).trimStart()
+    : redacted;
+}
+
+export interface InstallerOutcomeInput {
+  readonly installed: {
+    readonly code: number;
+    readonly stdout: string;
+    readonly stderr: string;
+  };
+  readonly identity: string;
+  readonly expectedPathKey: string;
+  readonly expectedAgentName: string;
+  readonly expectedFiles: Fingerprint;
+  readonly readFingerprint: () => Promise<Fingerprint | null>;
+}
+
+export async function verifyInstallerOutcome(
+  input: InstallerOutcomeInput,
+): Promise<Fingerprint> {
+  const { installed } = input;
+  if (installed.code === 130 || installed.code === 143) {
+    throw new HostError(
+      "Skill sync interrupted; pending attribution and source content were preserved. Retry the same sync.",
+      installed.code,
+      "ABORTED",
+    );
+  }
+  if (installed.code !== 0) {
+    const detail = sanitizeInstallerStderr(installed.stderr);
+    const suffix = detail ? ` ${detail}` : "";
+    throw new HostError(
+      `Official installer failed (exit ${installed.code}). Pending attribution preserved; retry the same sync.${suffix}`,
+    );
+  }
+  let receipts: unknown;
+  try {
+    receipts = JSON.parse(installed.stdout);
+  } catch {
+    throw new HostError(
+      "Official installer returned an invalid receipt (malformed JSON); pending attribution preserved; retry the same sync.",
+    );
+  }
+  if (!Array.isArray(receipts) || receipts.length !== 1) {
+    throw new HostError(
+      "Official installer returned an invalid receipt; pending attribution preserved; retry the same sync.",
+    );
+  }
+  let receipt: Record<string, unknown>;
+  try {
+    receipt = object(receipts[0], "Official installer receipt");
+  } catch {
+    throw new HostError(
+      "Official installer returned an invalid receipt; pending attribution preserved; retry the same sync.",
+    );
+  }
+  if (
+    receipt.status !== "installed" ||
+    receipt.name !== input.identity ||
+    typeof receipt.path !== "string" ||
+    !isAbsolute(receipt.path) ||
+    pathKey(receipt.path) !== input.expectedPathKey ||
+    !Array.isArray(receipt.agents) ||
+    !receipt.agents.includes(input.expectedAgentName)
+  ) {
+    const detail = sanitizeInstallerStderr(installed.stderr);
+    const suffix = detail ? ` ${detail}` : "";
+    throw new HostError(
+      `Official installer did not confirm the expected installation (exit ${installed.code}). Pending attribution preserved; retry the same sync.${suffix}`,
+    );
+  }
+  const actual = await input.readFingerprint();
+  if (!actual || !equal(actual, input.expectedFiles)) {
+    const detail = sanitizeInstallerStderr(installed.stderr);
+    const suffix = detail ? ` ${detail}` : "";
+    throw new HostError(
+      `Official installer did not produce the expected Skill files (exit ${installed.code}). Pending attribution preserved; retry the same sync.${suffix}`,
+    );
+  }
+  return actual;
+}
 async function saveLedger(directory: string, ledger: Ledger): Promise<void> {
   if (Buffer.byteLength(JSON.stringify(ledger)) > ledgerBytes)
     throw new HostError(
@@ -1439,35 +1639,16 @@ export async function manageSkills(
               agent.id,
               context.env,
             );
-            const actual = await skillFingerprint(agent.path);
-            if ([130, 143].includes(installed.code))
-              throw new HostError(
-                "Skill sync interrupted; pending attribution and source content were preserved. Retry the same sync.",
-                installed.code,
-                "ABORTED",
-              );
-            const receipts: unknown = JSON.parse(installed.stdout);
-            if (!Array.isArray(receipts) || receipts.length !== 1)
-              throw new HostError(
-                "Official installer returned an invalid receipt; pending attribution preserved.",
-              );
-            const receipt = object(receipts[0], "Official installer receipt");
-            if (
-              installed.code !== 0 ||
-              receipt.status !== "installed" ||
-              receipt.name !== skill.identity ||
-              typeof receipt.path !== "string" ||
-              pathKey(receipt.path) !== key ||
-              !Array.isArray(receipt.agents) ||
-              !receipt.agents.includes(
-                supported.find((entry) => entry.id === agent.id)!.name,
-              ) ||
-              !actual ||
-              !equal(actual, expected)
-            )
-              throw new HostError(
-                `Official installer did not confirm the expected installation (exit ${installed.code}). Pending attribution preserved. ${installed.stderr.slice(-1000)}`,
-              );
+            const actual = await verifyInstallerOutcome({
+              installed,
+              identity: skill.identity,
+              expectedPathKey: key,
+              expectedAgentName: supported.find(
+                (entry) => entry.id === agent.id,
+              )!.name,
+              expectedFiles: expected,
+              readFingerprint: () => skillFingerprint(agent.path),
+            });
             await commitInstallation(pending, actual);
             snapshots.set(key, actual);
             agent.status = "current";

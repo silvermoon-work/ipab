@@ -1,17 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import {
+  cp,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AgentInfo } from "skills";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -20,11 +24,18 @@ import {
 } from "@ipab/bundle-builder";
 import { stringify } from "yaml";
 import { help, parse, runCli } from "../src/cli.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
 import { daemonClientEndpoint } from "../src/daemon.js";
 import { readBundleFiles } from "../src/get.js";
 import { isProcessAlive } from "../src/process-kill.js";
 import { skillType } from "../src/skill-definition.js";
-import { expectedFilesFromEntries } from "../src/skills.js";
+import {
+  expectedFilesFromEntries,
+  manageSkills,
+  parseSkillsLedger,
+  requireSkillsNode,
+  type SkillsPort,
+} from "../src/skills.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { importFiles } from "./helpers.js";
@@ -838,6 +849,421 @@ describe(
               ["--state-dir", stateDir, "daemon", "stop", "--force", "--json"],
               env,
             ).catch(() => {});
+            if (isProcessAlive(live.pid)) {
+              try {
+                process.kill(live.pid, "SIGTERM");
+              } catch {
+                // Best effort.
+              }
+            }
+          }
+          await rm(work, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
+      "BUG-034: real unmocked local Swarm manageSkills preserves installer failure diagnostics and recovers on retry, and real official CLI skill sync installs/protects/replaces end-to-end",
+      { timeout: 120_000 },
+      async () => {
+        const work = resolve(
+          ".test-work",
+          `bug034-official-cli-${randomUUID()}`,
+        );
+        const home = join(work, "home");
+        const stateDir = join(work, "state");
+        const storeDir = join(work, "store");
+        await mkdir(home, { recursive: true, mode: 0o700 });
+
+        // Part 1: Real unmocked State + IpfsStore + local Swarm manageSkills with injected 2-agent fault.
+        const store = new IpfsStore({ backend: "local", dataDir: storeDir });
+        try {
+          const supportedAgents: AgentInfo[] = [
+            {
+              id: "qa-first",
+              name: "QA First",
+              projectSkillsDir: ".qa-first/skills",
+              globalSkillsDir: join(home, ".qa-first", "skills"),
+              universal: false,
+            },
+            {
+              id: "qa-second",
+              name: "QA Second",
+              projectSkillsDir: ".qa-second/skills",
+              globalSkillsDir: join(home, ".qa-second", "skills"),
+              universal: false,
+            },
+          ];
+          let failMode: "oauth" | "encoded-url" | null = "oauth";
+          const calls: string[] = [];
+          const faultPort: SkillsPort = {
+            home,
+            catalog: () =>
+              Promise.resolve({
+                supported: supportedAgents,
+                detected: supportedAgents,
+              }),
+            install: async (src, identity, id) => {
+              calls.push(id);
+              if (id === "qa-second" && failMode === "oauth") {
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr:
+                    "QA partial failure after first agent client_secret=QA_OAUTH_CLIENT_SECRET",
+                };
+              }
+              if (id === "qa-second" && failMode === "encoded-url") {
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr:
+                    "QA partial failure after first agent HTTPS://example.test/pkg?%74oken=QA_ENCODED_QUERY_SECRET&keep=ok#access%5Ftoken=QA_ENCODED_FRAGMENT_SECRET",
+                };
+              }
+              const info = supportedAgents.find((a) => a.id === id)!;
+              const dest = join(info.globalSkillsDir!, identity);
+              await rm(dest, { recursive: true, force: true });
+              await cp(src, dest, { recursive: true });
+              return {
+                code: 0,
+                stdout: JSON.stringify([
+                  {
+                    name: identity,
+                    status: "installed",
+                    scope: "global",
+                    path: dest,
+                    agents: [info.name],
+                    mode: "copy",
+                  },
+                ]),
+                stderr: "",
+              };
+            },
+          };
+          const syncOpts = {
+            sync: true,
+            names: ["ipab"],
+            agents: ["qa-first", "qa-second"],
+            overrideExisting: false,
+            dryRun: false,
+            yes: true,
+            tty: false,
+            confirm: () => Promise.resolve(false),
+            preview: () => {},
+          };
+          const first = await manageSkills(
+            {
+              stateDir,
+              env: { ...process.env, HOME: home, USERPROFILE: home },
+              store,
+            },
+            LOCAL_SWARM_URL,
+            syncOpts,
+            faultPort,
+          );
+          expect(first.ok).toBe(false);
+          expect(
+            first.results.map((entry) => [entry.agent, entry.status]),
+          ).toEqual([
+            ["qa-first", "installed"],
+            ["qa-second", "failed"],
+          ]);
+          expect(first.results[1]?.error).toContain("exit 1");
+          expect(first.results[1]?.error).toContain(
+            "QA partial failure after first agent",
+          );
+          expect(first.results[1]?.error).not.toContain(
+            "QA_OAUTH_CLIENT_SECRET",
+          );
+          expect(first.results[1]?.error).not.toContain(
+            "Unexpected end of JSON input",
+          );
+
+          failMode = "encoded-url";
+          const secondFail = await manageSkills(
+            {
+              stateDir,
+              env: { ...process.env, HOME: home, USERPROFILE: home },
+              store,
+            },
+            LOCAL_SWARM_URL,
+            syncOpts,
+            faultPort,
+          );
+          expect(secondFail.ok).toBe(false);
+          expect(
+            secondFail.results.map((entry) => [entry.agent, entry.status]),
+          ).toEqual([["qa-second", "failed"]]);
+          expect(secondFail.results[0]?.error).toContain("exit 1");
+          expect(secondFail.results[0]?.error).toContain(
+            "QA partial failure after first agent",
+          );
+          expect(secondFail.results[0]?.error).not.toContain(
+            "QA_ENCODED_QUERY_SECRET",
+          );
+          expect(secondFail.results[0]?.error).not.toContain(
+            "QA_ENCODED_FRAGMENT_SECRET",
+          );
+
+          failMode = null;
+          const retry = await manageSkills(
+            {
+              stateDir,
+              env: { ...process.env, HOME: home, USERPROFILE: home },
+              store,
+            },
+            LOCAL_SWARM_URL,
+            syncOpts,
+            faultPort,
+          );
+          expect(retry.ok).toBe(true);
+          expect(
+            retry.results.map((entry) => [entry.agent, entry.status]),
+          ).toEqual([["qa-second", "installed"]]);
+          expect(calls).toEqual([
+            "qa-first",
+            "qa-second",
+            "qa-second",
+            "qa-second",
+          ]);
+        } finally {
+          await store.close();
+        }
+
+        // Part 2: Real official skills@1.9.1 CLI invocation via built dist/main.js with isolated HOME & offline npm config.
+        let runtimeSupported = true;
+        try {
+          requireSkillsNode();
+        } catch {
+          runtimeSupported = false;
+        }
+        if (!runtimeSupported) {
+          await rm(work, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+          return;
+        }
+
+        const cliHome = join(work, "cli-home");
+        const cliStateDir = join(work, "cli-state");
+        const cliStoreDir = join(work, "cli-store");
+        const tempDir = join(work, "temp");
+        await mkdir(cliHome, { recursive: true, mode: 0o700 });
+        await mkdir(tempDir, { recursive: true });
+        await writeFile(join(work, "npm-userconfig"), "");
+        await writeFile(join(work, "npm-globalconfig"), "");
+
+        let mainEntry = distMainPath;
+        if (process.platform === "win32") {
+          const cli = fileURLToPath(import.meta.resolve("skills/bin/cli.mjs"));
+          const bin = join(work, "node_modules", ".bin");
+          await mkdir(bin, { recursive: true });
+          await writeFile(
+            join(work, "package.json"),
+            JSON.stringify({ private: true, type: "module" }),
+          );
+          await symlink(
+            dirname(dirname(cli)),
+            join(work, "node_modules", "skills"),
+            "junction",
+          );
+          const quote = (p: string): string => `"${p.replaceAll("%", "%%")}"`;
+          await writeFile(
+            join(bin, "skills.cmd"),
+            `@echo off\r\n@${quote(process.execPath)} ${quote(cli)} %*\r\n`,
+          );
+          await cp(new URL("../dist", import.meta.url), join(work, "dist"), {
+            recursive: true,
+          });
+          mainEntry = join(work, "dist", "main.js");
+        }
+
+        const cliEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: cliHome,
+          USERPROFILE: cliHome,
+          APPDATA: join(cliHome, "AppData", "Roaming"),
+          LOCALAPPDATA: join(cliHome, "AppData", "Local"),
+          XDG_CONFIG_HOME: join(cliHome, ".config"),
+          XDG_DATA_HOME: join(cliHome, ".local", "share"),
+          XDG_CACHE_HOME: join(cliHome, ".cache"),
+          CLAUDE_CONFIG_DIR: join(cliHome, ".claude"),
+          TEMP: tempDir,
+          TMP: tempDir,
+          TMPDIR: tempDir,
+          DISABLE_TELEMETRY: "1",
+          DO_NOT_TRACK: "1",
+          IPAB_DAEMON_IDLE_TIMEOUT_MS: "60000",
+        };
+        delete cliEnv.VITEST;
+        for (const [key, value] of Object.entries({
+          cache: join(work, "npm-cache"),
+          userconfig: join(work, "npm-userconfig"),
+          globalconfig: join(work, "npm-globalconfig"),
+          prefix: join(work, "npm-prefix"),
+          offline: "true",
+          ignore_scripts: "true",
+          audit: "false",
+          fund: "false",
+        })) {
+          cliEnv[`npm_config_${key}`] = value;
+          cliEnv[`NPM_CONFIG_${key.toUpperCase()}`] = value;
+        }
+
+        const runIsolatedCli = (args: string[]) =>
+          new Promise<{ code: number | null; stdout: string; stderr: string }>(
+            (accept, reject) => {
+              const child = spawn(process.execPath, [mainEntry, ...args], {
+                env: cliEnv,
+                shell: false,
+                windowsHide: true,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              const out: Buffer[] = [];
+              const err: Buffer[] = [];
+              let settled = false;
+              const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                child.kill("SIGKILL");
+                reject(new Error(`Isolated CLI timed out: ${args.join(" ")}`));
+              }, 90_000);
+              child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+              child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+              child.once("error", (cause) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(cause);
+              });
+              child.once("close", (code) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                accept({
+                  code,
+                  stdout: Buffer.concat(out).toString("utf8"),
+                  stderr: Buffer.concat(err).toString("utf8"),
+                });
+              });
+            },
+          );
+
+        const baseArgs = [
+          "--state-dir",
+          cliStateDir,
+          "--store-data-dir",
+          cliStoreDir,
+        ];
+        try {
+          const syncRes = await runIsolatedCli([
+            ...baseArgs,
+            "skill",
+            "sync",
+            "ipab",
+            "--agent",
+            "github-copilot",
+            "--yes",
+            "--json",
+          ]);
+          expect(syncRes.code, syncRes.stderr).toBe(0);
+          const syncJson = JSON.parse(syncRes.stdout) as {
+            ok: boolean;
+            results: Array<{ agent: string; status: string; path: string }>;
+          };
+          expect(syncJson.ok).toBe(true);
+          expect(syncJson.results).toEqual([
+            expect.objectContaining({
+              agent: "github-copilot",
+              status: "installed",
+            }),
+          ]);
+          const installedSkillMd = join(
+            cliHome,
+            ".agents",
+            "skills",
+            "ipab",
+            "SKILL.md",
+          );
+          const originalContent = await readFile(installedSkillMd, "utf8");
+          expect(originalContent).toContain("name: ipab");
+
+          // Verify ledger persisted cleanly with zero pending attribution.
+          const persisted = parseSkillsLedger(
+            JSON.parse(
+              await readFile(
+                join(cliHome, ".ipab", "skills", "installations.json"),
+                "utf8",
+              ),
+            ) as unknown,
+          );
+          expect(Object.values(persisted.installations)).toHaveLength(1);
+          expect(
+            Object.values(persisted.installations)[0]?.pending,
+          ).toBeUndefined();
+
+          // Local edit is protected even with --yes, and restored only with explicit --replace --yes.
+          await writeFile(installedSkillMd, "local edit", "utf8");
+          const blockedRes = await runIsolatedCli([
+            ...baseArgs,
+            "skill",
+            "sync",
+            "ipab",
+            "--agent",
+            "github-copilot",
+            "--yes",
+            "--json",
+          ]);
+          expect(blockedRes.code).toBe(1);
+          expect(await readFile(installedSkillMd, "utf8")).toBe("local edit");
+
+          const replaceRes = await runIsolatedCli([
+            ...baseArgs,
+            "skill",
+            "sync",
+            "ipab",
+            "--agent",
+            "github-copilot",
+            "--replace",
+            "--yes",
+            "--json",
+          ]);
+          expect(replaceRes.code, replaceRes.stderr).toBe(0);
+          expect(await readFile(installedSkillMd, "utf8")).toBe(
+            originalContent,
+          );
+
+          const stopRes = await runIsolatedCli([
+            "--state-dir",
+            cliStateDir,
+            "daemon",
+            "stop",
+            "--force",
+            "--json",
+          ]);
+          expect(stopRes.code, stopRes.stderr).toBe(0);
+        } finally {
+          const live = await daemonClientEndpoint(cliStateDir).catch(
+            () => null,
+          );
+          if (live) {
+            await runIsolatedCli([
+              "--state-dir",
+              cliStateDir,
+              "daemon",
+              "stop",
+              "--force",
+              "--json",
+            ]).catch(() => {});
             if (isProcessAlive(live.pid)) {
               try {
                 process.kill(live.pid, "SIGTERM");

@@ -20,7 +20,7 @@ export function message(error: unknown): string {
     const errorPointer = typeof error.pointer === "string" ? error.pointer : "";
     text += `${errorPath ? ` [${errorPath}]` : ""}${errorPointer ? ` at ${errorPointer}` : ""}`;
   }
-  return text.replace(/https?:\/\/[^\s"']+/g, (value) => {
+  return text.replace(/https?:\/\/[^\s"']+/gi, (value) => {
     try {
       const url = new URL(value);
       url.username = "";

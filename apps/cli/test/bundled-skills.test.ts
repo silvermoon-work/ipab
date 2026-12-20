@@ -230,9 +230,9 @@ describe("bundled IPAB Skill setup", { tags: ["mock"] }, () => {
       await original(...args);
       return { code: 1, stdout: "[]", stderr: "interrupted" };
     });
-    await expect(installBundledSkills({}, preview, port)).rejects.toThrow(
-      "invalid receipt",
-    );
+    const rejection = installBundledSkills({}, preview, port);
+    await expect(rejection).rejects.toThrow("exit 1");
+    await expect(rejection).rejects.toThrow("interrupted");
     expect(await inspectBundledSkills(port)).toMatchObject({
       status: "missing",
       repairable: true,

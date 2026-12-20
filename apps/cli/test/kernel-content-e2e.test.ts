@@ -27,7 +27,7 @@ import {
   fsSet,
   fsStat,
 } from "../src/kernel-content.js";
-import { ensureKernel, type KernelHandle } from "../src/kernel-host.js";
+import { ensureKernel, type KernelHandle } from "@ipab/host";
 
 describe(
   "kernel-content real ipab-kernel e2e",

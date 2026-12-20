@@ -5,23 +5,19 @@ import path from "node:path";
 import {
   computeSidHash,
   computeStateHash,
-  KernelApiError,
-  type KernelClient,
-} from "@ipab/kernel-client";
+  HostFailureError as KernelApiError,
+} from "@ipab/host-client";
 import { HostFailureError } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
-import {
-  deriveL1Endpoint,
-  type DeriveL1EndpointDeps,
-} from "../src/l1-endpoint.js";
-import { createL1HostApi } from "../src/l1-host-api.js";
+import { deriveL1Endpoint, type DeriveL1EndpointDeps } from "@ipab/host";
+import { createL1HostApi } from "@ipab/host";
 import {
   L1IpcClient,
   L1IpcError,
   L1IpcServer,
   MAX_IPC_BODY_BYTES,
-} from "../src/l1-ipc.js";
+} from "@ipab/host";
 import { createL1WorkbenchClient } from "../src/workbench-client.js";
 
 const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
@@ -205,7 +201,7 @@ describe(
             cursor: "boot1:2",
           }),
         },
-      } as unknown as KernelClient;
+      };
 
       const serviceManager = {
         list: vi.fn().mockReturnValue([]),
@@ -239,7 +235,7 @@ describe(
         }),
         requestShutdown: vi.fn(),
         isStopping: () => false,
-        getKernelClient: () => kernelClient,
+        getKernelClient: () => kernelClient as never,
         getDeviceId: () => "dev-1",
         serviceManager,
         activityManager: {} as never,
@@ -386,8 +382,8 @@ describe(
           cursor: "boot1:2",
         });
         expect(kernelClient.content.commit).toHaveBeenCalledTimes(1);
-        const [commitArg, commitOpts] = vi.mocked(kernelClient.content.commit)
-          .mock.calls[0]!;
+        const [commitArg, commitOpts] = kernelClient.content.commit.mock
+          .calls[0] as [unknown, { signal?: AbortSignal } | undefined];
         expect(commitArg).toEqual(batchReq);
         expect(commitOpts?.signal).toBeInstanceOf(AbortSignal);
 

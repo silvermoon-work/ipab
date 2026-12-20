@@ -6,12 +6,11 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { HostFailureError } from "@ipab/host-client";
-import { SseFrameParser } from "@ipab/kernel-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
-import { L1Host } from "../src/l1-host.js";
-import { L1IpcClient } from "../src/l1-ipc.js";
+import { L1Host } from "@ipab/host";
+import { L1IpcClient } from "@ipab/host";
 import { createL1McpServer } from "../src/l1-mcp.js";
 import {
   createL1WorkbenchClient,
@@ -333,16 +332,26 @@ describe(
             sessions: ["*"],
             lastEventId: beforeEv.cursor,
           });
-          const parser = new SseFrameParser();
+          let sseBuf = "";
           const seenEvents: string[] = [];
           const readerDone = (async () => {
             for await (const chunk of evStream.bytes) {
-              const events = parser.push(chunk);
-              for (const ev of events) {
-                seenEvents.push(ev.event);
-                if (ev.event === "content.headChanged") {
-                  evStream.cancel();
-                  return;
+              sseBuf += Buffer.from(chunk).toString("utf8");
+              for (;;) {
+                const sep = sseBuf.indexOf("\n\n");
+                if (sep === -1) break;
+                const frame = sseBuf.slice(0, sep);
+                sseBuf = sseBuf.slice(sep + 2);
+                const evLine = frame
+                  .split(/\r?\n/)
+                  .find((line) => line.startsWith("event:"));
+                if (evLine) {
+                  const evName = evLine.slice("event:".length).trim();
+                  seenEvents.push(evName);
+                  if (evName === "content.headChanged") {
+                    evStream.cancel();
+                    return;
+                  }
                 }
               }
             }

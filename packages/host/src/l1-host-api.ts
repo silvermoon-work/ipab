@@ -1,12 +1,12 @@
 import { Readable } from "node:stream";
 import {
-  KernelApiError,
   KernelProtocolError,
   type KernelClient,
   type Target,
 } from "@ipab/kernel-client";
 import {
   HostApiError,
+  isHostFailureError,
   type CarRead,
   type EventFilter,
   type HostApi,
@@ -59,7 +59,7 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
  * Translate L1 domain errors into `HostApiError` while preserving L0 `KernelApiError` verbatim.
  */
 export function mapDomainError(err: unknown): never {
-  if (err instanceof KernelApiError) {
+  if (isHostFailureError(err)) {
     throw err;
   }
   if (err instanceof HostApiError) {

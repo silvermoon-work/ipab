@@ -50,7 +50,7 @@ export async function runDirectCommand(
 
   if (parsed.path === "doctor") {
     const stateDir = resolveLocalStateDir();
-    const { doctorDevice, doctorText } = await import("../doctor.js");
+    const { doctorDevice, doctorText } = await import("@ipab/host");
     const result = await doctorDevice(stateDir, env, {
       fix: Boolean(parsed.options.fix),
       diagnostic: (text, progress) => {

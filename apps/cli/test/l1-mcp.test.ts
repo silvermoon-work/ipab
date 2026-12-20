@@ -1,15 +1,12 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { computeSidHash, computeStateHash } from "@ipab/kernel-client";
+import { computeSidHash, computeStateHash } from "@ipab/host-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it, vi } from "vitest";
-import {
-  deriveL1Endpoint,
-  type DeriveL1EndpointDeps,
-} from "../src/l1-endpoint.js";
-import { L1IpcError, L1IpcServer } from "../src/l1-ipc.js";
+import { deriveL1Endpoint, type DeriveL1EndpointDeps } from "@ipab/host";
+import { L1IpcError, L1IpcServer } from "@ipab/host";
 import { createL1McpServer, runL1McpStdio } from "../src/l1-mcp.js";
 import type { WorkbenchClient } from "../src/workbench-client.js";
 

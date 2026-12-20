@@ -78,6 +78,10 @@
     "@ipab/host-client#lint-package": {
       "dependsOn": ["build"],
       "outputs": []
+    },
+    "@ipab/host#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
     }
   }
 }

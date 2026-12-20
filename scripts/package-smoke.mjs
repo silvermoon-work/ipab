@@ -55,6 +55,8 @@ assert.deepEqual([...names].sort(), [
   "@ipab/bundle",
   "@ipab/bundle-builder",
   "@ipab/cli",
+  "@ipab/host",
+  "@ipab/host-client",
 ]);
 const installedNodeModules = await realpath("node_modules");
 const cliPackageDir = await realpath(join("node_modules", "@ipab/cli"));
@@ -64,6 +66,16 @@ const cliManifest = JSON.parse(
 const cliRequire = createRequire(join(cliPackageDir, "package.json"));
 assert.equal(cliManifest.dependencies["@ipab/app-sdk"], undefined);
 assert.equal(
+  cliManifest.dependencies["@ipab/kernel"],
+  undefined,
+  "@ipab/cli must not directly depend on @ipab/kernel",
+);
+assert.equal(
+  cliManifest.dependencies["@ipab/kernel-client"],
+  undefined,
+  "@ipab/cli must not directly depend on @ipab/kernel-client",
+);
+assert.equal(
   typeof cliManifest.dependencies?.["@ipld/car"],
   "string",
   "@ipab/cli must directly declare @ipld/car in dependencies",
@@ -71,6 +83,55 @@ assert.equal(
 assert.ok(
   cliManifest.dependencies["@ipld/car"].length > 0,
   "@ipab/cli @ipld/car dependency range must be non-empty",
+);
+const hostClientManifest = JSON.parse(
+  await readFile(
+    join("node_modules", "@ipab/host-client", "package.json"),
+    "utf8",
+  ),
+);
+assert.equal(
+  hostClientManifest.dependencies?.["@ipab/kernel"],
+  undefined,
+  "@ipab/host-client must not depend on @ipab/kernel",
+);
+assert.equal(
+  hostClientManifest.dependencies?.["@ipab/kernel-client"],
+  undefined,
+  "@ipab/host-client must not depend on @ipab/kernel-client",
+);
+assert.equal(
+  hostClientManifest.dependencies?.["@ipab/host"],
+  undefined,
+  "@ipab/host-client must not depend on @ipab/host",
+);
+assert.equal(
+  hostClientManifest.version,
+  cliManifest.dependencies["@ipab/host-client"],
+  "@ipab/cli must declare exact installed @ipab/host-client version",
+);
+const hostManifest = JSON.parse(
+  await readFile(join("node_modules", "@ipab/host", "package.json"), "utf8"),
+);
+assert.equal(
+  hostManifest.version,
+  cliManifest.dependencies["@ipab/host"],
+  "@ipab/cli must declare exact installed @ipab/host version",
+);
+assert.equal(
+  hostClientManifest.version,
+  hostManifest.dependencies?.["@ipab/host-client"],
+  "@ipab/host must declare exact installed @ipab/host-client version",
+);
+assert.equal(
+  typeof hostManifest.dependencies?.["@ipab/kernel"],
+  "string",
+  "@ipab/host must declare @ipab/kernel in dependencies",
+);
+assert.equal(
+  typeof hostManifest.dependencies?.["@ipab/kernel-client"],
+  "string",
+  "@ipab/host must declare @ipab/kernel-client in dependencies",
 );
 const protocolManifestUrl = pathToFileURL(
   cliRequire.resolve("@ipab/app-protocol/package.json"),

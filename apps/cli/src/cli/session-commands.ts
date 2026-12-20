@@ -1,15 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { HostError, syntax } from "@ipab/host-client";
-import { appInspect, bindingResolve } from "../kernel-content.js";
-import { L1Host } from "../l1-host.js";
-import { runL1McpStdio } from "../l1-mcp.js";
+import { HostError, syntax, type RestartPolicy } from "@ipab/host-client";
 import {
   formatOsServiceSpecHuman,
   generateOsServiceSpec,
+  L1Host,
   parseOsServicePlatform,
-} from "../l1-os-service.js";
-import type { RestartPolicy } from "../l1-store.js";
+} from "@ipab/host";
+import { appInspect, bindingResolve } from "../kernel-content.js";
+import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
 

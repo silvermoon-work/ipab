@@ -11,28 +11,6 @@ import {
 } from "@ipld/car/buffer-writer";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import * as dagPb from "@ipld/dag-pb";
-import {
-  type Availability,
-  type ByteRange,
-  type Condition,
-  type ContentCommitRequest,
-  type ContentCommitResponse,
-  type ContentInspectRequest,
-  type ContentListRequest,
-  type ContentProbeRequest,
-  type DownloadCarOptions,
-  type DownloadCarResult,
-  type DownloadFileOptions,
-  type DownloadFileResult,
-  type Entry,
-  type Inspection,
-  type KernelClient,
-  type Manifest,
-  type NodeKind,
-  type Page,
-  type Receipt,
-  type Target,
-} from "@ipab/kernel-client";
 import { openBundle, type EntryValidation } from "@ipab/bundle";
 import { encodeBundleCar, streamChunks } from "@ipab/bundle-builder";
 import { UnixFS } from "ipfs-unixfs";
@@ -53,12 +31,30 @@ import {
   readDiscoveryDeclaration,
   type AppStaticDiscovery,
 } from "./app-discovery.js";
-import { HostError, isHostFailureError, syntax } from "@ipab/host-client";
 import {
-  ensureKernel,
-  type EnsureKernelOptions,
-  type KernelHandle,
-} from "./kernel-host.js";
+  HostError,
+  isHostFailureError,
+  syntax,
+  type Availability,
+  type ByteRange,
+  type Condition,
+  type ContentCommitRequest,
+  type ContentCommitResponse,
+  type ContentInspectRequest,
+  type ContentListRequest,
+  type ContentProbeRequest,
+  type DownloadCarOptions,
+  type DownloadCarResult,
+  type DownloadFileOptions,
+  type DownloadFileResult,
+  type Entry,
+  type Inspection,
+  type Manifest,
+  type NodeKind,
+  type Page,
+  type Receipt,
+  type Target,
+} from "@ipab/host-client";
 import {
   CaseCollisionTracker,
   exactCid,
@@ -357,17 +353,6 @@ export function parseKernelTarget(
     }
   }
   return { root: null, path: normalizeKernelPath(trimmed, { allowRoot }) };
-}
-
-export async function withKernelClient<T>(
-  options: EnsureKernelOptions,
-  fn: (client: KernelClient, handle: KernelHandle) => Promise<T>,
-): Promise<T> {
-  const handle = await ensureKernel({
-    mode: "detached",
-    ...options,
-  });
-  return fn(handle.client, handle);
 }
 
 function encodeCarBytes(

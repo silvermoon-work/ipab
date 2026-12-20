@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
@@ -12,7 +12,6 @@ import {
   type KernelClient,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
-import { fsGet, type ContentClient } from "../src/kernel-content.js";
 import {
   deriveL1Endpoint,
   type DeriveL1EndpointDeps,
@@ -373,82 +372,6 @@ describe(
         hangingDl.stream.destroy();
       } finally {
         await server.stop();
-        await rm(dir, { recursive: true, force: true });
-      }
-    });
-
-    it("fsGet writes single files via exclusive temp file and cleans up on error without overwriting existing files", async () => {
-      const dir = await mkdtemp(path.join(tmpdir(), "ipab-fsget-atomic-"));
-      try {
-        const dest = path.join(dir, "out.bin");
-        const existing = path.join(dir, "existing.bin");
-        await writeFile(existing, "original", "utf8");
-
-        const makeClient = (
-          streamFactory: () => Readable,
-          contentLength: number,
-        ): ContentClient => ({
-          content: {
-            inspect: vi.fn().mockResolvedValue({
-              rootCid: "bafyroot",
-              cid: "bafyfile",
-              node: { kind: "file", size: String(contentLength) },
-            }),
-            list: vi.fn(),
-            probe: vi.fn(),
-            commit: vi.fn(),
-          },
-          uploadFile: vi.fn(),
-          uploadCar: vi.fn(),
-          downloadFile: vi.fn().mockResolvedValue({
-            status: 200,
-            rootCid: "bafyroot",
-            nodeCid: "bafyfile",
-            etag: '"bafyfile"',
-            acceptRanges: "bytes",
-            contentLength,
-            contentRange: null,
-            stream: streamFactory(),
-          }),
-          downloadCar: vi.fn(),
-        });
-
-        // 1. Successful atomic write
-        const res = await fsGet(
-          makeClient(() => Readable.from([Buffer.from("hello-world")]), 11),
-          { root: null, path: "/out.bin" },
-          { output: dest },
-        );
-        expect(res.bytesWritten).toBe(11);
-        expect(await readFile(dest, "utf8")).toBe("hello-world");
-
-        // 2. Existing destination is rejected without overwriting
-        await expect(
-          fsGet(
-            makeClient(() => Readable.from([Buffer.from("new")]), 3),
-            { root: null, path: "/existing.bin" },
-            { output: existing },
-          ),
-        ).rejects.toMatchObject({ code: "DESTINATION_EXISTS" });
-        expect(await readFile(existing, "utf8")).toBe("original");
-
-        // 3. Truncated / errored stream leaves zero .part files and no target file
-        const brokenTarget = path.join(dir, "broken.bin");
-        await expect(
-          fsGet(
-            makeClient(
-              () => Readable.from([Buffer.from("short")]),
-              100, // expects 100 bytes, receives 5 -> INCOMPLETE_DOWNLOAD
-            ),
-            { root: null, path: "/broken.bin" },
-            { output: brokenTarget },
-          ),
-        ).rejects.toMatchObject({ code: "INCOMPLETE_DOWNLOAD" });
-
-        const files = await readdir(dir);
-        expect(files.filter((f) => f.endsWith(".part"))).toEqual([]);
-        expect(files).not.toContain("broken.bin");
-      } finally {
         await rm(dir, { recursive: true, force: true });
       }
     });

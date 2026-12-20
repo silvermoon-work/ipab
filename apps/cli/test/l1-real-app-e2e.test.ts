@@ -8,13 +8,17 @@ import {
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { PublicJwk } from "@ipab/kernel-client";
+interface PublicJwk {
+  readonly kty: "OKP";
+  readonly crv: "Ed25519";
+  readonly x: string;
+}
 import { describe, expect, it } from "vitest";
 import { bundleImportKernel } from "../src/kernel-content.js";
-import { L1Host } from "../src/l1-host.js";
-import { L1IpcClient } from "../src/l1-ipc.js";
-import { parseCursor } from "../src/l1-reconciler.js";
-import { getL1StorePath, L1Store } from "../src/l1-store.js";
+import { L1Host } from "@ipab/host";
+import { L1IpcClient } from "@ipab/host";
+import { parseCursor } from "@ipab/host";
+import { getL1StorePath, L1Store } from "@ipab/host";
 
 interface Ed25519Identity {
   readonly publicJwk: PublicJwk;

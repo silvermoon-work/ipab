@@ -1,9 +1,9 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import * as dagPb from "@ipld/dag-pb";
-import { KernelApiError, type KernelClient } from "@ipab/kernel-client";
+import { HostFailureError } from "@ipab/host-client";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -12,6 +12,7 @@ import { runCli, type IO } from "../src/cli.js";
 import type { WorkbenchClient } from "../src/workbench-client.js";
 import { parse } from "../src/cli/parse.js";
 import {
+  fsGet,
   fsLs,
   fsRm,
   fsSet,
@@ -19,6 +20,7 @@ import {
   normalizeKernelPath,
   parseKernelTarget,
   uploadCarWithProbe,
+  type ContentClient,
 } from "../src/kernel-content.js";
 
 function createTestIO(): {
@@ -177,7 +179,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
     const mockClientComplete = {
       content: { probe: probeComplete },
       uploadCar: uploadCarSpy,
-    } as unknown as KernelClient;
+    } as unknown as ContentClient;
 
     const skipped = await uploadCarWithProbe(
       mockClientComplete,
@@ -208,7 +210,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
     const mockClientPartial = {
       content: { probe: probePartial },
       uploadCar: uploadCarDelta,
-    } as unknown as KernelClient;
+    } as unknown as ContentClient;
 
     const delta = await uploadCarWithProbe(mockClientPartial, dir.cid, blocks);
     expect(delta.uploadedBlocks).toBe(1);
@@ -245,7 +247,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
     const clientVerified = {
       content: { probe: probeReprobeComplete },
       uploadCar: uploadNever,
-    } as unknown as KernelClient;
+    } as unknown as ContentClient;
 
     const verified = await uploadCarWithProbe(clientVerified, dir.cid, blocks);
     expect(verified.cid).toBe(dir.cid.toString());
@@ -277,7 +279,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
     const clientFallback = {
       content: { probe: probeReprobeStillPartial },
       uploadCar: uploadFallback,
-    } as unknown as KernelClient;
+    } as unknown as ContentClient;
 
     const fallback = await uploadCarWithProbe(clientFallback, dir.cid, blocks);
     expect(fallback.cid).toBe(dir.cid.toString());
@@ -307,7 +309,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
         next: null,
       });
 
-    const client = { content: { list: listMock } } as unknown as KernelClient;
+    const client = { content: { list: listMock } } as unknown as ContentClient;
     const res = await fsLs(client, { root: null, path: "/" });
     expect(res.entries.map((e) => e.name)).toEqual(["alpha", "beta"]);
     expect(listMock).toHaveBeenNthCalledWith(
@@ -324,7 +326,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
       content: {
         inspect: vi.fn(() =>
           Promise.reject(
-            new KernelApiError({
+            new HostFailureError({
               code: "content.notFound",
               message: "path missing",
               httpStatus: 404,
@@ -334,7 +336,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
         ),
         commit: vi.fn(() =>
           Promise.reject(
-            new KernelApiError({
+            new HostFailureError({
               code: "content.pathConflict",
               message: "expect mismatch",
               httpStatus: 409,
@@ -343,7 +345,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
           ),
         ),
       },
-    } as unknown as KernelClient;
+    } as unknown as ContentClient;
 
     await expect(
       fsStat(client, { root: null, path: "/missing" }),
@@ -407,7 +409,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
             stream: Readable.from([Buffer.from("hello", "utf8")]),
           }),
         ),
-      } as unknown as KernelClient;
+      } as unknown as ContentClient;
 
       // --version
       const verIo = createTestIO();
@@ -479,6 +481,76 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
       );
     } finally {
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fsGet writes single files via exclusive temp file and cleans up on error without overwriting existing files", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ipab-fsget-atomic-"));
+    try {
+      const dest = join(dir, "out.bin");
+      const existing = join(dir, "existing.bin");
+      await writeFile(existing, "original", "utf8");
+
+      const makeClient = (
+        streamFactory: () => Readable,
+        contentLength: number,
+      ): ContentClient => ({
+        content: {
+          inspect: vi.fn().mockResolvedValue({
+            rootCid: "bafyroot",
+            cid: "bafyfile",
+            node: { kind: "file", size: String(contentLength) },
+          }),
+          list: vi.fn(),
+          probe: vi.fn(),
+          commit: vi.fn(),
+        },
+        uploadFile: vi.fn(),
+        uploadCar: vi.fn(),
+        downloadFile: vi.fn().mockResolvedValue({
+          status: 200,
+          rootCid: "bafyroot",
+          nodeCid: "bafyfile",
+          etag: '"bafyfile"',
+          acceptRanges: "bytes",
+          contentLength,
+          contentRange: null,
+          stream: streamFactory(),
+        }),
+        downloadCar: vi.fn(),
+      });
+
+      const res = await fsGet(
+        makeClient(() => Readable.from([Buffer.from("hello-world")]), 11),
+        { root: null, path: "/out.bin" },
+        { output: dest },
+      );
+      expect(res.bytesWritten).toBe(11);
+      expect(await readFile(dest, "utf8")).toBe("hello-world");
+
+      await expect(
+        fsGet(
+          makeClient(() => Readable.from([Buffer.from("new")]), 3),
+          { root: null, path: "/existing.bin" },
+          { output: existing },
+        ),
+      ).rejects.toMatchObject({ code: "DESTINATION_EXISTS" });
+      expect(await readFile(existing, "utf8")).toBe("original");
+
+      const brokenTarget = join(dir, "broken.bin");
+      await expect(
+        fsGet(
+          makeClient(() => Readable.from([Buffer.from("short")]), 100),
+          { root: null, path: "/broken.bin" },
+          { output: brokenTarget },
+        ),
+      ).rejects.toMatchObject({ code: "INCOMPLETE_DOWNLOAD" });
+
+      const files = await readdir(dir);
+      expect(files.filter((f) => f.endsWith(".part"))).toEqual([]);
+      expect(files).not.toContain("broken.bin");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

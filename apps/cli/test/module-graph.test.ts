@@ -213,23 +213,73 @@ describe("apps/cli/src runtime module graph", { tags: ["unit"] }, () => {
   );
 
   it(
-    "enforces Phase C workbench boundary: CLI commands and MCP never import kernel-host directly",
+    "enforces Stage Two package boundary: apps/cli/src has zero direct @ipab/kernel or @ipab/kernel-client imports and MCP/content stay decoupled from @ipab/host",
     { timeout: 30_000 },
     () => {
       const files = collectTsFiles(srcDir);
-      const { combinedEdges } = extractRuntimeEdges(files);
-      const kernelHostFile = resolve(srcDir, "kernel-host.ts");
-      const guardedFiles = [
+      const manifest = JSON.parse(
+        readFileSync(resolve(srcDir, "../package.json"), "utf8"),
+      ) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      expect(manifest.dependencies?.["@ipab/kernel"]).toBeUndefined();
+      expect(manifest.dependencies?.["@ipab/kernel-client"]).toBeUndefined();
+      expect(manifest.dependencies?.["@ipab/host"]).toBe("workspace:*");
+      expect(manifest.dependencies?.["@ipab/host-client"]).toBe("workspace:*");
+
+      const hostFreeFiles = new Set([
         resolve(srcDir, "cli.ts"),
         resolve(srcDir, "l1-mcp.ts"),
-        resolve(srcDir, "cli", "direct-commands.ts"),
+        resolve(srcDir, "kernel-content.ts"),
         resolve(srcDir, "cli", "fs-commands.ts"),
         resolve(srcDir, "cli", "catalog-commands.ts"),
-        resolve(srcDir, "cli", "session-commands.ts"),
-      ];
-      for (const file of guardedFiles) {
-        const deps = combinedEdges.get(file);
-        expect(deps?.has(kernelHostFile)).toBe(false);
+      ]);
+
+      for (const file of files) {
+        const text = readFileSync(file, "utf8");
+        const sourceFile = ts.createSourceFile(
+          file,
+          text,
+          ts.ScriptTarget.Latest,
+          true,
+          ts.ScriptKind.TS,
+        );
+        const specifiers: string[] = [];
+        const visit = (node: ts.Node) => {
+          if (
+            (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+            node.moduleSpecifier &&
+            ts.isStringLiteral(node.moduleSpecifier)
+          ) {
+            specifiers.push(node.moduleSpecifier.text);
+          } else if (
+            ts.isCallExpression(node) &&
+            node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+            node.arguments.length >= 1 &&
+            ts.isStringLiteral(node.arguments[0]!)
+          ) {
+            specifiers.push(node.arguments[0].text);
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sourceFile);
+
+        for (const spec of specifiers) {
+          expect(
+            spec === "@ipab/kernel" ||
+              spec.startsWith("@ipab/kernel/") ||
+              spec === "@ipab/kernel-client" ||
+              spec.startsWith("@ipab/kernel-client/"),
+            `${relative(srcDir, file)} must not import ${spec}`,
+          ).toBe(false);
+          if (hostFreeFiles.has(file)) {
+            expect(
+              spec === "@ipab/host" || spec.startsWith("@ipab/host/"),
+              `${relative(srcDir, file)} must not import ${spec}`,
+            ).toBe(false);
+          }
+        }
       }
     },
   );

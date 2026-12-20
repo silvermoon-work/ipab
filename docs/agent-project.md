@@ -56,30 +56,37 @@
   - **0.3.0 演进线暂不提前修改包版本号发版**，待全量端到端验收闭环后再按
     `release/*` 流程统一对齐版本号发版。
 
-## 1. 仓库边界与 4 包交付清单
+## 1. 仓库边界与 6 包交付清单
 
 本仓（`silvermoon-work/ipab`）为 IPAB 核心内核与宿主仓，workspace 为
-`apps/*` 与 `packages/*`，交付 **4 个公开 npm 包**（根包保持 `private: true`）：
+`apps/*` 与 `packages/*`，交付 **6 个公开 npm 包**（根包保持 `private: true`）：
 
-| 目录                      | 包名                   | 角色                                                                  |
-| ------------------------- | ---------------------- | --------------------------------------------------------------------- |
-| `packages/app-protocol`   | `@ipab/app-protocol`   | Layer 0 权威 App ABI/IPC 契约与唯一 `IpabAbiError`（零运行期依赖）    |
-| `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG |
-| `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器                          |
-| `apps/cli`                | `@ipab/cli`            | 客户端 CLI / L1 宿主壳 / MCP 控制桥（`ipab`，托管 L0 `ipab-kernel`）  |
+| 目录                      | 包名                   | 角色                                                                          |
+| ------------------------- | ---------------------- | ----------------------------------------------------------------------------- |
+| `packages/app-protocol`   | `@ipab/app-protocol`   | Layer 0 权威 App ABI/IPC 契约与唯一 `IpabAbiError`（零运行期依赖）            |
+| `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG         |
+| `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器                                  |
+| `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具        |
+| `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选 Gateway 槽 |
+| `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，零 `@ipab/kernel` 直接依赖）                 |
 
 跨仓与离线构建边界：
 
-- **Layer 0 ABI 与 L0/L1 边界隔离**：`@ipab/cli` 生产仅通过 `workspace:*` 依赖
-  `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
-  以及外部 L0 内核包
-  `@ipab/kernel` / `@ipab/kernel-client`，**零 `@ipab/ipfs-store` /
-  `@ipab/hub-protocol` / `@ipab/hub` 生产依赖**，也不生产依赖 App
-  SDK、`skills`、
-  `liquidjs` 或 `esbuild`（`@ipab/bundle` 亦零 `@ipab/ipfs-store` 依赖）。
-  `@ipab/app-sdk` 等上层 SDK 包由
-  [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)
-  维护。
+- **Layer 0 ABI 与 L0/L1 边界隔离**：
+  - `@ipab/host-client` **零运行期依赖**（零 `@ipab/kernel`、零
+    `@ipab/kernel-client`、零 `@ipab/host`）。
+  - `@ipab/host` 是仓内**唯一持有 `@ipab/kernel` 与 `@ipab/kernel-client`
+    生产依赖**的包，并通过 `@ipab/host/gateway` 暴露可选内置 `GatewayController`
+    边界（默认关闭、零网络监听）。
+  - `@ipab/cli` 生产仅通过 `workspace:*` 依赖
+    `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/host-client`、`@ipab/host`，**零
+    `@ipab/kernel` / `@ipab/kernel-client` 直接生产依赖**，也**零
+    `@ipab/ipfs-store` / `@ipab/hub-protocol` / `@ipab/hub`
+    生产依赖**，也不生产依赖 App SDK、`skills`、`liquidjs` 或
+    `esbuild`（`@ipab/bundle` 亦零 `@ipab/ipfs-store` 依赖）。
+    `@ipab/app-sdk` 等上层 SDK 包由
+    [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)
+    维护。
 - **独立生态仓**：离线 Docker Testlab 位于 `silvermoon-work/ipab-testlab`；
   领域生态位于 `silvermoon-work/silvermoon`、`ipab-slides`、`ipab-incubator`。
 - **旧包退役边界**：`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store` 已退出

@@ -2,11 +2,11 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { KernelApiError } from "@ipab/kernel-client";
+import { HostFailureError as KernelApiError } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { parse, runCli, type IO } from "../src/cli.js";
 import { HostError } from "@ipab/host-client";
-import { L1IpcError, type L1IpcClient } from "../src/l1-ipc.js";
+import { L1IpcError, type L1IpcClient } from "@ipab/host";
 import {
   createL1WorkbenchClient,
   validateRemoteName,

@@ -4,7 +4,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { KernelApiError } from "@ipab/kernel-client";
+import { HostFailureError as KernelApiError } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildBundle,
@@ -14,23 +14,17 @@ import {
 import { BUILTIN_NODE_APP_SCHEMA_URI } from "../src/builtin-uri.js";
 import { runCli, type IO } from "../src/cli.js";
 import { processIO } from "../src/cli/format.js";
-import {
-  GatewayLifecycle,
-  type GatewayController,
-} from "../src/gateway-controller.js";
+import { GatewayLifecycle, type GatewayController } from "@ipab/host";
 import {
   fsCat,
   fsGet,
   normalizeKernelPath,
   parseKernelTarget,
 } from "../src/kernel-content.js";
-import {
-  openKernelCarWithRange,
-  openKernelEventStream,
-} from "../src/kernel-event-source.js";
-import { L1Host, withL1HostClient } from "../src/l1-host.js";
-import { MEDIA_TYPE_JSON } from "../src/l1-ipc-stream.js";
-import { L1IpcClient, L1IpcError } from "../src/l1-ipc.js";
+import { openKernelCarWithRange, openKernelEventStream } from "@ipab/host";
+import { L1Host, withL1HostClient } from "@ipab/host";
+import { MEDIA_TYPE_JSON } from "@ipab/host";
+import { L1IpcClient, L1IpcError } from "@ipab/host";
 import {
   withWorkbench,
   type WorkbenchClient,

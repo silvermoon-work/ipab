@@ -11,6 +11,7 @@ import {
   HostApiError,
   HostFailureError,
   stateLocation,
+  withWorkbench,
   writeUserConfig,
   type HostApi,
 } from "@ipab/host-client";
@@ -41,7 +42,6 @@ import {
 } from "../src/l1-ipc-stream.js";
 import { dispatchHostApiRequest } from "../src/l1-ipc-routes.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
-import { withWorkbench } from "../src/workbench-client.js";
 
 function makeTempPipeEndpoint(prefix: string): string {
   const id = randomUUID().replace(/-/g, "").slice(0, 16);

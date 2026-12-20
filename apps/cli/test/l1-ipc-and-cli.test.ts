@@ -3,20 +3,14 @@ import http from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { computeSidHash, computeStateHash } from "@ipab/kernel-client";
+import { computeSidHash, computeStateHash } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
-import {
-  deriveL1Endpoint,
-  type DeriveL1EndpointDeps,
-} from "../src/l1-endpoint.js";
-import {
-  isL1TransportUnavailableError,
-  withL1HostClient,
-} from "../src/l1-host.js";
-import { L1IpcClient, L1IpcError, L1IpcServer } from "../src/l1-ipc.js";
+import { deriveL1Endpoint, type DeriveL1EndpointDeps } from "@ipab/host";
+import { isL1TransportUnavailableError, withL1HostClient } from "@ipab/host";
+import { L1IpcClient, L1IpcError, L1IpcServer } from "@ipab/host";
 import { createL1McpServer } from "../src/l1-mcp.js";
-import { getL1StorePath, L1Store } from "../src/l1-store.js";
+import { getL1StorePath, L1Store } from "@ipab/host";
 
 const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
   process.platform === "win32"

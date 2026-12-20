@@ -5,15 +5,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import {
-  createKernelClient,
-  deriveKernelEndpoint,
-} from "../src/kernel-host.js";
-import { acquireWorkbenchLock, deriveL1Endpoint } from "../src/l1-endpoint.js";
-import { L1Reconciler, parseCursor } from "../src/l1-reconciler.js";
-import { getL1StorePath, L1Store } from "../src/l1-store.js";
-import { L1TrustMonitor, verifyLaunchGates } from "../src/l1-trust-monitor.js";
-import { L1KernelWatchdog } from "../src/l1-watchdog.js";
+import { createKernelClient, deriveKernelEndpoint } from "@ipab/host";
+import { acquireWorkbenchLock, deriveL1Endpoint } from "@ipab/host";
+import { L1Reconciler, parseCursor } from "@ipab/host";
+import { getL1StorePath, L1Store } from "@ipab/host";
+import { L1TrustMonitor, verifyLaunchGates } from "@ipab/host";
+import { L1KernelWatchdog } from "@ipab/host";
 
 const execFileAsync = promisify(execFile);
 const CLI_MAIN_JS = path.resolve(

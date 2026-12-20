@@ -2,11 +2,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { KernelApiError } from "@ipab/kernel-client";
+import { HostFailureError as KernelApiError } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
 import { runSessionCommand } from "../src/cli/session-commands.js";
-import { doctorDevice, doctorText } from "../src/doctor.js";
+import { doctorDevice, doctorText } from "@ipab/host";
 import {
   appInspect,
   bindingInspect,
@@ -831,7 +831,7 @@ describe(
         expect(await bindingList(client, { signal: sig })).toEqual([]);
 
         // L1IpcServer double stop() + L1IpcClient readBoundedResponse overflow + openEvents mixed types
-        const { L1IpcServer, L1IpcClient } = await import("../src/l1-ipc.js");
+        const { L1IpcServer, L1IpcClient } = await import("@ipab/host");
         const ep =
           process.platform === "win32"
             ? `\\\\.\\pipe\\ipab-fin2-${Date.now()}`
@@ -872,8 +872,7 @@ describe(
         }
 
         // GatewayLifecycle: start() rejects AFTER stop() (isStale catch branch)
-        const { GatewayLifecycle } =
-          await import("../src/gateway-controller.js");
+        const { GatewayLifecycle } = await import("@ipab/host");
         await writeFile(
           path.join(root, "config.json"),
           JSON.stringify({
@@ -902,7 +901,7 @@ describe(
         await Promise.all([initLate, stopLate]);
 
         // L1Host default verifyDirectory=true path (fails fast when stateDir is a file) + stop()
-        const { L1Host } = await import("../src/l1-host.js");
+        const { L1Host } = await import("@ipab/host");
         const rawHost = new L1Host({ stateDir: root, verifyDirectory: false });
         expect(() => rawHost.getStatus()).toThrow();
         const fileStateHost = new L1Host({
@@ -913,8 +912,7 @@ describe(
         await fileStateHost.stop();
 
         // kernel-event-source: 500 response whose body is truncated mid-stream (socket reset)
-        const { openKernelEventStream } =
-          await import("../src/kernel-event-source.js");
+        const { openKernelEventStream } = await import("@ipab/host");
         const epReset =
           process.platform === "win32"
             ? `\\\\.\\pipe\\ipab-reset-${Date.now()}`

@@ -12,7 +12,7 @@ import {
   type WorkbenchMode,
   type WorkbenchTarget,
 } from "@ipab/host-client";
-import { L1Host } from "./l1-host.js";
+import { L1Host } from "@ipab/host";
 
 export {
   createL1WorkbenchClient,

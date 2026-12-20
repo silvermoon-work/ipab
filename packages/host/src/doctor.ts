@@ -6,7 +6,10 @@ import {
   isKernelResponsive,
   resolveKernelStateDir,
 } from "./kernel-host.js";
-import { message } from "./errors.js";
+
+function message(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
 
 export type CheckStatus = "ok" | "missing" | "invalid" | "warning";
 

@@ -6,6 +6,8 @@ on:
       - "@ipab/cli@*"
       - "@ipab/bundle@*"
       - "@ipab/bundle-builder@*"
+      - "@ipab/host-client@*"
+      - "@ipab/host@*"
   workflow_dispatch:
     inputs:
       package:
@@ -16,6 +18,8 @@ on:
           - "@ipab/app-protocol"
           - "@ipab/bundle"
           - "@ipab/bundle-builder"
+          - "@ipab/host-client"
+          - "@ipab/host"
           - "@ipab/cli"
       version:
         description: Exact version matching package.json

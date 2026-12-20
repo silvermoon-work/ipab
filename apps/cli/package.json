@@ -59,9 +59,8 @@
   },
   "dependencies": {
     "@ipab/app-protocol": "workspace:*",
+    "@ipab/host": "workspace:*",
     "@ipab/host-client": "workspace:*",
-    "@ipab/kernel": "catalog:",
-    "@ipab/kernel-client": "catalog:",
     "@ipld/dag-cbor": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "@ipab/bundle-builder": "workspace:*",

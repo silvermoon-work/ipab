@@ -13,8 +13,10 @@ import {
 } from "@ipab/kernel-client";
 import {
   buildKernelArgs,
+  clearKernelPidFile,
   createKernelClient,
   deriveKernelEndpoint,
+  persistKernelPidFile,
   resolveKernelStateDir,
   stopKernelProcess,
   type KernelProcessArgsOptions,
@@ -378,6 +380,7 @@ export class L1KernelWatchdog {
 
     this.attachedPid = null;
     this.attachedIdentity = null;
+    clearKernelPidFile(this.stateDir);
     this.options.callbacks?.onKernelPidChanged?.(null, null);
     this.state = "stopped";
   }
@@ -546,6 +549,7 @@ export class L1KernelWatchdog {
       child.unref();
     }
     this.child = child;
+    persistKernelPidFile(this.stateDir, child.pid);
 
     const spawnState: { error: Error | null } = { error: null };
     child.once("error", (err) => {
@@ -561,6 +565,7 @@ export class L1KernelWatchdog {
     while (this.now() < deadline) {
       if (spawnState.error !== null) {
         this.child = null;
+        clearKernelPidFile(this.stateDir);
         throw new Error(
           `Failed to spawn ipab-kernel (${binaryPath}): ${spawnState.error.message}`,
         );
@@ -571,6 +576,7 @@ export class L1KernelWatchdog {
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         this.child = null;
+        clearKernelPidFile(this.stateDir);
         throw new Error(
           `ipab-kernel exited before ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)}).`,
         );
@@ -611,6 +617,7 @@ export class L1KernelWatchdog {
       timeoutMs: this.options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
       platform: this.platform,
     });
+    clearKernelPidFile(this.stateDir);
   }
 
   private shouldStopLoop(signal: AbortSignal): boolean {
@@ -682,6 +689,7 @@ export class L1KernelWatchdog {
         this.child = null;
         this.attachedPid = null;
         this.attachedIdentity = null;
+        clearKernelPidFile(this.stateDir);
         this.options.callbacks?.onExited?.(probe.exitCode, probe.signalCode);
       }
 

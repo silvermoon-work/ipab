@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { cp, mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -313,5 +313,109 @@ export async function createScenarioEnvironment({
     env,
     cliBinPath,
     execIpab: runIpab,
+  };
+}
+
+/**
+ * State machine for tracking the temporary root directory created during
+ * `prepare`. If `onRootCreated(dir)` arrives after `cleanup` has already
+ * started or finished (for example after a prepare timeout settle window),
+ * immediately performs compensating deletion and records a cleanup error.
+ */
+export function createTempRootTracker({ removeRootFn } = {}) {
+  let rootDir = null;
+  let cleanupStarted = false;
+  const lateRoots = [];
+  const lateErrors = [];
+  const pendingCompensations = new Set();
+
+  const removeDir = async (dir) => {
+    if (typeof removeRootFn === "function") {
+      await removeRootFn(dir);
+    } else {
+      await rm(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    }
+  };
+
+  function onRootCreated(dir) {
+    if (typeof dir !== "string" || dir.length === 0) return;
+    if (!cleanupStarted) {
+      rootDir = dir;
+      return;
+    }
+
+    lateRoots.push(dir);
+    lateErrors.push(
+      `Late temporary root directory created after cleanup started (compensated): ${dir}`,
+    );
+
+    const compensation = removeDir(dir)
+      .catch((err) => {
+        lateErrors.push(
+          `Failed to compensate late temporary root directory ${dir}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      })
+      .finally(() => {
+        pendingCompensations.delete(compensation);
+      });
+    pendingCompensations.add(compensation);
+  }
+
+  function markCleanupStarted() {
+    cleanupStarted = true;
+    return rootDir;
+  }
+
+  async function waitForCompensations() {
+    while (pendingCompensations.size > 0) {
+      await Promise.all([...pendingCompensations]);
+    }
+    return [...lateErrors];
+  }
+
+  return {
+    onRootCreated,
+    markCleanupStarted,
+    waitForCompensations,
+    getRootDir: () => rootDir,
+    isCleanupStarted: () => cleanupStarted,
+    getLateRoots: () => [...lateRoots],
+    getLateErrors: () => [...lateErrors],
+  };
+}
+
+/**
+ * Bind a phase `AbortSignal` and `recorder` to a scenario context so every
+ * business phase (`run`, `observe`, `invariants`) uniformly enforces the phase
+ * abort signal on `ctx.execIpab(...)` even when callers omit `opts.signal`.
+ */
+export function bindPhaseContext(ctx, phaseLabel, { signal, recorder } = {}) {
+  return {
+    ...ctx,
+    signal,
+    execIpab: async (args, opts = {}) => {
+      const combinedSignal =
+        signal && opts?.signal
+          ? AbortSignal.any([signal, opts.signal])
+          : (signal ?? opts?.signal);
+      recorder?.setLastAction(
+        phaseLabel
+          ? `${phaseLabel}: ipab ${args.join(" ")}`
+          : `ipab ${args.join(" ")}`,
+      );
+      const res = await ctx.execIpab(args, {
+        ...opts,
+        signal: combinedSignal,
+      });
+      recorder?.recordCommandOutput(res);
+      return res;
+    },
   };
 }

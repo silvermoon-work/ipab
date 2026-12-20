@@ -195,7 +195,7 @@ export async function executeScenarioLifecycle({
     );
 
     const remainingVerifyMs = Math.max(
-      1_000,
+      Math.min(1_000, effectiveBudgets.verify),
       effectiveBudgets.verify - (Date.now() - verifyStart),
     );
     lastAction = "invariants";

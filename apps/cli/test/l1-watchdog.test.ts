@@ -1,11 +1,14 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import path from "node:path";
 import {
   KernelApiError,
   type KernelClient,
   type KernelInfo,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
+import { L1_KERNEL_PID_FILENAME } from "../src/kernel-host.js";
 import {
   computeRestartBackoffMs,
   L1KernelWatchdog,
@@ -858,6 +861,60 @@ describe(
       await expect(epermWatchdog.stop({ timeoutMs: 50 })).rejects.toThrow(
         /EPERM/,
       );
+    });
+
+    it("persists l1-kernel.pid immediately upon detached spawn and removes it on stop()", async () => {
+      const workBase = path.resolve(".test-work", "l1-watchdog-pidfile");
+      await mkdir(workBase, { recursive: true });
+      const stateDir = await mkdtemp(path.join(workBase, "state-"));
+      const pidFilePath = path.join(stateDir, L1_KERNEL_PID_FILENAME);
+
+      try {
+        const fakeChild = createFakeChild(51515);
+        let pingCount = 0;
+        let pidObservedBeforeHealthy: string | null = null;
+        const client = {
+          endpoint: "/expected/pidfile.sock",
+          kernel: {
+            ping: vi.fn(async () => {
+              pingCount += 1;
+              if (pingCount === 1) {
+                throw new Error("not up");
+              }
+              if (pingCount === 2) {
+                // Verify l1-kernel.pid is already written before health check completes.
+                pidObservedBeforeHealthy = (
+                  await readFile(pidFilePath, "utf8")
+                ).trim();
+              }
+              return {};
+            }),
+            inspect: vi.fn(() => Promise.resolve(sampleInfo)),
+          },
+        } as unknown as KernelClient;
+
+        const watchdog = new L1KernelWatchdog({
+          stateDir,
+          probeIntervalMs: 60_000,
+          pollIntervalMs: 5,
+          deps: {
+            resolveBinary: () => "/bin/ipab-kernel",
+            deriveEndpoint: () => "/expected/pidfile.sock",
+            createClient: () => client,
+            spawnProcess: () => fakeChild,
+            stopProcess: () => Promise.resolve(),
+          },
+        });
+
+        await watchdog.start();
+        expect(pidObservedBeforeHealthy).toBe("51515");
+        expect((await readFile(pidFilePath, "utf8")).trim()).toBe("51515");
+
+        await watchdog.stop({ timeoutMs: 200 });
+        await expect(access(pidFilePath)).rejects.toThrow();
+      } finally {
+        await rm(stateDir, { recursive: true, force: true });
+      }
     });
   },
 );

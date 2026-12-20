@@ -3,6 +3,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -80,6 +81,8 @@ function assertPositiveFinite(value: number, name: string): void {
   }
 }
 
+export const L1_KERNEL_PID_FILENAME = "l1-kernel.pid";
+
 export function resolveKernelStateDir(stateDir: string): string {
   if (stateDir.trim().length === 0) {
     throw new Error("State directory path must not be empty.");
@@ -88,6 +91,34 @@ export function resolveKernelStateDir(stateDir: string): string {
     throw new Error("State directory path must not contain NUL bytes.");
   }
   return path.resolve(stateDir);
+}
+
+export function persistKernelPidFile(
+  stateDir: string,
+  pid: number | undefined,
+): void {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return;
+  }
+  try {
+    writeFileSync(
+      path.join(resolveKernelStateDir(stateDir), L1_KERNEL_PID_FILENAME),
+      `${String(pid)}\n`,
+      "utf8",
+    );
+  } catch {
+    // Best-effort: unit tests may inject a virtual ensureDir without a real directory.
+  }
+}
+
+export function clearKernelPidFile(stateDir: string): void {
+  try {
+    rmSync(path.join(resolveKernelStateDir(stateDir), L1_KERNEL_PID_FILENAME), {
+      force: true,
+    });
+  } catch {
+    // Best-effort cleanup when pid file is absent or directory is virtual.
+  }
 }
 
 export function buildKernelArgs(options: KernelProcessArgsOptions): string[] {
@@ -290,6 +321,7 @@ export async function ensureKernel(
   const child = spawnProcess(binaryPath, args, spawnOptions);
   if (mode === "detached") {
     child.unref();
+    persistKernelPidFile(stateDir, child.pid);
   }
 
   const readStderr = attachStderrCollector(child);
@@ -303,6 +335,10 @@ export async function ensureKernel(
     stopPromise ??= stopKernelProcess(child, {
       timeoutMs: stopOpts?.timeoutMs ?? defaultShutdownTimeoutMs,
       platform,
+    }).finally(() => {
+      if (mode === "detached") {
+        clearKernelPidFile(stateDir);
+      }
     });
     return stopPromise;
   };

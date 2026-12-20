@@ -86,9 +86,9 @@ async function terminatePid(pid, graceMs) {
   return { pid, killed: true };
 }
 
-async function readLockPid(stateDir) {
+async function readLockPid(stateDir, filename = "l1-host.lock") {
   try {
-    const raw = await readFile(path.join(stateDir, "l1-host.lock"), "utf8");
+    const raw = await readFile(path.join(stateDir, filename), "utf8");
     const parsed = JSON.parse(raw);
     if (
       typeof parsed?.pid === "number" &&
@@ -99,6 +99,22 @@ async function readLockPid(stateDir) {
     }
   } catch {
     // Lock file absent or already removed.
+  }
+  return null;
+}
+
+async function readKernelPidFile(stateDir) {
+  try {
+    const raw = (
+      await readFile(path.join(stateDir, "l1-kernel.pid"), "utf8")
+    ).trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const pid = Number.parseInt(raw, 10);
+    if (Number.isInteger(pid) && pid > 0) {
+      return pid;
+    }
+  } catch {
+    // PID file absent or already removed.
   }
   return null;
 }
@@ -185,9 +201,19 @@ export function createProcessOwnership({
     const discoveryErrors = [];
     if (!stateDir) return discoveryErrors;
 
-    const lockPid = await readLockPid(stateDir);
+    const lockPid = await readLockPid(stateDir, "l1-host.lock");
     if (lockPid !== null) {
       trackPid(lockPid, "l1-host.lock");
+    }
+
+    const workbenchLockPid = await readLockPid(stateDir, "l1-workbench.lock");
+    if (workbenchLockPid !== null) {
+      trackPid(workbenchLockPid, "l1-workbench.lock");
+    }
+
+    const kernelPidFilePid = await readKernelPidFile(stateDir);
+    if (kernelPidFilePid !== null) {
+      trackPid(kernelPidFilePid, "l1-kernel.pid");
     }
 
     const sqliteRes = await readSqliteKernelPid(stateDir);

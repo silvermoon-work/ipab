@@ -10,7 +10,9 @@ import {
   ScenarioExecutionError,
 } from "../../scenarios/harness/diagnostics.mjs";
 import {
+  bindPhaseContext,
   createScenarioEnvironment,
+  createTempRootTracker,
   execIpab,
 } from "../../scenarios/harness/env-isolation.mjs";
 import {
@@ -498,4 +500,215 @@ test("blocking 3: prepare failure after temp root creation still cleans up creat
   assert.equal(cleanupCalled, true);
   assert.ok(createdRootDir !== null);
   await assert.rejects(() => access(createdRootDir), /ENOENT/);
+});
+
+test("blocking 2 (first-startup window): discovers and terminates detached kernel via l1-kernel.pid without l1-host.sqlite", async () => {
+  const rootDir = await makeTempRoot("b2-pidfile-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const detachedKernel = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000);"],
+    { detached: true, stdio: "ignore" },
+  );
+  detachedKernel.unref();
+  const kernelPid = detachedKernel.pid;
+  assert.ok(typeof kernelPid === "number" && isPidAlive(kernelPid));
+
+  // Simulate first-startup interruption: no l1-host.sqlite, host is dead, only l1-kernel.pid exists.
+  await writeFile(
+    path.join(stateDir, "l1-kernel.pid"),
+    `${String(kernelPid)}\n`,
+    "utf8",
+  );
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: makeHostNotRunningExecFn(),
+  });
+
+  try {
+    const result = await ownership.cleanup({ timeoutMs: 5_000 });
+    assert.equal(result.ok, true);
+    assert.equal(result.residualPids.length, 0);
+    assert.ok(
+      result.stoppedPids.includes(kernelPid) ||
+        result.killedPids.includes(kernelPid),
+      `Expected l1-kernel.pid ${String(kernelPid)} to be terminated, got: ${JSON.stringify(result)}`,
+    );
+    assert.equal(isPidAlive(kernelPid), false);
+    await assert.rejects(() => access(rootDir), /ENOENT/);
+  } finally {
+    if (isPidAlive(kernelPid)) {
+      try {
+        process.kill(kernelPid, "SIGKILL");
+      } catch {
+        // Ignore if already exited.
+      }
+    }
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("blocking 3a: late onRootCreated arriving after cleanup starts/finishes is compensated and recorded as cleanup error", async () => {
+  const lateDirDuringCleanup = await makeTempRoot("b3a-during-");
+  const lateDirAfterCleanup = await makeTempRoot("b3a-after-");
+  const tracker = createTempRootTracker();
+
+  try {
+    await assert.rejects(
+      () =>
+        executeScenarioLifecycle({
+          scenarioId: "b3a-late-root-compensation",
+          budgets: {
+            prepare: 50,
+            run: 5_000,
+            verify: 5_000,
+            cleanup: 5_000,
+          },
+          prepare: async () => {
+            // Simulate a prepare that fails before registering its temp root.
+            throw new Error("simulated-prepare-timeout-before-root-callback");
+          },
+          run: async () => {},
+          observe: async () => ({}),
+          invariants: () => {},
+          cleanup: async () => {
+            tracker.markCleanupStarted();
+            // Simulate late onRootCreated firing after cleanup has already started.
+            tracker.onRootCreated(lateDirDuringCleanup);
+            const lateErrors = await tracker.waitForCompensations();
+            if (lateErrors.length > 0) {
+              throw new CleanupError(
+                `Scenario cleanup failed: ${lateErrors.join("; ")}`,
+                {
+                  ok: false,
+                  errors: lateErrors,
+                  hostStopAttempted: false,
+                  hostStopExitCode: null,
+                  stoppedPids: [],
+                  killedPids: [],
+                  residualPids: [],
+                  removedRootDir: false,
+                  durationMs: 1,
+                },
+              );
+            }
+            return null;
+          },
+        }),
+      (err) => {
+        assert.ok(err instanceof ScenarioExecutionError);
+        assert.equal(err.report.failedPhase, "prepare");
+        assert.match(
+          String(err.report.cleanupError),
+          /Late temporary root directory created after cleanup started/i,
+        );
+        return true;
+      },
+    );
+
+    // Late directory created during cleanup must already be removed.
+    await assert.rejects(() => access(lateDirDuringCleanup), /ENOENT/);
+
+    // Pure in-memory delayed callback arriving even AFTER cleanup has finished.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    tracker.onRootCreated(lateDirAfterCleanup);
+    const allLateErrors = await tracker.waitForCompensations();
+
+    await assert.rejects(() => access(lateDirAfterCleanup), /ENOENT/);
+    assert.ok(
+      allLateErrors.some((msg) => msg.includes(lateDirAfterCleanup)),
+      `Expected late cleanup error for ${lateDirAfterCleanup}, got: ${JSON.stringify(allLateErrors)}`,
+    );
+  } finally {
+    await rm(lateDirDuringCleanup, { recursive: true, force: true });
+    await rm(lateDirAfterCleanup, { recursive: true, force: true });
+  }
+});
+
+test("blocking 3b: invariants phase binds AbortSignal to ctx.execIpab so post-timeout calls reject without spawning", async () => {
+  const rootDir = await makeTempRoot("b3b-invariants-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const fakeCliPath = path.join(rootDir, "fake-cli.mjs");
+  await writeFile(fakeCliPath, "setInterval(() => {}, 1000);\n", "utf8");
+
+  let spawnedCount = 0;
+  let postTimeoutRejected = false;
+  let abortObserved = false;
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: makeHostNotRunningExecFn(),
+  });
+
+  await assert.rejects(
+    () =>
+      executeScenarioLifecycle({
+        scenarioId: "b3b-invariants-abort-binding",
+        budgets: { prepare: 5_000, run: 5_000, verify: 80, cleanup: 5_000 },
+        prepare: async () => ({
+          rootDir,
+          stateDir,
+          ownership,
+          execIpab: (args, opts = {}) =>
+            execIpab(args, {
+              cwd: rootDir,
+              cliBinPath: fakeCliPath,
+              signal: opts.signal,
+              trackChild: (child) => {
+                spawnedCount += 1;
+                ownership.trackChild(child, "unexpected-spawn");
+              },
+            }),
+        }),
+        run: async () => {},
+        observe: async () => ({ ok: true }),
+        invariants: async (_obs, ctx, helpers) => {
+          const wrappedCtx = bindPhaseContext(ctx, "invariants", helpers);
+          await new Promise((resolve) => {
+            if (wrappedCtx.signal?.aborted) {
+              resolve();
+              return;
+            }
+            wrappedCtx.signal?.addEventListener("abort", resolve, {
+              once: true,
+            });
+          });
+          abortObserved = true;
+          try {
+            // Deliberately omit opts.signal — wrapper must enforce phase AbortSignal.
+            await wrappedCtx.execIpab(["host", "status", "--json"]);
+          } catch {
+            postTimeoutRejected = true;
+          }
+        },
+        cleanup: async (ctx) => ctx.ownership.cleanup({ timeoutMs: 5_000 }),
+      }),
+    (err) => {
+      assert.ok(err instanceof ScenarioExecutionError);
+      assert.equal(err.report.failedPhase, "invariants");
+      assert.equal(err.report.classification, "timeout");
+      assert.equal(err.report.cleanupError, null);
+      return true;
+    },
+  );
+
+  assert.equal(abortObserved, true);
+  assert.equal(
+    postTimeoutRejected,
+    true,
+    "ctx.execIpab without explicit opts.signal must reject after invariants timeout",
+  );
+  assert.equal(
+    spawnedCount,
+    0,
+    "No child process may be spawned after invariants phase abort",
+  );
+  await assert.rejects(() => access(rootDir), /ENOENT/);
 });

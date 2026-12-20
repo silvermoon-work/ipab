@@ -9,12 +9,16 @@ import {
   type PhaseBudgets,
 } from "./harness/diagnostics.mjs";
 import {
+  bindPhaseContext,
   CLI_BIN_PATH,
   createScenarioEnvironment,
+  createTempRootTracker,
   type ScenarioEnvironment,
 } from "./harness/env-isolation.mjs";
 import {
+  CleanupError,
   createProcessOwnership,
+  type CleanupResult,
   type ProcessOwnership,
 } from "./harness/process-ownership.mjs";
 
@@ -189,7 +193,7 @@ describe("IPAB Black-box Scenarios", () => {
       10_000;
 
     it(scenario.manifest.id, { timeout: totalTimeoutMs }, async () => {
-      let createdRootDir: string | null = null;
+      const rootTracker = createTempRootTracker();
       let ownershipRef: ProcessOwnership | null = null;
 
       await executeScenarioLifecycle<ScenarioContext, unknown>({
@@ -202,7 +206,7 @@ describe("IPAB Black-box Scenarios", () => {
             fixturesDir,
             signal,
             onRootCreated: (rootDir) => {
-              createdRootDir = rootDir;
+              rootTracker.onRootCreated(rootDir);
             },
             trackChild: (child, label) => {
               ownershipRef?.trackChild(child, label);
@@ -224,70 +228,76 @@ describe("IPAB Black-box Scenarios", () => {
             signal,
           };
         },
-        run: async (ctx, { signal, recorder }) => {
+        run: async (ctx, helpers) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "run.mjs")).href
           )) as RunModule;
-          const wrappedCtx: ScenarioContext = {
-            ...ctx,
-            signal,
-            execIpab: async (args, opts) => {
-              const combinedSignal = opts?.signal
-                ? AbortSignal.any([signal, opts.signal])
-                : signal;
-              recorder.setLastAction(`ipab ${args.join(" ")}`);
-              const res = await ctx.execIpab(args, {
-                ...opts,
-                signal: combinedSignal,
-              });
-              recorder.recordCommandOutput(res);
-              return res;
-            },
-          };
-          await mod.run(wrappedCtx);
+          await mod.run(bindPhaseContext(ctx, "run", helpers));
         },
-        observe: async (ctx, { signal, recorder }) => {
+        observe: async (ctx, helpers) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "observe.mjs")).href
           )) as ObserveModule;
-          const wrappedCtx: ScenarioContext = {
-            ...ctx,
-            signal,
-            execIpab: async (args, opts) => {
-              const combinedSignal = opts?.signal
-                ? AbortSignal.any([signal, opts.signal])
-                : signal;
-              recorder.setLastAction(`observe: ipab ${args.join(" ")}`);
-              const res = await ctx.execIpab(args, {
-                ...opts,
-                signal: combinedSignal,
-              });
-              recorder.recordCommandOutput(res);
-              return res;
-            },
-          };
-          return mod.observe(wrappedCtx);
+          return mod.observe(bindPhaseContext(ctx, "observe", helpers));
         },
-        invariants: async (observation, ctx, { signal }) => {
+        invariants: async (observation, ctx, helpers) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "invariants.mjs")).href
           )) as InvariantsModule;
-          await mod.invariants(observation, { ...ctx, signal });
+          await mod.invariants(
+            observation,
+            bindPhaseContext(ctx, "invariants", helpers),
+          );
         },
         cleanup: async (ctx) => {
+          const createdRootDir = rootTracker.markCleanupStarted();
           const cleanupTimeoutMs =
             budgets.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup;
           const owner = ctx?.ownership ?? ownershipRef;
-          if (owner) {
-            return owner.cleanup({ timeoutMs: cleanupTimeoutMs });
+          let result: CleanupResult | null = null;
+          let primaryError: Error | null = null;
+
+          try {
+            if (owner) {
+              result = await owner.cleanup({ timeoutMs: cleanupTimeoutMs });
+            } else if (createdRootDir) {
+              const fallbackOwnership = createProcessOwnership({
+                rootDir: createdRootDir,
+              });
+              result = await fallbackOwnership.cleanup({
+                timeoutMs: cleanupTimeoutMs,
+              });
+            }
+          } catch (err) {
+            primaryError = err instanceof Error ? err : new Error(String(err));
+            if (err instanceof CleanupError) {
+              result = err.details;
+            }
           }
-          if (createdRootDir) {
-            const fallbackOwnership = createProcessOwnership({
-              rootDir: createdRootDir,
-            });
-            return fallbackOwnership.cleanup({ timeoutMs: cleanupTimeoutMs });
+
+          const lateErrors = await rootTracker.waitForCompensations();
+          if (lateErrors.length > 0) {
+            const mergedErrors = [...(result?.errors ?? []), ...lateErrors];
+            throw new CleanupError(
+              `Scenario cleanup failed: ${mergedErrors.join("; ")}`,
+              {
+                ok: false,
+                errors: mergedErrors,
+                hostStopAttempted: result?.hostStopAttempted ?? false,
+                hostStopExitCode: result?.hostStopExitCode ?? null,
+                stoppedPids: result?.stoppedPids ?? [],
+                killedPids: result?.killedPids ?? [],
+                residualPids: result?.residualPids ?? [],
+                removedRootDir: result?.removedRootDir ?? false,
+                durationMs: result?.durationMs ?? 0,
+              },
+            );
           }
-          return null;
+
+          if (primaryError !== null) {
+            throw primaryError;
+          }
+          return result;
         },
       });
     });

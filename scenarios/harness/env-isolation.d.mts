@@ -68,6 +68,39 @@ export declare function parseJsonStdout(
   label?: string,
 ): unknown;
 
+export interface TempRootTracker {
+  onRootCreated: (dir: string) => void;
+  markCleanupStarted: () => string | null;
+  waitForCompensations: () => Promise<string[]>;
+  getRootDir: () => string | null;
+  isCleanupStarted: () => boolean;
+  getLateRoots: () => string[];
+  getLateErrors: () => string[];
+}
+
+export declare function createTempRootTracker(options?: {
+  removeRootFn?: (dir: string) => Promise<void>;
+}): TempRootTracker;
+
+export declare function bindPhaseContext<
+  TContext extends {
+    readonly execIpab: (
+      args: readonly string[],
+      opts?: ExecIpabOptions,
+    ) => Promise<ExecIpabResult>;
+  },
+>(
+  ctx: TContext,
+  phaseLabel: string,
+  helpers?: {
+    signal?: AbortSignal;
+    recorder?: {
+      setLastAction: (action: string) => void;
+      recordCommandOutput: (result: Partial<ExecIpabResult>) => void;
+    };
+  },
+): TContext & { readonly signal?: AbortSignal };
+
 export declare function createScenarioEnvironment(
   options: CreateScenarioEnvironmentOptions,
 ): Promise<ScenarioEnvironment>;

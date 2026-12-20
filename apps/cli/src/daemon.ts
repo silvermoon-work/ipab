@@ -33,6 +33,15 @@ const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
 const STATIC_CONTENT_ROUTE_PREFIX = "/ui/s/" as const;
 const MAX_SHUTDOWN_BODY_BYTES = 64 * 1024;
 
+const daemonShutdownAcceptance = new WeakMap<ServerResponse, boolean>();
+
+export function setDaemonShutdownAccepted(
+  response: ServerResponse,
+  accepted: boolean,
+): void {
+  daemonShutdownAcceptance.set(response, accepted);
+}
+
 class ShutdownBodyTooLargeError extends Error {
   constructor(maxBytes: number) {
     super(`Daemon shutdown request body exceeds ${String(maxBytes)} bytes.`);
@@ -1069,7 +1078,19 @@ export async function serveDaemon(
             .then((handled) => {
               if (handled) {
                 const triggerIfAccepted = () => {
-                  if (response.statusCode >= 200 && response.statusCode < 300) {
+                  const explicitOutcome =
+                    daemonShutdownAcceptance.get(response);
+                  daemonShutdownAcceptance.delete(response);
+                  const contentType = String(
+                    response.getHeader("content-type") ?? "",
+                  ).toLowerCase();
+                  const accepted =
+                    explicitOutcome !== undefined
+                      ? explicitOutcome
+                      : response.statusCode >= 200 &&
+                        response.statusCode < 300 &&
+                        !contentType.includes("application/x-ndjson");
+                  if (accepted) {
                     shuttingDown = true;
                     clearIdleTimer();
                     options.onShutdown?.();

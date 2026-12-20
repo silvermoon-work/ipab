@@ -189,17 +189,86 @@ describe(
       expect(json).toContain("limits");
     });
 
-    it("reads string chunks in readJsonBody and rejects oversized bodies", async () => {
+    it("reads string chunks in readJsonBody, enforces exact UTF-8 byte ceiling, and maps PAYLOAD_TOO_LARGE to 413", async () => {
       const reqOk = Readable.from([
         '{"hello":"world"}',
       ]) as unknown as IncomingMessage;
       expect(await readJsonBody(reqOk, 64)).toEqual({ hello: "world" });
 
+      // Multibyte UTF-8 boundary: '{"a":"你"}' is 9 UTF-16 code units but 11 UTF-8 bytes
+      const multibyte = '{"a":"你"}';
+      expect(Buffer.byteLength(multibyte, "utf8")).toBe(11);
+      const reqExact = Readable.from([
+        multibyte.slice(0, 6),
+        multibyte.slice(6),
+      ]) as unknown as IncomingMessage;
+      expect(await readJsonBody(reqExact, 11)).toEqual({ a: "你" });
+
+      const reqOverMultibyte = Readable.from([
+        multibyte.slice(0, 6),
+        multibyte.slice(6),
+      ]) as unknown as IncomingMessage;
+      let multibyteError: unknown;
+      try {
+        await readJsonBody(reqOverMultibyte, 10);
+      } catch (cause) {
+        multibyteError = cause;
+      }
+      expect(multibyteError).toBeInstanceOf(HostError);
+      expect(multibyteError).toMatchObject({
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Request body exceeds maximum allowed size.",
+        exitCode: 2,
+        phase: "daemon",
+      });
+      expect(errorToPayload(multibyteError)).toEqual({
+        status: 413,
+        payload: {
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request body exceeds maximum allowed size.",
+          exitCode: 2,
+          phase: "daemon",
+        },
+      });
+
       const reqBig = Readable.from([
         Buffer.alloc(100, 65),
       ]) as unknown as IncomingMessage;
-      await expect(readJsonBody(reqBig, 32)).rejects.toMatchObject({
-        code: "PAYLOAD_TOO_LARGE",
+      let bigError: unknown;
+      try {
+        await readJsonBody(reqBig, 32);
+      } catch (cause) {
+        bigError = cause;
+      }
+      expect(bigError).toBeInstanceOf(HostError);
+      expect(errorToPayload(bigError)).toEqual({
+        status: 413,
+        payload: {
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request body exceeds maximum allowed size.",
+          exitCode: 2,
+          phase: "daemon",
+        },
+      });
+
+      // Same exitCode (2) invalid JSON remains HTTP 400
+      const reqInvalidJson = Readable.from([
+        "{not-json",
+      ]) as unknown as IncomingMessage;
+      let jsonError: unknown;
+      try {
+        await readJsonBody(reqInvalidJson, 64);
+      } catch (cause) {
+        jsonError = cause;
+      }
+      expect(jsonError).toBeInstanceOf(HostError);
+      expect(errorToPayload(jsonError)).toMatchObject({
+        status: 400,
+        payload: {
+          code: "INVALID_ARGUMENT",
+          exitCode: 2,
+          phase: "arguments",
+        },
       });
     });
 

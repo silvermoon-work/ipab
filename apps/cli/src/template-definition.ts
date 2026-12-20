@@ -83,37 +83,54 @@ export interface TemplateDefinition {
   render: { suffix: ".liquid" };
   parameters: Record<string, TemplateParameter>;
 }
-function parameterName(name: string) {
+type TemplateErrorFactory = (message: string) => HostError;
+
+const definitionError: TemplateErrorFactory = (message) =>
+  new HostError(message);
+
+const argumentError: TemplateErrorFactory = (message) =>
+  new HostError(message, 2, "INVALID_ARGUMENT", "arguments");
+
+function parameterName(
+  name: string,
+  createError: TemplateErrorFactory = definitionError,
+) {
   if (
     !/^[A-Za-z][A-Za-z0-9_]*$/.test(name) ||
     ["constructor", "prototype", "__proto__"].includes(name)
   )
-    throw new HostError(`Invalid template parameter name: ${name}.`);
+    throw createError(`Invalid template parameter name: ${name}.`);
 }
-function jsonData(value: unknown, depth = 0): void {
-  if (depth > 32) throw new HostError("Template parameter JSON is too deep.");
+function jsonData(
+  value: unknown,
+  createError: TemplateErrorFactory = definitionError,
+  depth = 0,
+): void {
+  if (depth > 32) throw createError("Template parameter JSON is too deep.");
   if (value === null || typeof value === "string" || typeof value === "boolean")
     return;
   if (typeof value === "number" && Number.isFinite(value)) return;
   if (Array.isArray(value)) {
-    for (const item of value) jsonData(item, depth + 1);
+    for (const item of value) jsonData(item, createError, depth + 1);
     return;
   }
-  const item = object(value, "Template JSON parameter");
-  for (const [key, child] of Object.entries(item)) {
+  if (!value || typeof value !== "object")
+    throw createError("Invalid Template JSON parameter.");
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
     if (["constructor", "prototype", "__proto__"].includes(key))
-      throw new HostError(`Unsafe template JSON key: ${key}.`);
-    jsonData(child, depth + 1);
+      throw createError(`Unsafe template JSON key: ${key}.`);
+    jsonData(child, createError, depth + 1);
   }
 }
 function parameterValue(
   value: unknown,
   declaration: TemplateParameter,
   name: string,
+  createError: TemplateErrorFactory = definitionError,
 ) {
-  jsonData(value);
+  jsonData(value, createError);
   if (declaration.type !== "json" && typeof value !== declaration.type)
-    throw new HostError(
+    throw createError(
       `Template parameter ${name} must be ${declaration.type}.`,
     );
 }
@@ -185,21 +202,21 @@ export function templateParameters(
   const supplied = new Map<string, unknown>([["name", name]]);
   let bytes = Buffer.byteLength(name);
   if (bytes > 64 * 1024)
-    throw new HostError("Template parameters exceed 64 KiB.");
+    throw argumentError("Template parameters exceed 64 KiB.");
   for (const input of inputs) {
     bytes += Buffer.byteLength(input);
     if (bytes > 64 * 1024)
-      throw new HostError("Template parameters exceed 64 KiB.");
+      throw argumentError("Template parameters exceed 64 KiB.");
     const equals = input.indexOf("=");
+    if (equals < 1) throw argumentError("--param requires KEY=VALUE.");
     const key = input.slice(0, equals);
-    parameterName(key);
-    if (equals < 1) throw new HostError("--param requires KEY=VALUE.");
+    parameterName(key, argumentError);
     if (supplied.has(key))
-      throw new HostError(
+      throw argumentError(
         `Duplicate template parameter: ${key}. NAME supplies name.`,
       );
     if (!Object.hasOwn(definition.parameters, key))
-      throw new HostError(`Unknown template parameter: ${key}.`);
+      throw argumentError(`Unknown template parameter: ${key}.`);
     const declaration = definition.parameters[key]!;
     const text = input.slice(equals + 1);
     let value: unknown = text;
@@ -207,12 +224,12 @@ export function templateParameters(
       try {
         value = JSON.parse(text) as unknown;
       } catch {
-        throw new HostError(
+        throw argumentError(
           `Template parameter ${key} requires valid JSON (${declaration.type}).`,
         );
       }
     }
-    parameterValue(value, declaration, key);
+    parameterValue(value, declaration, key, argumentError);
     supplied.set(key, value);
   }
   const values: Record<string, unknown> = {};
@@ -221,11 +238,8 @@ export function templateParameters(
     else if (Object.hasOwn(declaration, "default"))
       values[key] = declaration.default;
     else if (declaration.required)
-      throw new HostError(
+      throw argumentError(
         `Missing template parameter: ${key}. Use --param ${key}=VALUE.`,
-        2,
-        "INVALID_ARGUMENT",
-        "arguments",
       );
     else values[key] = null;
   }

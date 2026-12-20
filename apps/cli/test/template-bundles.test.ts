@@ -31,6 +31,7 @@ import {
   templateSchema,
   templateBuiltinAlias,
 } from "../src/template-definition.js";
+import { HostError } from "../src/host-error.js";
 import {
   seedTemplateNames,
   seedTemplateSource,
@@ -944,8 +945,20 @@ describe("Template rendering", { tags: ["unit"] }, () => {
           constructor: { type: "string" },
         },
       },
-    ])
-      expect(() => parse(entry)).toThrow();
+    ]) {
+      let caught: unknown;
+      try {
+        parse(entry);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(HostError);
+      expect(caught).toMatchObject({
+        exitCode: 1,
+        code: "OPERATION_FAILED",
+        phase: "state",
+      });
+    }
     const parsed = parse({
       ...definition,
       parameters: {
@@ -953,36 +966,90 @@ describe("Template rendering", { tags: ["unit"] }, () => {
         flag: { type: "boolean", required: true },
       },
     });
-    expect(() => templateParameters(parsed, "demo", [])).toThrow(
+    expect(
+      templateParameters(parsed, "demo", ["flag=true", "description=ok"]),
+    ).toEqual({ name: "demo", description: "ok", flag: true });
+
+    const invalidCases: Array<[readonly string[], string]> = [
+      [[], "Missing template parameter: flag."],
+      [["unknown=x"], "Unknown template parameter: unknown."],
+      [["name=x"], "Duplicate template parameter: name."],
+      [["__proto__=1"], "Invalid template parameter name: __proto__."],
+      [["constructor=1"], "Invalid template parameter name: constructor."],
+      [["prototype=1"], "Invalid template parameter name: prototype."],
+      [["flag=x"], "Template parameter flag requires valid JSON (boolean)."],
+      [["flag=1"], "Template parameter flag must be boolean."],
+      [["flag=true", "flag=false"], "Duplicate template parameter: flag."],
+      [["bad"], "--param requires KEY=VALUE."],
+      [["=1"], "--param requires KEY=VALUE."],
+      [
+        ["flag=true", `description=${"a".repeat(65536)}`],
+        "Template parameters exceed 64 KiB.",
+      ],
+      [
+        ["flag=true", "description=x", "description=y"],
+        "Duplicate template parameter: description.",
+      ],
+    ];
+    for (const [inputs, expectedMessage] of invalidCases) {
+      let caught: unknown;
+      try {
+        templateParameters(parsed, "demo", inputs);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, JSON.stringify(inputs)).toBeInstanceOf(HostError);
+      expect(caught, JSON.stringify(inputs)).toMatchObject({
+        exitCode: 2,
+        code: "INVALID_ARGUMENT",
+        phase: "arguments",
+      });
+      expect((caught as HostError).message).toContain(expectedMessage);
+    }
+    expect(() => templateParameters(parsed, "a".repeat(65537), [])).toThrow(
       expect.objectContaining({
         exitCode: 2,
         code: "INVALID_ARGUMENT",
+        phase: "arguments",
       }),
     );
-    for (const inputs of [
-      [],
-      ["unknown=x"],
-      ["name=x"],
-      ["flag=x"],
-      ["flag=1"],
-      ["flag=true", "flag=false"],
-      ["bad"],
-      ["flag=true", `description=${"a".repeat(65536)}`],
-      ["flag=true", "description=x", "description=y"],
-    ])
-      expect(() => templateParameters(parsed, "demo", inputs)).toThrow();
+
     const json = parse({
       ...definition,
       parameters: { ...definition.parameters, data: { type: "json" } },
     });
-    expect(() =>
-      templateParameters(json, "demo", ['data={"__proto__":{}}']),
-    ).toThrow("Unsafe");
-    expect(() =>
+    expect(
+      templateParameters(json, "demo", ['data={"ok":true,"n":1}']),
+    ).toMatchObject({ data: { ok: true, n: 1 } });
+    let unsafeJsonError: unknown;
+    try {
+      templateParameters(json, "demo", ['data={"__proto__":{}}']);
+    } catch (error) {
+      unsafeJsonError = error;
+    }
+    expect(unsafeJsonError).toBeInstanceOf(HostError);
+    expect(unsafeJsonError).toMatchObject({
+      exitCode: 2,
+      code: "INVALID_ARGUMENT",
+      phase: "arguments",
+    });
+    expect((unsafeJsonError as HostError).message).toContain("Unsafe");
+
+    let deepJsonError: unknown;
+    try {
       templateParameters(json, "demo", [
         `data=${"[".repeat(34)}0${"]".repeat(34)}`,
-      ]),
-    ).toThrow("deep");
+      ]);
+    } catch (error) {
+      deepJsonError = error;
+    }
+    expect(deepJsonError).toBeInstanceOf(HostError);
+    expect(deepJsonError).toMatchObject({
+      exitCode: 2,
+      code: "INVALID_ARGUMENT",
+      phase: "arguments",
+    });
+    expect((deepJsonError as HostError).message).toContain("deep");
     expect(templateParameters(json, "demo")).toMatchObject({ data: null });
   });
   it("rejects IO tags, unsupported filters, unknown variables, malformed Liquid and invalid UTF8", async () => {

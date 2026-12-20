@@ -19,6 +19,7 @@ import type { SessionStatus } from "../daemon-session-registry.js";
 import { HostError, syntax } from "../host-error.js";
 import { isValidHubSwarmAlias } from "../hub-store.js";
 import { templateName } from "../name-reference.js";
+import { validateSearchQuery } from "../search-query.js";
 import { exactCid } from "../state.js";
 import { normalizeSwarmFsPath, parseFsReadTarget } from "../swarm-fs-path.js";
 import { help } from "./format.js";
@@ -570,6 +571,7 @@ export function parse(argv: readonly string[]): Parsed {
       break;
     }
     case "fs search": {
+      validateSearchQuery(result.positional[0]);
       if (result.options.current && flags.swarm !== undefined) {
         syntax("--current and --swarm are mutually exclusive.");
       }

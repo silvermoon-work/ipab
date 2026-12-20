@@ -1,7 +1,9 @@
+import { importer } from "ipfs-unixfs-importer";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { IPAB_MCP_CHANNEL_NAME } from "@ipab/app-protocol/protocol";
+import { sessionResourcePath } from "../src/app-session.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { IPAB_STATIC_CHANNEL_NAME } from "../src/daemon-static-content-constants.js";
 import {
@@ -891,6 +893,268 @@ describe(
       });
       // Refresh completed after HEAD CAS before surfacing PIN_STALE ("HEAD updated").
       expect(refreshCount).toBe(1);
+    });
+
+    it("BUG-020: rejects malformed App session declarations at loadApp before launch with zero spawn, cache, slot, or ownership leaks", async () => {
+      const targetCid = await makeCid("bug-020-target");
+      const supportedSchemaCid = await makeCid("bug-020-schema");
+
+      const blocks = new Map<string, Uint8Array>();
+      let failingBlockCid: string | null = null;
+      let failingBlockError: Error | null = null;
+      let abortBeforeBlockCid: {
+        cid: string;
+        controller: AbortController;
+        reason: Error;
+      } | null = null;
+
+      const buildFixtureAppCid = async (
+        sessionBytes: string,
+      ): Promise<{ appCid: string; sessionLeafCid: string }> => {
+        const encoder = new TextEncoder();
+        const files: Record<string, string> = {
+          ".bundle.yaml": JSON.stringify({
+            title: "Fixture App",
+            entry: "app.json",
+            type: ".bundle-type.yaml",
+          }),
+          ".bundle-type.yaml": JSON.stringify(bundleModule.appSchema),
+          "app.json": JSON.stringify({
+            name: "Fixture",
+            version: "1.0.0",
+            description: "",
+            entry: "resources/app.cjs",
+          }),
+          "resources/app.cjs": "throw new Error('must not execute');",
+          [sessionResourcePath]: sessionBytes,
+        };
+        let root: CID | undefined;
+        let sessionLeafCid: string | undefined;
+        for await (const item of importer(
+          Object.entries(files).map(([path, text]) => ({
+            path,
+            content: encoder.encode(text),
+          })),
+          {
+            put(cid, block) {
+              if (!(block instanceof Uint8Array)) {
+                throw new Error("Expected Uint8Array block");
+              }
+              blocks.set(cid.toV1().toString(), Uint8Array.from(block));
+              return Promise.resolve(cid);
+            },
+          },
+          { cidVersion: 1, rawLeaves: true, wrapWithDirectory: true },
+        )) {
+          if (item.path === sessionResourcePath) {
+            sessionLeafCid = item.cid.toV1().toString();
+          }
+          root = item.cid;
+        }
+        return {
+          appCid: root!.toV1().toString(),
+          sessionLeafCid: sessionLeafCid!,
+        };
+      };
+
+      const fakeStore = {
+        supportsRetention: false,
+        block: {
+          get: (cid: string, options?: { signal?: AbortSignal }) => {
+            if (abortBeforeBlockCid && cid === abortBeforeBlockCid.cid) {
+              abortBeforeBlockCid.controller.abort(abortBeforeBlockCid.reason);
+              options?.signal?.throwIfAborted();
+            }
+            options?.signal?.throwIfAborted();
+            if (failingBlockCid === cid && failingBlockError) {
+              return Promise.reject(failingBlockError);
+            }
+            const bytes = blocks.get(cid);
+            if (!bytes) {
+              return Promise.reject(new Error(`missing fixture block ${cid}`));
+            }
+            return Promise.resolve(bytes);
+          },
+        },
+      };
+
+      const badYes = await buildFixtureAppCid(
+        '{"version":1,"singleton":"yes"}\n',
+      );
+      const badV2 = await buildFixtureAppCid(
+        '{"version":2,"singleton":true}\n',
+      );
+      const validSingleton = await buildFixtureAppCid(
+        '{"version":1,"singleton":true}\n',
+      );
+
+      const m = createHostMocks();
+      const realCache = new bundleModule.ValidatedAppCache();
+      const coordinatorCtx = (
+        m.coordinator as unknown as {
+          ctx: {
+            validatedAppCache: bundleModule.ValidatedAppCache;
+            getStore: () => Promise<unknown>;
+            createSwarmContext: () => Promise<{ store: unknown }>;
+          };
+        }
+      ).ctx;
+      coordinatorCtx.validatedAppCache = realCache;
+      coordinatorCtx.getStore = vi.fn(() => Promise.resolve(fakeStore));
+      coordinatorCtx.createSwarmContext = vi.fn(() =>
+        Promise.resolve({ store: fakeStore }),
+      );
+
+      const releaseSpy = vi.fn(() => Promise.resolve());
+      const ownershipSpy = vi
+        .spyOn(historyModule.Ownership, "create")
+        .mockImplementation(() =>
+          Promise.resolve({
+            retain: vi.fn(() => Promise.resolve()),
+            release: releaseSpy,
+          } as unknown as historyModule.Ownership),
+        );
+      const startManagedApp = vi.fn();
+
+      const reg = new SessionRegistry({
+        stateDir: "D:\\fake-state",
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp,
+        runHost: {
+          resolveExecAppReference: () =>
+            Promise.resolve({ kind: "path", path: "./malformed.car" }),
+          resolveOpenTarget: () =>
+            Promise.resolve({
+              kind: "cid" as const,
+              bundleCid: targetCid,
+              inputSchema: supportedSchemaCid,
+              appCid: badYes.appCid,
+              openTarget: null,
+              normalizedTarget: targetCid,
+              swarmUrl: LOCAL_SWARM_URL,
+            }),
+          prepareRun: (params: Parameters<SessionRunHost["prepareRun"]>[0]) =>
+            m.coordinator.handleRunPrepare(
+              {
+                origin: params.origin,
+                appCid: params.appCid,
+                target: params.target,
+                argv: params.argv,
+                history: false,
+                retain: false,
+              },
+              new AbortController().signal,
+              () => {},
+              params.preResolved,
+              true,
+            ) as Promise<never>,
+          runIpc: vi.fn(),
+          finishRun: vi.fn(() => Promise.resolve()),
+          cancelRun: vi.fn(() => Promise.resolve()),
+        } as unknown as SessionRunHost,
+      });
+
+      try {
+        // 1. Direct CAR exec with string "yes" and version 2 session declarations
+        for (const fixtureApp of [badYes, badV2]) {
+          m.resolveAppReference.mockResolvedValueOnce({
+            cid: fixtureApp.appCid,
+            localInputUsed: true,
+          });
+          const beforeReleases = releaseSpy.mock.calls.length;
+          await expect(
+            reg.execSession({ app: "./malformed.car", openBrowser: false }),
+          ).rejects.toMatchObject({
+            exitCode: 1,
+            code: "APP_SESSION_INVALID",
+            phase: "validation",
+          });
+          expect(startManagedApp).not.toHaveBeenCalled();
+          expect(realCache.size).toBe(0);
+          expect(m.activeRuns.size).toBe(0);
+          expect(releaseSpy.mock.calls.length).toBe(beforeReleases + 1);
+          expect(reg.hasActiveWork()).toBe(false);
+          expect(reg.listSessions()).toEqual([]);
+        }
+
+        // 2. Open with explicit malformed App CAR also fails before spawn
+        const beforeOpenReleases = releaseSpy.mock.calls.length;
+        await expect(
+          reg.openSession({
+            target: targetCid,
+            app: "./malformed.car",
+            openBrowser: false,
+          }),
+        ).rejects.toMatchObject({
+          exitCode: 1,
+          code: "APP_SESSION_INVALID",
+          phase: "validation",
+        });
+        expect(startManagedApp).not.toHaveBeenCalled();
+        expect(realCache.size).toBe(0);
+        expect(m.activeRuns.size).toBe(0);
+        expect(releaseSpy.mock.calls.length).toBe(beforeOpenReleases + 1);
+        expect(reg.hasActiveWork()).toBe(false);
+
+        // 3. Storage failure during session declaration read propagates storage error untouched (not APP_SESSION_INVALID)
+        const storageErr = new Error("block store read failed");
+        failingBlockCid = validSingleton.sessionLeafCid;
+        failingBlockError = storageErr;
+        m.resolveAppReference.mockResolvedValueOnce({
+          cid: validSingleton.appCid,
+          localInputUsed: true,
+        });
+        const beforeStorageReleases = releaseSpy.mock.calls.length;
+        let caughtStorageErr: unknown;
+        try {
+          await reg.execSession({
+            app: "./malformed.car",
+            openBrowser: false,
+          });
+          expect.unreachable("expected storage failure");
+        } catch (cause) {
+          caughtStorageErr = cause;
+        }
+        expect(caughtStorageErr).toMatchObject({
+          name: "ContentBundleError",
+          code: "CONTENT_UNAVAILABLE",
+        });
+        expect((caughtStorageErr as { code?: string }).code).not.toBe(
+          "APP_SESSION_INVALID",
+        );
+        failingBlockCid = null;
+        failingBlockError = null;
+        expect(startManagedApp).not.toHaveBeenCalled();
+        expect(realCache.size).toBe(0);
+        expect(releaseSpy.mock.calls.length).toBe(beforeStorageReleases + 1);
+        expect(reg.hasActiveWork()).toBe(false);
+
+        // 4. Cancellation during session declaration read propagates original abort reason
+        const abortController = new AbortController();
+        const cancelErr = new Error("caller aborted");
+        abortBeforeBlockCid = {
+          cid: validSingleton.sessionLeafCid,
+          controller: abortController,
+          reason: cancelErr,
+        };
+        await expect(
+          realCache.load(
+            validSingleton.appCid,
+            fakeStore as never,
+            {
+              retain: vi.fn(() => Promise.resolve()),
+            } as unknown as historyModule.Ownership,
+            abortController.signal,
+          ),
+        ).rejects.toMatchObject({
+          name: "ContentBundleError",
+          code: "ABORTED",
+        });
+        abortBeforeBlockCid = null;
+        expect(realCache.size).toBe(0);
+      } finally {
+        ownershipSpy.mockRestore();
+      }
     });
   },
 );

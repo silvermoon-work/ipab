@@ -829,7 +829,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--name NAME         Display name for the join request",
       "--note TEXT         Optional note for the Swarm Owner",
       "--join-code CODE    Optional invite/join code",
-      "--alias ALIAS       Local alias for this Hub Swarm",
+      '--alias ALIAS       Local alias for this Hub Swarm (cannot be reserved "local")',
     ],
     examples: [
       "ipab swarm join https://hub.example.com --owner-key <PUBKEY> --alias team --name Alice",
@@ -851,7 +851,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     options: [
       "--owner-key PUBKEY  Expected Owner Ed25519 public key (required)",
       "--swarm-id ID       Optional 16-hex Swarm ID pin",
-      "--alias ALIAS       Local alias for this Hub Swarm",
+      '--alias ALIAS       Local alias for this Hub Swarm (cannot be reserved "local")',
     ],
     examples: [
       "ipab swarm connect https://hub.example.com --owner-key <PUBKEY> --alias team",

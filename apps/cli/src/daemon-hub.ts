@@ -55,6 +55,7 @@ import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
   listHubSwarms,
+  normalizeHubRegistrationAlias,
   removeHubSwarm,
   resolveHubSwarm,
   saveHubSwarm,
@@ -1101,7 +1102,9 @@ export class DaemonHubManager {
       if (swarmIdOpt !== undefined && !/^[a-f0-9]{16}$/u.test(swarmIdOpt)) {
         syntax("--swarm-id must be 16 lowercase hexadecimal characters.");
       }
-      const alias = params.alias?.trim() || deriveDefaultAlias(url);
+      const alias = normalizeHubRegistrationAlias(
+        params.alias?.trim() || deriveDefaultAlias(url),
+      );
       const name = params.name?.trim() || "member";
 
       // Pre-check alias conflict before network I/O.
@@ -1185,7 +1188,9 @@ export class DaemonHubManager {
       if (swarmIdOpt !== undefined && !/^[a-f0-9]{16}$/u.test(swarmIdOpt)) {
         syntax("--swarm-id must be 16 lowercase hexadecimal characters.");
       }
-      const alias = params.alias?.trim() || deriveDefaultAlias(url);
+      const alias = normalizeHubRegistrationAlias(
+        params.alias?.trim() || deriveDefaultAlias(url),
+      );
 
       const preExisting = await getHubSwarm(this.stateDir, alias);
       if (preExisting && preExisting.owner !== owner) {

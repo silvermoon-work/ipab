@@ -86,7 +86,9 @@ ipab doctor --fix --yes
   - `ipab swarm list` / `ipab swarm use URL_OR_ALIAS` /
     `ipab swarm rm URL_OR_ALIAS`
   - `ipab swarm join HUB_URL --owner-key PUBKEY [--swarm-id ID] [--name NAME] [--note TEXT] [--join-code CODE] [--alias ALIAS]`
-  - `ipab swarm connect HUB_URL --owner-key PUBKEY [--swarm-id ID] [--alias ALIAS]`
+  - `ipab swarm connect HUB_URL --owner-key PUBKEY [--swarm-id ID] [--alias ALIAS]`（`--alias`
+    或从主机名派生的默认别名均不得使用内置保留名 `local`，否则拒绝并返回
+    `RESERVED_SWARM_ALIAS`、退出码 `1`）
   - `ipab swarm status [--refresh | --no-refresh]`（展示 HEAD、身份与 Meta 摘要）
   - `ipab swarm sync`（显式拉取并验证最新 Swarm HEAD）
   - `ipab swarm member list|set|rm`（Owner 管理成员权限）
@@ -240,7 +242,11 @@ ipab exec --no-browser --wait ./dist/app.car --help
   `session: { singleton: true }`；同一 Daemon 下，相同规范 App CID（含显式
   CID／`ipfs://<CID>`、解析到同一 CID 的 `ipab://`
   URI 或裸短名）共用活跃或 detached
-  会话，并发启动只创建一个实例。System
+  会话，并发启动只创建一个实例。无论是否触发单例复用（包括直接传入本地 `.car`
+  或目录快照的 `exec` 与 `open`），只要 App Bundle 中包含
+  `resources/ipab-session.v1.json`，运行时在加载与写入入口前都会强制校验其规范
+  v1 字节，格式不合法时直接拒绝并返回 `APP_SESSION_INVALID`（退出码
+  `1`、`validation` 阶段），绝不执行应用代码。System
   Console 自声明此行为，通过普通 App 流程安装至 `ipab/apps/console` 并以
   `ipab exec console` 启动；`console.cid`（或环境变量
   `IPAB_CONSOLE_CID`）**仅**作为精确规范 CID 级本地宿主控制面特权信任锚（仅当启动的规范 CID 精确匹配时才授予
@@ -606,7 +612,12 @@ App 身份。不加载 JS 配置、不执行 hooks。
   无需静态声明或宿主白名单配置，见
   [嵌入子会话](open-app.md#embedding-child-sessions)。
 - 可选独立顶层 `session: { singleton: true }` 声明 exec 单例，`false` 或省略
-  保持独立；构建写入规范 `resources/ipab-session.v1.json`，不是权限。
+  保持独立；构建写入规范 `resources/ipab-session.v1.json`，不是权限。无论是否
+  参与单例复用（含直接加载本地 `.car` 或目录的 `exec` / `open`），只要 Bundle
+  存在 `resources/ipab-session.v1.json`，加载阶段均强制校验其为精确规范 v1
+  字节（`{"version":1,"singleton":true}\n` 或
+  `{"version":1,"singleton":false}\n`），畸形声明在执行应用代码前以
+  `APP_SESSION_INVALID` 拒绝。
   默认 Node 与 `ipab-prebuild` 策略都经 `@ipab/cli/devtools` 的 `prepareApp`
   生成声明，再执行
   `ipab bundle assemble dist/prepared-app --output dist/app.car`。

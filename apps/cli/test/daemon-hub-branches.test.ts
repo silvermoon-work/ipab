@@ -1,12 +1,22 @@
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import {
+  access,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
 import { HubError } from "@ipab/hub-protocol";
@@ -17,9 +27,18 @@ import {
   DaemonHubManager,
   wrapHubError,
 } from "../src/daemon-hub.js";
+import {
+  DaemonHttpRouter,
+  type DaemonHttpRouterHost,
+} from "../src/daemon-service/http-router.js";
+import {
+  DaemonMcpBackendFactory,
+  type DaemonMcpBackendHost,
+} from "../src/daemon-service/mcp-backend.js";
 import { HostError } from "../src/host-error.js";
 import {
   getHubSwarm,
+  hubSwarmsPath,
   saveHubSwarm,
   setDefaultHubSwarmAlias,
 } from "../src/hub-store.js";
@@ -1427,6 +1446,178 @@ describe(
       });
       expect(removed.referencedByBindings).toEqual([sA, sB].sort());
       expect(removed.warning).toContain("2 default binding(s)");
+    });
+  },
+);
+
+describe(
+  "BUG-021: reserved local alias rejection at Hub registration boundary",
+  { tags: ["mock"] },
+  () => {
+    function makeMockReq(
+      method: string,
+      url: string,
+      body: unknown,
+    ): IncomingMessage {
+      return Object.assign(Readable.from([JSON.stringify(body)]), {
+        method,
+        url,
+        headers: { "content-type": "application/json" },
+      }) as unknown as IncomingMessage;
+    }
+
+    function makeMockRes() {
+      const emitter = new EventEmitter();
+      let statusCode = 200;
+      const chunks: string[] = [];
+      const res = Object.assign(emitter, {
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false,
+        setHeader: () => {},
+        writeHead: (code: number) => {
+          statusCode = code;
+          res.headersSent = true;
+          return res;
+        },
+        write: (chunk: string) => {
+          chunks.push(chunk);
+          return true;
+        },
+        end: (chunk?: string) => {
+          if (chunk) chunks.push(chunk);
+          res.writableEnded = true;
+          return res;
+        },
+        destroy: () => {
+          res.destroyed = true;
+          return res;
+        },
+      });
+      return {
+        res: res as unknown as ServerResponse,
+        getStatus: () => statusCode,
+        getJson: () => JSON.parse(chunks.join("")) as Record<string, unknown>,
+      };
+    }
+
+    it("rejects explicit and hostname-derived local alias on join/connect with zero side effects and propagates via HTTP and MCP", async () => {
+      const root = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-bug021-mock-"),
+      );
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+      const homeDir = join(root, "home");
+      const stateDir = join(root, "state");
+      const fetchImpl = vi.fn(() => {
+        throw new Error("unexpected network fetch");
+      });
+      const onSwarmChange = vi.fn();
+
+      const manager = new DaemonHubManager({
+        stateDir,
+        env: { HOME: homeDir, USERPROFILE: homeDir },
+        mutex: passthroughMutex,
+        fetchImpl,
+      });
+
+      const expectedError = {
+        exitCode: 1,
+        code: "RESERVED_SWARM_ALIAS",
+        phase: "hub",
+        message:
+          'Swarm alias "local" is reserved for the built-in local Swarm. Choose another --alias.',
+      };
+
+      const owner = "ed25519-owner-pubkey-fixture";
+      const vectors: Array<{ url: string; alias?: string }> = [
+        { url: "https://hub.example.com", alias: "local" },
+        { url: "https://hub.example.com", alias: "  local  " },
+        { url: "https://local" },
+      ];
+
+      for (const vec of vectors) {
+        await expect(
+          manager.join({
+            url: vec.url,
+            owner,
+            ...(vec.alias !== undefined ? { alias: vec.alias } : {}),
+          }),
+        ).rejects.toMatchObject(expectedError);
+        await expect(
+          manager.connect({
+            url: vec.url,
+            owner,
+            ...(vec.alias !== undefined ? { alias: vec.alias } : {}),
+          }),
+        ).rejects.toMatchObject(expectedError);
+      }
+
+      // HTTP router propagation (400 with exitCode=1, RESERVED_SWARM_ALIAS, phase=hub)
+      const router = new DaemonHttpRouter({
+        activeRequests: new Map(),
+        telemetry: {
+          runWithContext: <T>(_ctx: unknown, fn: () => T) => fn(),
+        },
+        hubManager: manager,
+        rememberRuntimeSecret: vi.fn(),
+        onSwarmChange,
+      } as unknown as DaemonHttpRouterHost);
+
+      for (const pathname of [
+        "/v1/swarms/hub/join",
+        "/v1/swarms/hub/connect",
+      ]) {
+        for (const vec of vectors) {
+          const mockRes = makeMockRes();
+          await router.handleRequest(
+            makeMockReq("POST", pathname, {
+              url: vec.url,
+              owner,
+              ...(vec.alias !== undefined ? { alias: vec.alias } : {}),
+            }),
+            mockRes.res,
+          );
+          expect(mockRes.getStatus()).toBe(400);
+          expect(mockRes.getJson()).toMatchObject(expectedError);
+        }
+      }
+
+      // MCP backend propagation
+      const mcpBackend = new DaemonMcpBackendFactory({
+        hubManager: manager,
+        rememberRuntimeSecret: vi.fn(),
+        onSwarmChange,
+      } as unknown as DaemonMcpBackendHost).createMcpBackend();
+
+      for (const vec of vectors) {
+        await expect(
+          mcpBackend.swarmJoin({
+            url: vec.url,
+            owner,
+            ...(vec.alias !== undefined ? { alias: vec.alias } : {}),
+          }),
+        ).rejects.toMatchObject(expectedError);
+        await expect(
+          mcpBackend.swarmConnect({
+            url: vec.url,
+            owner,
+            ...(vec.alias !== undefined ? { alias: vec.alias } : {}),
+          }),
+        ).rejects.toMatchObject(expectedError);
+      }
+
+      // Assert zero side effects across identity, network, registry, cache, health, and notifications
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(onSwarmChange).not.toHaveBeenCalled();
+      await expect(access(homeDir)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(hubSwarmsPath(stateDir))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await expect(access(join(stateDir, "hub-cache"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
     });
   },
 );

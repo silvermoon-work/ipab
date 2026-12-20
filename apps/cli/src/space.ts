@@ -18,6 +18,7 @@ import { Ownership } from "./history.js";
 import { randomUUID } from "node:crypto";
 import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { appDescription, appSchemaCid } from "./app-definition.js";
+import { readAppSessionDeclaration } from "./app-session.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
@@ -145,6 +146,7 @@ export async function loadApp(
       signal,
     );
   }
+  await readAppSessionDeclaration(bundle, signal);
   return {
     path,
     supportedSchemas,

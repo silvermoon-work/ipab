@@ -50,6 +50,7 @@ export declare function runWithTimeout<T>(
   phase: string,
   timeoutMs: number,
   fn: (signal: AbortSignal) => Promise<T> | T,
+  options?: { settleGraceMs?: number },
 ): Promise<T>;
 
 export declare function formatFailureReport(report: FailureReport): string;

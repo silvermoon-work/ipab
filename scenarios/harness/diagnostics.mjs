@@ -30,24 +30,54 @@ export function truncateOutput(text, maxBytes = 2048) {
   return `...[truncated ${buf.byteLength - maxBytes} bytes]...\n${sliced}`;
 }
 
-export async function runWithTimeout(phase, timeoutMs, fn) {
+export async function runWithTimeout(
+  phase,
+  timeoutMs,
+  fn,
+  { settleGraceMs = 3_000 } = {},
+) {
   const controller = new AbortController();
   let timer = null;
+  let timedOut = false;
+  let timeoutErr = null;
+
+  const taskPromise = Promise.resolve().then(() => fn(controller.signal));
+  // Prevent unhandled rejection if the task rejects after timeout wins the race.
+  taskPromise.catch(() => {});
 
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new PhaseTimeoutError(phase, timeoutMs);
-      controller.abort(err);
-      reject(err);
+      timedOut = true;
+      timeoutErr = new PhaseTimeoutError(phase, timeoutMs);
+      controller.abort(timeoutErr);
+      reject(timeoutErr);
     }, timeoutMs);
     timer.unref();
   });
 
   try {
-    return await Promise.race([
-      Promise.resolve().then(() => fn(controller.signal)),
-      timeoutPromise,
-    ]);
+    return await Promise.race([taskPromise, timeoutPromise]);
+  } catch (err) {
+    if (timedOut) {
+      let settleTimer = null;
+      const settleWindow = new Promise((resolve) => {
+        settleTimer = setTimeout(resolve, Math.max(0, settleGraceMs));
+        settleTimer.unref();
+      });
+      try {
+        await Promise.race([
+          taskPromise.then(
+            () => {},
+            () => {},
+          ),
+          settleWindow,
+        ]);
+      } finally {
+        if (settleTimer) clearTimeout(settleTimer);
+      }
+      throw timeoutErr;
+    }
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
   }

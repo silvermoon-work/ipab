@@ -21,7 +21,7 @@ export declare class CleanupError extends Error {
 export interface ProcessOwnership {
   trackChild: (child: ChildProcess, label?: string) => void;
   trackPid: (pid: number, label?: string) => void;
-  discoverStateDirPids: () => Promise<void>;
+  discoverStateDirPids: () => Promise<string[]>;
   cleanup: (options?: { timeoutMs?: number }) => Promise<CleanupResult>;
   getTrackedPids: () => number[];
 }

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,6 +10,11 @@ import {
   ScenarioExecutionError,
 } from "../../scenarios/harness/diagnostics.mjs";
 import {
+  createScenarioEnvironment,
+  execIpab,
+} from "../../scenarios/harness/env-isolation.mjs";
+import {
+  CleanupError,
   createProcessOwnership,
   isPidAlive,
 } from "../../scenarios/harness/process-ownership.mjs";
@@ -24,6 +30,23 @@ async function makeTempRoot(prefix) {
   return mkdtemp(path.join(TEST_WORK_BASE, prefix));
 }
 
+function makeHostNotRunningExecFn() {
+  return async (args) => ({
+    args: [...args],
+    exitCode: 1,
+    signal: null,
+    stdout: JSON.stringify({
+      error: {
+        code: "HOST_NOT_RUNNING",
+        message: "L1 host is not running.",
+      },
+    }),
+    stderr: "",
+    timedOut: false,
+    durationMs: 1,
+  });
+}
+
 test("counterexample 7: business error still executes independent cleanup and kills tracked child + removes temp dir", async () => {
   const rootDir = await makeTempRoot("ce7-");
   const stateDir = path.join(rootDir, "state");
@@ -35,6 +58,7 @@ test("counterexample 7: business error still executes independent cleanup and ki
   const ownership = createProcessOwnership({
     stateDir,
     rootDir,
+    execFn: makeHostNotRunningExecFn(),
     stopHostFn: async () => {},
   });
 
@@ -98,6 +122,7 @@ test("counterexample 7 (timeout): run timeout still triggers independent cleanup
   const ownership = createProcessOwnership({
     stateDir,
     rootDir,
+    execFn: makeHostNotRunningExecFn(),
     stopHostFn: async () => {},
   });
 
@@ -138,6 +163,7 @@ test("counterexample 8: business assertions pass but cleanup fails => overall sc
   const ownership = createProcessOwnership({
     stateDir,
     rootDir,
+    execFn: makeHostNotRunningExecFn(),
     stopHostFn: async () => {},
     // Simulate a failed directory removal (directory still exists on disk)
     removeRootFn: async () => {
@@ -189,6 +215,7 @@ test("counterexample 7+8 combined: cleanup failure does NOT swallow original bus
   const ownership = createProcessOwnership({
     stateDir,
     rootDir,
+    execFn: makeHostNotRunningExecFn(),
     stopHostFn: async () => {},
     removeRootFn: async () => {
       throw new Error("simulated-cleanup-failure");
@@ -231,4 +258,244 @@ test("counterexample 7+8 combined: cleanup failure does NOT swallow original bus
   } finally {
     await rm(rootDir, { recursive: true, force: true });
   }
+});
+
+test("blocking 2: host status and host stop timeouts must fail cleanup with ok=false and non-empty errors", async () => {
+  const rootDir = await makeTempRoot("b2-timeout-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: async (args) => ({
+      args: [...args],
+      exitCode: -1,
+      signal: "SIGTERM",
+      stdout: "",
+      stderr: "",
+      timedOut: true,
+      durationMs: 3_000,
+    }),
+  });
+
+  try {
+    await assert.rejects(
+      () => ownership.cleanup({ timeoutMs: 2_000 }),
+      (err) => {
+        assert.ok(err instanceof CleanupError);
+        assert.equal(err.details.ok, false);
+        assert.ok(err.details.errors.length >= 2);
+        assert.ok(
+          err.details.errors.some((msg) => /host status timed out/i.test(msg)),
+          `Expected host status timeout error, got: ${JSON.stringify(err.details.errors)}`,
+        );
+        assert.ok(
+          err.details.errors.some((msg) => /host stop timed out/i.test(msg)),
+          `Expected host stop timeout error, got: ${JSON.stringify(err.details.errors)}`,
+        );
+        return true;
+      },
+    );
+  } finally {
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("blocking 2: discovers and terminates detached kernel_pid from l1-host.sqlite even when host is dead", async () => {
+  const rootDir = await makeTempRoot("b2-sqlite-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const detachedKernel = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000);"],
+    { detached: true, stdio: "ignore" },
+  );
+  detachedKernel.unref();
+  const kernelPid = detachedKernel.pid;
+  assert.ok(typeof kernelPid === "number" && isPidAlive(kernelPid));
+
+  // Persist workspace.kernel_pid in l1-host.sqlite without registering it via trackChild/trackPid
+  const dbPath = path.join(stateDir, "l1-host.sqlite");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE workspace (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        kernel_pid INTEGER
+      );
+    `);
+    db.prepare("INSERT INTO workspace (id, kernel_pid) VALUES (1, ?)").run(
+      kernelPid,
+    );
+  } finally {
+    db.close();
+  }
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: makeHostNotRunningExecFn(),
+  });
+
+  try {
+    const result = await ownership.cleanup({ timeoutMs: 5_000 });
+    assert.equal(result.ok, true);
+    assert.equal(result.residualPids.length, 0);
+    assert.ok(
+      result.stoppedPids.includes(kernelPid) ||
+        result.killedPids.includes(kernelPid),
+      `Expected sqlite kernel_pid ${String(kernelPid)} to be terminated, got: ${JSON.stringify(result)}`,
+    );
+    assert.equal(isPidAlive(kernelPid), false);
+    await assert.rejects(() => access(rootDir), /ENOENT/);
+  } finally {
+    if (isPidAlive(kernelPid)) {
+      try {
+        process.kill(kernelPid, "SIGKILL");
+      } catch {
+        // Ignore if already exited.
+      }
+    }
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("blocking 3: run timeout aborts in-flight execIpab, rejects new spawns after abort, and waits before cleanup", async () => {
+  const rootDir = await makeTempRoot("b3-abort-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const fakeCliPath = path.join(rootDir, "fake-cli.mjs");
+  await writeFile(fakeCliPath, "setInterval(() => {}, 1000);\n", "utf8");
+
+  let inFlightPid = null;
+  let postAbortSpawnRejected = false;
+  let spawnedCount = 0;
+  let inFlightAliveWhenCleanupStarted = null;
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: makeHostNotRunningExecFn(),
+  });
+
+  await assert.rejects(
+    () =>
+      executeScenarioLifecycle({
+        scenarioId: "b3-abort-propagation",
+        budgets: { prepare: 5_000, run: 120, verify: 5_000, cleanup: 5_000 },
+        prepare: async () => ({ rootDir, stateDir, ownership }),
+        run: async (_ctx, { signal }) => {
+          try {
+            await execIpab([], {
+              cwd: rootDir,
+              cliBinPath: fakeCliPath,
+              signal,
+              trackChild: (child) => {
+                spawnedCount += 1;
+                inFlightPid = child.pid ?? null;
+                ownership.trackChild(child, "fake-cli");
+              },
+            });
+          } catch {
+            // Expected abort error on timeout; verify a late follow-up execIpab is rejected without spawning.
+            try {
+              await execIpab([], {
+                cwd: rootDir,
+                cliBinPath: fakeCliPath,
+                signal,
+                trackChild: () => {
+                  spawnedCount += 1;
+                },
+              });
+            } catch {
+              postAbortSpawnRejected = true;
+            }
+          }
+        },
+        observe: async () => ({}),
+        invariants: () => {},
+        cleanup: async (ctx) => {
+          inFlightAliveWhenCleanupStarted =
+            inFlightPid !== null ? isPidAlive(inFlightPid) : null;
+          return ctx.ownership.cleanup({ timeoutMs: 5_000 });
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof ScenarioExecutionError);
+      assert.equal(err.report.failedPhase, "run");
+      assert.equal(err.report.classification, "timeout");
+      assert.equal(err.report.cleanupError, null);
+      return true;
+    },
+  );
+
+  assert.equal(
+    spawnedCount,
+    1,
+    "No new child process may be spawned after abort",
+  );
+  assert.equal(postAbortSpawnRejected, true);
+  assert.equal(
+    inFlightAliveWhenCleanupStarted,
+    false,
+    "In-flight child must exit before cleanup begins",
+  );
+  assert.ok(inFlightPid !== null && !isPidAlive(inFlightPid));
+  await assert.rejects(() => access(rootDir), /ENOENT/);
+});
+
+test("blocking 3: prepare failure after temp root creation still cleans up created directory", async () => {
+  let createdRootDir = null;
+  let cleanupCalled = false;
+
+  await assert.rejects(
+    () =>
+      executeScenarioLifecycle({
+        scenarioId: "b3-prepare-partial-fail",
+        budgets: { prepare: 5_000, run: 5_000, verify: 5_000, cleanup: 5_000 },
+        prepare: async ({ signal }) => {
+          await createScenarioEnvironment({
+            scenarioId: "b3-prepare-partial-fail",
+            baseDir: TEST_WORK_BASE,
+            signal,
+            onRootCreated: (dir) => {
+              createdRootDir = dir;
+            },
+          });
+          throw new Error("simulated-prepare-failure-after-mkdtemp");
+        },
+        run: async () => {
+          throw new Error("run must not execute after prepare failure");
+        },
+        observe: async () => ({}),
+        invariants: () => {},
+        cleanup: async (ctx) => {
+          cleanupCalled = true;
+          assert.equal(ctx, null);
+          assert.ok(createdRootDir !== null);
+          const fallbackOwnership = createProcessOwnership({
+            rootDir: createdRootDir,
+          });
+          return fallbackOwnership.cleanup({ timeoutMs: 5_000 });
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof ScenarioExecutionError);
+      assert.equal(err.report.failedPhase, "prepare");
+      assert.equal(err.report.classification, "environment_failure");
+      assert.match(
+        String(err.report.businessError),
+        /simulated-prepare-failure-after-mkdtemp/,
+      );
+      assert.equal(err.report.cleanupError, null);
+      return true;
+    },
+  );
+
+  assert.equal(cleanupCalled, true);
+  assert.ok(createdRootDir !== null);
+  await assert.rejects(() => access(createdRootDir), /ENOENT/);
 });

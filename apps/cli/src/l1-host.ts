@@ -29,6 +29,7 @@ import {
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
+export const DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS = 2_000;
 
 export interface L1HostOptions {
   readonly stateDir: string;
@@ -39,6 +40,7 @@ export interface L1HostOptions {
   readonly binaryPath?: string;
   readonly verifyDirectory?: boolean;
   readonly maintenanceIntervalMs?: number;
+  readonly initialTrustProbeTimeoutMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
   readonly endpointDeps?: DeriveL1EndpointDeps;
   readonly gatewayOptions?: GatewayLifecycleOptions;
@@ -62,6 +64,37 @@ function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
     if (v !== undefined) out[k] = v;
   }
   return out as Partial<T>;
+}
+
+async function awaitWithAbortSignal<T>(
+  promise: Promise<T>,
+  abortSignal: AbortSignal,
+): Promise<T> {
+  if (abortSignal.aborted) {
+    throw abortSignal.reason instanceof Error
+      ? abortSignal.reason
+      : new Error("Aborted");
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      reject(
+        abortSignal.reason instanceof Error
+          ? abortSignal.reason
+          : new Error("Aborted"),
+      );
+    };
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+  });
+  // Suppress unhandled rejection if `promise` rejects after abort wins the race.
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      abortSignal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 /**
@@ -272,10 +305,35 @@ export class L1Host {
         deviceId: info.deviceId,
       });
       this.trustMonitor = trustMonitor;
+      const initialProbeTimeoutMs = Math.max(
+        1,
+        this.options.initialTrustProbeTimeoutMs ??
+          DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS,
+      );
+      const timeoutController = new AbortController();
+      const probeTimer = setTimeout(() => {
+        timeoutController.abort(
+          new Error(
+            `Initial trust probe timed out after ${String(initialProbeTimeoutMs)}ms`,
+          ),
+        );
+      }, initialProbeTimeoutMs);
+      probeTimer.unref();
+      const probeSignal = signal
+        ? AbortSignal.any([signal, timeoutController.signal])
+        : timeoutController.signal;
       try {
-        await trustMonitor.scanOnce(signal);
-      } catch {
-        // Non-fatal initial probe; background SSE/sweep loops will continue.
+        await awaitWithAbortSignal(
+          trustMonitor.scanOnce(probeSignal),
+          probeSignal,
+        );
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err;
+        }
+        // Non-fatal initial probe timeout/failure; background SSE/sweep loops will continue.
+      } finally {
+        clearTimeout(probeTimer);
       }
       trustMonitor.start({ skipInitialScan: true });
 

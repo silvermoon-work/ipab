@@ -1321,5 +1321,89 @@ describe(
         await rm(stateDir, { recursive: true, force: true });
       }
     });
+
+    it("bounds initial trust.inspect() probe during host.start() so a hung trust RPC never blocks IPC startup", async () => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-trust-probe-timeout-"),
+      );
+      const sseQueue = new EventBroadcaster<KernelSseEvent>();
+      let capturedSignal: AbortSignal | undefined;
+      const neverResolvingInspect = vi.fn((opts?: { signal?: AbortSignal }) => {
+        capturedSignal = opts?.signal;
+        return new Promise<never>(() => {
+          // Deliberately never resolves or rejects even if signal aborts.
+        });
+      });
+
+      const mockKernelClient = {
+        endpoint: "mock://kernel-trust-hang",
+        kernel: {
+          ping: vi.fn().mockResolvedValue({ ok: true }),
+          inspect: vi.fn().mockResolvedValue({
+            headCid: "bafyhead",
+            abiVersion: "1.0.0",
+            implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+            deviceId: "dev-trust-hang",
+            cursor: "boot-trust-hang:1",
+          }),
+        },
+        session: {
+          list: vi.fn().mockResolvedValue({
+            cursor: "boot-trust-hang:1",
+            processes: [],
+          }),
+        },
+        trust: {
+          inspect: neverResolvingInspect,
+          evaluate: vi.fn().mockResolvedValue({
+            trusted: true,
+            epoch: "1",
+            barrier: "b1",
+          }),
+        },
+        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+          sseQueue.subscribe(opts?.signal),
+        ),
+      } as unknown as KernelClient;
+
+      const host = new L1Host({
+        stateDir,
+        verifyDirectory: false,
+        maintenanceIntervalMs: 0,
+        initialTrustProbeTimeoutMs: 80,
+        ...(FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {}),
+        watchdogOptions: {
+          deps: {
+            deriveEndpoint: () => "mock://kernel-trust-hang",
+            spawnProcess: () => createFakeChildProcess(),
+            createClient: () => mockKernelClient,
+            stopProcess: () => Promise.resolve(),
+          },
+        },
+      });
+
+      try {
+        const startedAt = Date.now();
+        const status = await host.start();
+        const elapsedMs = Date.now() - startedAt;
+
+        expect(neverResolvingInspect).toHaveBeenCalledTimes(1);
+        expect(capturedSignal).toBeDefined();
+        expect(capturedSignal?.aborted).toBe(true);
+        expect(elapsedMs).toBeLessThan(1_500);
+        expect(status.deviceId).toBe("dev-trust-hang");
+
+        // IPC server must already be accepting requests immediately after start() returns.
+        const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+        const ipcStatus = await ipc.hostStatus();
+        expect(ipcStatus.deviceId).toBe("dev-trust-hang");
+      } finally {
+        sseQueue.close();
+        await host.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
   },
 );

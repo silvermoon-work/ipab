@@ -10,6 +10,7 @@ export interface ExecIpabOptions {
   timeoutMs?: number;
   stdin?: string;
   trackChild?: (child: ChildProcess, label?: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface ExecIpabResult {
@@ -45,6 +46,8 @@ export interface CreateScenarioEnvironmentOptions {
   cliBinPath?: string;
   extraEnv?: Record<string, string>;
   trackChild?: (child: ChildProcess, label?: string) => void;
+  signal?: AbortSignal;
+  onRootCreated?: (rootDir: string) => void;
 }
 
 export declare function buildIsolatedEnv(options: {

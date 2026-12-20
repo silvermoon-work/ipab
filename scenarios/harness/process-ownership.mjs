@@ -1,5 +1,6 @@
 import { access, readFile, rm } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { CLI_BIN_PATH, execIpab } from "./env-isolation.mjs";
 
@@ -89,13 +90,66 @@ async function readLockPid(stateDir) {
   try {
     const raw = await readFile(path.join(stateDir, "l1-host.lock"), "utf8");
     const parsed = JSON.parse(raw);
-    if (typeof parsed?.pid === "number" && Number.isInteger(parsed.pid)) {
+    if (
+      typeof parsed?.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0
+    ) {
       return parsed.pid;
     }
   } catch {
     // Lock file absent or already removed.
   }
   return null;
+}
+
+async function readSqliteKernelPid(stateDir) {
+  const dbPath = path.join(stateDir, "l1-host.sqlite");
+  try {
+    await access(dbPath);
+  } catch {
+    return { pid: null, error: null };
+  }
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db
+      .prepare(
+        "SELECT kernel_pid FROM workspace WHERE kernel_pid IS NOT NULL LIMIT 1",
+      )
+      .get();
+    const pid =
+      row && typeof row.kernel_pid === "number" ? row.kernel_pid : null;
+    if (pid !== null && Number.isInteger(pid) && pid > 0) {
+      return { pid, error: null };
+    }
+    return { pid: null, error: null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/no such table:\s*workspace/i.test(msg)) {
+      return { pid: null, error: null };
+    }
+    return {
+      pid: null,
+      error: `Failed to read kernel_pid from ${dbPath}: ${msg}`,
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+function isHostNotRunningResult(res) {
+  if (!res || res.timedOut) return false;
+  const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+  return (
+    /\bHOST_NOT_RUNNING\b/.test(combined) ||
+    /L1 host is not running/i.test(combined)
+  );
 }
 
 /**
@@ -128,14 +182,25 @@ export function createProcessOwnership({
   }
 
   async function discoverStateDirPids() {
-    if (!stateDir) return;
+    const discoveryErrors = [];
+    if (!stateDir) return discoveryErrors;
+
     const lockPid = await readLockPid(stateDir);
     if (lockPid !== null) {
       trackPid(lockPid, "l1-host.lock");
     }
 
-    // Best-effort query of running host status to learn managed kernel PID
-    // before requesting graceful shutdown.
+    const sqliteRes = await readSqliteKernelPid(stateDir);
+    if (sqliteRes.pid !== null) {
+      trackPid(sqliteRes.pid, "l1-host.sqlite:kernel_pid");
+    }
+    if (sqliteRes.error) {
+      discoveryErrors.push(sqliteRes.error);
+    }
+
+    // Query running host status to learn managed kernel PID before requesting
+    // graceful shutdown. Distinguish confirmed HOST_NOT_RUNNING from timeout /
+    // unexpected failure so we never silently assume zero residuals.
     try {
       const statusRes = await execFn(
         ["--state-dir", stateDir, "host", "status", "--json"],
@@ -146,16 +211,50 @@ export function createProcessOwnership({
           timeoutMs: 3_000,
         },
       );
-      if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
-        const parsed = JSON.parse(statusRes.stdout);
-        const kernelPid = parsed?.watchdog?.pid;
-        if (typeof kernelPid === "number" && Number.isInteger(kernelPid)) {
-          trackPid(kernelPid, "ipab-kernel");
+      if (statusRes.timedOut) {
+        discoveryErrors.push(
+          "host status timed out while discovering managed processes",
+        );
+      } else if (statusRes.exitCode === 0) {
+        const trimmed = (statusRes.stdout ?? "").trim();
+        if (trimmed.length === 0) {
+          discoveryErrors.push("host status returned empty stdout");
+        } else {
+          try {
+            const parsed = JSON.parse(trimmed);
+            const kernelPid = parsed?.watchdog?.pid;
+            if (
+              typeof kernelPid === "number" &&
+              Number.isInteger(kernelPid) &&
+              kernelPid > 0
+            ) {
+              trackPid(kernelPid, "ipab-kernel");
+            }
+          } catch (parseErr) {
+            discoveryErrors.push(
+              `host status returned invalid JSON: ${
+                parseErr instanceof Error ? parseErr.message : String(parseErr)
+              }`,
+            );
+          }
         }
+      } else if (!isHostNotRunningResult(statusRes)) {
+        const detail = (statusRes.stderr || statusRes.stdout || "").trim();
+        discoveryErrors.push(
+          `host status failed with exitCode=${String(statusRes.exitCode)}${
+            detail ? `: ${detail}` : ""
+          }`,
+        );
       }
-    } catch {
-      // Host may not be running — nothing to discover.
+    } catch (err) {
+      discoveryErrors.push(
+        `host status threw during discovery: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
+
+    return discoveryErrors;
   }
 
   async function cleanup({ timeoutMs = 15_000 } = {}) {
@@ -170,9 +269,10 @@ export function createProcessOwnership({
     const graceMs = Math.max(500, Math.min(3_000, Math.floor(timeoutMs / 4)));
 
     // 1. Discover any detached L1Host / ipab-kernel PIDs bound to stateDir.
-    await discoverStateDirPids();
+    const discoveryErrors = await discoverStateDirPids();
+    errors.push(...discoveryErrors);
 
-    // 2. Prefer graceful product shutdown via `ipab --state-dir <dir> host stop`.
+    // 2. Prefer graceful product shutdown via `ipab --state-dir <dir> host stop --json`.
     if (stateDir) {
       hostStopAttempted = true;
       try {
@@ -181,7 +281,7 @@ export function createProcessOwnership({
           hostStopExitCode = 0;
         } else {
           const stopRes = await execFn(
-            ["--state-dir", stateDir, "host", "stop"],
+            ["--state-dir", stateDir, "host", "stop", "--json"],
             {
               cwd: rootDir,
               env,
@@ -190,15 +290,24 @@ export function createProcessOwnership({
             },
           );
           hostStopExitCode = stopRes.exitCode;
+          if (stopRes.timedOut) {
+            errors.push("host stop timed out during cleanup");
+          } else if (
+            stopRes.exitCode !== 0 &&
+            !isHostNotRunningResult(stopRes)
+          ) {
+            const detail = (stopRes.stderr || stopRes.stdout || "").trim();
+            errors.push(
+              `host stop failed with exitCode=${String(stopRes.exitCode)}${
+                detail ? `: ${detail}` : ""
+              }`,
+            );
+          }
         }
       } catch (err) {
-        // Record error only if injected stopHostFn explicitly fails; CLI host
-        // stop returning non-zero when no host was started is expected.
-        if (typeof stopHostFn === "function") {
-          errors.push(
-            `host stop failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+        errors.push(
+          `host stop failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 

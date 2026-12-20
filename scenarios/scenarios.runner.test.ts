@@ -38,6 +38,7 @@ interface ScenarioContext extends ScenarioEnvironment {
   readonly scenarioDir: string;
   readonly ownership: ProcessOwnership;
   readonly state: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 interface RunModule {
@@ -188,15 +189,21 @@ describe("IPAB Black-box Scenarios", () => {
       10_000;
 
     it(scenario.manifest.id, { timeout: totalTimeoutMs }, async () => {
+      let createdRootDir: string | null = null;
+      let ownershipRef: ProcessOwnership | null = null;
+
       await executeScenarioLifecycle<ScenarioContext, unknown>({
         scenarioId: scenario.manifest.id,
         budgets,
-        prepare: async () => {
+        prepare: async ({ signal }) => {
           const fixturesDir = path.join(scenario.dir, "fixtures");
-          let ownershipRef: ProcessOwnership | null = null;
           const envObj = await createScenarioEnvironment({
             scenarioId: scenario.manifest.id,
             fixturesDir,
+            signal,
+            onRootCreated: (rootDir) => {
+              createdRootDir = rootDir;
+            },
             trackChild: (child, label) => {
               ownershipRef?.trackChild(child, label);
             },
@@ -214,49 +221,73 @@ describe("IPAB Black-box Scenarios", () => {
             scenarioDir: scenario.dir,
             ownership,
             state: {},
+            signal,
           };
         },
-        run: async (ctx, { recorder }) => {
+        run: async (ctx, { signal, recorder }) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "run.mjs")).href
           )) as RunModule;
           const wrappedCtx: ScenarioContext = {
             ...ctx,
+            signal,
             execIpab: async (args, opts) => {
+              const combinedSignal = opts?.signal
+                ? AbortSignal.any([signal, opts.signal])
+                : signal;
               recorder.setLastAction(`ipab ${args.join(" ")}`);
-              const res = await ctx.execIpab(args, opts);
+              const res = await ctx.execIpab(args, {
+                ...opts,
+                signal: combinedSignal,
+              });
               recorder.recordCommandOutput(res);
               return res;
             },
           };
           await mod.run(wrappedCtx);
         },
-        observe: async (ctx, { recorder }) => {
+        observe: async (ctx, { signal, recorder }) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "observe.mjs")).href
           )) as ObserveModule;
           const wrappedCtx: ScenarioContext = {
             ...ctx,
+            signal,
             execIpab: async (args, opts) => {
+              const combinedSignal = opts?.signal
+                ? AbortSignal.any([signal, opts.signal])
+                : signal;
               recorder.setLastAction(`observe: ipab ${args.join(" ")}`);
-              const res = await ctx.execIpab(args, opts);
+              const res = await ctx.execIpab(args, {
+                ...opts,
+                signal: combinedSignal,
+              });
               recorder.recordCommandOutput(res);
               return res;
             },
           };
           return mod.observe(wrappedCtx);
         },
-        invariants: async (observation, ctx) => {
+        invariants: async (observation, ctx, { signal }) => {
           const mod = (await import(
             pathToFileURL(path.join(scenario.dir, "invariants.mjs")).href
           )) as InvariantsModule;
-          await mod.invariants(observation, ctx);
+          await mod.invariants(observation, { ...ctx, signal });
         },
         cleanup: async (ctx) => {
-          if (!ctx) return null;
-          return ctx.ownership.cleanup({
-            timeoutMs: budgets.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup,
-          });
+          const cleanupTimeoutMs =
+            budgets.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup;
+          const owner = ctx?.ownership ?? ownershipRef;
+          if (owner) {
+            return owner.cleanup({ timeoutMs: cleanupTimeoutMs });
+          }
+          if (createdRootDir) {
+            const fallbackOwnership = createProcessOwnership({
+              rootDir: createdRootDir,
+            });
+            return fallbackOwnership.cleanup({ timeoutMs: cleanupTimeoutMs });
+          }
+          return null;
         },
       });
     });

@@ -66,6 +66,7 @@ export async function run(ctx) {
   );
 
   const transportErrors = [];
+  ctx.signal?.throwIfAborted();
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ctx.cliBinPath, "--state-dir", ctx.stateDir, "mcp"],
@@ -81,6 +82,12 @@ export async function run(ctx) {
     name: "ipab-scenario-mcp-client",
     version: "0.1.0",
   });
+
+  const onMcpAbort = () => {
+    void client.close().catch(() => {});
+    void transport.close().catch(() => {});
+  };
+  ctx.signal?.addEventListener("abort", onMcpAbort, { once: true });
 
   let mcpPid;
   try {
@@ -99,7 +106,9 @@ export async function run(ctx) {
     );
 
     // 2. tools/list returns all 18 expected tools
-    const listed = await client.listTools();
+    const listed = await client.listTools(undefined, {
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
     const toolNames = listed.tools.map((t) => t.name).sort();
     assert.equal(
       toolNames.length,
@@ -108,11 +117,15 @@ export async function run(ctx) {
     );
     assert.deepEqual(toolNames, EXPECTED_18_TOOLS);
 
+    const callTool = (name, args = {}) =>
+      client.callTool(
+        { name, arguments: args },
+        undefined,
+        ctx.signal ? { signal: ctx.signal } : undefined,
+      );
+
     // 3. host_status
-    const hostStatusRes = await client.callTool({
-      name: "host_status",
-      arguments: {},
-    });
+    const hostStatusRes = await callTool("host_status");
     const hostStatus = parseToolJsonText(hostStatusRes, "host_status");
     assert.ok(
       typeof hostStatus.deviceId === "string" && hostStatus.deviceId.length > 0,
@@ -124,10 +137,7 @@ export async function run(ctx) {
     }
 
     // 4. fs_ls & fs_stat
-    const fsLsRes = await client.callTool({
-      name: "fs_ls",
-      arguments: { target: "/mcp-seed" },
-    });
+    const fsLsRes = await callTool("fs_ls", { target: "/mcp-seed" });
     const fsLsData = parseToolJsonText(fsLsRes, "fs_ls");
     const lsPaths = (fsLsData.entries?.entries ?? fsLsData.entries ?? []).map(
       (e) => e.path ?? e.name,
@@ -137,84 +147,69 @@ export async function run(ctx) {
       `fs_ls should include hello.txt, got: ${JSON.stringify(fsLsData)}`,
     );
 
-    const fsStatRes = await client.callTool({
-      name: "fs_stat",
-      arguments: { target: "/mcp-seed/hello.txt" },
+    const fsStatRes = await callTool("fs_stat", {
+      target: "/mcp-seed/hello.txt",
     });
     const fsStatData = parseToolJsonText(fsStatRes, "fs_stat");
     assert.equal(fsStatData.kind, "file");
 
     // 5. service_list & session_list
-    const svcListRes = await client.callTool({
-      name: "service_list",
-      arguments: {},
-    });
+    const svcListRes = await callTool("service_list");
     const svcListData = parseToolJsonText(svcListRes, "service_list");
     assert.ok(
       Array.isArray(svcListData.services),
       "service_list.services must be an array",
     );
 
-    const sessListRes = await client.callTool({
-      name: "session_list",
-      arguments: {},
-    });
+    const sessListRes = await callTool("session_list");
     const sessListData = parseToolJsonText(sessListRes, "session_list");
     assert.ok(
       Array.isArray(sessListData.activities),
       "session_list.activities must be an array",
     );
 
-    // 6. trust_inspect without --trust-root: must return structured error, NOT crash server,
-    // and host_status.trustUnavailable must be consistent with trust_inspect availability.
-    let trustReturnedStructuredError = false;
-    let trustWasUnavailable = false;
-    try {
-      const trustRes = await client.callTool({
-        name: "trust_inspect",
-        arguments: {},
-      });
-      if (trustRes.isError) {
-        trustReturnedStructuredError = true;
-        const errText = trustRes.content
-          ?.filter((item) => item.type === "text")
-          .map((item) => item.text)
-          .join("\n");
-        if (/trust\.unavailable|503/i.test(errText ?? "")) {
-          trustWasUnavailable = true;
-        }
-      } else {
-        // If trust is configured in some environment, it still returned valid structured JSON.
-        parseToolJsonText(trustRes, "trust_inspect");
-        trustReturnedStructuredError = true;
-      }
-    } catch (err) {
-      // MCP JSON-RPC error response (structured error, not a transport disconnect)
-      const msg = err instanceof Error ? err.message : String(err);
-      assert.ok(
-        msg.length > 0 && !/connection closed/i.test(msg),
-        `trust_inspect should fail with structured error, not disconnect: ${msg}`,
-      );
-      trustReturnedStructuredError = true;
-      if (/trust\.unavailable|503/i.test(msg)) {
-        trustWasUnavailable = true;
-      }
-    }
-    assert.ok(
-      trustReturnedStructuredError,
-      "trust_inspect must produce a structured result or structured error",
+    // 6. trust_inspect without --trust-root: strictly separate RPC invocation
+    // from response assertions. In this isolated scenario without --trust-root,
+    // hostStatus.trustUnavailable MUST be true and trust_inspect MUST return
+    // isError: true with trust.unavailable / 503.
+    assert.equal(
+      hostStatus.trustUnavailable,
+      true,
+      "host_status.trustUnavailable must be true in isolated scenario without --trust-root",
     );
-    if (trustWasUnavailable) {
-      assert.equal(
-        hostStatus.trustUnavailable,
-        true,
-        "host_status.trustUnavailable must be true when trust_inspect reports trust.unavailable (503)",
-      );
-    }
+
+    const trustRes = await callTool("trust_inspect");
+    assert.equal(
+      trustRes.isError,
+      true,
+      `Expected trust_inspect without --trust-root to return isError: true, got: ${JSON.stringify(trustRes)}`,
+    );
+    const trustTextItems = Array.isArray(trustRes.content)
+      ? trustRes.content.filter(
+          (item) => item.type === "text" && typeof item.text === "string",
+        )
+      : [];
+    assert.ok(
+      trustTextItems.length > 0,
+      `Expected trust_inspect error to include text content, got: ${JSON.stringify(trustRes)}`,
+    );
+    const trustErrText = trustTextItems
+      .map((item) => item.text)
+      .join("\n")
+      .trim();
+    assert.ok(
+      trustErrText.length > 0,
+      "Expected trust_inspect error text to be non-empty",
+    );
+    assert.match(
+      trustErrText,
+      /trust\.unavailable|503/i,
+      `Expected trust_inspect error to cite trust.unavailable or 503, got: ${trustErrText}`,
+    );
 
     // Server must still be alive and responsive after trust_inspect error
     const followUpStatus = parseToolJsonText(
-      await client.callTool({ name: "host_status", arguments: {} }),
+      await callTool("host_status"),
       "host_status (post-error)",
     );
     assert.equal(followUpStatus.deviceId, hostStatus.deviceId);
@@ -226,10 +221,12 @@ export async function run(ctx) {
       `Transport errors occurred during MCP session: ${transportErrors.map(String).join("; ")}`,
     );
   } finally {
-    await client.close();
+    ctx.signal?.removeEventListener("abort", onMcpAbort);
+    await client.close().catch(() => {});
   }
 
   // 7. After client closes, `ipab mcp` child process must exit cleanly with zero residual
+  ctx.signal?.throwIfAborted();
   if (mcpPid !== undefined) {
     const exited = await waitForExit(mcpPid, 5_000);
     assert.equal(
@@ -241,6 +238,7 @@ export async function run(ctx) {
   }
 
   // 8. Closing stdin (EOF) directly without SIGTERM must cause `ipab mcp` to exit cleanly with code 0
+  ctx.signal?.throwIfAborted();
   const eofChild = spawn(
     process.execPath,
     [ctx.cliBinPath, "--state-dir", ctx.stateDir, "mcp"],
@@ -253,6 +251,12 @@ export async function run(ctx) {
   if (eofChild.pid !== undefined) {
     ctx.ownership.trackPid(eofChild.pid, "ipab-mcp-eof");
   }
+  const onEofAbort = () => {
+    if (eofChild.exitCode === null && eofChild.signalCode === null) {
+      eofChild.kill("SIGTERM");
+    }
+  };
+  ctx.signal?.addEventListener("abort", onEofAbort, { once: true });
   try {
     const initMsg = `${JSON.stringify({
       jsonrpc: "2.0",
@@ -316,6 +320,7 @@ export async function run(ctx) {
       `Expected ipab mcp exit code 0 on stdin EOF, got ${String(code)}`,
     );
   } finally {
+    ctx.signal?.removeEventListener("abort", onEofAbort);
     if (eofChild.exitCode === null && eofChild.signalCode === null) {
       eofChild.kill("SIGTERM");
     }

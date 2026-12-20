@@ -80,6 +80,15 @@ async function pathExists(targetPath) {
   }
 }
 
+function toAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(
+    signal?.reason ? String(signal.reason) : "Operation aborted",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
 /**
  * Execute the built `apps/cli/dist/main.js` binary as a real black-box child process.
  */
@@ -92,8 +101,13 @@ export function execIpab(
     timeoutMs = 30_000,
     stdin,
     trackChild,
+    signal,
   } = {},
 ) {
+  if (signal?.aborted) {
+    return Promise.reject(toAbortError(signal));
+  }
+
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
     const child = spawn(process.execPath, [cliBinPath, ...args], {
@@ -110,6 +124,37 @@ export function execIpab(
     const stdoutChunks = [];
     const stderrChunks = [];
     let timedOut = false;
+    let aborted = false;
+    let killTimer = null;
+
+    const killChildWithFallback = () => {
+      try {
+        child.kill(process.platform === "win32" ? undefined : "SIGTERM");
+      } catch {
+        // Ignore if already exited.
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore if already exited.
+            }
+          }
+        }, 2_000);
+        killTimer.unref();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killChildWithFallback();
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     child.stdout.on("data", (chunk) => {
       stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -122,38 +167,36 @@ export function execIpab(
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill(process.platform === "win32" ? undefined : "SIGTERM");
-            } catch {
-              // Ignore if already exited.
-            }
-            const killTimer = setTimeout(() => {
-              if (child.exitCode === null && child.signalCode === null) {
-                try {
-                  child.kill("SIGKILL");
-                } catch {
-                  // Ignore if already exited.
-                }
-              }
-            }, 2_000);
-            killTimer.unref();
+            killChildWithFallback();
           }, timeoutMs)
         : null;
     timer?.unref();
 
-    child.once("error", (err) => {
+    const cleanupListeners = () => {
       if (timer) clearTimeout(timer);
-      reject(err);
+      if (killTimer) clearTimeout(killTimer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    child.once("error", (err) => {
+      cleanupListeners();
+      reject(aborted ? toAbortError(signal) : err);
     });
 
-    child.once("close", (exitCode, signal) => {
-      if (timer) clearTimeout(timer);
+    child.once("close", (exitCode, closeSignal) => {
+      cleanupListeners();
+      if (aborted) {
+        reject(toAbortError(signal));
+        return;
+      }
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
       resolve({
         args: [...args],
         exitCode: exitCode ?? -1,
-        signal,
+        signal: closeSignal,
         stdout,
         stderr,
         timedOut,
@@ -195,10 +238,26 @@ export async function createScenarioEnvironment({
   cliBinPath = CLI_BIN_PATH,
   extraEnv = {},
   trackChild,
+  signal,
+  onRootCreated,
 }) {
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
+
   const safeId = scenarioId.replace(/[^a-zA-Z0-9._-]/g, "-");
   await mkdir(baseDir, { recursive: true });
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
+
   const rootDir = await mkdtemp(path.join(baseDir, `${safeId}-`));
+  if (typeof onRootCreated === "function") {
+    onRootCreated(rootDir);
+  }
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
 
   const homeDir = path.join(rootDir, "home");
   const stateDir = path.join(rootDir, "state");
@@ -216,6 +275,10 @@ export async function createScenarioEnvironment({
     JSON.stringify({ backend: "local", dataDir: blocksDir }),
     "utf8",
   );
+
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
 
   if (fixturesDir && (await pathExists(fixturesDir))) {
     await cp(fixturesDir, workDir, { recursive: true });
@@ -236,6 +299,7 @@ export async function createScenarioEnvironment({
       timeoutMs: opts.timeoutMs ?? 30_000,
       stdin: opts.stdin,
       trackChild: opts.trackChild ?? trackChild,
+      signal: opts.signal,
     });
 
   return {

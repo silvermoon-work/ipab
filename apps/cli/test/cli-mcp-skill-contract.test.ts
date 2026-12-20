@@ -79,8 +79,34 @@ interface ExtractedIpabInvocation {
   readonly longOptions: readonly string[];
 }
 
+function isShellRedirectionToken(token: string): boolean {
+  if (
+    token === "<" ||
+    token === ">" ||
+    token === ">>" ||
+    token === "<<" ||
+    token === "<<<" ||
+    token === "<>"
+  ) {
+    return true;
+  }
+  // Standard fd/stream redirections such as 2>&1, 1>&2, 2>, 2>>, &>, &>>.
+  if (/^(?:\d+|&)?(?:>>?|<<?)(?:&\d+)?$/u.test(token)) {
+    return true;
+  }
+  // Attached output redirection like >/dev/null or 2>/dev/null.
+  if (/^(?:\d+|&)?>/u.test(token)) {
+    return true;
+  }
+  // Attached input redirection like <input.txt (distinguished from placeholders like <ACTIVITY_ID>).
+  if (token.startsWith("<") && !token.includes(">")) {
+    return true;
+  }
+  return false;
+}
+
 function tokenizeCommandLine(line: string): string[] {
-  const tokens: string[] = [];
+  const rawTokens: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
 
@@ -101,23 +127,23 @@ function tokenizeCommandLine(line: string): string[] {
     if (ch === "#" && current === "") {
       break;
     }
-    if (ch === "|" || ch === ";" || ch === ">" || ch === "<") {
+    if (ch === "|" || ch === ";") {
       if (current) {
-        tokens.push(current);
+        rawTokens.push(current);
         current = "";
       }
       break;
     }
     if (ch === "&" && line[i + 1] === "&") {
       if (current) {
-        tokens.push(current);
+        rawTokens.push(current);
         current = "";
       }
       break;
     }
     if (/\s/u.test(ch)) {
       if (current) {
-        tokens.push(current);
+        rawTokens.push(current);
         current = "";
       }
       continue;
@@ -125,9 +151,83 @@ function tokenizeCommandLine(line: string): string[] {
     current += ch;
   }
   if (current) {
-    tokens.push(current);
+    rawTokens.push(current);
+  }
+
+  const tokens: string[] = [];
+  for (const tok of rawTokens) {
+    if (isShellRedirectionToken(tok)) {
+      break;
+    }
+    tokens.push(tok);
   }
   return tokens;
+}
+
+function findContractViolations(
+  markdown: string,
+  label: string,
+): readonly string[] {
+  const violations: string[] = [];
+  const invocations = extractIpabInvocations(markdown);
+
+  for (const inv of invocations) {
+    if (inv.commandPath === "") {
+      for (const opt of inv.longOptions) {
+        if (!GLOBAL_LONG_OPTIONS.has(opt)) {
+          violations.push(
+            `${label}: invalid root option --${opt} in "${inv.raw}"`,
+          );
+        }
+      }
+      continue;
+    }
+
+    const spec = COMMAND_SPECS[inv.commandPath];
+    const isGroup =
+      Boolean(TOP_LEVEL_GROUPS[inv.commandPath]) ||
+      Boolean(SUBGROUPS[inv.commandPath]);
+
+    if (!spec && !isGroup) {
+      violations.push(
+        `${label}: unknown command "${inv.commandPath}" in "${inv.raw}"`,
+      );
+      continue;
+    }
+
+    if (!spec) {
+      for (const opt of inv.longOptions) {
+        if (!GLOBAL_LONG_OPTIONS.has(opt)) {
+          violations.push(
+            `${label}: invalid group option --${opt} in "${inv.raw}"`,
+          );
+        }
+      }
+      continue;
+    }
+
+    const allowedOptions = new Set<string>([
+      ...GLOBAL_LONG_OPTIONS,
+      ...spec.booleans,
+      ...spec.values,
+      ...spec.repeatableValues,
+    ]);
+
+    for (const opt of inv.longOptions) {
+      if (!allowedOptions.has(opt)) {
+        violations.push(
+          `${label}: unknown option --${opt} for "ipab ${spec.path}" in "${inv.raw}"`,
+        );
+      }
+      if (opt === "json" && !spec.acceptsJson) {
+        violations.push(
+          `${label}: command "ipab ${spec.path}" does not accept --json in "${inv.raw}"`,
+        );
+      }
+    }
+  }
+
+  return violations;
 }
 
 function parseIpabLine(raw: string): ExtractedIpabInvocation | null {
@@ -264,58 +364,38 @@ describe(
         const invocations = extractIpabInvocations(content);
         expect(invocations.length).toBeGreaterThan(0);
 
-        for (const inv of invocations) {
-          if (inv.commandPath === "") {
-            for (const opt of inv.longOptions) {
-              expect(
-                GLOBAL_LONG_OPTIONS.has(opt),
-                `${doc.label}: invalid root option --${opt} in "${inv.raw}"`,
-              ).toBe(true);
-            }
-            continue;
-          }
-
-          const spec = COMMAND_SPECS[inv.commandPath];
-          const isGroup =
-            Boolean(TOP_LEVEL_GROUPS[inv.commandPath]) ||
-            Boolean(SUBGROUPS[inv.commandPath]);
-
-          expect(
-            Boolean(spec) || isGroup,
-            `${doc.label}: unknown command "${inv.commandPath}" in "${inv.raw}"`,
-          ).toBe(true);
-
-          if (!spec) {
-            for (const opt of inv.longOptions) {
-              expect(
-                GLOBAL_LONG_OPTIONS.has(opt),
-                `${doc.label}: invalid group option --${opt} in "${inv.raw}"`,
-              ).toBe(true);
-            }
-            continue;
-          }
-
-          const allowedOptions = new Set<string>([
-            ...GLOBAL_LONG_OPTIONS,
-            ...spec.booleans,
-            ...spec.values,
-            ...spec.repeatableValues,
-          ]);
-
-          for (const opt of inv.longOptions) {
-            expect(
-              allowedOptions.has(opt),
-              `${doc.label}: unknown option --${opt} for "ipab ${spec.path}" in "${inv.raw}"`,
-            ).toBe(true);
-            if (opt === "json") {
-              expect(
-                spec.acceptsJson,
-                `${doc.label}: command "ipab ${spec.path}" does not accept --json in "${inv.raw}"`,
-              ).toBe(true);
-            }
-          }
-        }
+        const violations = findContractViolations(content, doc.label);
+        expect(violations, violations.join("\n")).toEqual([]);
       }
+    });
+
+    it("does not truncate angle-bracket placeholders as shell redirections and detects invalid flags after them", () => {
+      const sampleMarkdown = [
+        "```sh",
+        "ipab session inspect <ACTIVITY_ID> --nonexistent-flag 123",
+        "ipab session open <APP_CID> --target <TARGET_ID> --bogus-opt",
+        "ipab events --after <CURSOR> --unknown-cursor-flag > out.log",
+        "```",
+      ].join("\n");
+
+      const invocations = extractIpabInvocations(sampleMarkdown);
+      expect(invocations).toHaveLength(3);
+      expect(invocations[0]?.longOptions).toContain("nonexistent-flag");
+      expect(invocations[1]?.longOptions).toEqual(["target", "bogus-opt"]);
+      expect(invocations[2]?.longOptions).toEqual([
+        "after",
+        "unknown-cursor-flag",
+      ]);
+
+      const violations = findContractViolations(sampleMarkdown, "sample.md");
+      expect(violations).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("--nonexistent-flag"),
+          expect.stringContaining("--bogus-opt"),
+          expect.stringContaining("--unknown-cursor-flag"),
+        ]),
+      );
+      expect(violations).toHaveLength(3);
     });
 
     it("verifies every MCP tool name in SKILL.md and USAGE.md exists in tools/list and bans removed tools/flags", async () => {

@@ -741,7 +741,10 @@ export interface SessionRunHost {
   ): Promise<ReadAssetBundleFileResult>;
   readStaticContentNode?(
     path: string,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly runId?: string | null;
+    },
   ): Promise<UnixfsNode | null>;
   retainStaticContentCid?(
     runId: string,

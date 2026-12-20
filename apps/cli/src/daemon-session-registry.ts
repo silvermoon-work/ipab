@@ -828,7 +828,10 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   async readStaticContentNode(
     path: string,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly runId?: string | null;
+    },
   ): Promise<UnixfsNode | null> {
     if (!this.runHost?.readStaticContentNode) {
       return null;
@@ -844,7 +847,14 @@ export class SessionRegistry implements EmbedRegistryHost {
       sessionId,
       runId,
       getPort: () => this.getDaemonPortFn?.() ?? null,
-      readNode: (path, options) => this.readStaticContentNode(path, options),
+      readNode: (path, options) => {
+        const effectiveRunId =
+          runId ?? this.lookupSession(sessionId)?.runId ?? null;
+        return this.readStaticContentNode(path, {
+          ...options,
+          ...(effectiveRunId !== null ? { runId: effectiveRunId } : {}),
+        });
+      },
       retainCid: async (cid, signal) => {
         const effectiveRunId =
           runId ?? this.lookupSession(sessionId)?.runId ?? null;

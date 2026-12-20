@@ -1,5 +1,6 @@
 import {
   access,
+  mkdir,
   mkdtemp,
   readFile,
   realpath,
@@ -10,8 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { CID } from "multiformats/cid";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { encodeSchema } from "@ipab/bundle";
+import { encodeSchema, openBundle } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
 import { HubError } from "@ipab/hub-protocol";
 import { runCli, type IO } from "../src/cli.js";
@@ -26,6 +28,7 @@ import {
   queryDiagnosticEvents,
 } from "../src/diagnostics-journal.js";
 import { HostError } from "../src/host-error.js";
+import { HubClient } from "../src/hub-client.js";
 import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
@@ -3734,6 +3737,314 @@ describe(
       await client.swarms.sync({ swarm: "team" });
       await hub.close();
       await checkMatrix();
+    }, 30_000);
+
+    it("bridges fs set --source DAG blocks to local IpfsStore and hot-reloads bare CIDs in an open Remote Hub Viewer session (same-host & cross-device)", async () => {
+      const { root, initialized, hub, ownerEnv, service, client } =
+        await setupDaemonAndHub({ publishEndpoint: true });
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "ViewerReloadAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const wikiSchema = {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            version: { type: "string" },
+            note: { type: "string" },
+          },
+          required: ["version", "note"],
+        },
+      } as const;
+      const encodedWikiSchema = await encodeSchema(wikiSchema);
+
+      const writeLocalWikiBundle = async (
+        dirName: string,
+        title: string,
+        version: string,
+        note: string,
+        extraFile: string,
+      ): Promise<string> => {
+        const dir = join(root, dirName);
+        await mkdir(join(dir, "pages"), { recursive: true });
+        await writeFile(
+          join(dir, ".bundle.yaml"),
+          `title: ${title}\ndescription: Wiki ${version}\nentry: entry.json\ntype: type.json\n`,
+        );
+        await writeFile(join(dir, "type.json"), JSON.stringify(wikiSchema));
+        await writeFile(
+          join(dir, "entry.json"),
+          JSON.stringify({ version, note }),
+        );
+        await writeFile(join(dir, "pages", "guide.md"), extraFile);
+        return dir;
+      };
+
+      const v1Dir = await writeLocalWikiBundle(
+        "wiki-v1",
+        "Wiki V1",
+        "v1",
+        "initial-content",
+        "# Guide V1",
+      );
+      const v2Dir = await writeLocalWikiBundle(
+        "wiki-v2",
+        "Wiki V2",
+        "v2",
+        "updated-via-fs-set-source",
+        "# Guide V2",
+      );
+      const v3Dir = await writeLocalWikiBundle(
+        "wiki-v3",
+        "Wiki V3",
+        "v3",
+        "published-by-remote-peer",
+        "# Guide V3",
+      );
+      const v4Dir = await writeLocalWikiBundle(
+        "wiki-v4",
+        "Wiki V4",
+        "v4",
+        "static-mount-remote-peer",
+        "# Guide V4",
+      );
+
+      // 1. Publish v1 via fs set --source <local-dir> on Remote Hub.
+      const pub1 = (await client.swarms.fsSet({
+        swarm: "team",
+        path: "docs/wiki",
+        source: v1Dir,
+      })) as { cid: string };
+      expect(pub1.cid).toBeTruthy();
+
+      // Local Daemon IpfsStore must already have the full DAG (retain + openBundle succeed immediately).
+      await store.retain("verify:v1", [pub1.cid]);
+      const openedV1 = await openBundle(CID.parse(pub1.cid), {
+        resolveCid: (cid, opts) => store.block.get(cid.toString(), opts),
+      });
+      expect(openedV1.manifest.title).toBe("Wiki V1");
+      await store.retain("verify:v1", []);
+
+      // 2. Register and open a Viewer MCP App on ipab://team/docs/wiki exposing load_bundle({ bundleCid }).
+      const viewerSource = `
+        const inputCid = process.argv[2];
+        async function readAll(stream) {
+          const chunks = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          return Buffer.concat(chunks).toString("utf8");
+        }
+        async function main() {
+          await globalThis.ipab.beginOpenSession(inputCid);
+          globalThis.ipab.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: () => {
+              setTimeout(() => process.exit(0), 10);
+            },
+          }));
+          const ch = await globalThis.ipab.openChannel("ipab.mcp", {
+            metadata: { lifecycle: { kind: "open-v1" } },
+          });
+          ch.onMessage(async (msg) => {
+            if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+            if (msg.method === "initialize") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "wiki-viewer", version: "1.0.0" },
+                },
+              });
+            } else if (msg.method === "tools/list") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  tools: [
+                    {
+                      name: "load_bundle",
+                      description: "Hot-reload bundle by bare CID",
+                      inputSchema: {
+                        type: "object",
+                        properties: { bundleCid: { type: "string" } },
+                        required: ["bundleCid"],
+                      },
+                    },
+                  ],
+                },
+              });
+            } else if (msg.method === "resources/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+            } else if (msg.method === "tools/call" && msg.params?.name === "load_bundle") {
+              try {
+                const bundleCid = String(msg.params.arguments.bundleCid);
+                const dir = await globalThis.ipab.get(bundleCid);
+                const entryText = await readAll(await globalThis.ipab.readFile(bundleCid, "entry.json"));
+                const guideText = await readAll(await globalThis.ipab.readFile(bundleCid, "pages/guide.md"));
+                const inspected = await globalThis.ipab.inspectBundle(bundleCid);
+                const rawRoot = await globalThis.ipab.readBlock(bundleCid, { maxBytes: 65536 });
+                const payload = {
+                  cid: dir.cid,
+                  title: inspected.title,
+                  entry: JSON.parse(entryText),
+                  guide: guideText,
+                  rootBlockBytes: rawRoot.byteLength,
+                };
+                await ch.send({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    content: [{ type: "text", text: JSON.stringify(payload) }],
+                    structuredContent: payload,
+                  },
+                });
+              } catch (err) {
+                await ch.send({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    isError: true,
+                    content: [{ type: "text", text: String(err && err.message ? err.message : err) }],
+                  },
+                });
+              }
+            } else {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+            }
+          });
+          setInterval(() => {}, 1000);
+        }
+        main().catch((err) => {
+          process.stderr.write(String(err) + "\\n");
+          process.exit(1);
+        });
+      `;
+      const viewerAppCid = await app(
+        store,
+        viewerSource,
+        schemaCar(
+          [encodedWikiSchema.cid],
+          [{ cid: encodedWikiSchema.cid, bytes: encodedWikiSchema.bytes }],
+        ),
+      );
+      await client.request("POST", "/v1/swarms/fs/set", {
+        kind: "register",
+        swarm: LOCAL_SWARM_URL,
+        schema: encodedWikiSchema.cid.toString(),
+        app: viewerAppCid,
+        replace: true,
+      });
+
+      const opened = await client.request<{
+        session: { sessionId: string; bundleCid: string };
+      }>("POST", "/v1/sessions/open", {
+        target: "ipab://team/docs/wiki",
+      });
+      const sessionId = opened.session.sessionId;
+
+      try {
+        // 3. Same-host publish of v2 via fs set --source <local-dir> --expect <v1-cid>.
+        const pub2 = (await client.swarms.fsSet({
+          swarm: "team",
+          path: "docs/wiki",
+          source: v2Dir,
+          expect: pub1.cid,
+        })) as { cid: string };
+        expect(pub2.cid).not.toBe(pub1.cid);
+
+        // Local IpfsStore must immediately have v2 blocks and fsStat should expose Bundle metadata.
+        const stat2 = (await client.swarms.fsStat({
+          target: "ipab://team/docs/wiki",
+        })) as { cid: string; title?: string; entryFile?: string };
+        expect(stat2.cid).toBe(pub2.cid);
+        expect(stat2.title).toBe("Wiki V2");
+        expect(stat2.entryFile).toBe("entry.json");
+
+        // Immediately hot-reload v2 by bare CID inside the already-open Viewer session.
+        const reloadV2 = await service.sessionRegistry.callTool(
+          sessionId,
+          "load_bundle",
+          { bundleCid: pub2.cid },
+        );
+        expect(reloadV2.result.isError).not.toBe(true);
+        expect(reloadV2.result.structuredContent).toMatchObject({
+          cid: pub2.cid,
+          title: "Wiki V2",
+          entry: { version: "v2", note: "updated-via-fs-set-source" },
+          guide: "# Guide V2",
+        });
+
+        // 4. Cross-device publish: an independent peer publishes v3 and v4 directly to the Hub.
+        const ownerIdentity = await accountIdentity(ownerEnv, false);
+        const peerClient = new HubClient({
+          url: hub.url,
+          owner: initialized.owner,
+          identity: ownerIdentity,
+          cacheDir: join(root, "peer-cache"),
+        });
+        const pub3 = await peerClient.setPathCid(
+          "docs/wiki",
+          { source: v3Dir },
+          { expect: pub2.cid },
+        );
+        const pub4 = await peerClient.setPathCid("docs/wiki-static", {
+          source: v4Dir,
+        });
+        await peerClient.close();
+
+        // Confirm neither v3 nor v4 exists in local Daemon IpfsStore yet.
+        await expect(store.block.get(pub3.cid)).rejects.toThrow();
+        await expect(store.block.get(pub4.cid)).rejects.toThrow();
+
+        // Hot-reload v3 by bare CID in the open Viewer session: read-side bridges on demand.
+        const reloadV3 = await service.sessionRegistry.callTool(
+          sessionId,
+          "load_bundle",
+          { bundleCid: pub3.cid },
+        );
+        expect(reloadV3.result.isError).not.toBe(true);
+        expect(reloadV3.result.structuredContent).toMatchObject({
+          cid: pub3.cid,
+          title: "Wiki V3",
+          entry: { version: "v3", note: "published-by-remote-peer" },
+          guide: "# Guide V3",
+        });
+
+        // Static content node read for v4 (missing locally) also bridges on demand for the session's runId.
+        const staticNode = await service.sessionRegistry.readStaticContentNode(
+          `${pub4.cid}/pages/guide.md`,
+          { runId: sessionId },
+        );
+        expect(staticNode).not.toBeNull();
+        expect(staticNode?.type).not.toBe("directory");
+        if (staticNode && staticNode.type !== "directory") {
+          const guideChunks: Uint8Array[] = [];
+          for await (const chunk of staticNode.content()) {
+            guideChunks.push(chunk);
+          }
+          expect(Buffer.concat(guideChunks).toString("utf8")).toBe(
+            "# Guide V4",
+          );
+        }
+      } finally {
+        await client.sessions.close(sessionId).catch(() => {});
+      }
     }, 30_000);
   },
 );

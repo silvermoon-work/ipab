@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import http from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,8 +10,13 @@ import {
   deriveL1Endpoint,
   type DeriveL1EndpointDeps,
 } from "../src/l1-endpoint.js";
+import {
+  isL1TransportUnavailableError,
+  withL1HostClient,
+} from "../src/l1-host.js";
 import { L1IpcClient, L1IpcError, L1IpcServer } from "../src/l1-ipc.js";
 import { createL1McpServer } from "../src/l1-mcp.js";
+import { getL1StorePath, L1Store } from "../src/l1-store.js";
 
 const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
   process.platform === "win32"
@@ -319,6 +325,7 @@ describe(
         await client.serviceList();
         await client.serviceInspect("s1");
         await client.serviceEnable("s1");
+        await client.serviceAuthorize("s1");
         await client.serviceDisable("s1");
         await client.serviceStart("s1");
         await client.serviceStop("s1");
@@ -356,7 +363,7 @@ describe(
         await client.trustInstall({ roster: "jws" });
         await client.trustApply({ decision: "jws" });
 
-        expect(seenPaths).toHaveLength(30);
+        expect(seenPaths).toHaveLength(31);
       } finally {
         await server.stop();
         await rm(dir, { recursive: true, force: true });
@@ -404,7 +411,29 @@ describe(
           activeGrant: null,
         }),
         serviceList: vi.fn().mockResolvedValue({ services: [] }),
+        serviceAuthorize: vi.fn().mockResolvedValue({
+          service: { serviceId: "svc-1" },
+          runtime: { status: "stopped" },
+          activeRun: null,
+          activeGrant: { grantId: "g-1" },
+        }),
         activityList: vi.fn().mockResolvedValue({ activities: [] }),
+        activityAttach: vi.fn().mockResolvedValue({
+          attachmentId: "att-1",
+          activityId: "act-1",
+          participantId: "cli",
+          expiresAt: "2026-12-20T01:00:00.000Z",
+        }),
+        activityHeartbeat: vi.fn().mockResolvedValue({
+          attachmentId: "att-1",
+          activityId: "act-1",
+          participantId: "cli",
+          expiresAt: "2026-12-20T02:00:00.000Z",
+        }),
+        activityRequest: vi.fn().mockResolvedValue({
+          data: Buffer.from("pong-reply", "utf8").toString("base64url"),
+        }),
+        activityNotify: vi.fn().mockResolvedValue({}),
         noteGet: vi.fn().mockResolvedValue({
           activityId: "act-1",
           version: 1,
@@ -435,6 +464,15 @@ describe(
           trusted: false,
           epoch: "1",
           barrier: "b1",
+        }),
+        trustInstall: vi.fn().mockResolvedValue({
+          root: "k1",
+          generation: "2",
+          epoch: "1",
+          roster: null,
+        }),
+        trustApply: vi.fn().mockResolvedValue({
+          changed: true,
         }),
       } as unknown as L1IpcClient;
 
@@ -505,9 +543,373 @@ describe(
       ).toBe(0);
       expect(cap5.outLines[0]).toContain("Trusted: false");
 
+      // service authorize
+      const capAuth = createCapturedIO();
+      expect(
+        await runCli(
+          ["service", "authorize", "svc-1"],
+          capAuth.io,
+          process.env,
+          {
+            l1Client: mockL1,
+          },
+        ),
+      ).toBe(0);
+      expect(capAuth.outLines[0]).toContain("Authorized service svc-1");
+
+      // trust install & apply (inline JWS)
+      const capInstall = createCapturedIO();
+      expect(
+        await runCli(
+          ["trust", "install", "inline.roster.jws", "--json"],
+          capInstall.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(capInstall.outLines[0]!)).toMatchObject({
+        generation: "2",
+      });
+
+      const capApply = createCapturedIO();
+      expect(
+        await runCli(
+          ["trust", "apply", "inline.decision.jws"],
+          capApply.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      expect(capApply.outLines[0]).toContain("changed=true");
+
+      // session attach --lease-ttl-ms, heartbeat, request, notify
+      const capAttach = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "attach", "act-1", "--lease-ttl-ms", "5000"],
+          capAttach.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      expect(capAttach.outLines[0]).toContain("Attached att-1");
+
+      const capHb = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "heartbeat", "att-1", "--lease-ttl-ms", "9000"],
+          capHb.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      expect(capHb.outLines[0]).toContain("Renewed att-1");
+
+      const capReq = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "request", "act-1", "ping-1", "--timeout", "5000"],
+          capReq.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      expect(capReq.outLines[0]).toBe("pong-reply");
+
+      const capNotif = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "notify", "act-1", "hello-note"],
+          capNotif.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      expect(capNotif.outLines[0]).toContain("Notified act-1");
+
       // MCP server builds cleanly with L1 client
       const mcpServer = createL1McpServer({ l1Client: mockL1 });
       expect(mcpServer).toBeDefined();
+    });
+
+    it("propagates L1IpcError codes and details through withL1HostClient and runCli without launching a second host (ISS-009)", async () => {
+      expect(isL1TransportUnavailableError(new L1IpcError("X", "m", 409))).toBe(
+        false,
+      );
+      expect(isL1TransportUnavailableError(null)).toBe(false);
+      expect(isL1TransportUnavailableError({ code: "ENOENT" })).toBe(true);
+      expect(isL1TransportUnavailableError({ code: "ECONNREFUSED" })).toBe(
+        true,
+      );
+      expect(
+        isL1TransportUnavailableError({ cause: { code: "ECONNREFUSED" } }),
+      ).toBe(true);
+      expect(isL1TransportUnavailableError({ code: "ETIMEDOUT" })).toBe(false);
+
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-err-prop-"));
+      const { endpoint } = deriveL1Endpoint(dir);
+
+      const errorRoutes: Record<
+        string,
+        {
+          code: string;
+          message: string;
+          status: number;
+          details?: Record<string, unknown>;
+        }
+      > = {
+        "/v1/services/start": {
+          code: "TRUST_DENIED",
+          message: 'No active launch grant for service "svc-1".',
+          status: 403,
+          details: { reason: "no_grant" },
+        },
+        "/v1/services/restart": {
+          code: "CIRCUIT_OPEN",
+          message: 'Service "svc-1" is in failed state.',
+          status: 409,
+        },
+        "/v1/activities/attach": {
+          code: "ACTIVITY_NOT_RUNNING",
+          message: 'Activity "act-1" is not running.',
+          status: 409,
+          details: {
+            activityId: "act-1",
+            lifecycle: "stopped",
+            processState: "exited",
+          },
+        },
+        "/v1/notes/set": {
+          code: "note_conflict",
+          message: "Expected version 1, got 2.",
+          status: 409,
+          details: { currentVersion: 2, currentText: "v2-b" },
+        },
+        "/v1/activities/open": {
+          code: "SINGLETON_FORCE_NEW_REJECTED",
+          message: "Singleton rejects forceNew.",
+          status: 409,
+        },
+        "/v1/services/enable": {
+          code: "idempotency_conflict",
+          message: "Conflicting operation parameters.",
+          status: 409,
+          details: { operationId: "op-1" },
+        },
+      };
+
+      const server = new L1IpcServer({
+        endpoint,
+        verifyDirectory: false,
+        handler: (method, routePath) => {
+          if (method === "GET" && routePath === "/v1/host/status") {
+            return Promise.resolve({
+              stateDir: dir,
+              stateHash: "abc",
+              endpoint,
+              workbenchRunId: "wb-1",
+              deviceId: "dev-1",
+              kernel: null,
+              watchdog: {
+                state: "healthy",
+                stateDir: dir,
+                endpoint: null,
+                pid: null,
+                info: null,
+                restartCount: 0,
+                shutdownFence: false,
+              },
+              trustUnavailable: false,
+              shutdownFence: false,
+            });
+          }
+          const spec = errorRoutes[routePath];
+          if (spec) {
+            return Promise.reject(
+              new L1IpcError(
+                spec.code,
+                spec.message,
+                spec.status,
+                spec.details,
+              ),
+            );
+          }
+          return Promise.reject(new L1IpcError("NOT_FOUND", "missing", 404));
+        },
+      });
+
+      await server.start();
+      try {
+        // Direct withL1HostClient propagation (no fallback host launch)
+        await expect(
+          withL1HostClient({ stateDir: dir }, (client) =>
+            client.serviceStart("svc-1"),
+          ),
+        ).rejects.toMatchObject({
+          code: "TRUST_DENIED",
+          statusCode: 403,
+          details: { reason: "no_grant" },
+        });
+        await expect(
+          withL1HostClient({ stateDir: dir }, (client) =>
+            client.activityOpen({
+              appCid: "bafyapp",
+              singleton: true,
+              forceNew: true,
+            }),
+          ),
+        ).rejects.toMatchObject({
+          code: "SINGLETON_FORCE_NEW_REJECTED",
+          statusCode: 409,
+        });
+
+        // Real CLI JSON propagation without injected l1Client
+        const cliCases: Array<{
+          argv: string[];
+          expectedCode: string;
+          expectedDetails?: Record<string, unknown>;
+        }> = [
+          {
+            argv: ["--json", "--state-dir", dir, "service", "start", "svc-1"],
+            expectedCode: "TRUST_DENIED",
+            expectedDetails: { reason: "no_grant" },
+          },
+          {
+            argv: ["--json", "--state-dir", dir, "service", "restart", "svc-1"],
+            expectedCode: "CIRCUIT_OPEN",
+          },
+          {
+            argv: ["--json", "--state-dir", dir, "service", "enable", "svc-1"],
+            expectedCode: "idempotency_conflict",
+            expectedDetails: { operationId: "op-1" },
+          },
+          {
+            argv: ["--json", "--state-dir", dir, "session", "attach", "act-1"],
+            expectedCode: "ACTIVITY_NOT_RUNNING",
+            expectedDetails: {
+              activityId: "act-1",
+              lifecycle: "stopped",
+              processState: "exited",
+            },
+          },
+          {
+            argv: [
+              "--json",
+              "--state-dir",
+              dir,
+              "session",
+              "note",
+              "set",
+              "act-1",
+              "draft",
+              "--expected-version",
+              "1",
+              "--operation-id",
+              "op-2",
+            ],
+            expectedCode: "note_conflict",
+            expectedDetails: { currentVersion: 2, currentText: "v2-b" },
+          },
+        ];
+
+        for (const tc of cliCases) {
+          const cap = createCapturedIO();
+          const exitCode = await runCli(tc.argv, cap.io, process.env);
+          expect(exitCode).toBe(1);
+          const parsed = JSON.parse(cap.outLines[0]!) as {
+            error: {
+              code: string;
+              message: string;
+              details?: Record<string, unknown>;
+            };
+          };
+          expect(parsed.error.code).toBe(tc.expectedCode);
+          if (tc.expectedDetails) {
+            expect(parsed.error.details).toEqual(tc.expectedDetails);
+          }
+        }
+
+        // Human-readable CLI output also reports L1IpcError message cleanly
+        const capHuman = createCapturedIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "service", "start", "svc-1"],
+            capHuman.io,
+            process.env,
+          ),
+        ).toBe(1);
+        expect(capHuman.errLines[0]).toContain("No active launch grant");
+        // Verify no workbench lock was ever created by a spurious fallback host start
+        expect(existsSync(path.join(dir, "l1-host.lock"))).toBe(false);
+      } finally {
+        await server.stop();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps host status and host stop strictly direct/read-only without spawning a new host when stopped (ISS-016)", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-host-readonly-"));
+      try {
+        // 1. Fresh directory with no running host
+        const capStatus = createCapturedIO();
+        expect(
+          await runCli(
+            ["--json", "--state-dir", dir, "host", "status"],
+            capStatus.io,
+            process.env,
+          ),
+        ).toBe(1);
+        const statusErr = JSON.parse(capStatus.outLines[0]!) as {
+          error: { code: string; details?: Record<string, unknown> };
+        };
+        expect(statusErr.error.code).toBe("HOST_NOT_RUNNING");
+        expect(statusErr.error.details).toMatchObject({ stateDir: dir });
+        expect(existsSync(path.join(dir, "l1-host.lock"))).toBe(false);
+        expect(existsSync(getL1StorePath(dir))).toBe(false);
+
+        const capStop = createCapturedIO();
+        expect(
+          await runCli(
+            ["--json", "--state-dir", dir, "host", "stop"],
+            capStop.io,
+            process.env,
+          ),
+        ).toBe(1);
+        expect(
+          (JSON.parse(capStop.outLines[0]!) as { error: { code: string } })
+            .error.code,
+        ).toBe("HOST_NOT_RUNNING");
+
+        // 2. Stopped workspace with shutdownFence=true: host status must NOT overwrite shutdownFence
+        const store = new L1Store(getL1StorePath(dir));
+        store.bindWorkspace({
+          stateHash: "abc",
+          deviceId: "dev-1",
+          workbenchRunId: "wb-1",
+          kernelBoot: "boot-1",
+        });
+        store.updateWorkspaceState({ shutdownFence: true });
+        store.close();
+
+        const capPostStop = createCapturedIO();
+        expect(
+          await runCli(
+            ["--json", "--state-dir", dir, "host", "status"],
+            capPostStop.io,
+            process.env,
+          ),
+        ).toBe(1);
+        expect(
+          (JSON.parse(capPostStop.outLines[0]!) as { error: { code: string } })
+            .error.code,
+        ).toBe("HOST_NOT_RUNNING");
+
+        const verifyStore = new L1Store(getL1StorePath(dir));
+        expect(verifyStore.getWorkspace()?.shutdownFence).toBe(true);
+        verifyStore.close();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   },
 );

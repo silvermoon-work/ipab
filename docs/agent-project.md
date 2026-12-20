@@ -9,16 +9,17 @@
 ## 2026-12-20 更新：0.3.0 演进线（L0 `ipab-kernel` + L1 宿主壳）
 
 - **L0 / L1 双层宿主定位**：
-  - **L0（`ipab-kernel`）**：接入 `@ipab/kernel@0.1.0` 与
-    `@ipab/kernel-client@0.1.0`，由 `apps/cli` 按 `--state-dir` 托管拉起并负责
+  - **L0（`ipab-kernel`）**：接入 `@ipab/kernel@0.3.0` 与
+    `@ipab/kernel-client@0.3.0`，由 `apps/cli` 按 `--state-dir` 托管拉起并负责
     单机单树内容面（`KernelClient.content.*` 与 `/v1/content/{file,car}`）、
-    Trust 权威评估与子进程会话运行期（统一单一 5 秒 `session.stop` 退出窗口）。
+    Trust 权威评估（含强类型 `trust.changed` SSE 事件推送）与子进程会话运行期
+    （统一单一 5 秒 `session.stop` 退出窗口）。
     `@ipab/bundle-builder` 的 `encodeBundleCar` 已对齐 `ipab-kernel` ABI §4.1
     （`reduceSingleLeafToSelf: false`、`shardSplitThresholdBytes: 262_144`），
     并由 Golden Vectors 测试守护字节级一致性。
   - **L1 宿主壳（`apps/cli`）**：通过本地 UDS / Windows Named Pipe（零 TCP、
     零 Web 宿主、零 Bearer Token）对外提供控制面，包含独立 7 表 SQLite 存储
-    （`l1-store.ts`）、Kernel Watchdog（`l1-kernel-watchdog.ts`）、Trust 止损
+    （`l1-store.ts`）、Kernel Watchdog（`l1-watchdog.ts`）、Trust 止损
     监控（`l1-trust-monitor.ts`）、Snapshot/Cursor 对账器（`l1-reconciler.ts`）、
     仿 `systemd` 常驻服务编排（`l1-service-manager.ts`）、仿 `ActivityManager`
     无 UI 会话治理（`l1-activity-manager.ts`）、版本 CAS `Handoff Note`
@@ -34,12 +35,12 @@
     导入）；`packages/ipfs-store` 仍保留并供独立无头服务端 `@ipab/hub` 使用。
   - 已移除旧 TS 回环 HTTP Daemon、草稿/Checkpoint 协商代管及 Web/Console
     特权宿主模块。
-- **过渡期与发版说明**：
-  - 当前 `ipab-kernel@0.1.0` 尚未推送 `trust.changed` 事件，L1
-    `l1-trust-monitor`
-    已同时内置 `trust.changed` 事件监听与 2 秒过渡兜底轮询 + 30 秒全量复核。
-  - **0.3.0 演进线暂不提前修改包版本号发版**，待新版 `ipab-kernel` 补齐
-    `trust.changed` 后再统一对齐版本号并按 `release/*` 流程发版。
+- **授信止损与发版说明**：
+  - `l1-trust-monitor` 正式基于 `@ipab/kernel@0.3.0` 的强类型 `trust.changed`
+    SSE 事件实现实时失信止损（含游标续传与 `409 events.invalidCursor` 缺口
+    重扫），并保留 30 秒全量复核。
+  - **0.3.0 演进线暂不提前修改包版本号发版**，待全量端到端验收闭环后再按
+    `release/*` 流程统一对齐版本号发版。
 
 ## 1. 仓库边界与 7 包交付清单
 
@@ -83,7 +84,7 @@
   - L1 宿主壳（`ipab host run`）仅监听本地 UDS（`<stateHash>-host.sock`）或
     Windows Named Pipe（`\\.\pipe\ipab-host-<sidHash>-<stateHash>`），零 TCP、
     零 Bearer Token、零 Web/Console 特权宿主，维护独立 7 表 SQLite、Kernel
-    Watchdog、Trust 止损监控（`trust.changed` + 2s 过渡兜底 + 30s 全量复核）、
+    Watchdog、Trust 止损监控（`trust.changed` SSE 实时止损 + 30s 全量复核）、
     Snapshot/Cursor 对账、仿 `systemd` 常驻服务编排（`service`）、仿
     `ActivityManager` 无 UI 会话治理（`open`/`exec`/`session`）、版本 CAS
     `Handoff Note`（`session note`）与 stdio MCP 控制桥（`ipab mcp`）。
@@ -110,11 +111,11 @@
   当前账号独占的可继承 FullControl；失败不缓存也不隐式修复，进程生命周期内缓存
   成功结果并在设备/inode/创建时间变化时重验。POSIX 保留逐文件 mode/owner 保护。
 - 保留以下必要边界：
-  - `packages/bundle/src/pointer/protected-files.ts`：新建私有根与无已验证继承
+  - `packages/hub-protocol/src/node/protected-files.ts`：新建私有根与无已验证继承
     路径文件仍显式设置保护，独立密钥访问保留只读校验。
-  - `apps/cli/src/state-storage-windows.ts`：批量状态布局/属主/ACL 预检及显式
-    初始化/`doctor --fix` 修复（非每次 SQL 或宿主机维护 tick 钩子）。日常子命令
-    按需读写，不把每条命令变成全目录诊断。
+  - `apps/cli/src/l1-endpoint.ts`：Windows 状态目录属主与可继承 DACL 校验及
+    工作台独占锁（非每次 SQL 或宿主机维护 tick 钩子）。日常子命令按需读写，
+    不把每条命令变成全目录诊断。
   - `apps/cli/src/l1-os-service.ts`：仅生成确定性、无副作用的 OS 托管描述文本
     （含 Windows SCM `New-Service` / `sc.exe failure` 命令示例），不启动进程。
   - Windows ACL 测试夹具保持真实系统检查并隐藏控制台窗口，不用跨平台 mock 替代。

@@ -13,6 +13,9 @@ export interface CliCommandContext {
     fn: (client: KernelClient) => Promise<T>,
   ) => Promise<T>;
   readonly withL1: <T>(fn: (client: L1IpcClient) => Promise<T>) => Promise<T>;
+  readonly withDirectL1: <T>(
+    fn: (client: L1IpcClient) => Promise<T>,
+  ) => Promise<T>;
   readonly first: string | undefined;
   readonly second: string | undefined;
 }

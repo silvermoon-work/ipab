@@ -531,6 +531,333 @@ describe(
       await recoveredFromBusy;
       expect(busyRecWatchdog.getStatus().state).toBe("healthy");
       await busyRecWatchdog.stop({ timeoutMs: 1000 });
+
+      // 10. ISS-011: Watchdog spawns L0 detached with stdio='ignore', windowsHide=true, and unref()
+      const detachedChild = createFakeChild(8001);
+      const unrefSpy = vi.fn();
+      (detachedChild as unknown as { unref: () => void }).unref = unrefSpy;
+      const spawnSpy = vi.fn(() => detachedChild);
+      let detPing = 0;
+      const detClient = {
+        endpoint: "/expected/endpoint.sock",
+        kernel: {
+          ping: vi.fn(() => {
+            detPing += 1;
+            return detPing === 1
+              ? Promise.reject(new Error("not up"))
+              : Promise.resolve({});
+          }),
+          inspect: vi.fn(() => Promise.resolve(sampleInfo)),
+        },
+      } as unknown as KernelClient;
+      const detWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state",
+        probeIntervalMs: 60_000,
+        pollIntervalMs: 5,
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          resolveBinary: () => "/bin/ipab-kernel",
+          deriveEndpoint: () => "/expected/endpoint.sock",
+          createClient: () => detClient,
+          spawnProcess: spawnSpy,
+          stopProcess: () => Promise.resolve(),
+        },
+      });
+      await detWatchdog.start();
+      expect(spawnSpy).toHaveBeenCalledWith(
+        "/bin/ipab-kernel",
+        expect.any(Array),
+        expect.objectContaining({
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        }),
+      );
+      expect(unrefSpy).toHaveBeenCalledTimes(1);
+      await detWatchdog.stop();
+    });
+
+    it("inherits verified attached L0 PID and terminates it cleanly on stop() for Windows and POSIX (ISS-018)", async () => {
+      // 1. Windows: attach to verified persisted L0 -> stop() calls killPid(pid) and waits for ping unreachable
+      let winReachable = true;
+      const winPidChanges: Array<number | null> = [];
+      const winKillSpy = vi.fn(() => {
+        winReachable = false;
+      });
+      const winClient = {
+        endpoint: "\\\\.\\pipe\\ipab-win-attach",
+        kernel: {
+          ping: vi.fn(() =>
+            winReachable
+              ? Promise.resolve({})
+              : Promise.reject(
+                  Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
+                ),
+          ),
+          inspect: vi.fn(() =>
+            winReachable
+              ? Promise.resolve(sampleInfo)
+              : Promise.reject(
+                  Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
+                ),
+          ),
+        },
+      } as unknown as KernelClient;
+
+      const winWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-win",
+        probeIntervalMs: 60_000,
+        pollIntervalMs: 5,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "boot-1",
+          kernelPid: 32304,
+        },
+        callbacks: {
+          onKernelPidChanged: (pid) => {
+            winPidChanges.push(pid);
+          },
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "\\\\.\\pipe\\ipab-win-attach",
+          createClient: () => winClient,
+          killPid: winKillSpy,
+          platform: "win32",
+        },
+      });
+
+      await winWatchdog.start();
+      expect(winWatchdog.getStatus().pid).toBe(32304);
+      expect(winPidChanges).toEqual([32304]);
+
+      await winWatchdog.stop({ timeoutMs: 200 });
+      expect(winKillSpy).toHaveBeenCalledWith(32304, undefined);
+      expect(winWatchdog.getStatus().pid).toBeNull();
+      expect(winPidChanges).toEqual([32304, null]);
+
+      // 2. POSIX: SIGTERM ignored -> escalates to SIGKILL until ping unreachable (including kernel.busy while alive)
+      let posixAlive = true;
+      let posixBusyOnce = true;
+      const posixSignals: Array<NodeJS.Signals | number | undefined> = [];
+      const posixKillSpy = vi.fn(
+        (_pid: number, signal?: NodeJS.Signals | number) => {
+          posixSignals.push(signal);
+          if (signal === "SIGKILL") {
+            posixAlive = false;
+          }
+        },
+      );
+      const posixClient = {
+        endpoint: "/tmp/posix-attach.sock",
+        kernel: {
+          ping: vi.fn(() => {
+            if (!posixAlive) {
+              return Promise.reject(
+                Object.assign(new Error("ECONNREFUSED"), {
+                  code: "ECONNREFUSED",
+                }),
+              );
+            }
+            if (posixBusyOnce && posixSignals.length > 0) {
+              posixBusyOnce = false;
+              return Promise.reject(
+                new KernelApiError({
+                  code: "kernel.busy",
+                  message: "busy",
+                  httpStatus: 503,
+                  detail: null,
+                }),
+              );
+            }
+            return Promise.resolve({});
+          }),
+          inspect: vi.fn(() => Promise.resolve(sampleInfo)),
+        },
+      } as unknown as KernelClient;
+
+      const posixWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-posix",
+        probeIntervalMs: 60_000,
+        pollIntervalMs: 5,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "boot-1",
+          kernelPid: 44556,
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "/tmp/posix-attach.sock",
+          createClient: () => posixClient,
+          killPid: posixKillSpy,
+          platform: "linux",
+        },
+      });
+
+      await posixWatchdog.start();
+      expect(posixWatchdog.getStatus().pid).toBe(44556);
+      await posixWatchdog.stop({ timeoutMs: 25 });
+      expect(posixSignals).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(posixWatchdog.getStatus().pid).toBeNull();
+
+      // 3. Mismatched persisted boot/deviceId refuses to inherit or kill PID
+      const mismatchKill = vi.fn();
+      const mismatchClient = {
+        endpoint: "/tmp/mismatch-attach.sock",
+        kernel: {
+          ping: vi.fn(() => Promise.resolve({})),
+          inspect: vi.fn(() => Promise.resolve(sampleInfo)),
+        },
+      } as unknown as KernelClient;
+      const mismatchWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-mismatch",
+        probeIntervalMs: 60_000,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "different-boot",
+          kernelPid: 77777,
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "/tmp/mismatch-attach.sock",
+          createClient: () => mismatchClient,
+          killPid: mismatchKill,
+          platform: "linux",
+        },
+      });
+      await mismatchWatchdog.start();
+      expect(mismatchWatchdog.getStatus().pid).toBeNull();
+      await mismatchWatchdog.stop({ timeoutMs: 50 });
+      expect(mismatchKill).not.toHaveBeenCalled();
+
+      // 4. Identity changed at stop() time OR ESRCH during killPid handled safely
+      let stopTimeBoot = "boot-1";
+      const changedKill = vi.fn();
+      const changedClient = {
+        endpoint: "/tmp/changed-attach.sock",
+        kernel: {
+          ping: vi.fn(() => Promise.resolve({})),
+          inspect: vi.fn(() =>
+            Promise.resolve({ ...sampleInfo, cursor: `${stopTimeBoot}:5` }),
+          ),
+        },
+      } as unknown as KernelClient;
+      const changedWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-changed",
+        probeIntervalMs: 60_000,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "boot-1",
+          kernelPid: 88888,
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "/tmp/changed-attach.sock",
+          createClient: () => changedClient,
+          killPid: changedKill,
+          platform: "linux",
+        },
+      });
+      await changedWatchdog.start();
+      expect(changedWatchdog.getStatus().pid).toBe(88888);
+      stopTimeBoot = "boot-recycled";
+      await changedWatchdog.stop({ timeoutMs: 50 });
+      expect(changedKill).not.toHaveBeenCalled();
+
+      // 5. ESRCH on killPid is treated as already-exited
+      let esrchPingCount = 0;
+      const esrchClient = {
+        endpoint: "/tmp/esrch-attach.sock",
+        kernel: {
+          ping: vi.fn(() => {
+            esrchPingCount += 1;
+            return esrchPingCount === 1
+              ? Promise.resolve({})
+              : Promise.reject(new Error("ECONNREFUSED"));
+          }),
+          inspect: vi.fn(() => Promise.resolve(sampleInfo)),
+        },
+      } as unknown as KernelClient;
+      const esrchWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-esrch",
+        probeIntervalMs: 60_000,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "boot-1",
+          kernelPid: 99999,
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "/tmp/esrch-attach.sock",
+          createClient: () => esrchClient,
+          killPid: () => {
+            throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+          },
+          platform: "linux",
+        },
+      });
+      await esrchWatchdog.start();
+      await esrchWatchdog.stop({ timeoutMs: 50 });
+      expect(esrchWatchdog.getStatus().state).toBe("stopped");
+
+      // 6. Attached kernel already unreachable at stop() time -> skips killPid cleanly
+      let goneInspectCount = 0;
+      const goneKill = vi.fn();
+      const goneClient = {
+        endpoint: "/tmp/gone-attach.sock",
+        kernel: {
+          ping: vi.fn(() => Promise.resolve({})),
+          inspect: vi.fn(() => {
+            goneInspectCount += 1;
+            return goneInspectCount === 1
+              ? Promise.resolve(sampleInfo)
+              : Promise.reject(new Error("ECONNREFUSED"));
+          }),
+        },
+      } as unknown as KernelClient;
+      const goneWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-gone",
+        probeIntervalMs: 60_000,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "boot-1",
+          kernelPid: 55555,
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "/tmp/gone-attach.sock",
+          createClient: () => goneClient,
+          killPid: goneKill,
+          platform: "linux",
+        },
+      });
+      await goneWatchdog.start();
+      await goneWatchdog.stop({ timeoutMs: 50 });
+      expect(goneKill).not.toHaveBeenCalled();
+
+      // 7. Non-ESRCH killPid error propagates
+      const epermWatchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state-eperm",
+        probeIntervalMs: 60_000,
+        persistedKernel: {
+          deviceId: "dev-expected",
+          kernelBoot: "boot-1",
+          kernelPid: 66666,
+        },
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => "/tmp/mismatch-attach.sock",
+          createClient: () => mismatchClient,
+          killPid: () => {
+            throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+          },
+          platform: "linux",
+        },
+      });
+      await epermWatchdog.start();
+      await expect(epermWatchdog.stop({ timeoutMs: 50 })).rejects.toThrow(
+        /EPERM/,
+      );
     });
   },
 );

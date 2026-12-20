@@ -526,15 +526,31 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   // ---- host ----
   "host run": {
     path: "host run",
-    usage: "ipab host run [--init-trust]",
+    usage:
+      "ipab host run [--init-trust] [--trust-root PATH] [--node-bin PATH] [--lease-ttl-ms N] [--max-bg-activities N] [--bg-idle-ttl-ms N] [--maintenance-interval-ms N]",
     summary: "Run the L1 host shell in the foreground (local UDS/Named Pipe)",
     booleans: ["init-trust"],
-    values: [],
+    values: [
+      "trust-root",
+      "node-bin",
+      "lease-ttl-ms",
+      "max-bg-activities",
+      "bg-idle-ttl-ms",
+      "maintenance-interval-ms",
+    ],
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsJson: true,
-    options: ["--init-trust  Initialize L0 local trust authority if absent"],
-    examples: ["ipab host run"],
+    options: [
+      "--init-trust               Initialize L0 local trust authority if absent",
+      "--trust-root PATH          Read-only Ed25519 cold-root public JWK file for L0 trust",
+      "--node-bin PATH            Explicit Node.js binary path passed to L0 kernel",
+      "--lease-ttl-ms N           Default activity attachment lease TTL in milliseconds",
+      "--max-bg-activities N      Maximum detached background activities before LRU eviction",
+      "--bg-idle-ttl-ms N         Detached background idle TTL in milliseconds",
+      "--maintenance-interval-ms N Periodic maintenance timer interval in milliseconds",
+    ],
+    examples: ["ipab host run --trust-root ./root.jwk.json --init-trust"],
   },
   "host status": {
     path: "host status",
@@ -561,11 +577,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "host service-spec": {
     path: "host service-spec",
     usage:
-      "ipab host service-spec [--platform darwin|linux|win32] [--exec-path PATH] [--account USER] [--init-trust]",
+      "ipab host service-spec [--platform darwin|linux|win32] [--exec-path PATH] [--account USER] [--trust-root PATH] [--node-bin PATH] [--init-trust]",
     summary:
       "Render a deterministic, read-only OS supervisor spec (launchd, systemd --user, or Windows SCM)",
     booleans: ["init-trust"],
-    values: ["platform", "exec-path", "account"],
+    values: ["platform", "exec-path", "account", "trust-root", "node-bin"],
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsJson: true,
@@ -573,11 +589,13 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--platform PLATFORM  Target OS platform: darwin | linux | win32 (defaults to current host)",
       "--exec-path PATH     Executable path for ipab (default: ipab)",
       "--account USER       Windows SCM workbench user account (LocalSystem prohibited)",
+      "--trust-root PATH    Include --trust-root PATH in host run arguments",
+      "--node-bin PATH      Include --node-bin PATH in host run arguments",
       "--init-trust         Include --init-trust in host run arguments",
     ],
     examples: [
       "ipab host service-spec",
-      "ipab host service-spec --platform darwin --json",
+      "ipab host service-spec --platform darwin --trust-root ./root.jwk.json --json",
       "ipab host service-spec --platform linux",
       "ipab host service-spec --platform win32 --account .\\alice --json",
     ],
@@ -630,13 +648,26 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "service enable": {
     path: "service enable",
     usage: "ipab service enable SERVICE_ID",
-    summary: "Enable a service for full workbench boot auto-start",
+    summary:
+      "Authorize and enable a service for full workbench boot auto-start",
     booleans: [],
     values: [],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
     examples: ["ipab service enable indexer"],
+  },
+  "service authorize": {
+    path: "service authorize",
+    usage: "ipab service authorize SERVICE_ID",
+    summary:
+      "Explicitly issue a fresh launch grant locked to current L0 trust epoch/barrier",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab service authorize indexer"],
   },
   "service disable": {
     path: "service disable",
@@ -742,14 +773,26 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "session attach": {
     path: "session attach",
-    usage: "ipab session attach ACTIVITY_ID [--participant ID]",
+    usage:
+      "ipab session attach ACTIVITY_ID [--participant ID] [--lease-ttl-ms N]",
     summary: "Attach a participant lease to an activity",
     booleans: [],
-    values: ["participant"],
+    values: ["participant", "lease-ttl-ms"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
     examples: ["ipab session attach act-1 --participant cli"],
+  },
+  "session heartbeat": {
+    path: "session heartbeat",
+    usage: "ipab session heartbeat ATTACHMENT_ID [--lease-ttl-ms N]",
+    summary: "Renew an active participant attachment lease",
+    booleans: [],
+    values: ["lease-ttl-ms"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab session heartbeat att-1 --lease-ttl-ms 45000"],
   },
   "session detach": {
     path: "session detach",
@@ -783,6 +826,36 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [1, 1],
     acceptsJson: true,
     examples: ["ipab session kill act-1"],
+  },
+  "session request": {
+    path: "session request",
+    usage:
+      "ipab session request ACTIVITY_ID PAYLOAD [--base64url] [--timeout N]",
+    summary: "Send a request frame to a running activity and print its reply",
+    booleans: ["base64url"],
+    values: ["timeout"],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    options: [
+      "--base64url  Treat PAYLOAD as raw base64url instead of UTF-8 text",
+      "--timeout N  Request timeout in milliseconds (default: 30000)",
+    ],
+    examples: ['ipab session request act-1 "ping" --json'],
+  },
+  "session notify": {
+    path: "session notify",
+    usage: "ipab session notify ACTIVITY_ID PAYLOAD [--base64url]",
+    summary: "Send a one-way notify frame to a running activity",
+    booleans: ["base64url"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    options: [
+      "--base64url  Treat PAYLOAD as raw base64url instead of UTF-8 text",
+    ],
+    examples: ['ipab session notify act-1 "hello"'],
   },
   "session logs": {
     path: "session logs",
@@ -837,11 +910,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   open: {
     path: "open",
     usage:
-      "ipab open TARGET [--app APP] [--force-new] [--singleton] [--participant ID]",
+      "ipab open TARGET [--app APP] [--force-new] [--singleton] [--participant ID] [--lease-ttl-ms N]",
     summary:
       "Open content with its bound or specified App via L1 ActivityManager",
     booleans: ["force-new", "singleton"],
-    values: ["app", "participant"],
+    values: ["app", "participant", "lease-ttl-ms"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
@@ -850,10 +923,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   exec: {
     path: "exec",
     usage:
-      "ipab exec APP [--force-new] [--singleton] [--participant ID] [-- ARGS...]",
+      "ipab exec APP [--force-new] [--singleton] [--participant ID] [--lease-ttl-ms N] [-- ARGS...]",
     summary: "Execute an App directly via L1 ActivityManager",
     booleans: ["force-new", "singleton"],
-    values: ["participant"],
+    values: ["participant", "lease-ttl-ms"],
     repeatableValues: [],
     positionalRange: [1, 256],
     acceptsJson: true,
@@ -894,6 +967,30 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [1, 1],
     acceptsJson: true,
     examples: ["ipab trust list bafy... --json"],
+  },
+  "trust install": {
+    path: "trust install",
+    usage: "ipab trust install JWS_OR_FILE",
+    summary: "Install a cold-root-signed trust roster JWS into L0",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    arguments: ["JWS_OR_FILE  Compact JWS string or path to a JWS file"],
+    examples: ["ipab trust install ./roster-g1-e1.jws --json"],
+  },
+  "trust apply": {
+    path: "trust apply",
+    usage: "ipab trust apply JWS_OR_FILE",
+    summary: "Apply a hot-key-signed trust decision JWS (approve/revoke) to L0",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    arguments: ["JWS_OR_FILE  Compact JWS string or path to a JWS file"],
+    examples: ["ipab trust apply ./approve-app.jws --json"],
   },
 
   // ---- mcp ----

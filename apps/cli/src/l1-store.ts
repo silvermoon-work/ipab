@@ -68,6 +68,7 @@ export interface WorkspaceRecord {
   readonly deviceId: string;
   readonly workbenchRunId: string;
   readonly kernelBoot: string | null;
+  readonly kernelPid: number | null;
   readonly lastCursor: string | null;
   readonly trustPendingRevision: string | null;
   readonly shutdownFence: boolean;
@@ -208,6 +209,7 @@ CREATE TABLE IF NOT EXISTS workspace (
   device_id TEXT NOT NULL,
   workbench_run_id TEXT NOT NULL,
   kernel_boot TEXT,
+  kernel_pid INTEGER,
   last_cursor TEXT,
   trust_pending_revision TEXT,
   shutdown_fence INTEGER NOT NULL DEFAULT 0 CHECK (shutdown_fence IN (0, 1)),
@@ -394,6 +396,7 @@ function mapWorkspace(row: SqlRow): WorkspaceRecord {
     deviceId: str(row.device_id),
     workbenchRunId: str(row.workbench_run_id),
     kernelBoot: optStr(row.kernel_boot),
+    kernelPid: optNum(row.kernel_pid),
     lastCursor: optStr(row.last_cursor),
     trustPendingRevision: optStr(row.trust_pending_revision),
     shutdownFence: num(row.shutdown_fence) === 1,
@@ -552,6 +555,16 @@ export class L1Store {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA_SQL);
+    this.ensureWorkspaceKernelPidColumn();
+  }
+
+  private ensureWorkspaceKernelPidColumn(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(workspace);")
+      .all() as SqlRow[];
+    if (!columns.some((col) => str(col.name) === "kernel_pid")) {
+      this.db.exec("ALTER TABLE workspace ADD COLUMN kernel_pid INTEGER;");
+    }
   }
 
   close(): void {
@@ -610,6 +623,7 @@ export class L1Store {
     deviceId: string;
     workbenchRunId: string;
     kernelBoot?: string | null;
+    kernelPid?: number | null;
   }): BindWorkspaceResult {
     const stateHash = input.stateHash.trim();
     const deviceId = input.deviceId.trim();
@@ -629,14 +643,15 @@ export class L1Store {
         this.db
           .prepare(
             `INSERT INTO workspace
-             (id, state_hash, device_id, workbench_run_id, kernel_boot, last_cursor, trust_pending_revision, shutdown_fence, updated_at)
-             VALUES (1, ?, ?, ?, ?, NULL, NULL, 0, ?)`,
+             (id, state_hash, device_id, workbench_run_id, kernel_boot, kernel_pid, last_cursor, trust_pending_revision, shutdown_fence, updated_at)
+             VALUES (1, ?, ?, ?, ?, ?, NULL, NULL, 0, ?)`,
           )
           .run(
             stateHash,
             deviceId,
             workbenchRunId,
             input.kernelBoot ?? null,
+            input.kernelPid ?? null,
             ts,
           );
         return {
@@ -664,11 +679,17 @@ export class L1Store {
         this.db
           .prepare(
             `UPDATE workspace
-             SET device_id = ?, workbench_run_id = ?, kernel_boot = ?, last_cursor = NULL,
+             SET device_id = ?, workbench_run_id = ?, kernel_boot = ?, kernel_pid = ?, last_cursor = NULL,
                  trust_pending_revision = NULL, shutdown_fence = 0, updated_at = ?
              WHERE id = 1`,
           )
-          .run(deviceId, workbenchRunId, input.kernelBoot ?? null, ts);
+          .run(
+            deviceId,
+            workbenchRunId,
+            input.kernelBoot ?? null,
+            input.kernelPid ?? null,
+            ts,
+          );
         return {
           workspace: this.getWorkspace()!,
           deviceChanged: true,
@@ -676,16 +697,19 @@ export class L1Store {
         };
       }
 
+      const nextKernelPid =
+        input.kernelPid !== undefined ? input.kernelPid : existing.kernelPid;
       this.db
         .prepare(
           `UPDATE workspace
            SET workbench_run_id = ?,
                kernel_boot = COALESCE(?, kernel_boot),
+               kernel_pid = ?,
                shutdown_fence = 0,
                updated_at = ?
            WHERE id = 1`,
         )
-        .run(workbenchRunId, input.kernelBoot ?? null, ts);
+        .run(workbenchRunId, input.kernelBoot ?? null, nextKernelPid, ts);
       return {
         workspace: this.getWorkspace()!,
         deviceChanged: false,
@@ -696,6 +720,7 @@ export class L1Store {
 
   updateWorkspaceState(patch: {
     kernelBoot?: string | null;
+    kernelPid?: number | null;
     lastCursor?: string | null;
     trustPendingRevision?: string | null;
     shutdownFence?: boolean;
@@ -710,6 +735,7 @@ export class L1Store {
         .prepare(
           `UPDATE workspace
            SET kernel_boot = ?,
+               kernel_pid = ?,
                last_cursor = ?,
                trust_pending_revision = ?,
                shutdown_fence = ?,
@@ -720,6 +746,7 @@ export class L1Store {
           patch.kernelBoot !== undefined
             ? patch.kernelBoot
             : existing.kernelBoot,
+          patch.kernelPid !== undefined ? patch.kernelPid : existing.kernelPid,
           patch.lastCursor !== undefined
             ? patch.lastCursor
             : existing.lastCursor,

@@ -214,6 +214,40 @@ function applyProcessStateToRun(
 }
 
 /**
+ * Wait for an L0 session that acknowledged `stop`/`kill` (ABI §5 returns `stopping`
+ * immediately) to reach OS-confirmed `exited` state (or tombstone eviction `session.notFound`).
+ */
+export async function waitForSessionExit(
+  client: Pick<KernelClient, "session">,
+  sessionId: string,
+  options: { signal?: AbortSignal; maxWaitMs?: number; pollMs?: number } = {},
+): Promise<void> {
+  const maxWaitMs = options.maxWaitMs ?? 10_000;
+  const pollMs = options.pollMs ?? 50;
+  const deadline = Date.now() + maxWaitMs;
+  const callOpts = options.signal ? { signal: options.signal } : undefined;
+  while (Date.now() < deadline) {
+    if (options.signal?.aborted) return;
+    try {
+      const snap = await client.session.inspect({ sessionId }, callOpts);
+      if (snap.process.state.kind === "exited") {
+        return;
+      }
+    } catch (err) {
+      if (err instanceof KernelApiError && err.code === "session.notFound") {
+        return;
+      }
+      throw err;
+    }
+    try {
+      await defaultSleep(pollMs, options.signal);
+    } catch {
+      return;
+    }
+  }
+}
+
+/**
  * Write a durable `LaunchIntent` to `l1-store` BEFORE invoking `session.start`.
  * Injects `--ipab-run-id=<uuid>` (and `--ipab-activity-id=<uuid>` for activities).
  * If the `session.start` response is lost due to transport/timeout, marks the run `start_unknown`
@@ -331,29 +365,51 @@ export async function reconcileSnapshot(
 
   store.transaction(() => {
     const workspace = store.getWorkspace();
-    if (
-      workspace &&
-      workspace.kernelBoot !== null &&
-      workspace.kernelBoot !== boot
-    ) {
+    const priorBoot = workspace?.kernelBoot ?? null;
+    if (priorBoot !== null && priorBoot !== boot) {
       bootChanged = true;
-      const staleRuns = store.listRuns({
-        statuses: [
-          "intent",
-          "starting",
-          "running",
-          "stopping",
-          "start_unknown",
-        ],
+    }
+
+    const staleRuns = store.listRuns({
+      statuses: ["intent", "starting", "running", "stopping", "start_unknown"],
+    });
+    for (const run of staleRuns) {
+      const belongsToOldBoot =
+        (run.kernelBoot !== null && run.kernelBoot !== boot) ||
+        (priorBoot !== null && priorBoot !== boot && run.kernelBoot === null);
+      if (!belongsToOldBoot) continue;
+
+      bootChanged = true;
+      store.updateRun(run.runId, {
+        status: "lost",
+        exitKind: "unknown",
+        exitAttribution: "kernel_boot_changed",
       });
-      for (const run of staleRuns) {
-        if (run.kernelBoot !== boot) {
-          store.updateRun(run.runId, {
-            status: "lost",
-            exitKind: "unknown",
-            exitAttribution: "kernel_boot_changed",
+      lostRunIds.push(run.runId);
+
+      if (run.ownerKind === "service") {
+        const runtime = store.getServiceRuntime(run.ownerId);
+        if (
+          runtime &&
+          runtime.status !== "blocked_trust" &&
+          runtime.status !== "failed"
+        ) {
+          store.updateServiceRuntime(run.ownerId, {
+            status: "stopped",
+            nextRetryAt: null,
           });
-          lostRunIds.push(run.runId);
+        }
+      } else {
+        const activity = store.getActivity(run.ownerId);
+        if (activity) {
+          store.updateActivity(activity.activityId, {
+            lifecycle:
+              activity.lifecycle === "blocked_trust"
+                ? "blocked_trust"
+                : "stopped",
+            processState: "exited",
+            operationState: "idle",
+          });
         }
       }
     }

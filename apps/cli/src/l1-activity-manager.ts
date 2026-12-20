@@ -4,8 +4,9 @@ import {
   type KernelClient,
   type LogWindow,
   type Payload,
+  type Verdict,
 } from "@ipab/kernel-client";
-import { launchWithIntent } from "./l1-reconciler.js";
+import { launchWithIntent, waitForSessionExit } from "./l1-reconciler.js";
 import type {
   ActivityRecord,
   AttachmentRecord,
@@ -26,6 +27,7 @@ export type ActivityManagerErrorCode =
   | "ACTIVITY_NOT_FOUND"
   | "ATTACHMENT_NOT_FOUND"
   | "SINGLETON_FORCE_NEW_REJECTED"
+  | "ACTIVITY_NOT_RUNNING"
   | "TRUST_DENIED"
   | "TRUST_UNAVAILABLE"
   | "SESSION_NOT_RUNNING";
@@ -310,6 +312,40 @@ export class L1ActivityManager {
     }
   }
 
+  private async evaluateTrustForGrant(
+    appCid: string,
+    signal?: AbortSignal,
+  ): Promise<Verdict> {
+    let verdict: Verdict;
+    try {
+      verdict = await this.client.trust.evaluate(
+        { appCid, deviceId: this.deviceId },
+        callOpts(signal),
+      );
+    } catch (err) {
+      if (
+        !(err instanceof KernelApiError) ||
+        err.code === "trust.unavailable" ||
+        err.code === "kernel.busy"
+      ) {
+        throw new ActivityManagerError(
+          "TRUST_UNAVAILABLE",
+          `Trust evaluation unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          { reason: "trust_unavailable" },
+        );
+      }
+      throw err;
+    }
+    if (!verdict.trusted) {
+      throw new ActivityManagerError(
+        "TRUST_DENIED",
+        `Kernel trust verdict denied app "${appCid}" on device "${this.deviceId}".`,
+        { reason: "untrusted" },
+      );
+    }
+    return verdict;
+  }
+
   private async executeOpen(
     instanceKey: string,
     preallocatedActivityId: string | undefined,
@@ -317,6 +353,7 @@ export class L1ActivityManager {
   ): Promise<CoalescedOpenBase> {
     const appCid = input.appCid.trim();
     const argv = input.argv ?? [];
+    const contractVersion = input.contractVersion ?? "1";
 
     const existingClaim = this.store.getInstanceClaim(instanceKey);
     if (existingClaim && existingClaim.ownerKind === "activity") {
@@ -337,33 +374,85 @@ export class L1ActivityManager {
         }
 
         // Resume existing logical activity with a new process run.
+        let verdict: Verdict;
+        try {
+          verdict = await this.evaluateTrustForGrant(appCid, input.signal);
+        } catch (err) {
+          if (
+            err instanceof ActivityManagerError &&
+            err.code === "TRUST_DENIED"
+          ) {
+            this.store.updateActivity(existingActivity.activityId, {
+              lifecycle: "blocked_trust",
+              operationState: "failed",
+            });
+          }
+          throw err;
+        }
+
         const nextGen = existingClaim.runGeneration + 1;
-        this.store.updateInstanceClaimPhase(instanceKey, "launching");
-        const sessionId = await this.launchActivityProcess(
-          existingActivity.activityId,
-          nextGen,
-          appCid,
-          argv,
-          input.contractVersion,
-          input.signal,
-        );
-        this.store.releaseInstanceClaim(instanceKey);
-        this.store.acquireInstanceClaim({
-          instanceKey,
-          ownerKind: "activity",
-          ownerId: existingActivity.activityId,
-          runGeneration: nextGen,
-          phase: "running",
+        this.store.transaction(() => {
+          const existingGrant = this.store.getActiveLaunchGrant(
+            "activity",
+            existingActivity.activityId,
+          );
+          const grantValid =
+            existingGrant !== null &&
+            existingGrant.deviceId === this.deviceId &&
+            existingGrant.appCid === appCid &&
+            existingGrant.contractVersion === contractVersion &&
+            existingGrant.approvedEpoch === verdict.epoch &&
+            existingGrant.approvedBarrier === verdict.barrier &&
+            existingGrant.argv.length === argv.length &&
+            existingGrant.argv.every((v, i) => v === argv[i]);
+          if (!grantValid) {
+            this.store.createLaunchGrant({
+              ownerKind: "activity",
+              ownerId: existingActivity.activityId,
+              deviceId: this.deviceId,
+              appCid,
+              argv,
+              contractVersion,
+              approvedEpoch: verdict.epoch,
+              approvedBarrier: verdict.barrier,
+            });
+          }
+          this.store.updateInstanceClaimPhase(instanceKey, "launching");
         });
-        return {
-          activityId: existingActivity.activityId,
-          sessionId,
-          disposition: "resumed",
-        };
+
+        try {
+          const sessionId = await this.launchActivityProcess(
+            existingActivity.activityId,
+            nextGen,
+            appCid,
+            argv,
+            contractVersion,
+            input.signal,
+          );
+          this.store.releaseInstanceClaim(instanceKey);
+          this.store.acquireInstanceClaim({
+            instanceKey,
+            ownerKind: "activity",
+            ownerId: existingActivity.activityId,
+            runGeneration: nextGen,
+            phase: "running",
+          });
+          return {
+            activityId: existingActivity.activityId,
+            sessionId,
+            disposition: "resumed",
+          };
+        } catch (err) {
+          this.store.updateInstanceClaimPhase(instanceKey, existingClaim.phase);
+          throw err;
+        }
       }
     }
 
-    // Create new logical activity + instance claim.
+    // Evaluate live L0 trust BEFORE creating activity/claim so denied opens leave no orphan records.
+    const verdict = await this.evaluateTrustForGrant(appCid, input.signal);
+
+    // Create new logical activity + launch grant + instance claim atomically.
     const activityId = preallocatedActivityId ?? randomUUID();
     this.store.transaction(() => {
       this.store.createActivity({
@@ -374,6 +463,16 @@ export class L1ActivityManager {
         processState: "starting",
         linkState: "detached",
         operationState: "idle",
+      });
+      this.store.createLaunchGrant({
+        ownerKind: "activity",
+        ownerId: activityId,
+        deviceId: this.deviceId,
+        appCid,
+        argv,
+        contractVersion,
+        approvedEpoch: verdict.epoch,
+        approvedBarrier: verdict.barrier,
       });
       if (this.store.getInstanceClaim(instanceKey)) {
         this.store.releaseInstanceClaim(instanceKey);
@@ -393,7 +492,7 @@ export class L1ActivityManager {
         1,
         appCid,
         argv,
-        input.contractVersion,
+        contractVersion,
         input.signal,
       );
       this.store.updateInstanceClaimPhase(instanceKey, "running");
@@ -491,12 +590,28 @@ export class L1ActivityManager {
     participantId: string,
     ttlMs?: number,
   ): AttachmentRecord {
-    this.requireActivity(activityId);
+    const act = this.requireActivity(activityId);
     const participant = participantId.trim();
     if (!participant) {
       throw new ActivityManagerError(
         "INVALID_INPUT",
         "participantId must be nonempty.",
+      );
+    }
+    const activeRun = this.findActiveRun(activityId);
+    if (
+      (act.lifecycle !== "active" && act.lifecycle !== "idle") ||
+      act.processState !== "running" ||
+      activeRun === null
+    ) {
+      throw new ActivityManagerError(
+        "ACTIVITY_NOT_RUNNING",
+        `Activity "${activityId}" is not running (lifecycle=${act.lifecycle}, processState=${act.processState}).`,
+        {
+          activityId,
+          lifecycle: act.lifecycle,
+          processState: act.processState,
+        },
       );
     }
     return this.addAttachmentInternal(activityId, participant, ttlMs);
@@ -912,10 +1027,15 @@ export class L1ActivityManager {
     if (run.sessionId) {
       try {
         const opts = callOpts(signal);
-        if (forceKill) {
-          await this.client.session.kill({ sessionId: run.sessionId }, opts);
-        } else {
-          await this.client.session.stop({ sessionId: run.sessionId }, opts);
+        const snap = forceKill
+          ? await this.client.session.kill({ sessionId: run.sessionId }, opts)
+          : await this.client.session.stop({ sessionId: run.sessionId }, opts);
+        if (snap.process.state.kind !== "exited") {
+          await waitForSessionExit(
+            this.client,
+            run.sessionId,
+            signal ? { signal } : undefined,
+          );
         }
       } catch (err) {
         if (!(
@@ -930,13 +1050,23 @@ export class L1ActivityManager {
       }
     }
 
+    const latestRun = this.store.getRun(run.runId);
+    const revokedMidStop =
+      stopIntent === "trust_revoke" ||
+      latestRun?.stopIntent === "trust_revoke" ||
+      latestRun?.status === "blocked_trust";
+    const finalStopIntent: StopIntent = revokedMidStop
+      ? "trust_revoke"
+      : stopIntent;
+
     this.store.updateRun(run.runId, {
-      status: stopIntent === "trust_revoke" ? "blocked_trust" : "exited",
-      exitAttribution: stopIntent,
+      status: revokedMidStop ? "blocked_trust" : "exited",
+      stopIntent: finalStopIntent,
+      exitAttribution: finalStopIntent,
       endedAt: this.nowIso(),
     });
     this.store.updateActivity(activityId, {
-      lifecycle: stopIntent === "trust_revoke" ? "blocked_trust" : "stopped",
+      lifecycle: revokedMidStop ? "blocked_trust" : "stopped",
       processState: "exited",
       operationState: "idle",
     });

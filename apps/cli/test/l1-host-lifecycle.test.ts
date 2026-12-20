@@ -266,47 +266,21 @@ describe(
         const store = host.getStore();
         const client = new L1IpcClient({ endpoint: host.getEndpoint() });
 
-        // 1. Register + grant + start a service with restartPolicy='always'
+        // 1. Register + authorize + start a service with restartPolicy='always'
         await client.serviceRegister({
           serviceId: "svc-auto",
           appCid: SAMPLE_APP_CID,
           restartPolicy: "always",
         });
-        store.createLaunchGrant({
-          grantId: "grant-svc-auto",
-          ownerKind: "service",
-          ownerId: "svc-auto",
-          deviceId: "dev-lifecycle",
-          appCid: SAMPLE_APP_CID,
-          argv: [],
-          contractVersion: "1",
-          approvedEpoch: "1",
-          approvedBarrier: "bar-1",
-        });
+        await client.serviceAuthorize("svc-auto");
         const startedSvc = await client.serviceStart("svc-auto");
         expect(startedSvc.runtime.status).toBe("running");
         const svcRun = startedSvc.activeRun!;
         const svcProc = activeProcesses.get(svcRun.sessionId!)!;
 
-        // 2. Auto-grant newly created activities and open two interactive activities:
+        // 2. Open two interactive activities (native dual-gate grant issuance, no monkey-patch):
         //    - actCrash: will exit via reconciler SSE event
         //    - actIdle: will have expired lease + old lastInteractionAt -> evicted by maintenance timer
-        const origCreateActivity = store.createActivity.bind(store);
-        store.createActivity = (input) => {
-          const act = origCreateActivity(input);
-          store.createLaunchGrant({
-            ownerKind: "activity",
-            ownerId: act.activityId,
-            deviceId: "dev-lifecycle",
-            appCid: input.appCid,
-            argv: [],
-            contractVersion: "1",
-            approvedEpoch: "1",
-            approvedBarrier: "bar-1",
-          });
-          return act;
-        };
-
         const openedCrash = await client.activityOpen({
           appCid: SAMPLE_APP_CID,
           targetId: "/crash",
@@ -566,6 +540,513 @@ describe(
         expect(afterRevoke.activity.processState).toBe("exited");
       } finally {
         store.close();
+      }
+    });
+
+    it("does not revive manually stopped enabled services on same-boot recovery and handles watchdog onHealthy recovery", async () => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-recovery-"),
+      );
+      let boot = "boot-recovery-1";
+      let seq = 1;
+      let sessionSeq = 0;
+      const activeProcesses = new Map<string, Process>();
+      const sseQueue = new EventBroadcaster<KernelSseEvent>();
+      let fakeChild = createFakeChildProcess();
+      let pingHealthy = true;
+
+      const mockKernelClient = {
+        endpoint: "mock://kernel-rec",
+        kernel: {
+          ping: vi.fn(() => {
+            if (!pingHealthy) {
+              return Promise.reject(new Error("kernel crashed"));
+            }
+            return Promise.resolve({ ok: true });
+          }),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              headCid: "bafyhead",
+              abiVersion: "1.0.0",
+              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              deviceId: "dev-rec",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
+        session: {
+          list: vi.fn(() =>
+            Promise.resolve({
+              cursor: `${boot}:${String(seq)}`,
+              processes: [...activeProcesses.values()],
+            }),
+          ),
+          start: vi.fn(
+            (input: { appCid: string; argv?: readonly string[] }) => {
+              sessionSeq += 1;
+              seq += 1;
+              const sessionId = `rec-sess-${String(sessionSeq)}`;
+              const proc: Process = {
+                sessionId,
+                appCid: input.appCid,
+                argv: [...(input.argv ?? [])],
+                startedAt: new Date().toISOString(),
+                state: { kind: "running" },
+              };
+              activeProcesses.set(sessionId, proc);
+              return Promise.resolve({
+                cursor: `${boot}:${String(seq)}`,
+                process: proc,
+              });
+            },
+          ),
+          stop: vi.fn((input: { sessionId: string }) => {
+            seq += 1;
+            const existing = activeProcesses.get(input.sessionId);
+            const proc: Process = {
+              sessionId: input.sessionId,
+              appCid: existing?.appCid ?? SAMPLE_APP_CID,
+              argv: existing?.argv ?? [],
+              startedAt: existing?.startedAt ?? new Date().toISOString(),
+              state: {
+                kind: "exited",
+                endedAt: new Date().toISOString(),
+                exit: { kind: "code", code: 0 },
+              },
+            };
+            activeProcesses.set(input.sessionId, proc);
+            return Promise.resolve({
+              cursor: `${boot}:${String(seq)}`,
+              process: proc,
+            });
+          }),
+          kill: vi.fn((input: { sessionId: string }) =>
+            Promise.resolve({
+              cursor: `${boot}:${String(++seq)}`,
+              process: {
+                sessionId: input.sessionId,
+                appCid: SAMPLE_APP_CID,
+                argv: [],
+                startedAt: new Date().toISOString(),
+                state: {
+                  kind: "exited",
+                  endedAt: new Date().toISOString(),
+                  exit: { kind: "killed" },
+                },
+              },
+            }),
+          ),
+        },
+        trust: {
+          evaluate: vi.fn(() =>
+            Promise.resolve({
+              trusted: true,
+              epoch: "1",
+              barrier: "bar-1",
+            }),
+          ),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              root: "root-1",
+              generation: "1",
+              epoch: "1",
+              roster: null,
+            }),
+          ),
+        },
+        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+          sseQueue.subscribe(opts?.signal),
+        ),
+      } as unknown as KernelClient;
+
+      const makeHost = () =>
+        new L1Host({
+          stateDir,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          watchdogOptions: {
+            probeIntervalMs: 20,
+            initialBackoffMs: 10,
+            maxBackoffMs: 20,
+            disconnectThreshold: 1,
+            deps: {
+              resolveBinary: () => "mock-ipab-kernel",
+              deriveEndpoint: () => "mock://kernel-rec",
+              spawnProcess: () => {
+                fakeChild = createFakeChildProcess();
+                return fakeChild;
+              },
+              createClient: () => mockKernelClient,
+              stopProcess: () => Promise.resolve(),
+            },
+          },
+        });
+
+      const host1 = makeHost();
+      let host2: L1Host | null = null;
+      try {
+        await host1.start();
+        const client1 = new L1IpcClient({ endpoint: host1.getEndpoint() });
+
+        // Register + enable two services:
+        // - svc-stopped: user manually stops it (desired=stopped)
+        // - svc-running: stays running (desired=running)
+        await client1.serviceRegister({
+          serviceId: "svc-stopped",
+          appCid: SAMPLE_APP_CID,
+          restartPolicy: "always",
+        });
+        await client1.serviceEnable("svc-stopped");
+        await client1.serviceStart("svc-stopped");
+        await client1.serviceStop("svc-stopped");
+
+        await client1.serviceRegister({
+          serviceId: "svc-running",
+          appCid: SAMPLE_APP_CID,
+          restartPolicy: "always",
+        });
+        await client1.serviceEnable("svc-running");
+        await client1.serviceStart("svc-running");
+
+        // Simulate abrupt L1 crash without orderly shutdownFence (reset shutdownFence=0 after stop)
+        await host1.stop();
+        const directStore = new L1Store(path.join(stateDir, "l1-host.sqlite"));
+        directStore.updateWorkspaceState({ shutdownFence: false });
+        directStore.close();
+
+        // Restart L1Host reconnecting to the SAME L0 kernelBoot -> must run in "recovery" mode
+        host2 = makeHost();
+        await host2.start();
+        const client2 = new L1IpcClient({ endpoint: host2.getEndpoint() });
+
+        const stoppedView = await client2.serviceInspect("svc-stopped");
+        expect(stoppedView.service.enabled).toBe(true);
+        expect(stoppedView.service.desired).toBe("stopped");
+        expect(stoppedView.runtime.status).toBe("stopped");
+        expect(stoppedView.activeRun).toBeNull();
+
+        // Now simulate L0 kernel crash & restart under Watchdog (new boot, old processes wiped)
+        const genBeforeBoot2 = (await client2.serviceInspect("svc-running"))
+          .runtime.runGeneration;
+        boot = "boot-recovery-2";
+        seq = 1;
+        activeProcesses.clear();
+        pingHealthy = false;
+        (fakeChild as unknown as { exitCode: number | null }).exitCode = 1;
+        // Allow watchdog to detect exit and respawn with new boot
+        await new Promise((r) => setTimeout(r, 40));
+        pingHealthy = true;
+
+        // Wait for Watchdog onHealthy -> handleKernelRecovered to recover ONLY svc-running
+        await waitForCondition(() => {
+          const store = host2!.getStore();
+          const rtRun = store.getServiceRuntime("svc-running");
+          const runRecord = store
+            .listRunsByOwner("service", "svc-running")
+            .find((r) => r.status === "running");
+          return rtRun?.status === "running" && runRecord?.kernelBoot === boot;
+        });
+
+        // ISS-019: Strictly 1 new run on boot-recovery-2, generation = prev + 1, 0 duplicate runs / reconcile_dedup
+        const boot2Runs = host2
+          .getStore()
+          .listRunsByOwner("service", "svc-running")
+          .filter((r) => r.kernelBoot === boot);
+        expect(boot2Runs).toHaveLength(1);
+        expect(boot2Runs[0]?.runGeneration).toBe(genBeforeBoot2 + 1);
+        expect(
+          host2
+            .getStore()
+            .listRunsByOwner("service", "svc-running")
+            .some((r) => r.stopIntent === "reconcile_dedup"),
+        ).toBe(false);
+        expect(activeProcesses.size).toBe(1);
+
+        // svc-stopped must STILL not be revived!
+        const stillStopped = await client2.serviceInspect("svc-stopped");
+        expect(stillStopped.runtime.status).toBe("stopped");
+        expect(stillStopped.activeRun).toBeNull();
+
+        // ISS-011 + ISS-015: Simulate abrupt L1 crash where L0 ALSO changes boot before L1 restarts.
+        // Shutdown fence is false -> MUST enter recovery mode (never revive svc-stopped),
+        // AND MUST settle svc-running's old-boot run to lost and relaunch svc-running on the new boot!
+        const beforeCrashRun = (await client2.serviceInspect("svc-running"))
+          .activeRun!;
+        const beforeCrashGen = (await client2.serviceInspect("svc-running"))
+          .runtime.runGeneration;
+        await host2.stop();
+        host2 = null;
+
+        const crashStore = new L1Store(path.join(stateDir, "l1-host.sqlite"));
+        crashStore.updateWorkspaceState({ shutdownFence: false });
+        // Re-inject an old-boot running run for svc-running as if L1 crashed mid-flight
+        const staleRun = crashStore.createRunIntent({
+          ownerKind: "service",
+          ownerId: "svc-running",
+          runGeneration: beforeCrashGen,
+          appCid: SAMPLE_APP_CID,
+          argv: ["--ipab-run-id=stale-boot-run"],
+          approvedEpoch: "1",
+          approvedBarrier: "bar-1",
+          kernelBoot: boot,
+        });
+        crashStore.updateRun(staleRun.runId, {
+          kernelBoot: boot,
+          sessionId: "stale-old-boot-session",
+          status: "running",
+        });
+        crashStore.updateServiceRuntime("svc-running", {
+          status: "running",
+        });
+        crashStore.close();
+
+        // Switch to a brand-new L0 kernel boot with empty process table
+        boot = "boot-recovery-3";
+        seq = 1;
+        activeProcesses.clear();
+
+        host2 = makeHost();
+        await host2.start();
+        const client3 = new L1IpcClient({ endpoint: host2.getEndpoint() });
+
+        // svc-stopped (enabled=true, desired=stopped) MUST NOT be revived despite boot change
+        const stoppedAfterBootChange =
+          await client3.serviceInspect("svc-stopped");
+        expect(stoppedAfterBootChange.service.enabled).toBe(true);
+        expect(stoppedAfterBootChange.service.desired).toBe("stopped");
+        expect(stoppedAfterBootChange.runtime.status).toBe("stopped");
+        expect(stoppedAfterBootChange.activeRun).toBeNull();
+
+        // svc-running (desired=running) MUST have old-boot run settled to lost and new-boot run launched
+        const runningAfterBootChange =
+          await client3.serviceInspect("svc-running");
+        expect(runningAfterBootChange.runtime.status).toBe("running");
+        expect(runningAfterBootChange.runtime.runGeneration).toBe(
+          beforeCrashGen + 1,
+        );
+        expect(runningAfterBootChange.activeRun?.kernelBoot).toBe(
+          "boot-recovery-3",
+        );
+        expect(runningAfterBootChange.activeRun?.sessionId).not.toBe(
+          "stale-old-boot-session",
+        );
+        expect(runningAfterBootChange.activeRun?.sessionId).not.toBe(
+          beforeCrashRun.sessionId,
+        );
+        expect(host2.getStore().getRun(staleRun.runId)?.status).toBe("lost");
+        expect(host2.getStore().getRun(staleRun.runId)?.exitAttribution).toBe(
+          "kernel_boot_changed",
+        );
+
+        // ISS-012: host.waitForStop() resolves cleanly when IPC hostShutdown() is called
+        const stopWaiter = host2.waitForStop();
+        const shutdownRes = await client3.hostShutdown();
+        expect(shutdownRes).toEqual({ stopping: true });
+        await stopWaiter;
+        // Calling waitForStop() when already stopped resolves immediately
+        await host2.waitForStop();
+        host2 = null;
+      } finally {
+        sseQueue.close();
+        await host2?.stop().catch(() => {});
+        await host1.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
+
+    it("deduplicates concurrent onReconciled(bootChanged) + handleKernelRecovered + maintenance tick to a single new-boot run (ISS-019)", async () => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-boot-dedup-"),
+      );
+      let boot = "boot-dedup-1";
+      let seq = 1;
+      let sessionSeq = 0;
+      let maxRunningSeen = 0;
+      const activeProcesses = new Map<string, Process>();
+      const sseQueue = new EventBroadcaster<KernelSseEvent>();
+      let fakeChild = createFakeChildProcess();
+      let pingHealthy = true;
+
+      const mockKernelClient = {
+        endpoint: "mock://kernel-dedup",
+        kernel: {
+          ping: vi.fn(() =>
+            pingHealthy
+              ? Promise.resolve({ ok: true })
+              : Promise.reject(new Error("down")),
+          ),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              headCid: "bafyhead",
+              abiVersion: "1.0.0",
+              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              deviceId: "dev-dedup",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
+        session: {
+          list: vi.fn(() =>
+            Promise.resolve({
+              cursor: `${boot}:${String(seq)}`,
+              processes: [...activeProcesses.values()],
+            }),
+          ),
+          start: vi.fn(
+            async (input: { appCid: string; argv?: readonly string[] }) => {
+              // Deliberate async latency to expose any concurrent double-launch race
+              await new Promise((r) => setTimeout(r, 35));
+              sessionSeq += 1;
+              seq += 1;
+              const sessionId = `dedup-sess-${String(sessionSeq)}`;
+              const proc: Process = {
+                sessionId,
+                appCid: input.appCid,
+                argv: [...(input.argv ?? [])],
+                startedAt: new Date().toISOString(),
+                state: { kind: "running" },
+              };
+              activeProcesses.set(sessionId, proc);
+              const runningCount = [...activeProcesses.values()].filter(
+                (p) => p.state.kind === "running",
+              ).length;
+              if (runningCount > maxRunningSeen) {
+                maxRunningSeen = runningCount;
+              }
+              return {
+                cursor: `${boot}:${String(seq)}`,
+                process: proc,
+              };
+            },
+          ),
+          stop: vi.fn((input: { sessionId: string }) => {
+            seq += 1;
+            const existing = activeProcesses.get(input.sessionId);
+            const proc: Process = {
+              sessionId: input.sessionId,
+              appCid: existing?.appCid ?? SAMPLE_APP_CID,
+              argv: existing?.argv ?? [],
+              startedAt: existing?.startedAt ?? new Date().toISOString(),
+              state: {
+                kind: "exited",
+                endedAt: new Date().toISOString(),
+                exit: { kind: "code", code: 0 },
+              },
+            };
+            activeProcesses.set(input.sessionId, proc);
+            return Promise.resolve({
+              cursor: `${boot}:${String(seq)}`,
+              process: proc,
+            });
+          }),
+          kill: vi.fn(),
+        },
+        trust: {
+          evaluate: vi.fn(async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            return { trusted: true, epoch: "1", barrier: "bar-1" };
+          }),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              root: "root-1",
+              generation: "1",
+              epoch: "1",
+              roster: null,
+            }),
+          ),
+        },
+        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+          sseQueue.subscribe(opts?.signal),
+        ),
+      } as unknown as KernelClient;
+
+      const host = new L1Host({
+        stateDir,
+        verifyDirectory: false,
+        maintenanceIntervalMs: 15,
+        watchdogOptions: {
+          probeIntervalMs: 15,
+          initialBackoffMs: 10,
+          maxBackoffMs: 15,
+          disconnectThreshold: 1,
+          deps: {
+            resolveBinary: () => "mock-ipab-kernel",
+            deriveEndpoint: () => "mock://kernel-dedup",
+            spawnProcess: () => {
+              fakeChild = createFakeChildProcess();
+              return fakeChild;
+            },
+            createClient: () => mockKernelClient,
+            stopProcess: () => Promise.resolve(),
+          },
+        },
+      });
+
+      try {
+        await host.start();
+        const client = new L1IpcClient({ endpoint: host.getEndpoint() });
+        await client.serviceRegister({
+          serviceId: "svc-single",
+          appCid: SAMPLE_APP_CID,
+          restartPolicy: "on-failure",
+        });
+        await client.serviceEnable("svc-single");
+        await client.serviceStart("svc-single");
+
+        expect(sessionSeq).toBe(1);
+
+        // Simulate L0 crash & restart with a new boot while maintenance ticks fire rapidly
+        boot = "boot-dedup-2";
+        seq = 1;
+        activeProcesses.clear();
+        pingHealthy = false;
+        (fakeChild as unknown as { exitCode: number | null }).exitCode = 1;
+        await new Promise((r) => setTimeout(r, 35));
+        pingHealthy = true;
+
+        // Also trigger concurrent maintenance ticks right during boot recovery
+        const tickPromise = Promise.all([
+          host.runMaintenanceTick(),
+          host.runMaintenanceTick(),
+        ]);
+
+        await waitForCondition(() => {
+          const runs = host
+            .getStore()
+            .listRunsByOwner("service", "svc-single")
+            .filter((r) => r.kernelBoot === "boot-dedup-2");
+          return runs.some((r) => r.status === "running");
+        });
+        await tickPromise;
+        // Let any stray callbacks settle
+        await new Promise((r) => setTimeout(r, 80));
+
+        const allRuns = host
+          .getStore()
+          .listRunsByOwner("service", "svc-single");
+        const boot1Runs = allRuns.filter(
+          (r) => r.kernelBoot === "boot-dedup-1",
+        );
+        const boot2Runs = allRuns.filter(
+          (r) => r.kernelBoot === "boot-dedup-2",
+        );
+
+        expect(boot1Runs).toHaveLength(1);
+        expect(boot1Runs[0]?.status).toBe("lost");
+        expect(boot1Runs[0]?.exitAttribution).toBe("kernel_boot_changed");
+
+        expect(boot2Runs).toHaveLength(1);
+        expect(boot2Runs[0]?.runGeneration).toBe(2);
+        expect(boot2Runs[0]?.status).toBe("running");
+        expect(allRuns.some((r) => r.stopIntent === "reconcile_dedup")).toBe(
+          false,
+        );
+        expect(maxRunningSeen).toBe(1);
+        expect(sessionSeq).toBe(2);
+      } finally {
+        sseQueue.close();
+        await host.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
       }
     });
   },

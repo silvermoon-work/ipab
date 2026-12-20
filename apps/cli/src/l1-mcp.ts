@@ -64,6 +64,17 @@ export function createL1McpServer(
   );
 
   server.registerTool(
+    "service_authorize",
+    {
+      description:
+        "Explicitly authorize a registered resident service by issuing a fresh launch_grant locked to current L0 trust epoch/barrier.",
+      inputSchema: { serviceId: z.string().min(1) },
+    },
+    async ({ serviceId }) =>
+      jsonToolResult(await l1Client.serviceAuthorize(serviceId)),
+  );
+
+  server.registerTool(
     "service_start",
     {
       description:

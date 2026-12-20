@@ -475,7 +475,12 @@ describe(
           await mkdtemp(path.join(dir, "r-")),
           FAST_WIN_ENDPOINT_DEPS,
         ).endpoint;
+        const raceSockets = new Set<net.Socket>();
         const raceServer = http.createServer((req, res) => {
+          raceSockets.add(req.socket);
+          req.socket.once("close", () => {
+            raceSockets.delete(req.socket);
+          });
           req.pause();
           const body = Buffer.from(
             JSON.stringify({
@@ -533,6 +538,7 @@ describe(
             spy.mockRestore();
           }
         } finally {
+          for (const s of raceSockets) s.destroy();
           await new Promise<void>((resolve) => {
             raceServer.close(() => {
               resolve();
@@ -630,6 +636,12 @@ describe(
                 "Content-Type: application/json\r\n" +
                 "Content-Length: 200\r\n\r\n" +
                 '{"error":{"code":"content.invalid',
+              () => {
+                // Windows Named Pipes do not support OS-level half-close; destroy after
+                // flushing the truncated response so the peer observes EOF even with
+                // unread request bytes buffered on the paused server socket.
+                socket.destroy();
+              },
             );
           });
         });

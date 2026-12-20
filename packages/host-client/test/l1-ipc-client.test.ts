@@ -1,0 +1,502 @@
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import { describe, expect, it } from "vitest";
+import {
+  HostFailureError,
+  L1IpcClient,
+  L1IpcError,
+  MAX_IPC_BODY_BYTES,
+  MEDIA_TYPE_CAR_V1,
+  MEDIA_TYPE_JSON,
+  MEDIA_TYPE_OCTET_STREAM,
+  MEDIA_TYPE_SSE,
+} from "../src/index.js";
+
+async function withMockIpcServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+  fn: (endpoint: string) => Promise<void>,
+): Promise<void> {
+  const endpoint =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\ipab-hc-test-${randomUUID()}`
+      : path.join(tmpdir(), `ipab-hc-${randomUUID().slice(0, 8)}.sock`);
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(endpoint, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  try {
+    await fn(endpoint);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+    if (process.platform !== "win32") {
+      await rm(endpoint, { force: true }).catch(() => {});
+    }
+  }
+}
+
+describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
+  it("covers requestJson, framing limits, error envelopes, and all semantic RPC routes", async () => {
+    const seen: Array<{ method: string; url: string }> = [];
+    await withMockIpcServer(
+      (req, res) => {
+        const url = req.url ?? "";
+        const method = req.method ?? "GET";
+        seen.push({ method, url });
+
+        if (url === "/v1/oversized-response") {
+          res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(Buffer.alloc(MAX_IPC_BODY_BYTES + 16, 0x61));
+          return;
+        }
+        if (url === "/v1/malformed-json") {
+          res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end("{broken");
+          return;
+        }
+        if (url === "/v1/malformed-error") {
+          res.writeHead(500, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end("not-json");
+          return;
+        }
+        if (url === "/v1/ipc-error") {
+          res.writeHead(409, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "NOTE_CONFLICT",
+                message: "version mismatch",
+                details: { currentVersion: 2 },
+              },
+            }),
+          );
+          return;
+        }
+        if (url === "/v1/ipc-error-minimal") {
+          res.writeHead(500, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(JSON.stringify({}));
+          return;
+        }
+        if (url === "/v1/abi-error") {
+          res.writeHead(404, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "content.notFound",
+                message: "missing",
+                detail: null,
+              },
+            }),
+          );
+          return;
+        }
+        if (url === "/v1/abrupt-close") {
+          res.writeHead(200, { "Content-Length": "100" });
+          res.write("part", () => {
+            res.socket?.destroy();
+          });
+          return;
+        }
+        res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+        res.end(JSON.stringify({ ok: true, url }));
+      },
+      async (endpoint) => {
+        const client = new L1IpcClient({ endpoint });
+
+        // Client-side 2 MiB request body guard
+        await expect(
+          client.request("POST", "/v1/big", {
+            data: "x".repeat(MAX_IPC_BODY_BYTES + 1),
+          }),
+        ).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE", statusCode: 413 });
+
+        await expect(
+          client.requestJson("GET", "/v1/oversized-response"),
+        ).rejects.toMatchObject({
+          code: "RESPONSE_TOO_LARGE",
+          statusCode: 502,
+        });
+        await expect(
+          client.requestJson("GET", "/v1/malformed-json"),
+        ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+        await expect(
+          client.requestJson("GET", "/v1/malformed-error"),
+        ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+        await expect(
+          client.requestJson("GET", "/v1/ipc-error"),
+        ).rejects.toMatchObject({
+          code: "NOTE_CONFLICT",
+          statusCode: 409,
+          details: { currentVersion: 2 },
+        });
+        await expect(
+          client.requestJson("GET", "/v1/ipc-error-minimal"),
+        ).rejects.toMatchObject({ code: "IPC_ERROR", statusCode: 500 });
+        await expect(
+          client.requestJson("GET", "/v1/abi-error"),
+        ).rejects.toBeInstanceOf(HostFailureError);
+        await expect(
+          client.requestJson("GET", "/v1/abrupt-close"),
+        ).rejects.toThrow(/closed before completion|socket hang up|aborted/i);
+
+        // Call every semantic method to verify route wiring
+        await client.hostStatus();
+        await client.hostShutdown();
+        await client.serviceRegister({ serviceId: "s1", appCid: "bafy1" });
+        await client.serviceList();
+        await client.serviceInspect("s1");
+        await client.serviceEnable("s1");
+        await client.serviceAuthorize("s1");
+        await client.serviceDisable("s1");
+        await client.serviceStart("s1");
+        await client.serviceStop("s1");
+        await client.serviceRestart("s1");
+        await client.serviceUpdate("s1", { restartPolicy: "always" });
+        await client.serviceRemove("s1");
+        await client.serviceResetFailed("s1");
+        await client.activityOpen({ appCid: "bafy1" });
+        await client.activityList();
+        await client.activityInspect("a1");
+        await client.activityAttach({ activityId: "a1", participantId: "p1" });
+        await client.activityHeartbeat({ attachmentId: "att1" });
+        await client.activityDetach("att1");
+        await client.activitySuspend("a1");
+        await client.activityKill("a1");
+        await client.activityRequest({
+          activityId: "a1",
+          payload: { data: "AA" },
+        });
+        await client.activityNotify({
+          activityId: "a1",
+          payload: { data: "AA" },
+        });
+        await client.activityLogs({ activityId: "a1" });
+        await client.noteGet("a1");
+        await client.noteSet({
+          activityId: "a1",
+          expectedVersion: 0,
+          text: "hello",
+          operationId: "op1",
+        });
+        await client.noteHistory("a1");
+        await client.trustInspect();
+        await client.trustEvaluate({ appCid: "bafy1" });
+        await client.trustList({
+          appCid: "bafy1",
+          deviceId: null,
+          after: null,
+          limit: 10,
+        });
+        await client.trustInstall({ roster: "jws" });
+        await client.trustApply({ decision: "jws" });
+        await client.content.snapshot();
+        await client.content.inspect({ target: { root: null, path: "/" } });
+        await client.content.list({
+          target: { root: null, path: "/" },
+          after: null,
+          limit: 10,
+        });
+        await client.content.probe({ cids: ["bafy1"] });
+        await client.content.commit({ expectedHead: null, changes: [] });
+
+        expect(seen.some((s) => s.url === "/v1/host/status")).toBe(true);
+        expect(seen.some((s) => s.url === "/v1/content/commit")).toBe(true);
+        expect(seen.some((s) => s.url === "/v1/trust/apply")).toBe(true);
+      },
+    );
+  });
+
+  it("covers uploadFile, uploadCar, downloadFile, downloadCar, and openEvents streaming paths", async () => {
+    await withMockIpcServer(
+      (req, res) => {
+        const url = req.url ?? "";
+        if (
+          (url === "/v1/content/file" || url === "/v1/content/car") &&
+          req.method === "POST"
+        ) {
+          const chunks: Buffer[] = [];
+          req.on("data", (c: Buffer) => chunks.push(c));
+          req.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            if (text === "fail400") {
+              res.writeHead(400, { "Content-Type": MEDIA_TYPE_JSON });
+              res.end(
+                JSON.stringify({
+                  error: {
+                    code: "protocol.invalidRequest",
+                    message: "bad upload",
+                    detail: null,
+                  },
+                }),
+              );
+              return;
+            }
+            if (text === "badjson") {
+              res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+              res.end("{not-json");
+              return;
+            }
+            res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+            res.end(
+              JSON.stringify({
+                cid: "bafy-up",
+                protectedUntil: "2026-12-21T00:00:00.000Z",
+              }),
+            );
+          });
+          return;
+        }
+        if (url.startsWith("/v1/content/file?") && req.method === "GET") {
+          if (url.includes("badhdr")) {
+            res.writeHead(200, { "Content-Type": MEDIA_TYPE_OCTET_STREAM });
+            res.end("x");
+            return;
+          }
+          if (url.includes("err404")) {
+            res.writeHead(404, { "Content-Type": MEDIA_TYPE_JSON });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "content.notFound",
+                  message: "missing",
+                  detail: null,
+                },
+              }),
+            );
+            return;
+          }
+          const isRange = typeof req.headers.range === "string";
+          res.writeHead(isRange ? 206 : 200, {
+            "Content-Type": MEDIA_TYPE_OCTET_STREAM,
+            "Content-Length": "2",
+            "IPAB-Root-CID": "bafyr",
+            "IPAB-Node-CID": "bafyn",
+            ETag: '"bafyn"',
+            "Accept-Ranges": "bytes",
+            ...(isRange ? { "Content-Range": "bytes 0-1/4" } : {}),
+          });
+          res.end("ok");
+          return;
+        }
+        if (url.startsWith("/v1/content/car?") && req.method === "GET") {
+          if (url.includes("badhdr")) {
+            res.writeHead(200, { "Content-Type": MEDIA_TYPE_CAR_V1 });
+            res.end("x");
+            return;
+          }
+          if (url.includes("err404")) {
+            res.writeHead(404, { "Content-Type": MEDIA_TYPE_JSON });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "content.notFound",
+                  message: "missing car",
+                  detail: null,
+                },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": MEDIA_TYPE_CAR_V1,
+            "IPAB-Root-CID": "bafyr",
+            "IPAB-Node-CID": "bafyn",
+          });
+          res.end("car");
+          return;
+        }
+        if (url.startsWith("/v1/events?")) {
+          if (url.includes("slow")) {
+            // Keep open until client aborts
+            req.once("close", () => {
+              if (!res.writableEnded) res.end();
+            });
+            return;
+          }
+          if (url.includes("err400")) {
+            res.writeHead(400, { "Content-Type": MEDIA_TYPE_JSON });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "protocol.invalidRequest",
+                  message: "bad topics",
+                  detail: null,
+                },
+              }),
+            );
+            return;
+          }
+          if (url.includes("badct")) {
+            res.writeHead(200, { "Content-Type": "text/plain" });
+            res.end("not sse");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": MEDIA_TYPE_SSE });
+          res.write("data: ok\n\n");
+          res.end();
+          return;
+        }
+        if (url === "/v1/host/shutdown") {
+          res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(JSON.stringify({ stopping: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async (endpoint) => {
+        const client = new L1IpcClient({ endpoint });
+
+        const r1 = await client.uploadFile(
+          Readable.from([Buffer.alloc(0), Buffer.from("hello")]),
+        );
+        expect(r1.cid).toBe("bafy-up");
+
+        const r2 = await client.uploadCar(Buffer.from("car-bytes"));
+        expect(r2.cid).toBe("bafy-up");
+
+        await expect(
+          client.uploadFile(Buffer.from("fail400")),
+        ).rejects.toBeInstanceOf(HostFailureError);
+        await expect(
+          client.uploadFile(Buffer.from("badjson")),
+        ).rejects.toThrow();
+
+        const badSrc = new PassThrough();
+        const upP = client.uploadFile(badSrc);
+        badSrc.emit("error", new Error("stream fail"));
+        await expect(upP).rejects.toThrow(/stream fail/);
+
+        // downloadFile
+        await expect(
+          client.downloadFile({ target: { root: null, path: "/badhdr" } }),
+        ).rejects.toBeInstanceOf(L1IpcError);
+        await expect(
+          client.downloadFile({ target: { root: null, path: "/err404" } }),
+        ).rejects.toBeInstanceOf(HostFailureError);
+        const dl200 = await client.downloadFile({
+          target: { root: null, path: "/ok" },
+        });
+        expect(dl200.status).toBe(200);
+        for await (const _ of dl200.stream) void _;
+        const dl206 = await client.downloadFile({
+          target: { root: null, path: "/ok" },
+          range: { start: 0, end: 1 },
+        });
+        expect(dl206.status).toBe(206);
+        expect(dl206.contentRange).toBe("bytes 0-1/4");
+        for await (const _ of dl206.stream) void _;
+
+        // downloadCar
+        await expect(
+          client.downloadCar({ target: { root: null, path: "/badhdr" } }),
+        ).rejects.toBeInstanceOf(L1IpcError);
+        await expect(
+          client.downloadCar({ target: { root: null, path: "/err404" } }),
+        ).rejects.toBeInstanceOf(HostFailureError);
+        const car = await client.downloadCar({
+          target: { root: null, path: "/ok" },
+        });
+        expect(car.rootCid).toBe("bafyr");
+        for await (const _ of car.stream) void _;
+
+        // openEvents
+        const ab = new AbortController();
+        ab.abort();
+        await expect(
+          client.openEvents({ topics: "*", sessions: "*", signal: ab.signal }),
+        ).rejects.toMatchObject({ code: "ABORTED", statusCode: 499 });
+        await expect(
+          client.openEvents({ topics: "err400", sessions: "*" }),
+        ).rejects.toBeInstanceOf(HostFailureError);
+        await expect(
+          client.openEvents({ topics: "badct", sessions: "*" }),
+        ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+
+        const ev = await client.openEvents({
+          topics: ["content.headChanged"],
+          sessions: ["*"],
+          lastEventId: "b:1",
+        });
+        for await (const _ of ev.bytes) void _;
+        ev.cancel();
+        ev.cancel();
+
+        // openEvents with signal abort after open + mixed string/array topics
+        const evAbort = new AbortController();
+        const ev2 = await client.openEvents({
+          topics: "content.headChanged",
+          sessions: ["*"],
+          signal: evAbort.signal,
+        });
+        evAbort.abort();
+        ev2.cancel();
+
+        // L1IpcClient constructed with stateDir + signal passed to requestJson/upload/download
+        const ac = new AbortController();
+        const byStateDir = new L1IpcClient({
+          stateDir: path.dirname(endpoint),
+          endpointDeps: {
+            platform: "linux",
+            geteuid: () => 1000,
+            pathExists: () => false,
+          },
+        });
+        expect(byStateDir.endpoint).toContain("-host.sock");
+        await client.requestJson("POST", "/v1/host/shutdown", undefined, {
+          signal: ac.signal,
+        });
+        await client.uploadFile(Buffer.from("ok"), { signal: ac.signal });
+        const dlSig = await client.downloadFile({
+          target: { root: null, path: "/ok" },
+          signal: ac.signal,
+        });
+        for await (const _ of dlSig.stream) void _;
+        // openEvents abort before response arrives
+        const slowServerAbort = new AbortController();
+        const slowPromise = client.openEvents({
+          topics: "slow",
+          sessions: "*",
+          signal: slowServerAbort.signal,
+        });
+        slowServerAbort.abort();
+        await expect(slowPromise).rejects.toMatchObject({
+          code: "ABORTED",
+          statusCode: 499,
+        });
+
+        // uploadFile with string chunk + large Readable stream to exercise backpressure drain
+        const rStr = await client.uploadFile(
+          Readable.from(["text-chunk", Buffer.alloc(256 * 1024, 0x78)]),
+        );
+        expect(rStr.cid).toBe("bafy-up");
+
+        // uploadFile to dead socket exercises req error/close without response
+        const deadClient = new L1IpcClient({
+          endpoint: path.join(tmpdir(), `ipab-hc-dead-${randomUUID()}.sock`),
+        });
+        await expect(deadClient.uploadFile(Buffer.from("x"))).rejects.toThrow();
+        await expect(
+          deadClient.downloadFile({ target: { root: null, path: "/x" } }),
+        ).rejects.toThrow();
+        await expect(
+          deadClient.downloadCar({ target: { root: null, path: "/x" } }),
+        ).rejects.toThrow();
+        await expect(
+          deadClient.openEvents({ topics: "*", sessions: "*" }),
+        ).rejects.toThrow();
+      },
+    );
+  });
+});

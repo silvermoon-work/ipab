@@ -30,7 +30,7 @@ import {
   object,
   pathConflictError,
   syntax,
-} from "../src/host-error.js";
+} from "@ipab/host-client";
 import {
   prepareCliAppReference,
   resolveLocalBindingTarget,

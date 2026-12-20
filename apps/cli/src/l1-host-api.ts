@@ -13,7 +13,7 @@ import {
   type HostCallContext,
   type L1HostStatusResponse,
   type OpenBytes,
-} from "./host-api.js";
+} from "@ipab/host-client";
 import {
   openKernelCarWithRange,
   openKernelEventStream,

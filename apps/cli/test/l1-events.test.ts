@@ -2,10 +2,10 @@ import http from "node:http";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { HostFailureError } from "@ipab/host-client";
 import {
   computeSidHash,
   computeStateHash,
-  KernelApiError,
   type KernelClient,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
@@ -230,8 +230,8 @@ describe(
           });
           expect.unreachable("should reject 409");
         } catch (err) {
-          expect(err).toBeInstanceOf(KernelApiError);
-          const apiErr = err as KernelApiError;
+          expect(err).toBeInstanceOf(HostFailureError);
+          const apiErr = err as HostFailureError;
           expect(apiErr.httpStatus).toBe(409);
           expect(apiErr.code).toBe("events.invalidCursor");
           expect(apiErr.detail).toEqual({

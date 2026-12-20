@@ -7,7 +7,7 @@ import {
   rejectBuiltinAppReference,
 } from "./app-reference.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
-import { HostError } from "./host-error.js";
+import { HostError } from "@ipab/host-client";
 import { parseNameReference } from "./name-reference.js";
 
 export interface PreparedCliAppReference {

@@ -11,10 +11,11 @@ import {
   parseValue,
   readBundleConfig,
   readUserConfig,
+  stateLocation,
   updateUserConfigKey,
   validateUserConfig,
   writeUserConfig,
-} from "../src/config.js";
+} from "../src/index.js";
 
 function sha256(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -253,6 +254,60 @@ describe(
         });
         await rm(cfgPath);
         expect(await readBundleConfig(dir)).toEqual({});
+
+        // 9. stateLocation flag / env / XDG / HOME / USERPROFILE / homedir fallbacks
+        expect(() =>
+          stateLocation({ json: false, stateDir: "   " }, {}),
+        ).toThrow(/nonempty/i);
+        expect(stateLocation({ json: false, stateDir: dir }, {}).source).toBe(
+          "flag",
+        );
+        expect(
+          stateLocation({ json: false }, { IPAB_STATE_DIR: dir }).source,
+        ).toBe("env");
+        expect(
+          stateLocation(
+            { json: false },
+            { XDG_DATA_HOME: "/tmp/xdg", HOME: "/tmp/home" },
+          ).source,
+        ).toBe("default");
+        expect(
+          stateLocation({ json: false }, { USERPROFILE: "/tmp/profile" })
+            .source,
+        ).toBe("default");
+        expect(stateLocation({ json: false }, {}).source).toBe("default");
+
+        // 10. effectiveConfig with env override and user override
+        const eff = effectiveConfig(
+          { "gateway.enabled": true },
+          { json: false, stateDir: dir },
+          { IPAB_BUNDLE_OUTPUT_DIR: "env-out" },
+        );
+        expect(eff.find((i) => i.key === "bundle.outputDir")).toMatchObject({
+          value: "env-out",
+          source: "env",
+        });
+        expect(eff.find((i) => i.key === "gateway.enabled")).toMatchObject({
+          value: true,
+          source: "user",
+        });
+
+        // 12. configKey unknown key throws syntax error
+        expect(() => configKey("unknown.key")).toThrow(
+          /Unknown configuration key/,
+        );
+        await mkdir(cfgPath);
+        await expect(
+          writeUserConfig(dir, { "gateway.enabled": false }),
+        ).rejects.toThrow();
+        // Also verify readBundleConfig / readUserConfig / diagnoseUserConfig on EISDIR
+        await expect(readBundleConfig(dir)).rejects.toMatchObject({
+          code: "CONFIG_IO",
+        });
+        expect((await diagnoseUserConfig(dir)).ok).toBe(false);
+        await expect(
+          updateUserConfigKey(dir, "gateway.enabled", false),
+        ).rejects.toMatchObject({ code: "CONFIG_IO" });
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

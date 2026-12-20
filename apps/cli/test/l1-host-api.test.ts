@@ -5,7 +5,7 @@ import {
   type KernelClient,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
-import { HostApiError, type HostCallContext } from "../src/host-api.js";
+import { HostApiError, type HostCallContext } from "@ipab/host-client";
 import {
   ActivityManagerError,
   type L1ActivityManager,

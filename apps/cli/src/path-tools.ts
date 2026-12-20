@@ -2,7 +2,7 @@ import { lstat } from "node:fs/promises";
 import { win32 } from "node:path";
 import { safePath } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
-import { HostError, syntax } from "./host-error.js";
+import { HostError, syntax } from "@ipab/host-client";
 
 export const BINARY_SNIFF_BYTES = 8 * 1024;
 

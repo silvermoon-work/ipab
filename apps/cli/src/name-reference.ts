@@ -1,5 +1,5 @@
 import { isBuiltinReference } from "./builtin-uri.js";
-import { syntax } from "./host-error.js";
+import { syntax } from "@ipab/host-client";
 import { relativePath } from "./path-tools.js";
 
 export function formalName(name: string): string {

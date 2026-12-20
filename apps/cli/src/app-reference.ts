@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import { CID } from "multiformats/cid";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
-import { HostError, syntax } from "./host-error.js";
+import { HostError, syntax } from "@ipab/host-client";
 import { parseNameReference } from "./name-reference.js";
 
 const APP_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;

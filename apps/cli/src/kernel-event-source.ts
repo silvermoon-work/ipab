@@ -12,7 +12,7 @@ import {
   type CarRead,
   type EventFilter,
   type OpenBytes,
-} from "./host-api.js";
+} from "@ipab/host-client";
 
 export const DEFAULT_SSE_HANDSHAKE_TIMEOUT_MS = 5_000;
 

@@ -4,8 +4,8 @@ import {
   TOP_LEVEL_GROUPS,
   TOP_LEVEL_LEAVES,
 } from "../cli-spec.js";
-import { configKey, parseValue, type GlobalOptions } from "../config.js";
-import { syntax } from "../host-error.js";
+import { configKey, parseValue, type GlobalOptions } from "@ipab/host-client";
+import { syntax } from "@ipab/host-client";
 import { exactCid } from "../path-tools.js";
 import { validateRemoteName } from "../workbench-client.js";
 import { help } from "./format.js";

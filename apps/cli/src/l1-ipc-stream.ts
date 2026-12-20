@@ -1,36 +1,29 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
-  KernelApiError,
+  HostApiError,
+  isHostFailureError,
+  L1IpcError,
+  MAX_IPC_BODY_BYTES,
+  MEDIA_TYPE_CAR_V1,
+  MEDIA_TYPE_JSON,
+  MEDIA_TYPE_OCTET_STREAM,
+  MEDIA_TYPE_SSE,
+  type OpenBytes,
+} from "@ipab/host-client";
+import {
   KernelProtocolError,
   parseStrictJson,
   type Target,
 } from "@ipab/kernel-client";
-import { HostApiError, type OpenBytes } from "./host-api.js";
 
-export const MAX_IPC_BODY_BYTES = 2 * 1024 * 1024;
-export const MEDIA_TYPE_JSON = "application/json";
-export const MEDIA_TYPE_OCTET_STREAM = "application/octet-stream";
-export const MEDIA_TYPE_CAR_V1 = "application/vnd.ipld.car; version=1";
-export const MEDIA_TYPE_SSE = "text/event-stream";
-
-export class L1IpcError extends Error {
-  readonly code: string;
-  readonly statusCode: number;
-  readonly details: Record<string, unknown> | undefined;
-
-  constructor(
-    code: string,
-    message: string,
-    statusCode = 500,
-    details?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "L1IpcError";
-    this.code = code;
-    this.statusCode = statusCode;
-    this.details = details;
-  }
-}
+export {
+  L1IpcError,
+  MAX_IPC_BODY_BYTES,
+  MEDIA_TYPE_CAR_V1,
+  MEDIA_TYPE_JSON,
+  MEDIA_TYPE_OCTET_STREAM,
+  MEDIA_TYPE_SSE,
+};
 
 interface ActiveEntry {
   readonly controller: AbortController;
@@ -296,7 +289,7 @@ export function sendHostError(res: ServerResponse, err: unknown): void {
     res.destroy();
     return;
   }
-  if (err instanceof KernelApiError) {
+  if (isHostFailureError(err)) {
     const extraHeaders: Record<string, string> = {};
     if (err.allow) {
       extraHeaders.Allow = err.allow;

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { HostError, syntax } from "../host-error.js";
+import { HostError, syntax } from "@ipab/host-client";
 import { appInspect, bindingResolve } from "../kernel-content.js";
 import { L1Host } from "../l1-host.js";
 import { runL1McpStdio } from "../l1-mcp.js";

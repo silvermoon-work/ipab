@@ -8,6 +8,7 @@ import {
   KernelApiError,
   type KernelClient,
 } from "@ipab/kernel-client";
+import { HostFailureError } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
 import {
@@ -404,8 +405,8 @@ describe(
           await wb.content.commit(batchReq);
           expect.unreachable("should throw KernelApiError");
         } catch (err) {
-          expect(err).toBeInstanceOf(KernelApiError);
-          const kErr = err as KernelApiError;
+          expect(err).toBeInstanceOf(HostFailureError);
+          const kErr = err as HostFailureError;
           expect(kErr.code).toBe("content.pathConflict");
           expect(kErr.httpStatus).toBe(409);
           expect(kErr.detail).toEqual({ kind: "path", index: 1, actual: null });

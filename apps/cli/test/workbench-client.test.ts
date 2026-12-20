@@ -5,7 +5,7 @@ import path from "node:path";
 import { KernelApiError } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import { parse, runCli, type IO } from "../src/cli.js";
-import { HostError } from "../src/host-error.js";
+import { HostError } from "@ipab/host-client";
 import { L1IpcError, type L1IpcClient } from "../src/l1-ipc.js";
 import {
   createL1WorkbenchClient,

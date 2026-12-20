@@ -1,17 +1,19 @@
 import { readFile } from "node:fs/promises";
-import { KernelApiError } from "@ipab/kernel-client";
-import { stateLocation } from "./config.js";
-import { HostError, object } from "./host-error.js";
-import type { DeriveL1EndpointDeps } from "./l1-endpoint.js";
-import { L1IpcError, type L1IpcClient } from "./l1-ipc.js";
 import {
   createL1WorkbenchClient,
-  withWorkbench as defaultWithWorkbench,
+  HostError,
+  isHostFailureError,
+  L1IpcError,
+  object,
+  stateLocation,
+  type DeriveL1EndpointDeps,
+  type L1IpcClient,
   type WorkbenchClient,
   type WorkbenchConnectionOptions,
   type WorkbenchMode,
   type WorkbenchTarget,
-} from "./workbench-client.js";
+} from "@ipab/host-client";
+import { withWorkbench as defaultWithWorkbench } from "./workbench-client.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
 import type { CliCommandContext } from "./cli/context.js";
 import { runDirectCommand } from "./cli/direct-commands.js";
@@ -160,7 +162,7 @@ async function performCli(
 
     throw new HostError(`Unhandled command "${parsed.path}".`);
   } catch (cause) {
-    if (cause instanceof KernelApiError) {
+    if (isHostFailureError(cause)) {
       if (jsonOutput) {
         io.out(
           JSON.stringify({

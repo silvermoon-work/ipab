@@ -7,12 +7,17 @@ import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { KernelApiError } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
-import { stateLocation, writeUserConfig } from "../src/config.js";
+import {
+  HostApiError,
+  HostFailureError,
+  stateLocation,
+  writeUserConfig,
+  type HostApi,
+} from "@ipab/host-client";
 import {
   GatewayLifecycle,
   type GatewayController,
 } from "../src/gateway-controller.js";
-import { HostApiError, type HostApi } from "../src/host-api.js";
 import {
   openKernelCarWithRange,
   openKernelEventStream,
@@ -1024,10 +1029,10 @@ describe(
           );
           expect(rOk.cid).toBe("bafy-up");
 
-          // uploadFile 400 KernelApiError
+          // uploadFile 400 HostFailureError
           await expect(
             client.uploadFile(Buffer.from("fail400")),
-          ).rejects.toBeInstanceOf(KernelApiError);
+          ).rejects.toBeInstanceOf(HostFailureError);
 
           // uploadFile with failing Readable stream
           const errStream = new PassThrough();
@@ -1036,13 +1041,13 @@ describe(
           await expect(upPromise).rejects.toThrow(/source boom/);
           await new Promise((r) => setTimeout(r, 20));
 
-          // downloadFile: bad headers 502, 404 KernelApiError, valid 200
+          // downloadFile: bad headers 502, 404 HostFailureError, valid 200
           await expect(
             client.downloadFile({ target: { root: null, path: "/badhdr" } }),
           ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
           await expect(
             client.downloadFile({ target: { root: null, path: "/err404" } }),
-          ).rejects.toBeInstanceOf(KernelApiError);
+          ).rejects.toBeInstanceOf(HostFailureError);
           const dlFile = await client.downloadFile({
             target: { root: null, path: "/ok" },
           });
@@ -1051,13 +1056,13 @@ describe(
             void _chunk;
           }
 
-          // downloadCar: bad headers 502, 404 KernelApiError, valid 200
+          // downloadCar: bad headers 502, 404 HostFailureError, valid 200
           await expect(
             client.downloadCar({ target: { root: null, path: "/badhdr" } }),
           ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
           await expect(
             client.downloadCar({ target: { root: null, path: "/err404" } }),
-          ).rejects.toBeInstanceOf(KernelApiError);
+          ).rejects.toBeInstanceOf(HostFailureError);
           const dlCar = await client.downloadCar({
             target: { root: null, path: "/ok" },
           });
@@ -1066,7 +1071,7 @@ describe(
             void _chunk;
           }
 
-          // openEvents: pre-aborted, 400 KernelApiError, bad content-type 502, valid with lastEventId & array topics
+          // openEvents: pre-aborted, 400 HostFailureError, bad content-type 502, valid with lastEventId & array topics
           const ab = new AbortController();
           ab.abort();
           await expect(
@@ -1078,7 +1083,7 @@ describe(
           ).rejects.toMatchObject({ code: "ABORTED", statusCode: 499 });
           await expect(
             client.openEvents({ topics: "err400", sessions: "*" }),
-          ).rejects.toBeInstanceOf(KernelApiError);
+          ).rejects.toBeInstanceOf(HostFailureError);
           await expect(
             client.openEvents({ topics: "badct", sessions: "*" }),
           ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });

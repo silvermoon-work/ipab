@@ -1,0 +1,62 @@
+{
+  "name": "@ipab/host-client",
+  "version": "0.2.0-rc.0",
+  "private": false,
+  "description": "Zero-dependency local IPC client, Host API contracts, endpoint derivation, and configuration utilities for IPAB L1 hosts.",
+  "keywords": [
+    "ipab",
+    "host",
+    "client",
+    "ipc",
+    "workbench",
+    "artifact"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "files": [
+    "dist",
+    "src"
+  ],
+  "homepage": "https://github.com/silvermoon-work/ipab#readme",
+  "bugs": {
+    "url": "https://github.com/silvermoon-work/ipab/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/silvermoon-work/ipab.git",
+    "directory": "packages/host-client"
+  },
+  "scripts": {
+    "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml",
+    "build": "tsc --project tsconfig.build.json",
+    "lint-package": "publint --strict",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
+    "test": "vitest run --root . --config ../../vitest.config.ts",
+    "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
+    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

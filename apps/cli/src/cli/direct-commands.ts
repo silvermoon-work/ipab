@@ -9,8 +9,8 @@ import {
   readBundleConfig,
   readUserConfig,
   updateUserConfigKey,
-} from "../config.js";
-import { HostError } from "../host-error.js";
+} from "@ipab/host-client";
+import { HostError } from "@ipab/host-client";
 import {
   bundleImportKernel,
   bundleInspectKernel,

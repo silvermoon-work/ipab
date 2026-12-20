@@ -1,4 +1,4 @@
-import { defaults, diagnoseUserConfig } from "./config.js";
+import { defaults, diagnoseUserConfig } from "@ipab/host-client";
 
 export type GatewayState = "disabled" | "unavailable";
 

@@ -12,7 +12,6 @@ import {
 import { CarBlockIterator } from "@ipld/car/iterator";
 import * as dagPb from "@ipld/dag-pb";
 import {
-  KernelApiError,
   type Availability,
   type ByteRange,
   type Condition,
@@ -54,7 +53,7 @@ import {
   readDiscoveryDeclaration,
   type AppStaticDiscovery,
 } from "./app-discovery.js";
-import { HostError, syntax } from "./host-error.js";
+import { HostError, isHostFailureError, syntax } from "@ipab/host-client";
 import {
   ensureKernel,
   type EnsureKernelOptions,
@@ -220,7 +219,7 @@ export interface KernelBindingResolution {
 
 export function mapKernelError(cause: unknown, context?: string): never {
   if (cause instanceof HostError) throw cause;
-  if (cause instanceof KernelApiError) {
+  if (isHostFailureError(cause)) {
     const prefix = context ? `${context}: ` : "";
     const meta: Record<string, unknown> = {
       status: cause.httpStatus,

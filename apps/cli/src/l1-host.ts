@@ -1,10 +1,14 @@
+import {
+  isL1TransportUnavailableError,
+  resolveKernelStateDir,
+  type HostApi,
+  type L1HostStatusResponse,
+} from "@ipab/host-client";
 import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
 import {
   GatewayLifecycle,
   type GatewayLifecycleOptions,
 } from "./gateway-controller.js";
-import type { HostApi, L1HostStatusResponse } from "./host-api.js";
-import { resolveKernelStateDir } from "./kernel-host.js";
 import {
   L1ActivityManager,
   type L1ActivityManagerOptions,
@@ -18,7 +22,7 @@ import {
 } from "./l1-endpoint.js";
 import { L1HandoffNoteService } from "./l1-handoff-note.js";
 import { createL1HostApi } from "./l1-host-api.js";
-import { L1IpcClient, L1IpcError, L1IpcServer } from "./l1-ipc.js";
+import { L1IpcClient, L1IpcServer } from "./l1-ipc.js";
 import { L1Reconciler, parseCursor } from "./l1-reconciler.js";
 import { L1ServiceManager } from "./l1-service-manager.js";
 import { getL1StorePath, L1Store, type RunRecord } from "./l1-store.js";
@@ -700,17 +704,7 @@ export class L1Host {
  * on the target UDS / Windows Named Pipe endpoint (`ENOENT` / `ECONNREFUSED`).
  * Never returns true for protocol/business errors (`L1IpcError`).
  */
-export function isL1TransportUnavailableError(err: unknown): boolean {
-  if (err instanceof L1IpcError) return false;
-  if (!err || typeof err !== "object") return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "ENOENT" || code === "ECONNREFUSED") return true;
-  const cause = (err as { cause?: unknown }).cause;
-  if (cause && cause !== err) {
-    return isL1TransportUnavailableError(cause);
-  }
-  return false;
-}
+export { isL1TransportUnavailableError };
 
 /**
  * Connect to an already-running L1 host over UDS / Named Pipe, or start an on-demand in-process L1Host

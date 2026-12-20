@@ -10,7 +10,7 @@ import type {
   TrustInstallRequest,
   TrustListRequest,
 } from "@ipab/kernel-client";
-import type { HostApi, HostCallContext } from "./host-api.js";
+import type { HostApi, HostCallContext } from "@ipab/host-client";
 import type { OpenActivityInput } from "./l1-activity-manager.js";
 import {
   assertMediaType,

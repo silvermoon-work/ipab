@@ -4,7 +4,7 @@ export {
   pathConflictError,
   syntax,
   type PathConflictDetailEntry,
-} from "./host-error.js";
+} from "@ipab/host-client";
 
 function isContentBundleError(
   error: unknown,

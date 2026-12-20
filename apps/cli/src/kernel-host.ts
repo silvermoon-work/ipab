@@ -7,6 +7,7 @@ import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { resolveKernelStateDir } from "@ipab/host-client";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   KernelClient,
@@ -85,15 +86,7 @@ export function formatKernelPidFilename(pid: number): string {
   return `l1-kernel-${String(pid)}.pid`;
 }
 
-export function resolveKernelStateDir(stateDir: string): string {
-  if (stateDir.trim().length === 0) {
-    throw new Error("State directory path must not be empty.");
-  }
-  if (stateDir.includes("\0")) {
-    throw new Error("State directory path must not contain NUL bytes.");
-  }
-  return path.resolve(stateDir);
-}
+export { resolveKernelStateDir };
 
 export function persistKernelPidFile(
   stateDir: string,

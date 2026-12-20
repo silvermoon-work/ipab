@@ -1,4 +1,6 @@
 import type {
+  ActivityView,
+  AttachmentRecord,
   Authority,
   Availability,
   Change,
@@ -9,38 +11,30 @@ import type {
   ContentProbeRequest,
   Cursor,
   Evidence,
+  GatewayStatus,
+  HandoffNoteCurrent,
+  HandoffNoteHistoryEntry,
+  HandoffNoteSetResult,
   Head,
   Inspection,
   KernelInfo,
+  L1WatchdogStatus,
   LogWindow,
+  OpenActivityInput,
+  OpenActivityResult,
   Page,
   Payload,
   Receipt,
+  RegisterServiceInput,
+  ServiceView,
   Target,
   TrustApplyRequest,
   TrustApplyResponse,
   TrustInstallRequest,
   TrustListRequest,
-  Verdict,
-} from "@ipab/kernel-client";
-import type { GatewayStatus } from "./gateway-controller.js";
-import type {
-  ActivityView,
-  OpenActivityInput,
-  OpenActivityResult,
-} from "./l1-activity-manager.js";
-import type {
-  HandoffNoteCurrent,
-  HandoffNoteHistoryEntry,
-  HandoffNoteSetResult,
-} from "./l1-handoff-note.js";
-import type {
-  RegisterServiceInput,
-  ServiceView,
   UpdateServiceInput,
-} from "./l1-service-manager.js";
-import type { AttachmentRecord } from "./l1-store.js";
-import type { L1WatchdogStatus } from "./l1-watchdog.js";
+  Verdict,
+} from "./host-types.js";
 
 export type HostCallSource = "local";
 

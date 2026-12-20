@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { KernelApiError, SseFrameParser } from "@ipab/kernel-client";
+import { HostFailureError } from "@ipab/host-client";
+import { SseFrameParser } from "@ipab/kernel-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
@@ -267,10 +268,10 @@ describe(
             });
             expect.unreachable("should fail with headConflict");
           } catch (err) {
-            expect(err).toBeInstanceOf(KernelApiError);
-            expect((err as KernelApiError).code).toBe("content.headConflict");
-            expect((err as KernelApiError).httpStatus).toBe(409);
-            expect((err as KernelApiError).detail?.kind).toBe("head");
+            expect(err).toBeInstanceOf(HostFailureError);
+            expect((err as HostFailureError).code).toBe("content.headConflict");
+            expect((err as HostFailureError).httpStatus).toBe(409);
+            expect((err as HostFailureError).detail?.kind).toBe("head");
           }
 
           // Dual-condition with expectedHead=null succeeds even after /other write
@@ -314,8 +315,8 @@ describe(
             });
             expect.unreachable("should fail with pathConflict at index 1");
           } catch (err) {
-            expect(err).toBeInstanceOf(KernelApiError);
-            const kErr = err as KernelApiError;
+            expect(err).toBeInstanceOf(HostFailureError);
+            const kErr = err as HostFailureError;
             expect(kErr.code).toBe("content.pathConflict");
             expect(kErr.httpStatus).toBe(409);
             expect(kErr.detail).toEqual({

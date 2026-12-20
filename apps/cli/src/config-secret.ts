@@ -1,4 +1,4 @@
-import { syntax } from "./host-error.js";
+import { syntax } from "@ipab/host-client";
 
 export async function readSecretStream(
   input: AsyncIterable<string>,

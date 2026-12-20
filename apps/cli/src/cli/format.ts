@@ -2,7 +2,7 @@ import { createInterface } from "node:readline/promises";
 import stringWidth from "string-width";
 import { renderHelp } from "../cli-spec.js";
 import { readSecretStream } from "../config-secret.js";
-import { syntax } from "../host-error.js";
+import { syntax } from "@ipab/host-client";
 
 export interface IO {
   out(text: string): void;

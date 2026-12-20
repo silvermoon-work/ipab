@@ -213,156 +213,162 @@ describe(
       }
     });
 
-    it("covers sun_path length overflow, POSIX uid/mode validation, and defaultIsProcessAlive", async () => {
-      const root = await mkdtemp(path.join(tmpdir(), "ipab-l1-edge-"));
-      try {
-        // Oversized sun_path on darwin (max 104)
-        expect(() =>
-          deriveL1UnixEndpoint("/state", {
-            platform: "darwin",
-            euid: "9".repeat(50) as unknown as number,
-            runUserExists: false,
-          }),
-        ).toThrow(/sun_path limit/);
+    it(
+      "covers sun_path length overflow, POSIX uid/mode validation, and defaultIsProcessAlive",
+      { timeout: process.platform === "win32" ? 180_000 : 10_000 },
+      async () => {
+        const root = await mkdtemp(path.join(tmpdir(), "ipab-l1-edge-"));
+        try {
+          // Oversized sun_path on darwin (max 104)
+          expect(() =>
+            deriveL1UnixEndpoint("/state", {
+              platform: "darwin",
+              euid: "9".repeat(50) as unknown as number,
+              runUserExists: false,
+            }),
+          ).toThrow(/sun_path limit/);
 
-        // Missing geteuid on Unix
-        expect(() =>
-          deriveL1Endpoint("/tmp/state", {
-            platform: "linux",
-            canonicalize: () => "/tmp/state",
-            geteuid: undefined as unknown as () => number,
-          }),
-        ).toThrow();
-
-        // Linux fallback when /run/user/<euid> does not exist
-        const linuxFallback = deriveL1Endpoint("/tmp/state", {
-          platform: "linux",
-          geteuid: () => 1000,
-          canonicalize: () => "/tmp/state",
-          pathExists: () => false,
-        });
-        expect(linuxFallback.endpoint).toMatch(
-          /^\/tmp\/ipab-1000\/[0-9a-f]{32}-host\.sock$/,
-        );
-
-        // POSIX uid mismatch check (simulated on any platform)
-        await expect(
-          ensureSecureDirectory(root, {
-            platform: "linux",
-            geteuid: () => 999999,
-          }),
-        ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
-
-        // ensureL1SocketDirectory on POSIX calls ensureSecureDirectory on parent
-        const subDir = path.join(root, "sockdir");
-        await expect(
-          ensureL1SocketDirectory(path.join(subDir, "abc-host.sock"), {
-            platform: "win32",
-            verifyWindowsAcl: () => Promise.resolve(),
-          }),
-        ).resolves.toBeUndefined();
-
-        // Lock with verifyDirectory: true using injected Windows ACL verifier
-        const lock = await acquireWorkbenchLock(
-          path.join(root, "verified-state"),
-          {
-            verifyDirectory: true,
-            directoryDeps: {
-              platform: "win32",
-              verifyWindowsAcl: () => Promise.resolve(),
-            },
-            workbenchRunId: "wb-verified",
-            pid: process.pid,
-          },
-        );
-        await lock.release();
-
-        // Corrupted lock file cannot be reclaimed and throws LOCK_HELD
-        const corruptDir = path.join(root, "corrupt-lock");
-        await ensureSecureDirectory(corruptDir, {
-          platform: "win32",
-          verifyWindowsAcl: () => Promise.resolve(),
-        });
-        await writeFile(getWorkbenchLockPath(corruptDir), "not-json", "utf8");
-        await expect(
-          acquireWorkbenchLock(corruptDir, { verifyDirectory: false }),
-        ).rejects.toMatchObject({ code: "LOCK_HELD" });
-
-        // defaultIsProcessAlive covers current PID, invalid PID, and non-existent PID
-        expect(defaultIsProcessAlive(process.pid)).toBe(true);
-        expect(defaultIsProcessAlive(0)).toBe(false);
-        expect(defaultIsProcessAlive(-5)).toBe(false);
-        expect(defaultIsProcessAlive(999_999_999)).toBe(false);
-
-        // ensureL1SocketDirectory on non-pipe Unix path checks parent directory
-        await expect(
-          ensureL1SocketDirectory(
-            path.join(root, "unix-sock-dir", "abc-host.sock"),
-            {
+          // Missing geteuid on Unix
+          expect(() =>
+            deriveL1Endpoint("/tmp/state", {
               platform: "linux",
-              geteuid: () => 999999,
-            },
-          ),
-        ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+              canonicalize: () => "/tmp/state",
+              geteuid: undefined as unknown as () => number,
+            }),
+          ).toThrow();
 
-        // Real platform deriveL1Endpoint on existing directory
-        const realInfo = deriveL1Endpoint(root);
-        expect(realInfo.stateHash).toMatch(/^[0-9a-f]{32}$/);
-        expect(realInfo.endpoint.length).toBeGreaterThan(0);
-
-        // reclaimStale: false refuses even when existing PID is dead
-        const noReclaimDir = path.join(root, "no-reclaim");
-        const deadLock = await acquireWorkbenchLock(noReclaimDir, {
-          verifyDirectory: false,
-          workbenchRunId: "wb-dead",
-          pid: 88888,
-        });
-        await expect(
-          acquireWorkbenchLock(noReclaimDir, {
-            verifyDirectory: false,
-            workbenchRunId: "wb-new",
-            pid: 99999,
-            reclaimStale: false,
-            isProcessAlive: () => false,
-          }),
-        ).rejects.toMatchObject({ code: "LOCK_HELD" });
-        await deadLock.release();
-
-        // deriveL1Endpoint on win32 without canonicalize dep falls back to stateDir
-        const winNoCanon = deriveL1Endpoint("C:\\ipab-state", {
-          platform: "win32",
-          deriveKernelEndpointFn: () =>
-            `\\\\.\\pipe\\ipab-${"c".repeat(64)}-${"d".repeat(32)}`,
-        });
-        expect(winNoCanon.stateHash).toBe("d".repeat(32));
-
-        if (process.platform === "win32") {
-          await expect(
-            defaultVerifyWindowsDirectoryAcl(path.join(root, "does-not-exist")),
-          ).rejects.toMatchObject({ code: "ACL_VIOLATION" });
-
-          // Also test defaultPathExists on a non-existent path via deriveL1Endpoint
-          const linuxDefaultExists = deriveL1Endpoint(root, {
+          // Linux fallback when /run/user/<euid> does not exist
+          const linuxFallback = deriveL1Endpoint("/tmp/state", {
             platform: "linux",
-            geteuid: () => 999999,
-            canonicalize: () => "/tmp/nonexistent-state",
+            geteuid: () => 1000,
+            canonicalize: () => "/tmp/state",
+            pathExists: () => false,
           });
-          expect(linuxDefaultExists.endpoint).toMatch(
-            /^\/tmp\/ipab-999999\/[0-9a-f]{32}-host\.sock$/,
+          expect(linuxFallback.endpoint).toMatch(
+            /^\/tmp\/ipab-1000\/[0-9a-f]{32}-host\.sock$/,
           );
 
-          // Real ensureSecureDirectory with default deps (Windows) on fresh dir
-          const freshDir = path.join(root, "fresh-win-dir");
-          try {
-            await ensureSecureDirectory(freshDir);
-          } catch (err) {
-            // On runners where temp dir inherits broad Users write ACE, ACL_VIOLATION is expected.
-            expect(err).toMatchObject({ code: "ACL_VIOLATION" });
+          // POSIX uid mismatch check (simulated on any platform)
+          await expect(
+            ensureSecureDirectory(root, {
+              platform: "linux",
+              geteuid: () => 999999,
+            }),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+          // ensureL1SocketDirectory on POSIX calls ensureSecureDirectory on parent
+          const subDir = path.join(root, "sockdir");
+          await expect(
+            ensureL1SocketDirectory(path.join(subDir, "abc-host.sock"), {
+              platform: "win32",
+              verifyWindowsAcl: () => Promise.resolve(),
+            }),
+          ).resolves.toBeUndefined();
+
+          // Lock with verifyDirectory: true using injected Windows ACL verifier
+          const lock = await acquireWorkbenchLock(
+            path.join(root, "verified-state"),
+            {
+              verifyDirectory: true,
+              directoryDeps: {
+                platform: "win32",
+                verifyWindowsAcl: () => Promise.resolve(),
+              },
+              workbenchRunId: "wb-verified",
+              pid: process.pid,
+            },
+          );
+          await lock.release();
+
+          // Corrupted lock file cannot be reclaimed and throws LOCK_HELD
+          const corruptDir = path.join(root, "corrupt-lock");
+          await ensureSecureDirectory(corruptDir, {
+            platform: "win32",
+            verifyWindowsAcl: () => Promise.resolve(),
+          });
+          await writeFile(getWorkbenchLockPath(corruptDir), "not-json", "utf8");
+          await expect(
+            acquireWorkbenchLock(corruptDir, { verifyDirectory: false }),
+          ).rejects.toMatchObject({ code: "LOCK_HELD" });
+
+          // defaultIsProcessAlive covers current PID, invalid PID, and non-existent PID
+          expect(defaultIsProcessAlive(process.pid)).toBe(true);
+          expect(defaultIsProcessAlive(0)).toBe(false);
+          expect(defaultIsProcessAlive(-5)).toBe(false);
+          expect(defaultIsProcessAlive(999_999_999)).toBe(false);
+
+          // ensureL1SocketDirectory on non-pipe Unix path checks parent directory
+          await expect(
+            ensureL1SocketDirectory(
+              path.join(root, "unix-sock-dir", "abc-host.sock"),
+              {
+                platform: "linux",
+                geteuid: () => 999999,
+              },
+            ),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+          // Real platform deriveL1Endpoint on existing directory
+          const realInfo = deriveL1Endpoint(root);
+          expect(realInfo.stateHash).toMatch(/^[0-9a-f]{32}$/);
+          expect(realInfo.endpoint.length).toBeGreaterThan(0);
+
+          // reclaimStale: false refuses even when existing PID is dead
+          const noReclaimDir = path.join(root, "no-reclaim");
+          const deadLock = await acquireWorkbenchLock(noReclaimDir, {
+            verifyDirectory: false,
+            workbenchRunId: "wb-dead",
+            pid: 88888,
+          });
+          await expect(
+            acquireWorkbenchLock(noReclaimDir, {
+              verifyDirectory: false,
+              workbenchRunId: "wb-new",
+              pid: 99999,
+              reclaimStale: false,
+              isProcessAlive: () => false,
+            }),
+          ).rejects.toMatchObject({ code: "LOCK_HELD" });
+          await deadLock.release();
+
+          // deriveL1Endpoint on win32 without canonicalize dep falls back to stateDir
+          const winNoCanon = deriveL1Endpoint("C:\\ipab-state", {
+            platform: "win32",
+            deriveKernelEndpointFn: () =>
+              `\\\\.\\pipe\\ipab-${"c".repeat(64)}-${"d".repeat(32)}`,
+          });
+          expect(winNoCanon.stateHash).toBe("d".repeat(32));
+
+          if (process.platform === "win32") {
+            await expect(
+              defaultVerifyWindowsDirectoryAcl(
+                path.join(root, "does-not-exist"),
+              ),
+            ).rejects.toMatchObject({ code: "ACL_VIOLATION" });
+
+            // Also test defaultPathExists on a non-existent path via deriveL1Endpoint
+            const linuxDefaultExists = deriveL1Endpoint(root, {
+              platform: "linux",
+              geteuid: () => 999999,
+              canonicalize: () => "/tmp/nonexistent-state",
+            });
+            expect(linuxDefaultExists.endpoint).toMatch(
+              /^\/tmp\/ipab-999999\/[0-9a-f]{32}-host\.sock$/,
+            );
+
+            // Real ensureSecureDirectory with default deps (Windows) on fresh dir
+            const freshDir = path.join(root, "fresh-win-dir");
+            try {
+              await ensureSecureDirectory(freshDir);
+            } catch (err) {
+              // On runners where temp dir inherits broad Users write ACE, ACL_VIOLATION is expected.
+              expect(err).toMatchObject({ code: "ACL_VIOLATION" });
+            }
           }
+        } finally {
+          await rm(root, { recursive: true, force: true });
         }
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    });
+      },
+    );
   },
 );

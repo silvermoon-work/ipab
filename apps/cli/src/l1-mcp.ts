@@ -4,6 +4,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { KernelClient } from "@ipab/kernel-client";
 import { z } from "zod";
 import { fsLs, fsStat, parseKernelTarget } from "./kernel-content.js";
+import type { DeriveL1EndpointDeps } from "./l1-endpoint.js";
 import { withL1HostClient } from "./l1-host.js";
 import type { L1IpcClient } from "./l1-ipc.js";
 
@@ -279,6 +280,7 @@ export function createL1McpServer(
 export async function runL1McpStdio(options: {
   readonly stateDir: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly endpointDeps?: DeriveL1EndpointDeps;
   readonly withKernel?: <T>(
     fn: (client: KernelClient) => Promise<T>,
   ) => Promise<T>;
@@ -288,6 +290,7 @@ export async function runL1McpStdio(options: {
     {
       stateDir: options.stateDir,
       ...(options.env ? { env: options.env } : {}),
+      ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
     },
     async (l1Client) => {
       const server = createL1McpServer({

@@ -16,6 +16,7 @@ import {
 import {
   acquireWorkbenchLock,
   deriveL1Endpoint,
+  type DeriveL1EndpointDeps,
   type L1EndpointInfo,
   type WorkbenchLockHandle,
 } from "./l1-endpoint.js";
@@ -54,6 +55,7 @@ export interface L1HostOptions {
   readonly verifyDirectory?: boolean;
   readonly maintenanceIntervalMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
+  readonly endpointDeps?: DeriveL1EndpointDeps;
 }
 
 function reqStr(body: Record<string, unknown>, field: string): string {
@@ -234,7 +236,10 @@ export class L1Host {
       const store = new L1Store(getL1StorePath(this.stateDir));
       this.store = store;
 
-      const endpointInfo = deriveL1Endpoint(this.stateDir);
+      const endpointInfo = deriveL1Endpoint(
+        this.stateDir,
+        this.options.endpointDeps,
+      );
       this.endpointInfo = endpointInfo;
 
       const watchdog = new L1KernelWatchdog({
@@ -710,7 +715,10 @@ export async function withL1HostClient<T>(
   options: L1HostOptions,
   fn: (client: L1IpcClient) => Promise<T>,
 ): Promise<T> {
-  const existingClient = new L1IpcClient({ stateDir: options.stateDir });
+  const existingClient = new L1IpcClient({
+    stateDir: options.stateDir,
+    ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
+  });
   try {
     await existingClient.hostStatus({ signal: AbortSignal.timeout(1_500) });
     return await fn(existingClient);

@@ -181,7 +181,7 @@ export function deriveL1Endpoint(
   }
 
   const canonicalDir = (deps.canonicalize ?? canonicalizeStateDir)(stateDir);
-  const geteuid = deps.geteuid ?? process.geteuid;
+  const geteuid = "geteuid" in deps ? deps.geteuid : process.geteuid;
   if (typeof geteuid !== "function") {
     throw new L1EndpointError(
       "INVALID_PATH",

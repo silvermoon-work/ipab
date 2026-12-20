@@ -1,11 +1,18 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { KernelClient } from "@ipab/kernel-client";
+import {
+  computeSidHash,
+  computeStateHash,
+  type KernelClient,
+} from "@ipab/kernel-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it, vi } from "vitest";
-import { deriveL1Endpoint } from "../src/l1-endpoint.js";
+import {
+  deriveL1Endpoint,
+  type DeriveL1EndpointDeps,
+} from "../src/l1-endpoint.js";
 import { L1IpcError, L1IpcServer, type L1IpcClient } from "../src/l1-ipc.js";
 import { createL1McpServer, runL1McpStdio } from "../src/l1-mcp.js";
 
@@ -411,7 +418,15 @@ describe(
 
     it("runs runL1McpStdio against an existing L1 IPC server and exits cleanly when transport closes", async () => {
       const stateDir = await mkdtemp(path.join(tmpdir(), "ipab-l1-mcp-stdio-"));
-      const { endpoint } = deriveL1Endpoint(stateDir);
+      const endpointDeps: DeriveL1EndpointDeps | undefined =
+        process.platform === "win32"
+          ? {
+              deriveKernelEndpointFn: (dir) =>
+                `\\\\.\\pipe\\ipab-${computeSidHash("test-sid")}-${computeStateHash(dir)}`,
+              canonicalize: (dir) => dir,
+            }
+          : undefined;
+      const { endpoint } = deriveL1Endpoint(stateDir, endpointDeps);
       const ipcServer = new L1IpcServer({
         endpoint,
         verifyDirectory: false,
@@ -448,6 +463,7 @@ describe(
         const runPromise = runL1McpStdio({
           stateDir,
           env: process.env,
+          ...(endpointDeps ? { endpointDeps } : {}),
           withKernel: (fn) => fn(mockKernel),
           transport: serverTransport,
         });

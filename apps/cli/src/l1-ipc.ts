@@ -1,9 +1,10 @@
-import { unlink } from "node:fs/promises";
+import { mkdir, unlink } from "node:fs/promises";
 import http, {
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from "node:http";
+import path from "node:path";
 import type {
   Authority,
   Evidence,
@@ -21,7 +22,11 @@ import type {
   OpenActivityInput,
   OpenActivityResult,
 } from "./l1-activity-manager.js";
-import { deriveL1Endpoint, ensureL1SocketDirectory } from "./l1-endpoint.js";
+import {
+  deriveL1Endpoint,
+  ensureL1SocketDirectory,
+  type DeriveL1EndpointDeps,
+} from "./l1-endpoint.js";
 import type {
   HandoffNoteCurrent,
   HandoffNoteHistoryEntry,
@@ -154,6 +159,11 @@ export class L1IpcServer {
     if (process.platform !== "win32") {
       if (this.verifyDirectory) {
         await ensureL1SocketDirectory(this.endpoint);
+      } else {
+        await mkdir(path.dirname(this.endpoint), {
+          recursive: true,
+          mode: 0o700,
+        });
       }
       await unlink(this.endpoint).catch(() => {});
     }
@@ -234,11 +244,15 @@ export interface L1IpcCallOptions {
 export class L1IpcClient {
   readonly endpoint: string;
 
-  constructor(options: { stateDir: string } | { endpoint: string }) {
+  constructor(
+    options:
+      | { stateDir: string; endpointDeps?: DeriveL1EndpointDeps }
+      | { endpoint: string },
+  ) {
     this.endpoint =
       "endpoint" in options
         ? options.endpoint
-        : deriveL1Endpoint(options.stateDir).endpoint;
+        : deriveL1Endpoint(options.stateDir, options.endpointDeps).endpoint;
   }
 
   async request<T>(

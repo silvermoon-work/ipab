@@ -3,14 +3,17 @@ import type { ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type {
-  KernelClient,
-  KernelInfo,
-  KernelSseEvent,
-  Process,
+import {
+  computeSidHash,
+  computeStateHash,
+  type KernelClient,
+  type KernelInfo,
+  type KernelSseEvent,
+  type Process,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import { L1ActivityManager } from "../src/l1-activity-manager.js";
+import type { DeriveL1EndpointDeps } from "../src/l1-endpoint.js";
 import { L1Host } from "../src/l1-host.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
 import { L1Store } from "../src/l1-store.js";
@@ -232,10 +235,20 @@ describe(
         ),
       } as unknown as KernelClient;
 
+      const endpointDeps: DeriveL1EndpointDeps | undefined =
+        process.platform === "win32"
+          ? {
+              deriveKernelEndpointFn: (dir) =>
+                `\\\\.\\pipe\\ipab-${computeSidHash("test-sid")}-${computeStateHash(dir)}`,
+              canonicalize: (dir) => dir,
+            }
+          : undefined;
+
       const host = new L1Host({
         stateDir,
         verifyDirectory: false,
         maintenanceIntervalMs: 30,
+        ...(endpointDeps ? { endpointDeps } : {}),
         watchdogOptions: {
           probeIntervalMs: 60_000,
           deps: {
@@ -444,6 +457,7 @@ describe(
           stateDir,
           verifyDirectory: false,
           maintenanceIntervalMs: 0,
+          ...(endpointDeps ? { endpointDeps } : {}),
           watchdogOptions: {
             probeIntervalMs: 60_000,
             deps: {

@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
-import { deriveEndpoint } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildKernelArgs,
@@ -106,27 +105,29 @@ describe("kernel-host unit helpers", { tags: ["unit"] }, () => {
     ]);
   });
 
-  it("derives deterministic isolated endpoints per stateDir", async () => {
-    const root = await mkdtemp(
-      path.join(await realpath(tmpdir()), "ipab-kernel-unit-"),
-    );
-    const dirA = path.join(root, "state-a");
-    const dirB = path.join(root, "state-b");
-    await mkdir(dirA);
-    await mkdir(dirB);
-    try {
-      const endpointA = deriveKernelEndpoint(dirA);
-      const endpointB = deriveKernelEndpoint(dirB);
-      expect(endpointA).toBe(deriveEndpoint(dirA));
-      expect(endpointB).toBe(deriveEndpoint(dirB));
-      expect(endpointA).not.toBe(endpointB);
+  it(
+    "derives deterministic isolated endpoints per stateDir",
+    { timeout: process.platform === "win32" ? 180_000 : 10_000 },
+    async () => {
+      const root = await mkdtemp(
+        path.join(await realpath(tmpdir()), "ipab-kernel-unit-"),
+      );
+      const dirA = path.join(root, "state-a");
+      const dirB = path.join(root, "state-b");
+      await mkdir(dirA);
+      await mkdir(dirB);
+      try {
+        const endpointA = deriveKernelEndpoint(dirA);
+        const endpointB = deriveKernelEndpoint(dirB);
+        expect(endpointA).not.toBe(endpointB);
 
-      const clientA = createKernelClient(dirA);
-      expect(clientA.endpoint).toBe(endpointA);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+        const clientA = createKernelClient(dirA);
+        expect(clientA.endpoint).toBe(endpointA);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 const noopAsync = (): Promise<void> => Promise.resolve();

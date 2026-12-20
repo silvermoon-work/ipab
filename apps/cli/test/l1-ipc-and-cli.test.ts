@@ -2,11 +2,24 @@ import http from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { computeSidHash, computeStateHash } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
-import { deriveL1Endpoint } from "../src/l1-endpoint.js";
+import {
+  deriveL1Endpoint,
+  type DeriveL1EndpointDeps,
+} from "../src/l1-endpoint.js";
 import { L1IpcClient, L1IpcError, L1IpcServer } from "../src/l1-ipc.js";
 import { createL1McpServer } from "../src/l1-mcp.js";
+
+const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
+  process.platform === "win32"
+    ? {
+        deriveKernelEndpointFn: (dir) =>
+          `\\\\.\\pipe\\ipab-${computeSidHash("test-sid")}-${computeStateHash(dir)}`,
+        canonicalize: (dir) => dir,
+      }
+    : undefined;
 
 function createCapturedIO() {
   const outLines: string[] = [];
@@ -30,7 +43,7 @@ describe(
   () => {
     it("performs HTTP/1.1 JSON round-trips and structured error mapping over local UDS/Named Pipe", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-ipc-test-"));
-      const { endpoint } = deriveL1Endpoint(dir);
+      const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
 
       const server = new L1IpcServer({
         endpoint,
@@ -272,7 +285,7 @@ describe(
 
     it("exercises all L1IpcClient typed methods over local UDS/Named Pipe", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-ipc-all-"));
-      const { endpoint } = deriveL1Endpoint(dir);
+      const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
       const seenPaths: string[] = [];
 
       const server = new L1IpcServer({
@@ -286,7 +299,12 @@ describe(
       await server.stop();
 
       await server.start();
-      const client = new L1IpcClient({ stateDir: dir });
+      const client = new L1IpcClient({
+        stateDir: dir,
+        ...(FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {}),
+      });
       try {
         await client.hostShutdown();
         await client.serviceRegister({ serviceId: "s1", appCid: "bafy1" });

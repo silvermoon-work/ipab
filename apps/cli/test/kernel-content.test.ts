@@ -9,6 +9,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
+import type { WorkbenchClient } from "../src/workbench-client.js";
 import { parse } from "../src/cli/parse.js";
 import {
   fsLs,
@@ -420,13 +421,14 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
       expect(helpIo.stdout[0]).not.toContain("swarm");
 
       // fs set / ls / stat / cat / rm
+      const wbClient = mockClient as unknown as WorkbenchClient;
       const setIo = createTestIO();
       expect(
         await runCli(
           ["--state-dir", tmp, "fs", "set", "/note.txt", localFile, "--json"],
           setIo.io,
           process.env,
-          { kernelClient: mockClient },
+          { workbenchClient: wbClient },
         ),
       ).toBe(0);
       expect((JSON.parse(setIo.stdout[0]!) as { cid: string }).cid).toBe(
@@ -439,7 +441,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
           ["--state-dir", tmp, "fs", "ls", "--json"],
           lsIo.io,
           process.env,
-          { kernelClient: mockClient },
+          { workbenchClient: wbClient },
         ),
       ).toBe(0);
       expect(
@@ -452,7 +454,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
           ["--state-dir", tmp, "fs", "cat", "/note.txt"],
           catIo.io,
           process.env,
-          { kernelClient: mockClient },
+          { workbenchClient: wbClient },
         ),
       ).toBe(0);
       expect(Buffer.concat(catIo.bytes).toString("utf8")).toBe("hello");

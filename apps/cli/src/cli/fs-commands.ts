@@ -15,7 +15,7 @@ import { storageBytes } from "./format.js";
 export async function runFsCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
-  const { parsed, io, emit, withKernel, first, second } = ctx;
+  const { parsed, io, emit, withWorkbench, first, second } = ctx;
 
   switch (parsed.path) {
     case "fs ls": {
@@ -23,7 +23,7 @@ export async function runFsCommand(
         allowRoot: true,
         allowEmpty: true,
       });
-      const result = await withKernel((client) =>
+      const result = await withWorkbench("ensure", (client) =>
         fsLs(client, target, {
           all: Boolean(parsed.options.all),
           recursive: Boolean(parsed.options.recursive),
@@ -46,7 +46,9 @@ export async function runFsCommand(
         allowRoot: true,
         allowEmpty: true,
       });
-      const result = await withKernel((client) => fsStat(client, target));
+      const result = await withWorkbench("ensure", (client) =>
+        fsStat(client, target),
+      );
       const lines = [
         `Path: ${result.path}`,
         `CID: ${result.cid}`,
@@ -82,7 +84,7 @@ export async function runFsCommand(
         typeof parsed.options.bytes === "string"
           ? Number(parsed.options.bytes)
           : undefined;
-      const result = await withKernel((client) =>
+      const result = await withWorkbench("ensure", (client) =>
         fsCat(client, target, {
           entry,
           ...(offset !== undefined ? { offset } : {}),
@@ -113,7 +115,7 @@ export async function runFsCommand(
         typeof parsed.options.output === "string"
           ? parsed.options.output
           : undefined;
-      const result = await withKernel((client) =>
+      const result = await withWorkbench("ensure", (client) =>
         fsGet(client, target, {
           ...(output !== undefined ? { output } : {}),
         }),
@@ -134,7 +136,7 @@ export async function runFsCommand(
         typeof parsed.options["expected-head"] === "string"
           ? parsed.options["expected-head"]
           : undefined;
-      const result = await withKernel((client) =>
+      const result = await withWorkbench("ensure", (client) =>
         fsSet(client, first!, second!, {
           replace: Boolean(parsed.options.replace),
           ...(expect !== undefined ? { expect } : {}),
@@ -154,7 +156,7 @@ export async function runFsCommand(
         typeof parsed.options["expected-head"] === "string"
           ? parsed.options["expected-head"]
           : undefined;
-      const result = await withKernel((client) =>
+      const result = await withWorkbench("ensure", (client) =>
         fsRm(client, first!, {
           ...(expect !== undefined ? { expect } : {}),
           ...(expectedHead !== undefined ? { expectedHead } : {}),

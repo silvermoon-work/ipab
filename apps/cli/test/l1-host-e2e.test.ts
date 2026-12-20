@@ -148,7 +148,12 @@ describe(
           await watchdog.stop().catch(() => {});
           store.close();
           await lock.release().catch(() => {});
-          await rm(stateDir, { recursive: true, force: true });
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 8,
+            retryDelay: 100,
+          });
         }
       },
     );
@@ -300,7 +305,12 @@ describe(
             hostChild.kill();
             await hostExited;
           }
-          await rm(stateDir, { recursive: true, force: true });
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 8,
+            retryDelay: 100,
+          });
         }
       },
     );
@@ -487,7 +497,12 @@ describe(
               // Already exited.
             }
           }
-          await rm(stateDir, { recursive: true, force: true });
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 8,
+            retryDelay: 100,
+          });
         }
       },
     );

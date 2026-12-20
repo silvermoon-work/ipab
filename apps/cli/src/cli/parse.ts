@@ -7,10 +7,12 @@ import {
 import { configKey, parseValue, type GlobalOptions } from "../config.js";
 import { syntax } from "../host-error.js";
 import { exactCid } from "../path-tools.js";
+import { validateRemoteName } from "../workbench-client.js";
 import { help } from "./format.js";
 
 export const FS_CAT_MAX_BYTES = 64 * 1024 * 1024;
-const ROOT_USAGE = "Usage: ipab [--state-dir PATH] [--json] COMMAND [ARGS...]";
+const ROOT_USAGE =
+  "Usage: ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]";
 
 export interface Parsed {
   flags: GlobalOptions;
@@ -99,8 +101,25 @@ export function parse(argv: readonly string[]): Parsed {
       i += inlineValue === undefined ? 2 : 1;
       continue;
     }
+    if (token === "--remote" || token.startsWith("--remote=")) {
+      if (flags.remote !== undefined) {
+        syntax("Option --remote may only be specified once.");
+      }
+      const { inlineValue } = splitOptionToken(token);
+      const val = inlineValue ?? tokens[i + 1];
+      if (val === undefined || (!inlineValue && val.startsWith("-"))) {
+        syntax("Option --remote requires a workbench name.");
+      }
+      flags.remote = validateRemoteName(val);
+      i += inlineValue === undefined ? 2 : 1;
+      continue;
+    }
     remaining.push(token);
     i += 1;
+  }
+
+  if (flags.remote !== undefined && flags.stateDir !== undefined) {
+    syntax("Options --remote and --state-dir are mutually exclusive.");
   }
 
   if (wantVersion) {

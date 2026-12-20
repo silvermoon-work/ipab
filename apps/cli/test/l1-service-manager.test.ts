@@ -187,11 +187,24 @@ describe(
           ServiceManagerError,
         );
 
-        // enable evaluates L0 trust, sets enabled=true, and issues a launch_grant without launching
+        // enable without prior authorize is rejected with TRUST_DENIED (ISS-023)
+        await expect(mgr.enable("indexer")).rejects.toMatchObject({
+          code: "TRUST_DENIED",
+        });
+        expect(mgr.inspect("indexer").service.enabled).toBe(false);
+        expect(mgr.inspect("indexer").activeGrant).toBeNull();
+
+        // authorize issues launch_grant without setting enabled=true or launching
+        const authed = await mgr.authorize("indexer");
+        expect(authed.service.enabled).toBe(false);
+        expect(authed.activeGrant).not.toBeNull();
+        expect(mock.startedSessions).toHaveLength(0);
+
+        // enable verifies existing activeGrant and sets enabled=true without replacing the grant
         const enabled = await mgr.enable("indexer");
         expect(enabled.service.enabled).toBe(true);
         expect(enabled.service.desired).toBe("stopped");
-        expect(enabled.activeGrant).not.toBeNull();
+        expect(enabled.activeGrant?.grantId).toBe(authed.activeGrant?.grantId);
         expect(mock.startedSessions).toHaveLength(0);
 
         // Full boot (new workbenchRunId) starts enabled services
@@ -647,6 +660,7 @@ describe(
 
         // reconcileBoot skips failed services
         store.updateServiceRuntime("svc-sig", { status: "failed" });
+        await mgrOk.authorize("svc-sig");
         await mgrOk.enable("svc-sig");
         const bootSkipFailed = await mgrOk.reconcileBoot("wb-skip-failed");
         expect(bootSkipFailed.started).not.toContain("svc-sig");
@@ -681,6 +695,7 @@ describe(
         ).toBe("stopped");
 
         // reconcileBoot with explicit AbortSignal skips already-running services
+        await mgrOk.authorize("svc-ok");
         await mgrOk.enable("svc-ok");
         const bootSkip = await mgrOk.reconcileBoot("wb-skip-running", {
           signal: AbortSignal.timeout(5_000),
@@ -731,12 +746,19 @@ describe(
         expect(authed.runtime.status).toBe("stopped");
         expect(authed.activeGrant).not.toBeNull();
 
-        // enable() clears blocked_trust to stopped and issues grant
+        // enable() with active grant when trust is unavailable returns TRUST_UNAVAILABLE
+        await expect(mgrUnavail.enable("svc-deny-en")).rejects.toMatchObject({
+          code: "TRUST_UNAVAILABLE",
+        });
+
+        // enable() verifies existing grant, clears blocked_trust to stopped, and keeps the same grant
         store.updateServiceRuntime("svc-deny-en", { status: "blocked_trust" });
         const reEnabled = await mgrOk.enable("svc-deny-en");
         expect(reEnabled.service.enabled).toBe(true);
         expect(reEnabled.runtime.status).toBe("stopped");
-        expect(reEnabled.activeGrant).not.toBeNull();
+        expect(reEnabled.activeGrant?.grantId).toBe(
+          authed.activeGrant?.grantId,
+        );
 
         // Mid-stop trust revocation race: stop() must NOT overwrite blocked_trust / trust_revoke
         const midRevokeMock = createMockKernelClient({ sessionPrefix: "mid" });

@@ -75,10 +75,11 @@ describe(
           const inspected = await client.serviceInspect("e2e-svc");
           expect(inspected.service.serviceId).toBe("e2e-svc");
 
-          // Without --trust-root, enable & authorize fail-closed with TRUST_UNAVAILABLE (503)
+          // Without prior authorize, enable rejects with TRUST_DENIED (403);
+          // without --trust-root, authorize fails-closed with TRUST_UNAVAILABLE (503)
           await expect(client.serviceEnable("e2e-svc")).rejects.toMatchObject({
-            code: "TRUST_UNAVAILABLE",
-            statusCode: 503,
+            code: "TRUST_DENIED",
+            statusCode: 403,
           });
           await expect(
             client.serviceAuthorize("e2e-svc"),
@@ -343,16 +344,16 @@ describe(
           ]);
 
           // 4. Trust inspect / evaluate / list / install / apply against real ipab-kernel via L1 IPC
-          // Without external --trust-root, real L0 returns structured trust.unavailable (HTTP 503).
+          // Without external --trust-root, real L0 returns structured KernelApiError trust.unavailable (HTTP 503).
           await expect(client.trustInspect()).rejects.toMatchObject({
             code: "trust.unavailable",
-            statusCode: 503,
+            httpStatus: 503,
           });
           await expect(
             client.trustEvaluate({ appCid: SAMPLE_APP_CID }),
           ).rejects.toMatchObject({
             code: "trust.unavailable",
-            statusCode: 503,
+            httpStatus: 503,
           });
           await expect(
             client.trustEvaluate({
@@ -361,7 +362,7 @@ describe(
             }),
           ).rejects.toMatchObject({
             code: "trust.unavailable",
-            statusCode: 503,
+            httpStatus: 503,
           });
           await expect(
             client.trustList({
@@ -372,14 +373,14 @@ describe(
             }),
           ).rejects.toMatchObject({
             code: "trust.unavailable",
-            statusCode: 503,
+            httpStatus: 503,
           });
           await expect(
             client.trustInstall({ roster: "invalid" }),
-          ).rejects.toMatchObject({ statusCode: 400 });
+          ).rejects.toMatchObject({ httpStatus: 400 });
           await expect(
             client.trustApply({ decision: "invalid" }),
-          ).rejects.toMatchObject({ statusCode: 400 });
+          ).rejects.toMatchObject({ httpStatus: 400 });
 
           // Invalid field validation paths
           await expect(

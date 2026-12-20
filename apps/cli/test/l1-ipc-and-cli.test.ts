@@ -383,6 +383,12 @@ describe(
           watchdog: { state: "healthy" },
           trustUnavailable: false,
           shutdownFence: false,
+          gateway: {
+            enabled: false,
+            state: "disabled",
+            reason: null,
+            listening: false,
+          },
         }),
         serviceRegister: vi.fn().mockResolvedValue({
           service: {
@@ -627,8 +633,8 @@ describe(
       ).toBe(0);
       expect(capNotif.outLines[0]).toContain("Notified act-1");
 
-      // MCP server builds cleanly with L1 client
-      const mcpServer = createL1McpServer({ l1Client: mockL1 });
+      // MCP server builds cleanly with WorkbenchClient
+      const mcpServer = createL1McpServer({ client: mockL1 });
       expect(mcpServer).toBeDefined();
     });
 

@@ -55,11 +55,11 @@ export async function runSessionCommand(
   const {
     parsed,
     env,
-    stateDir,
+    target,
+    resolveLocalStateDir,
     emit,
-    withKernel,
-    withL1,
-    withDirectL1,
+    withWorkbench,
+    workbenchOptions,
     first,
     second,
   } = ctx;
@@ -67,6 +67,7 @@ export async function runSessionCommand(
 
   // ── host ──
   if (cmd === "host run") {
+    const stateDir = resolveLocalStateDir();
     const trustRoot =
       typeof parsed.options["trust-root"] === "string"
         ? parsed.options["trust-root"]
@@ -127,7 +128,12 @@ export async function runSessionCommand(
   }
 
   if (cmd === "host status") {
-    const status = await withDirectL1((client) => client.hostStatus());
+    const status = await withWorkbench("existing", (client) =>
+      client.hostStatus(),
+    );
+    const gwLine = status.gateway.reason
+      ? `Gateway: ${status.gateway.state} (${status.gateway.reason}, listening=${String(status.gateway.listening)})`
+      : `Gateway: ${status.gateway.state} (listening=${String(status.gateway.listening)})`;
     emit(
       status,
       [
@@ -136,18 +142,22 @@ export async function runSessionCommand(
         `Device ID: ${status.deviceId}`,
         `Watchdog: ${status.watchdog.state}`,
         `Trust Unavailable: ${String(status.trustUnavailable)}`,
+        gwLine,
       ].join("\n"),
     );
     return 0;
   }
 
   if (cmd === "host stop") {
-    const res = await withDirectL1((client) => client.hostShutdown());
+    const res = await withWorkbench("existing", (client) =>
+      client.hostShutdown(),
+    );
     emit(res, "L1 host shutdown requested.");
     return 0;
   }
 
   if (cmd === "host service-spec") {
+    const stateDir = resolveLocalStateDir();
     const platformRaw =
       typeof parsed.options.platform === "string"
         ? parsed.options.platform
@@ -193,7 +203,7 @@ export async function runSessionCommand(
         ? parsed.options["contract-version"]
         : undefined;
     const argvTemplate = parsed.positional.slice(2);
-    const view = await withL1((client) =>
+    const view = await withWorkbench("ensure", (client) =>
       client.serviceRegister({
         serviceId: first!,
         appCid: second!,
@@ -210,7 +220,7 @@ export async function runSessionCommand(
   }
 
   if (cmd === "service list") {
-    const res = await withL1((client) => client.serviceList());
+    const res = await withWorkbench("ensure", (client) => client.serviceList());
     emit(
       res,
       table(
@@ -229,7 +239,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "service inspect") {
-    const view = await withL1((client) => client.serviceInspect(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceInspect(first!),
+    );
     emit(
       view,
       [
@@ -246,25 +258,33 @@ export async function runSessionCommand(
   }
 
   if (cmd === "service enable") {
-    const view = await withL1((client) => client.serviceEnable(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceEnable(first!),
+    );
     emit(view, `Enabled service ${view.service.serviceId}`);
     return 0;
   }
 
   if (cmd === "service authorize") {
-    const view = await withL1((client) => client.serviceAuthorize(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceAuthorize(first!),
+    );
     emit(view, `Authorized service ${view.service.serviceId}`);
     return 0;
   }
 
   if (cmd === "service disable") {
-    const view = await withL1((client) => client.serviceDisable(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceDisable(first!),
+    );
     emit(view, `Disabled service ${view.service.serviceId}`);
     return 0;
   }
 
   if (cmd === "service start") {
-    const view = await withL1((client) => client.serviceStart(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceStart(first!),
+    );
     emit(
       view,
       `Started service ${view.service.serviceId} (status=${view.runtime.status})`,
@@ -273,7 +293,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "service stop") {
-    const view = await withL1((client) => client.serviceStop(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceStop(first!),
+    );
     emit(
       view,
       `Stopped service ${view.service.serviceId} (status=${view.runtime.status})`,
@@ -282,7 +304,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "service restart") {
-    const view = await withL1((client) => client.serviceRestart(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceRestart(first!),
+    );
     emit(
       view,
       `Restarted service ${view.service.serviceId} (status=${view.runtime.status})`,
@@ -301,7 +325,7 @@ export async function runSessionCommand(
         ? parsed.options["contract-version"]
         : undefined;
     const extraArgs = parsed.positional.slice(1);
-    const view = await withL1((client) =>
+    const view = await withWorkbench("ensure", (client) =>
       client.serviceUpdate(first!, {
         ...(appCid !== undefined ? { appCid } : {}),
         ...(restartPolicy !== undefined ? { restartPolicy } : {}),
@@ -317,13 +341,17 @@ export async function runSessionCommand(
   }
 
   if (cmd === "service remove") {
-    const res = await withL1((client) => client.serviceRemove(first!));
+    const res = await withWorkbench("ensure", (client) =>
+      client.serviceRemove(first!),
+    );
     emit(res, `Removed service ${res.serviceId}`);
     return 0;
   }
 
   if (cmd === "service reset-failed") {
-    const view = await withL1((client) => client.serviceResetFailed(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.serviceResetFailed(first!),
+    );
     emit(
       view,
       `Reset failed state for service ${view.service.serviceId} (status=${view.runtime.status})`,
@@ -333,7 +361,9 @@ export async function runSessionCommand(
 
   // ── session & session note ──
   if (cmd === "session list") {
-    const res = await withL1((client) => client.activityList());
+    const res = await withWorkbench("ensure", (client) =>
+      client.activityList(),
+    );
     emit(
       res,
       table(
@@ -353,7 +383,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "session inspect") {
-    const view = await withL1((client) => client.activityInspect(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.activityInspect(first!),
+    );
     emit(
       view,
       [
@@ -378,7 +410,7 @@ export async function runSessionCommand(
       parsed.options["lease-ttl-ms"],
       "--lease-ttl-ms",
     );
-    const att = await withL1((client) =>
+    const att = await withWorkbench("ensure", (client) =>
       client.activityAttach({
         activityId: first!,
         participantId,
@@ -397,7 +429,7 @@ export async function runSessionCommand(
       parsed.options["lease-ttl-ms"],
       "--lease-ttl-ms",
     );
-    const att = await withL1((client) =>
+    const att = await withWorkbench("ensure", (client) =>
       client.activityHeartbeat({
         attachmentId: first!,
         ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
@@ -411,7 +443,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "session detach") {
-    const res = await withL1((client) => client.activityDetach(first!));
+    const res = await withWorkbench("ensure", (client) =>
+      client.activityDetach(first!),
+    );
     emit(
       res,
       `Detached ${res.attachmentId} from ${res.activityId} (remaining=${String(res.remainingAttachments)})`,
@@ -420,7 +454,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "session suspend") {
-    const view = await withL1((client) => client.activitySuspend(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.activitySuspend(first!),
+    );
     emit(
       view,
       `Suspended activity ${view.activity.activityId} (lifecycle=${view.activity.lifecycle})`,
@@ -429,7 +465,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "session kill") {
-    const view = await withL1((client) => client.activityKill(first!));
+    const view = await withWorkbench("ensure", (client) =>
+      client.activityKill(first!),
+    );
     emit(
       view,
       `Killed activity ${view.activity.activityId} (lifecycle=${view.activity.lifecycle})`,
@@ -446,7 +484,7 @@ export async function runSessionCommand(
       parsed.options.timeout,
       "--timeout",
     );
-    const res = await withL1((client) =>
+    const res = await withWorkbench("ensure", (client) =>
       client.activityRequest({
         activityId: first!,
         payload: { data },
@@ -463,7 +501,7 @@ export async function runSessionCommand(
     const data = parsed.options.base64url
       ? rawPayload
       : Buffer.from(rawPayload, "utf8").toString("base64url");
-    await withL1((client) =>
+    await withWorkbench("ensure", (client) =>
       client.activityNotify({
         activityId: first!,
         payload: { data },
@@ -480,7 +518,7 @@ export async function runSessionCommand(
       typeof parsed.options.limit === "string"
         ? parseNonNegInt(parsed.options.limit, "--limit")
         : undefined;
-    const logs = await withL1((client) =>
+    const logs = await withWorkbench("ensure", (client) =>
       client.activityLogs({
         activityId: first!,
         offset,
@@ -493,7 +531,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "session note get") {
-    const note = await withL1((client) => client.noteGet(first!));
+    const note = await withWorkbench("ensure", (client) =>
+      client.noteGet(first!),
+    );
     emit(
       note,
       note.text === null
@@ -523,7 +563,7 @@ export async function runSessionCommand(
       typeof parsed.options.author === "string"
         ? parsed.options.author
         : undefined;
-    const res = await withL1((client) =>
+    const res = await withWorkbench("ensure", (client) =>
       client.noteSet({
         activityId: first!,
         expectedVersion,
@@ -540,7 +580,9 @@ export async function runSessionCommand(
   }
 
   if (cmd === "session note history") {
-    const res = await withL1((client) => client.noteHistory(first!));
+    const res = await withWorkbench("ensure", (client) =>
+      client.noteHistory(first!),
+    );
     emit(
       res,
       table(
@@ -557,22 +599,11 @@ export async function runSessionCommand(
     return 0;
   }
 
-  // ── open / exec ──
+  // ── open / exec (single workbench scope for content lookup + managed launch) ──
   if (cmd === "open") {
-    const target = first!;
+    const openTarget = first!;
     const explicitApp =
       typeof parsed.options.app === "string" ? parsed.options.app : undefined;
-    const appCid = explicitApp
-      ? (await withKernel((client) => appInspect(client, explicitApp))).cid
-      : await withKernel(async (client) => {
-          const resolved = await bindingResolve(client, target);
-          if (!resolved.appCid) {
-            throw new HostError(
-              `No App binding found for "${target}". Pass --app to specify an App.`,
-            );
-          }
-          return resolved.appCid;
-        });
     const participantId =
       typeof parsed.options.participant === "string"
         ? parsed.options.participant
@@ -581,17 +612,28 @@ export async function runSessionCommand(
       parsed.options["lease-ttl-ms"],
       "--lease-ttl-ms",
     );
-    const res = await withL1((client) =>
-      client.activityOpen({
+    const res = await withWorkbench("ensure", async (client) => {
+      const appCid = explicitApp
+        ? (await appInspect(client, explicitApp)).cid
+        : await (async () => {
+            const resolved = await bindingResolve(client, openTarget);
+            if (!resolved.appCid) {
+              throw new HostError(
+                `No App binding found for "${openTarget}". Pass --app to specify an App.`,
+              );
+            }
+            return resolved.appCid;
+          })();
+      return client.activityOpen({
         appCid,
-        targetId: target,
-        canonicalTargetIdentity: target,
+        targetId: openTarget,
+        canonicalTargetIdentity: openTarget,
         singleton: Boolean(parsed.options.singleton),
         forceNew: Boolean(parsed.options["force-new"]),
         participantId,
         ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
-      }),
-    );
+      });
+    });
     emit(
       res,
       `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}, attachment=${res.attachmentId})`,
@@ -601,7 +643,6 @@ export async function runSessionCommand(
 
   if (cmd === "exec") {
     const appRef = first!;
-    const app = await withKernel((client) => appInspect(client, appRef));
     const argv = parsed.positional.slice(1);
     const participantId =
       typeof parsed.options.participant === "string"
@@ -611,8 +652,9 @@ export async function runSessionCommand(
       parsed.options["lease-ttl-ms"],
       "--lease-ttl-ms",
     );
-    const res = await withL1((client) =>
-      client.activityOpen({
+    const res = await withWorkbench("ensure", async (client) => {
+      const app = await appInspect(client, appRef);
+      return client.activityOpen({
         appCid: app.cid,
         stableAppIdentity: app.cid,
         argv,
@@ -620,8 +662,8 @@ export async function runSessionCommand(
         forceNew: Boolean(parsed.options["force-new"]),
         participantId,
         ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
-      }),
-    );
+      });
+    });
     emit(
       res,
       `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}, attachment=${res.attachmentId})`,
@@ -631,7 +673,9 @@ export async function runSessionCommand(
 
   // ── trust ──
   if (cmd === "trust inspect") {
-    const authority = await withL1((client) => client.trustInspect());
+    const authority = await withWorkbench("ensure", (client) =>
+      client.trustInspect(),
+    );
     emit(authority, JSON.stringify(authority, null, 2));
     return 0;
   }
@@ -641,7 +685,7 @@ export async function runSessionCommand(
       typeof parsed.options["device-id"] === "string"
         ? parsed.options["device-id"]
         : undefined;
-    const verdict = await withL1((client) =>
+    const verdict = await withWorkbench("ensure", (client) =>
       client.trustEvaluate({
         appCid: first!,
         ...(deviceId !== undefined ? { deviceId } : {}),
@@ -664,8 +708,8 @@ export async function runSessionCommand(
     const limit =
       typeof parsed.options.limit === "string"
         ? parseNonNegInt(parsed.options.limit, "--limit")
-        : 100;
-    const evidence = await withL1((client) =>
+        : 16;
+    const evidence = await withWorkbench("ensure", (client) =>
       client.trustList({ appCid: first!, deviceId, after, limit }),
     );
     emit(evidence, JSON.stringify(evidence, null, 2));
@@ -674,21 +718,28 @@ export async function runSessionCommand(
 
   if (cmd === "trust install") {
     const roster = await resolveJwsInput(first!);
-    const authority = await withL1((client) => client.trustInstall({ roster }));
+    const authority = await withWorkbench("ensure", (client) =>
+      client.trustInstall({ roster }),
+    );
     emit(authority, JSON.stringify(authority, null, 2));
     return 0;
   }
 
   if (cmd === "trust apply") {
     const decision = await resolveJwsInput(first!);
-    const res = await withL1((client) => client.trustApply({ decision }));
+    const res = await withWorkbench("ensure", (client) =>
+      client.trustApply({ decision }),
+    );
     emit(res, `Applied decision (changed=${String(res.changed)})`);
     return 0;
   }
 
   // ── mcp ──
   if (cmd === "mcp") {
-    await runL1McpStdio({ stateDir, env, withKernel });
+    await runL1McpStdio({
+      target,
+      workbenchOptions,
+    });
     return 0;
   }
 

@@ -1,0 +1,7 @@
+title: Session Coalesce & Handoff Note CAS Scenario
+description:
+  Verify interactive session open/coalescing, versioned Handoff Note CAS
+  conflict recovery and append-only history, session suspend, and clean host
+  shutdown using a real trusted .mjs echo App Bundle.
+entry: scenario.yaml
+type: .bundle-type.yaml

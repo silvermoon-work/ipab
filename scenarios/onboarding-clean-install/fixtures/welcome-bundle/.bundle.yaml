@@ -1,0 +1,4 @@
+title: First Onboarding Bundle
+description: Sample starter Content Bundle for new-user IPAB onboarding.
+entry: README.md
+type: .bundle-type.yaml

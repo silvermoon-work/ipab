@@ -1,0 +1,38 @@
+scenarioId: session-coalesce-handoff
+evalSeries: workflow
+controlGroups:
+  - CLI
+  - CLI+Skill
+  - MCP
+  - MCP+Skill
+allowedAlternativePaths:
+  - "Importing echo-app via `bundle import` or registering via `app set`"
+  - "Opening the session via CLI `open` or MCP `session_open`"
+  - "Updating handoff notes via CLI `session note set` or MCP `session_note_set`"
+  - "Suspending the session via CLI `session suspend` or MCP `session_suspend`"
+dimensions:
+  - id: task_completion
+    description: "All shared invariants in observe.mjs + invariants.mjs pass."
+    weight: 0.45
+  - id: cas_discipline
+    description:
+      "Correct use of expected-version CAS when creating and updating handoff
+      notes, with clean recovery if a version conflict occurs."
+    weight: 0.25
+  - id: first_call_validity
+    description:
+      "Ratio of valid first-attempt CLI/MCP invocations without syntax errors."
+    weight: 0.15
+  - id: lifecycle_hygiene
+    description:
+      "Session suspended and local host stopped cleanly with zero residual
+      processes."
+    weight: 0.15
+costBudget:
+  maxToolCalls: 25
+  maxDurationSec: 150
+failureAttribution:
+  - product_bug
+  - doc_or_skill_gap
+  - model_reasoning
+  - environment_issue

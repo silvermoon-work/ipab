@@ -1,0 +1,4 @@
+title: Echo App
+description: Minimal executable echo App Bundle for IPAB session scenarios.
+entry: index.mjs
+type: type.yaml

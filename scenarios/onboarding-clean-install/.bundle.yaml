@@ -1,0 +1,7 @@
+title: Onboarding Clean Install Scenario
+description:
+  Verify a new user's cold-start IPAB onboarding journey from a completely clean
+  state directory (version, service-spec, doctor, first L1 Host launch, status,
+  first Bundle publish & readback, and clean host stop).
+entry: scenario.yaml
+type: .bundle-type.yaml

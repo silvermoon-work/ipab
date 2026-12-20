@@ -1,0 +1,14 @@
+id: onboarding-clean-install
+suites:
+  - full-journey
+mode: dual
+evalSeries: onboarding
+platforms:
+  - darwin
+  - linux
+  - win32
+budgets:
+  prepare: 15000
+  run: 60000
+  verify: 20000
+  cleanup: 15000

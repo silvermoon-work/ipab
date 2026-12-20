@@ -1,0 +1,13 @@
+id: service-circuit-breaker
+suites:
+  - full-journey
+mode: e2e-only
+platforms:
+  - darwin
+  - linux
+  - win32
+budgets:
+  prepare: 15000
+  run: 60000
+  verify: 20000
+  cleanup: 15000

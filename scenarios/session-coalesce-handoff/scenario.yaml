@@ -1,0 +1,14 @@
+id: session-coalesce-handoff
+suites:
+  - full-journey
+mode: dual
+evalSeries: workflow
+platforms:
+  - darwin
+  - linux
+  - win32
+budgets:
+  prepare: 15000
+  run: 60000
+  verify: 20000
+  cleanup: 15000

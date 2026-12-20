@@ -1,0 +1,5 @@
+title: Echo Service App
+description:
+  Minimal executable echo App Bundle for IPAB resident service scenarios.
+entry: index.mjs
+type: type.yaml

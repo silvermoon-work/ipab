@@ -1,0 +1,7 @@
+title: Resident Service Orchestration & Authorization Gate Scenario
+description:
+  Verify resident L1 service registration defaults, TRUST_DENIED enforcement
+  before trust and explicit service authorization, running lifecycle via service
+  inspect, clean stop/remove, and zero-residual host shutdown.
+entry: scenario.yaml
+type: .bundle-type.yaml

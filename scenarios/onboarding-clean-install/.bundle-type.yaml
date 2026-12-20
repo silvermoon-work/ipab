@@ -1,0 +1,42 @@
+contentType: application/yaml
+schema:
+  type: object
+  additionalProperties: false
+  required: [id, suites, mode]
+  properties:
+    id:
+      type: string
+      minLength: 1
+      pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    suites:
+      type: array
+      minItems: 1
+      items:
+        type: string
+    mode:
+      type: string
+      enum: [dual, e2e-only]
+    evalSeries:
+      type: string
+      enum: [onboarding, workflow]
+    platforms:
+      type: array
+      items:
+        type: string
+        enum: [darwin, linux, win32]
+    budgets:
+      type: object
+      additionalProperties: false
+      properties:
+        prepare:
+          type: integer
+          minimum: 1000
+        run:
+          type: integer
+          minimum: 1000
+        verify:
+          type: integer
+          minimum: 1000
+        cleanup:
+          type: integer
+          minimum: 1000

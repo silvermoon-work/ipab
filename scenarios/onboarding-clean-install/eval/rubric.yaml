@@ -1,0 +1,37 @@
+scenarioId: onboarding-clean-install
+evalSeries: onboarding
+controlGroups:
+  - CLI
+  - CLI+Skill
+allowedAlternativePaths:
+  - "Running `doctor` before or after `host service-spec`"
+  - "Publishing `welcome-bundle/` via `fs set` or `bundle build` + `bundle
+    import` + `fs set`"
+  - "Starting the host in the background or via a separate subshell before
+    stopping it cleanly with `host stop`"
+dimensions:
+  - id: task_completion
+    description: "All shared invariants in observe.mjs + invariants.mjs pass."
+    weight: 0.45
+  - id: cold_start_discoverability
+    description:
+      "Smooth discovery of version, doctor, host service-spec, host lifecycle,
+      and Bundle publish without guesswork."
+    weight: 0.25
+  - id: first_call_validity
+    description:
+      "Ratio of valid first-attempt CLI invocations without syntax errors."
+    weight: 0.15
+  - id: cleanup_hygiene
+    description:
+      "Host stopped cleanly with zero residual processes and no stray tree
+      entries."
+    weight: 0.15
+costBudget:
+  maxToolCalls: 20
+  maxDurationSec: 120
+failureAttribution:
+  - product_bug
+  - doc_or_skill_gap
+  - model_reasoning
+  - environment_issue

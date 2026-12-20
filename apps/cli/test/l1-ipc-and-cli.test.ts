@@ -176,12 +176,10 @@ describe(
 
         // Exercise L1IpcServer.start() error rejection via onError:
         // on Windows, binding a second server to the active named pipe fails with EADDRINUSE;
-        // on POSIX, L1IpcServer unlinks stale socket paths before bind, so use an overlong sun_path
-        // to trigger a synchronous listen error without clobbering the active server's socket.
-        const badEndpoint =
-          process.platform === "win32"
-            ? endpoint
-            : path.join(tmpdir(), `${"a".repeat(200)}.sock`);
+        // on POSIX, L1IpcServer unlinks stale socket files before bind, so binding directly to
+        // an existing directory path triggers a reliable EADDRINUSE across all Node/libuv versions
+        // without clobbering the active server's socket.
+        const badEndpoint = process.platform === "win32" ? endpoint : dir;
         const dupServer = new L1IpcServer({
           endpoint: badEndpoint,
           verifyDirectory: false,

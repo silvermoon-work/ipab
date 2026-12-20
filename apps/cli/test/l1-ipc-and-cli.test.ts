@@ -647,7 +647,7 @@ describe(
       expect(isL1TransportUnavailableError({ code: "ETIMEDOUT" })).toBe(false);
 
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-err-prop-"));
-      const { endpoint } = deriveL1Endpoint(dir);
+      const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
 
       const errorRoutes: Record<
         string,
@@ -741,8 +741,14 @@ describe(
       await server.start();
       try {
         // Direct withL1HostClient propagation (no fallback host launch)
+        const endpointOpt = FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {};
+        const cliEndpointOpt = FAST_WIN_ENDPOINT_DEPS
+          ? { l1EndpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {};
         await expect(
-          withL1HostClient({ stateDir: dir }, (client) =>
+          withL1HostClient({ stateDir: dir, ...endpointOpt }, (client) =>
             client.serviceStart("svc-1"),
           ),
         ).rejects.toMatchObject({
@@ -751,7 +757,7 @@ describe(
           details: { reason: "no_grant" },
         });
         await expect(
-          withL1HostClient({ stateDir: dir }, (client) =>
+          withL1HostClient({ stateDir: dir, ...endpointOpt }, (client) =>
             client.activityOpen({
               appCid: "bafyapp",
               singleton: true,
@@ -814,7 +820,12 @@ describe(
 
         for (const tc of cliCases) {
           const cap = createCapturedIO();
-          const exitCode = await runCli(tc.argv, cap.io, process.env);
+          const exitCode = await runCli(
+            tc.argv,
+            cap.io,
+            process.env,
+            cliEndpointOpt,
+          );
           expect(exitCode).toBe(1);
           const parsed = JSON.parse(cap.outLines[0]!) as {
             error: {
@@ -836,6 +847,7 @@ describe(
             ["--state-dir", dir, "service", "start", "svc-1"],
             capHuman.io,
             process.env,
+            cliEndpointOpt,
           ),
         ).toBe(1);
         expect(capHuman.errLines[0]).toContain("No active launch grant");
@@ -849,6 +861,9 @@ describe(
 
     it("keeps host status and host stop strictly direct/read-only without spawning a new host when stopped (ISS-016)", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-host-readonly-"));
+      const cliEndpointOpt = FAST_WIN_ENDPOINT_DEPS
+        ? { l1EndpointDeps: FAST_WIN_ENDPOINT_DEPS }
+        : {};
       try {
         // 1. Fresh directory with no running host
         const capStatus = createCapturedIO();
@@ -857,6 +872,7 @@ describe(
             ["--json", "--state-dir", dir, "host", "status"],
             capStatus.io,
             process.env,
+            cliEndpointOpt,
           ),
         ).toBe(1);
         const statusErr = JSON.parse(capStatus.outLines[0]!) as {
@@ -873,6 +889,7 @@ describe(
             ["--json", "--state-dir", dir, "host", "stop"],
             capStop.io,
             process.env,
+            cliEndpointOpt,
           ),
         ).toBe(1);
         expect(
@@ -897,6 +914,7 @@ describe(
             ["--json", "--state-dir", dir, "host", "status"],
             capPostStop.io,
             process.env,
+            cliEndpointOpt,
           ),
         ).toBe(1);
         expect(

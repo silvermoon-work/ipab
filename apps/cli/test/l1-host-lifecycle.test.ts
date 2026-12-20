@@ -21,6 +21,15 @@ import { L1Store } from "../src/l1-store.js";
 const SAMPLE_APP_CID =
   "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
 
+const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
+  process.platform === "win32"
+    ? {
+        deriveKernelEndpointFn: (dir) =>
+          `\\\\.\\pipe\\ipab-${computeSidHash("test-sid")}-${computeStateHash(dir)}`,
+        canonicalize: (dir) => dir,
+      }
+    : undefined;
+
 function createFakeChildProcess(): ChildProcess {
   const ee = new EventEmitter();
   return Object.assign(ee, {
@@ -664,6 +673,9 @@ describe(
           stateDir,
           verifyDirectory: false,
           maintenanceIntervalMs: 0,
+          ...(FAST_WIN_ENDPOINT_DEPS
+            ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+            : {}),
           watchdogOptions: {
             probeIntervalMs: 20,
             initialBackoffMs: 10,
@@ -964,6 +976,9 @@ describe(
         stateDir,
         verifyDirectory: false,
         maintenanceIntervalMs: 15,
+        ...(FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {}),
         watchdogOptions: {
           probeIntervalMs: 15,
           initialBackoffMs: 10,

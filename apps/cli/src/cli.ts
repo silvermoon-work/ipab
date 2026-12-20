@@ -3,6 +3,7 @@ import type { KernelClient } from "@ipab/kernel-client";
 import { stateLocation } from "./config.js";
 import { HostError, object } from "./host-error.js";
 import { withKernelClient } from "./kernel-content.js";
+import type { DeriveL1EndpointDeps } from "./l1-endpoint.js";
 import { isL1TransportUnavailableError, withL1HostClient } from "./l1-host.js";
 import { L1IpcClient, L1IpcError } from "./l1-ipc.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
@@ -18,6 +19,7 @@ export { help, parse, processIO, type IO, type Parsed };
 export interface RunCliOptions {
   readonly kernelClient?: KernelClient;
   readonly l1Client?: L1IpcClient;
+  readonly l1EndpointDeps?: DeriveL1EndpointDeps;
 }
 
 async function performCli(
@@ -68,12 +70,28 @@ async function performCli(
       if (options.l1Client) {
         return fn(options.l1Client);
       }
-      return withL1HostClient({ stateDir, env }, (client) => fn(client));
+      return withL1HostClient(
+        {
+          stateDir,
+          env,
+          ...(options.l1EndpointDeps
+            ? { endpointDeps: options.l1EndpointDeps }
+            : {}),
+        },
+        (client) => fn(client),
+      );
     };
     const withDirectL1 = async <T>(
       fn: (client: L1IpcClient) => Promise<T>,
     ): Promise<T> => {
-      const client = options.l1Client ?? new L1IpcClient({ stateDir });
+      const client =
+        options.l1Client ??
+        new L1IpcClient({
+          stateDir,
+          ...(options.l1EndpointDeps
+            ? { endpointDeps: options.l1EndpointDeps }
+            : {}),
+        });
       try {
         return await fn(client);
       } catch (err) {

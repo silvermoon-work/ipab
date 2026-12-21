@@ -5,6 +5,7 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
+  opendirSync,
   openSync,
   readdirSync,
   realpathSync,
@@ -33,7 +34,7 @@ const files = [
   `${diagnosticsDatabase}-wal`,
   `${diagnosticsDatabase}-shm`,
   "hub-swarms.json",
-];
+] as const;
 export const STATE_STORAGE_DIRECTORIES = [
   "runtime",
   "logs",
@@ -42,6 +43,132 @@ export const STATE_STORAGE_DIRECTORIES = [
   "hub-cache",
 ] as const;
 const directories: readonly string[] = STATE_STORAGE_DIRECTORIES;
+const allowedFiles = new Set<string>(files);
+const allowedDirectories = new Set<string>(directories);
+const transientHubSwarmsTmp =
+  /^hub-swarms\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const transientHubSwarmsLock = "hub-swarms.json.lock";
+const MAX_TRANSIENT_HUB_ENTRIES = 4;
+const MAX_STATE_ROOT_SCAN_ENTRIES =
+  files.length + directories.length + MAX_TRANSIENT_HUB_ENTRIES;
+const DEFAULT_ASYNC_TRANSIENT_RETRY_DELAYS_MS = [
+  15, 25, 40, 60, 100, 150, 200, 250,
+] as const;
+const DEFAULT_SYNC_TRANSIENT_RETRY_DELAYS_MS = [
+  15, 25, 40, 60, 100, 150,
+] as const;
+
+export type StateRootEntryKind =
+  "file" | "directory" | "transient-hub-write" | "unexpected";
+
+export function classifyStateRootEntryName(name: string): StateRootEntryKind {
+  if (allowedDirectories.has(name)) return "directory";
+  if (allowedFiles.has(name)) return "file";
+  if (name === transientHubSwarmsLock || transientHubSwarmsTmp.test(name)) {
+    return "transient-hub-write";
+  }
+  return "unexpected";
+}
+
+function unexpectedEntryReason(name: string): string {
+  return `Unexpected entry ${JSON.stringify(name)} in the state directory. Move backups or unrelated entries outside this directory; keep state.sqlite and the IPAB runtime directories in place. No files were moved or deleted.`;
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+async function sleepAsyncMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolveTimer) => {
+    setTimeout(resolveTimer, ms);
+  });
+}
+
+function scanStateRootLayoutOnce(directory: string): string | undefined {
+  let firstTransient: string | undefined;
+  let transientCount = 0;
+  let seen = 0;
+  const handle = opendirSync(directory);
+  try {
+    for (;;) {
+      const entry = handle.readSync();
+      if (!entry) break;
+      const name = entry.name;
+      const kind = classifyStateRootEntryName(name);
+      if (kind === "unexpected") {
+        unsafe(unexpectedEntryReason(name));
+      }
+      seen++;
+      if (kind === "transient-hub-write") {
+        transientCount++;
+        firstTransient ??= name;
+        if (transientCount > MAX_TRANSIENT_HUB_ENTRIES) {
+          unsafe(unexpectedEntryReason(name));
+        }
+      }
+      if (seen > MAX_STATE_ROOT_SCAN_ENTRIES) {
+        unsafe(unexpectedEntryReason(name));
+      }
+    }
+  } finally {
+    handle.closeSync();
+  }
+  return firstTransient;
+}
+
+export interface StateRootAdmissionOptions {
+  readonly retryDelaysMs?: readonly number[];
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly sleepSync?: (ms: number) => void;
+}
+
+function verifyStateRootLayoutSync(
+  directory: string,
+  options?: Pick<StateRootAdmissionOptions, "retryDelaysMs" | "sleepSync">,
+): void {
+  const delays =
+    options?.retryDelaysMs ?? DEFAULT_SYNC_TRANSIENT_RETRY_DELAYS_MS;
+  const sleep = options?.sleepSync ?? sleepSyncMs;
+  for (let attempt = 0; ; attempt++) {
+    const transient = scanStateRootLayoutOnce(directory);
+    if (transient === undefined) return;
+    if (attempt >= delays.length) {
+      unsafe(unexpectedEntryReason(transient));
+    }
+    sleep(delays[attempt]!);
+  }
+}
+
+export async function admitStateStorageRoot(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: Pick<StateRootAdmissionOptions, "retryDelaysMs" | "sleep">,
+): Promise<void> {
+  try {
+    const resolved = resolve(directory);
+    const root = lstatSync(resolved, { throwIfNoEntry: false });
+    if (!root) return;
+    checkLocation(resolved, env);
+    inspect(root, true);
+    const delays =
+      options?.retryDelaysMs ?? DEFAULT_ASYNC_TRANSIENT_RETRY_DELAYS_MS;
+    const sleep = options?.sleep ?? sleepAsyncMs;
+    for (let attempt = 0; ; attempt++) {
+      const transient = scanStateRootLayoutOnce(resolved);
+      if (transient === undefined) return;
+      if (attempt >= delays.length) {
+        unsafe(unexpectedEntryReason(transient));
+      }
+      await sleep(delays[attempt]!);
+    }
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+      throw cause;
+    unsafe();
+  }
+}
 const windows = () => process.platform === "win32";
 const windowsShortName = /^[^\\/:*?"<>|.]{1,8}(?:\.[^\\/:*?"<>|.]{1,3})?$/;
 const windowsShortTilde = /~\d+(?:\.|$)/;
@@ -479,17 +606,26 @@ interface Entry {
   info: Stats;
 }
 
-function access(directory: string, initialize: boolean, sealed = false): void {
+type AccessMode = "prepare" | "verify-strict" | "verify-doctor";
+
+export type DoctorStateStorageKind = "marked" | "unmarked-candidate";
+
+function access(
+  directory: string,
+  mode: AccessMode,
+  sealed = false,
+): DoctorStateStorageKind {
+  const initialize = mode === "prepare";
   const root = lstatSync(directory, { throwIfNoEntry: false });
   if (root) inspect(root, true);
   else if (!initialize) unsafe();
   const entries: Entry[] = [];
   for (const name of root ? readdirSync(directory) : []) {
-    const dir = directories.includes(name);
-    if (!dir && !files.includes(name))
-      unsafe(
-        `Unexpected entry ${JSON.stringify(name)} in the state directory. Move backups or unrelated entries outside this directory; keep state.sqlite and the IPAB runtime directories in place. No files were moved or deleted.`,
-      );
+    const kind = classifyStateRootEntryName(name);
+    if (kind !== "directory" && kind !== "file") {
+      unsafe(unexpectedEntryReason(name));
+    }
+    const dir = kind === "directory";
     const info = lstatSync(join(directory, name), { throwIfNoEntry: false });
     // SQLite may unlink a transient sidecar as another connection closes.
     if (!info) {
@@ -514,9 +650,10 @@ function access(directory: string, initialize: boolean, sealed = false): void {
   }
   const marked = !!markerInfo;
   const hasDb = entries.some((e) => e.name === database);
-  if (!initialize && (!marked || !hasDb)) unsafe();
+  if (mode === "verify-strict" && (!marked || !hasDb)) unsafe();
+  if (mode === "verify-doctor" && !hasDb) unsafe();
   const names = entries.map((e) => e.name);
-  if (windows() && !marked && hasDb) {
+  if (mode === "prepare" && windows() && !marked && hasDb) {
     windowsStateAccess(
       directory,
       names,
@@ -528,12 +665,18 @@ function access(directory: string, initialize: boolean, sealed = false): void {
   }
   const managed =
     marked ||
-    (hasDb &&
+    (mode === "prepare" &&
+      hasDb &&
       legacyDatabase(
         join(directory, database),
         names.includes(`${database}-wal`),
       ));
-  if (!managed && entries.some((e) => e.name !== "swarm-daemon")) unsafe();
+  if (
+    mode === "prepare" &&
+    !managed &&
+    entries.some((e) => e.name !== "swarm-daemon")
+  )
+    unsafe();
 
   if (windows()) {
     const verifiedSubdirs: string[] = [];
@@ -543,35 +686,39 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         names,
         initialize ? "prepare" : "verify",
         managed,
-        (dirs) => {
-          verifiedSubdirs.push(...dirs);
-        },
+        mode === "verify-doctor"
+          ? undefined
+          : (dirs) => {
+              verifiedSubdirs.push(...dirs);
+            },
         STATE_STORAGE_DIRECTORIES,
       )
     ) {
-      if (sealed) unsafe();
-      access(directory, initialize, true);
-      return;
+      if (!initialize || sealed) unsafe();
+      return access(directory, mode, true);
     }
-    recordVerifiedPrivateDirectorySync(directory);
-    for (const subdir of verifiedSubdirs) {
-      if (directories.includes(subdir)) {
-        recordVerifiedPrivateDirectorySync(join(directory, subdir));
+    if (mode !== "verify-doctor") {
+      recordVerifiedPrivateDirectorySync(directory);
+      for (const subdir of verifiedSubdirs) {
+        if (allowedDirectories.has(subdir)) {
+          recordVerifiedPrivateDirectorySync(join(directory, subdir));
+        }
       }
     }
   } else {
-    if (!root || (!managed && (root.mode & 0o077) !== 0)) unsafe();
+    if (!root || (mode === "prepare" && !managed && (root.mode & 0o077) !== 0))
+      unsafe();
     for (const entry of [
       { name: "", directory: true, info: root },
       ...entries,
     ]) {
-      const mode = entry.directory ? 0o700 : 0o600;
-      if ((entry.info.mode & 0o7777) === mode) continue;
+      const expectedMode = entry.directory ? 0o700 : 0o600;
+      if ((entry.info.mode & 0o7777) === expectedMode) continue;
       if (!initialize) unsafe();
       const fd = openChecked(join(directory, entry.name), entry.directory);
       try {
-        fchmodSync(fd, mode);
-        if ((fstatSync(fd).mode & 0o7777) !== mode) unsafe();
+        fchmodSync(fd, expectedMode);
+        if ((fstatSync(fd).mode & 0o7777) !== expectedMode) unsafe();
       } finally {
         closeSync(fd);
       }
@@ -579,11 +726,11 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         // Children might have changed while the old directory was writable.
         // Re-inspect its contents now before touching any existing child.
         if (sealed) unsafe();
-        access(directory, initialize, true);
-        return;
+        return access(directory, mode, true);
       }
     }
   }
+  return marked ? "marked" : "unmarked-candidate";
 }
 
 export function prepareStateStorage(
@@ -597,7 +744,7 @@ export function prepareStateStorage(
       recursive: true,
       mode: 0o700,
     });
-    access(directory, true);
+    access(directory, "prepare");
     const createdEntries: string[] = [];
     if (createFile(join(directory, marker))) createdEntries.push(marker);
     const path = join(directory, database);
@@ -624,20 +771,42 @@ export function prepareStateStorage(
 export function openStateStorage(
   directory: string,
   env: NodeJS.ProcessEnv = process.env,
+  options?: Pick<StateRootAdmissionOptions, "retryDelaysMs" | "sleepSync">,
 ): string {
   directory = resolve(directory);
-  const markerInfo = lstatSync(join(directory, marker), {
-    throwIfNoEntry: false,
-  });
+  let markerInfo: Stats | undefined;
+  try {
+    markerInfo = lstatSync(join(directory, marker), {
+      throwIfNoEntry: false,
+    });
+  } catch {
+    unsafe();
+  }
   if (!markerInfo) return prepareStateStorage(directory, env);
-  const root = lstatSync(directory);
-  inspect(root, true);
-  inspect(markerInfo, false);
-  if (markerInfo.size !== 0) unsafe();
   const path = join(directory, database);
-  const info = lstatSync(path, { throwIfNoEntry: false });
+  let root: Stats;
+  let info: Stats | undefined;
+  try {
+    checkLocation(directory, env);
+    root = lstatSync(directory);
+    inspect(root, true);
+    inspect(markerInfo, false);
+    if (markerInfo.size !== 0) unsafe();
+    info = lstatSync(path, { throwIfNoEntry: false });
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+      throw cause;
+    unsafe();
+  }
   if (!info) return prepareStateStorage(directory, env);
-  inspect(info, false);
+  try {
+    inspect(info, false);
+    verifyStateRootLayoutSync(directory, options);
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+      throw cause;
+    unsafe();
+  }
   if (windows()) {
     const key = stateCacheKey(directory);
     const cached = verifiedStateRoots.get(key);
@@ -675,8 +844,23 @@ export function verifyStateStorage(
   try {
     const resolved = resolve(directory);
     checkLocation(resolved, env);
-    access(resolved, false);
+    access(resolved, "verify-strict");
     recordVerifiedStateRoot(resolved);
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+      throw cause;
+    unsafe();
+  }
+}
+
+export function verifyStateStorageForDoctor(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): DoctorStateStorageKind {
+  try {
+    const resolved = resolve(directory);
+    checkLocation(resolved, env);
+    return access(resolved, "verify-doctor");
   } catch (cause) {
     if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
       throw cause;

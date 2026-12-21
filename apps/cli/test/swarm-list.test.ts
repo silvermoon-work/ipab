@@ -16,6 +16,9 @@ vi.mock("../src/swarm.js", () => {
   throw new Error("swarm list must not load Swarm networking");
 });
 vi.mock("../src/state-storage.js", () => ({
+  admitStateStorageRoot() {
+    return Promise.resolve();
+  },
   openStateStorage(directory: string) {
     mkdirSync(directory, { recursive: true });
     return join(directory, "state.sqlite");

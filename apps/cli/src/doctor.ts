@@ -50,7 +50,12 @@ import {
   prepareStateStorage,
   verifyStateLocation,
   verifyStateStorage,
+  verifyStateStorageForDoctor,
 } from "./state-storage.js";
+import {
+  MAX_SQLITE_SNAPSHOT_BYTES,
+  validateSqliteWalSnapshot,
+} from "./sqlite-wal-snapshot.js";
 import { HostError, message } from "./errors.js";
 import {
   inspectBundledSkills,
@@ -168,12 +173,19 @@ function ready(report: DoctorReport): boolean {
     ) && !report.repairs.some((item) => item.status === "failed")
   );
 }
-async function withStableSqliteSnapshot<T>(
+const CANONICAL_LEGACY_IDENTITY_SQL =
+  "CREATE TABLE identity (id TEXT NOT NULL)";
+const CANONICAL_LEGACY_HOLDS_SQL =
+  "CREATE TABLE holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL)";
+
+export async function withStableSqliteSnapshot<T>(
   file: string,
   label: string,
   signal: AbortSignal | undefined,
   inspectDb: (db: DatabaseSync) => T | Promise<T>,
+  options?: { readonly maxBytes?: number },
 ): Promise<T> {
+  const maxBytes = options?.maxBytes ?? MAX_SQLITE_SNAPSHOT_BYTES;
   const read = async () => {
     if (
       (await present(`${file}-journal`)) &&
@@ -186,7 +198,7 @@ async function withStableSqliteSnapshot<T>(
       );
     for (const path of [file, `${file}-wal`]) {
       if (!(await present(path))) continue;
-      if ((await lstat(path)).size > 256 * 1024 * 1024)
+      if ((await lstat(path)).size > maxBytes)
         throw new HostError(
           `${label} exceeds the 256 MiB per-file diagnostic snapshot budget.`,
           1,
@@ -197,6 +209,12 @@ async function withStableSqliteSnapshot<T>(
     const wal = (await present(`${file}-wal`))
       ? await readFile(`${file}-wal`, { signal })
       : undefined;
+    if (main.length > maxBytes || (wal !== undefined && wal.length > maxBytes))
+      throw new HostError(
+        `${label} exceeds the 256 MiB per-file diagnostic snapshot budget.`,
+        1,
+        "STATE_SNAPSHOT_BUSY",
+      );
     return { main, wal };
   };
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -217,15 +235,71 @@ async function withStableSqliteSnapshot<T>(
         : second.wal === undefined || !first.wal.equals(second.wal))
     )
       continue;
+    const validation = validateSqliteWalSnapshot(first.main, first.wal, {
+      ...(signal ? { signal } : {}),
+      maxBytes,
+    });
+    if (validation.kind === "invalid") {
+      throw new HostError(
+        `${label} WAL snapshot is invalid: ${validation.reason}`,
+        1,
+        "INVALID_SQLITE_WAL",
+      );
+    }
+    if (validation.kind === "blocked") {
+      throw new HostError(
+        `${label} snapshot cannot be safely verified: ${validation.reason}`,
+        1,
+        "STATE_SNAPSHOT_BUSY",
+      );
+    }
     const directory = await mkdtemp(join(tmpdir(), "ipab-doctor-snapshot-"));
     let db: DatabaseSync | undefined;
     try {
       if (process.platform !== "win32") await chmod(directory, 0o700);
       const copy = join(directory, "snapshot.sqlite");
       await writeFile(copy, first.main, { mode: 0o600 });
-      if (first.wal) await writeFile(`${copy}-wal`, first.wal, { mode: 0o600 });
+      const hasCommittedWal =
+        validation.kind === "valid" &&
+        validation.committedFrameCount > 0 &&
+        validation.committedWalBytes !== undefined;
+      if (hasCommittedWal) {
+        await writeFile(`${copy}-wal`, validation.committedWalBytes, {
+          mode: 0o600,
+        });
+      }
       // Only the disposable copy may create SHM or checkpoint committed WAL.
       db = new DatabaseSync(copy);
+      if (hasCommittedWal) {
+        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+          throw new HostError(
+            `${label} snapshot is not in WAL mode for committed WAL replay.`,
+            1,
+            "STATE_SNAPSHOT_BUSY",
+          );
+        }
+        const ckpt = db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+        if (
+          !ckpt ||
+          ckpt.busy !== 0 ||
+          ckpt.log !== validation.committedFrameCount ||
+          ckpt.checkpointed !== validation.committedFrameCount
+        ) {
+          throw new HostError(
+            `${label} WAL replay could not be verified on the diagnostic snapshot; retry when writes have settled.`,
+            1,
+            "STATE_SNAPSHOT_BUSY",
+          );
+        }
+        const pageCount = db.prepare("PRAGMA page_count").get()?.page_count;
+        if (pageCount !== validation.committedDbPages) {
+          throw new HostError(
+            `${label} WAL replay page count did not match the verified commit; retry when writes have settled.`,
+            1,
+            "STATE_SNAPSHOT_BUSY",
+          );
+        }
+      }
       if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
         throw new Error(`Invalid ${label} database snapshot.`);
       return await inspectDb(db);
@@ -243,17 +317,57 @@ async function withStableSqliteSnapshot<T>(
     "STATE_SNAPSHOT_BUSY",
   );
 }
-async function stateSnapshot(file: string, signal?: AbortSignal) {
+async function stateSnapshot(
+  file: string,
+  signal?: AbortSignal,
+  options?: { readonly requireLegacyQualification?: boolean },
+) {
   return withStableSqliteSnapshot(file, "State", signal, (db) => {
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+    const schemaRows = db
+      .prepare(
+        "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema WHERE name IN ('identity', 'holds', 'config', 'swarms', 'local_swarm')",
+      )
       .all();
+    const ordinaryTable = (name: string) =>
+      schemaRows.find(
+        (row) =>
+          row.type === "table" &&
+          row.name === name &&
+          row.tbl_name === name &&
+          typeof row.rootpage === "number" &&
+          row.rootpage > 0,
+      );
+    const configTable = ordinaryTable("config");
+    const swarmsTable = ordinaryTable("swarms");
+    if (!configTable || !swarmsTable) throw new Error("Invalid state schema.");
+    const tableColumns = (name: "config" | "swarms") =>
+      new Set(
+        db
+          .prepare(`PRAGMA table_info('${name}')`)
+          .all()
+          .map((row) => (typeof row.name === "string" ? row.name : "")),
+      );
+    const configCols = tableColumns("config");
+    const swarmsCols = tableColumns("swarms");
     if (
-      !tables.some((row) => row.name === "config") ||
-      !tables.some((row) => row.name === "swarms")
+      !configCols.has("key") ||
+      !configCols.has("value") ||
+      !swarmsCols.has("cid") ||
+      !swarmsCols.has("alias")
     )
       throw new Error("Invalid state schema.");
-    const hasLocalSwarm = tables.some((row) => row.name === "local_swarm");
+    if (options?.requireLegacyQualification) {
+      const identityTable = ordinaryTable("identity");
+      const holdsTable = ordinaryTable("holds");
+      if (
+        !identityTable ||
+        identityTable.sql !== CANONICAL_LEGACY_IDENTITY_SQL ||
+        !holdsTable ||
+        holdsTable.sql !== CANONICAL_LEGACY_HOLDS_SQL
+      )
+        throw new Error("Unqualified legacy state schema.");
+    }
+    const hasLocalSwarm = ordinaryTable("local_swarm") !== undefined;
     const localSwarmRow = hasLocalSwarm
       ? db
           .prepare("SELECT head_cid, value_cid FROM local_swarm WHERE id = 1")
@@ -736,6 +850,8 @@ async function repairLocalSwarm(
   }
 }
 
+type DoctorInspectPurpose = "read-only" | "fix";
+
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -743,6 +859,7 @@ async function inspect(
     DoctorOptions,
     "signal" | "diagnostic" | "skillsPort" | "fetch"
   >,
+  purpose: DoctorInspectPurpose,
 ): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
   const report: DoctorReport = { ready: false, checks, repairs: [] };
@@ -763,7 +880,10 @@ async function inspect(
         ),
       );
     } else {
-      verifyStateStorage(stateDir, env);
+      const storageKind =
+        purpose === "fix"
+          ? (verifyStateStorage(stateDir, env), "marked" as const)
+          : verifyStateStorageForDoctor(stateDir, env);
       const file = join(stateDir, "state.sqlite");
       // An active rollback transaction cannot be safely recovered from a copy.
       if (
@@ -780,8 +900,21 @@ async function inspect(
           ),
         );
       } else {
-        if ((await lstat(file)).size > 0) {
-          const snapshot = await stateSnapshot(file, options.signal);
+        const mainSize = (await lstat(file)).size;
+        const walSize = (await present(`${file}-wal`))
+          ? (await lstat(`${file}-wal`)).size
+          : 0;
+        if (storageKind === "unmarked-candidate" && mainSize === 0) {
+          throw new Error("Unmarked legacy state database is empty.");
+        }
+        if (
+          storageKind === "unmarked-candidate" ||
+          mainSize > 0 ||
+          walSize > 0
+        ) {
+          const snapshot = await stateSnapshot(file, options.signal, {
+            requireLegacyQualification: storageKind === "unmarked-candidate",
+          });
           registry = snapshot.swarms;
           localSwarm = snapshot.localSwarm;
           const raw = Object.fromEntries(
@@ -795,19 +928,27 @@ async function inspect(
         }
         effectiveConfig(user, { json: false, stateDir }, env);
         checks.push(
-          check("state", "ok", "Local state and configuration are valid."),
+          check(
+            "state",
+            "ok",
+            storageKind === "unmarked-candidate"
+              ? "Legacy unmarked local state and configuration are valid (read-only inspection; not adopted or migrated)."
+              : "Local state and configuration are valid.",
+          ),
         );
       }
     }
   } catch (cause) {
     options.signal?.throwIfAborted();
+    const isBusy =
+      cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY";
+    const isInvalidWal =
+      cause instanceof HostError && cause.code === "INVALID_SQLITE_WAL";
     checks.push(
       check(
         "state",
-        cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY"
-          ? "blocked"
-          : "invalid",
-        cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY"
+        isBusy ? "blocked" : "invalid",
+        isBusy || isInvalidWal
           ? cause.message
           : "Local state or configuration is invalid or unprotected.",
         false,
@@ -1393,7 +1534,8 @@ export async function doctorDevice(
   options: DoctorOptions,
 ): Promise<DoctorReport> {
   options.signal?.throwIfAborted();
-  let report = await inspect(stateDir, env, options);
+  const purpose: DoctorInspectPurpose = options.fix ? "fix" : "read-only";
+  let report = await inspect(stateDir, env, options, purpose);
   if (!options.fix) return report;
   const state = report.checks.find((item) => item.id === "state")!;
   const actions = report.checks
@@ -1440,7 +1582,7 @@ export async function doctorDevice(
     try {
       // Inspect again immediately before each action; concurrent actors may
       // have filled a missing resource or made its path unsafe.
-      const current = await inspect(stateDir, env, options);
+      const current = await inspect(stateDir, env, options, "fix");
       const item = current.checks.find((entry) => entry.id === action.id)!;
       if (item.status === "ok") {
         repairs.push({ ...action, status: "skipped" });
@@ -1487,7 +1629,7 @@ export async function doctorDevice(
       repairs.push({ ...action, status: "failed" });
     }
   }
-  report = await inspect(stateDir, env, options);
+  report = await inspect(stateDir, env, options, "fix");
   report.repairs = repairs;
   report.ready = ready(report);
   options.signal?.throwIfAborted();

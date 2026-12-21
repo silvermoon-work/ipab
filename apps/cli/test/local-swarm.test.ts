@@ -78,6 +78,11 @@ vi.mock("../src/state-storage.js", async (importOriginal) => {
     verifyStateStorage(directory: string, env?: NodeJS.ProcessEnv) {
       if (!mockPorts.enabled) actual.verifyStateStorage(directory, env);
     },
+    verifyStateStorageForDoctor(directory: string, env?: NodeJS.ProcessEnv) {
+      if (!mockPorts.enabled)
+        return actual.verifyStateStorageForDoctor(directory, env);
+      return "marked" as const;
+    },
   };
 });
 

@@ -3,10 +3,12 @@ import type * as FilesModule from "node:fs";
 import type * as PathModule from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  admitStateStorageRoot,
   clearVerifiedStateStorageCache,
   prepareStateStorage,
   openStateStorage,
   verifyStateStorage,
+  verifyStateStorageForDoctor,
 } from "../src/state-storage.js";
 import { getPrivateParent } from "../src/private-parent-cache.js";
 
@@ -24,6 +26,10 @@ const disk = vi.hoisted(() => ({
     }
   >(),
   handles: new Map<number, string>(),
+  dirHandles: new Set<number>(),
+  lstatPaths: [] as string[],
+  openPaths: [] as string[],
+  opendirError: undefined as Error | undefined,
   next: 1,
   chmodFails: false,
   platform: "linux",
@@ -91,6 +97,7 @@ vi.mock("node:fs", async (original) => {
       { native: (path: string) => disk.canonical.get(path) ?? path },
     ),
     lstatSync(path: string, options?: { throwIfNoEntry?: boolean }) {
+      disk.lstatPaths.push(path);
       if (options?.throwIfNoEntry === false && !disk.entries.has(path))
         return undefined;
       return stat(path);
@@ -112,7 +119,29 @@ vi.mock("node:fs", async (original) => {
         )
         .map((candidate) => candidate.slice(path.length + 1));
     },
+    opendirSync(path: string) {
+      if (disk.opendirError) throw disk.opendirError;
+      entry(path);
+      const names = [...disk.entries.keys()]
+        .filter(
+          (candidate) => candidate !== path && dirname(candidate) === path,
+        )
+        .map((candidate) => candidate.slice(path.length + 1));
+      let index = 0;
+      const id = disk.next++;
+      disk.dirHandles.add(id);
+      return {
+        readSync() {
+          if (index >= names.length) return null;
+          return { name: names[index++]! };
+        },
+        closeSync() {
+          disk.dirHandles.delete(id);
+        },
+      };
+    },
     openSync(path: string, flags: string | number) {
+      disk.openPaths.push(path);
       if (flags === "wx") {
         if (disk.entries.has(path))
           throw Object.assign(new Error("Existing fixture path"), {
@@ -188,6 +217,10 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     clearVerifiedStateStorageCache();
     disk.entries.clear();
     disk.handles.clear();
+    disk.dirHandles.clear();
+    disk.lstatPaths.length = 0;
+    disk.openPaths.length = 0;
+    disk.opendirError = undefined;
     disk.chmodFails = false;
     disk.platform = "linux";
     disk.canonical.clear();
@@ -365,15 +398,24 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     expect(() => prepareStateStorage(path)).toThrow("account-only");
   });
 
-  it("enforces runtime permissions on openStateStorage without scanning backups or repairing permissions (ARCH-042)", () => {
-    // POSIX: private state opens without directory-wide scan; degraded mode or foreign owner is rejected without repair.
+  it("enforces top-level layout and runtime permissions on openStateStorage without repairing permissions (BUG-029 / ARCH-042)", () => {
+    // POSIX: clean private state opens; unexpected sibling entry, degraded mode, or foreign owner is rejected without repair.
     disk.platform = "linux";
     put(root, true, 0o700);
     put(join(root, ".ipab-state-v1"), false, 0o600);
     put(join(root, "state.sqlite"), false, 0o600);
-    put(join(root, "backup"), false);
     expect(openStateStorage(root)).toBe(join(root, "state.sqlite"));
+    expect(disk.dirHandles.size).toBe(0);
+
+    put(join(root, "backup"), false);
+    disk.lstatPaths.length = 0;
+    disk.openPaths.length = 0;
+    expect(() => openStateStorage(root)).toThrow("Unexpected entry");
+    expect(disk.lstatPaths).not.toContain(join(root, "backup"));
+    expect(disk.openPaths).not.toContain(join(root, "backup"));
+    expect(disk.dirHandles.size).toBe(0);
     expect(() => prepareStateStorage(root)).toThrow("Unexpected entry");
+    disk.entries.delete(join(root, "backup"));
 
     disk.entries.get(join(root, "state.sqlite"))!.mode = 0o664;
     expect(() => openStateStorage(root)).toThrow("account-only");
@@ -383,7 +425,7 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     disk.entries.get(root)!.uid = 2;
     expect(() => openStateStorage(root)).toThrow("account-only");
 
-    // Windows: verifies targeted [marker, state.sqlite] ACL once, caches fingerprint, rejects ACL failure without scanning backups.
+    // Windows: verifies targeted [marker, state.sqlite] ACL once, caches fingerprint, rejects new unexpected entry even on cache hit without PowerShell.
     disk.entries.clear();
     clearVerifiedStateStorageCache();
     disk.platform = "win32";
@@ -391,7 +433,6 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     put(winPath, true, 0o700);
     put(join(winPath, ".ipab-state-v1"), false, 0o600);
     put(join(winPath, "state.sqlite"), false, 0o600);
-    put(join(winPath, "backup"), false);
     disk.acl.mockReset();
     disk.acl.mockReturnValue(false);
     expect(openStateStorage(winPath)).toBe(join(winPath, "state.sqlite"));
@@ -404,12 +445,158 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     expect(openStateStorage(winPath)).toBe(join(winPath, "state.sqlite"));
     expect(disk.acl).toHaveBeenCalledTimes(1);
 
+    // Adding an unexpected or reserved entry after cached success fails closed BEFORE cache return, with zero PowerShell or child lstat/open.
+    put(join(winPath, "NUL"), false);
+    disk.lstatPaths.length = 0;
+    disk.openPaths.length = 0;
+    expect(() => openStateStorage(winPath)).toThrow("Unexpected entry");
+    expect(disk.acl).toHaveBeenCalledTimes(1);
+    expect(disk.lstatPaths).not.toContain(join(winPath, "NUL"));
+    expect(disk.openPaths).not.toContain(join(winPath, "NUL"));
+    expect(disk.dirHandles.size).toBe(0);
+    disk.entries.delete(join(winPath, "NUL"));
+
     // Cache invalidation or failure rejects fail-closed.
     clearVerifiedStateStorageCache();
     disk.acl.mockImplementationOnce(() => {
       throw new Error("broad ACL");
     });
     expect(() => openStateStorage(winPath)).toThrow("account-only");
+  });
+
+  it("admits missing cold roots and retries exact transient Hub registry writes before failing closed (BUG-029)", async () => {
+    // Missing cold root is allowed (bootstrap).
+    await expect(admitStateStorageRoot(root)).resolves.toBeUndefined();
+    expect(disk.dirHandles.size).toBe(0);
+
+    // Enumeration failure on an existing root fails closed (never treated as bootstrap).
+    managed();
+    disk.opendirError = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    await expect(admitStateStorageRoot(root)).rejects.toMatchObject({
+      code: "UNSAFE_STATE_STORAGE",
+    });
+    expect(() => openStateStorage(root)).toThrow("account-only");
+    disk.opendirError = undefined;
+
+    // Exact transient Hub write artifacts succeed once cleared within retry budget.
+    const tmpName = "hub-swarms.json.123e4567-e89b-42d3-a456-426614174000.tmp";
+    const lockName = "hub-swarms.json.lock";
+    put(join(root, lockName), false);
+    put(join(root, tmpName), false);
+    let asyncRetries = 0;
+    await expect(
+      admitStateStorageRoot(root, process.env, {
+        retryDelaysMs: [0, 0, 0],
+        sleep: () => {
+          asyncRetries++;
+          if (asyncRetries === 2) {
+            disk.entries.delete(join(root, tmpName));
+            disk.entries.delete(join(root, lockName));
+          }
+          return Promise.resolve();
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(asyncRetries).toBe(2);
+    expect(disk.dirHandles.size).toBe(0);
+
+    // Sync openStateStorage also retries transient Hub writes and fails closed on leftovers.
+    put(join(root, tmpName), false);
+    let syncRetries = 0;
+    expect(
+      openStateStorage(root, process.env, {
+        retryDelaysMs: [0, 0],
+        sleepSync: () => {
+          syncRetries++;
+          disk.entries.delete(join(root, tmpName));
+        },
+      }),
+    ).toBe(db);
+    expect(syncRetries).toBe(1);
+
+    // Persistent leftover transient file fails closed after retry bound (never adopted).
+    put(join(root, tmpName), false);
+    await expect(
+      admitStateStorageRoot(root, process.env, {
+        retryDelaysMs: [0, 0],
+        sleep: () => Promise.resolve(),
+      }),
+    ).rejects.toMatchObject({ code: "UNSAFE_STATE_STORAGE" });
+    expect(() =>
+      openStateStorage(root, process.env, {
+        retryDelaysMs: [0],
+        sleepSync: () => {},
+      }),
+    ).toThrow("Unexpected entry");
+    disk.entries.delete(join(root, tmpName));
+
+    // Unexpected entry alongside transient fails immediately with zero retries and no child lstat/open.
+    put(join(root, tmpName), false);
+    put(join(root, "unknown-child"), false);
+    const sleepSpy = vi.fn(() => Promise.resolve());
+    disk.lstatPaths.length = 0;
+    await expect(
+      admitStateStorageRoot(root, process.env, {
+        retryDelaysMs: [0, 0],
+        sleep: sleepSpy,
+      }),
+    ).rejects.toMatchObject({ code: "UNSAFE_STATE_STORAGE" });
+    expect(sleepSpy).not.toHaveBeenCalled();
+    expect(disk.lstatPaths).not.toContain(join(root, "unknown-child"));
+    expect(disk.dirHandles.size).toBe(0);
+  });
+
+  it("keeps strict verifyStateStorage marker-gated while allowing read-only doctor verification of protected unmarked candidates (BUG-031)", () => {
+    // POSIX: strict verify rejects unmarked DB; doctor verify returns unmarked-candidate only after exact private mode/owner proof.
+    disk.platform = "linux";
+    put(root, true, 0o700);
+    put(db, false, 0o600, page());
+    expect(() => {
+      verifyStateStorage(root);
+    }).toThrow("account-only");
+    expect(verifyStateStorageForDoctor(root)).toBe("unmarked-candidate");
+    expect(disk.entries.has(join(root, ".ipab-state-v1"))).toBe(false);
+
+    // Broad permissions on unmarked root fail closed with zero chmod repair.
+    disk.entries.get(db)!.mode = 0o644;
+    expect(() => verifyStateStorageForDoctor(root)).toThrow("account-only");
+    expect(disk.entries.get(db)?.mode).toBe(0o644);
+    disk.entries.get(db)!.mode = 0o600;
+
+    // Nonempty marker or missing DB fails closed.
+    put(join(root, ".ipab-state-v1"), false, 0o600, Buffer.from("bad"));
+    expect(() => verifyStateStorageForDoctor(root)).toThrow("account-only");
+    put(join(root, ".ipab-state-v1"), false, 0o600, Buffer.alloc(0));
+    expect(verifyStateStorageForDoctor(root)).toBe("marked");
+    disk.entries.delete(db);
+    expect(() => verifyStateStorageForDoctor(root)).toThrow("account-only");
+
+    // Windows: verifyStateStorageForDoctor runs verify-only ACL check, never prepares or caches.
+    disk.entries.clear();
+    disk.platform = "win32";
+    const winPath = "C:\\fixtures\\legacy-doctor";
+    put(winPath, true, 0o700);
+    put(join(winPath, "state.sqlite"), false, 0o600, page());
+    put(join(winPath, "swarm-daemon"), true, 0o700);
+    disk.acl.mockReset();
+    disk.acl.mockReturnValue(false);
+
+    expect(() => {
+      verifyStateStorage(winPath);
+    }).toThrow("account-only");
+    expect(verifyStateStorageForDoctor(winPath)).toBe("unmarked-candidate");
+    expect(disk.acl).toHaveBeenCalledTimes(1);
+    expect(disk.acl.mock.calls[0]?.[2]).toBe("verify");
+    expect(disk.acl.mock.calls[0]?.[3]).toBe(false);
+    expect(disk.entries.has(join(winPath, ".ipab-state-v1"))).toBe(false);
+    expect(getPrivateParent(winPath)).toBeUndefined();
+    expect(getPrivateParent(join(winPath, "swarm-daemon"))).toBeUndefined();
+
+    // Failed Windows ACL verify rejects without caching or repairing.
+    disk.acl.mockImplementationOnce(() => {
+      throw new Error("foreign ACE");
+    });
+    expect(() => verifyStateStorageForDoctor(winPath)).toThrow("account-only");
   });
 
   it("enforces 0o700 on swarm-daemon, hub, and hub-cache subdirectories on POSIX (ARCH-042)", () => {

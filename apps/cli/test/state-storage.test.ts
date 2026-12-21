@@ -20,6 +20,11 @@ import { State } from "../src/state.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import { verifyStateStorage } from "../src/state-storage.js";
 import { isVerifiedPrivateDirectory } from "../src/private-parent-cache.js";
+import { runCli, type IO } from "../src/cli.js";
+import { serveDaemon } from "../src/daemon.js";
+import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
+import { doctorDevice } from "../src/doctor.js";
+import { listHubSwarms } from "../src/hub-store.js";
 import {
   protectAccountOnly,
   requireAccountOnlyMany,
@@ -315,12 +320,16 @@ describe(
         });
     });
 
-    it("reopens private initialized state without scanning backups and rejects broadened permissions without repairing them (ARCH-042)", () => {
+    it("rejects unexpected top-level entries on openStateStorage and rejects broadened permissions without repairing them (BUG-029 / ARCH-042)", () => {
       const first = new State(dir);
       first.setConfig("bundle.outputDir", key);
       first.close();
       const backup = join(dir, "manual-backup.sqlite");
       writeFileSync(backup, "backup sentinel");
+      expect(() => new State(dir)).toThrow("Unexpected entry");
+      expect(readFileSync(backup, "utf8")).toBe("backup sentinel");
+      unlinkSync(backup);
+
       const reopened = new State(dir);
       try {
         expect(reopened.config()["bundle.outputDir"]).toBe(key);
@@ -346,6 +355,275 @@ describe(
       const before = permissions();
       expect(() => new State(dir)).toThrow("dedicated");
       expect(permissions()).toBe(before);
+    });
+
+    it("rejects unknown top-level entries on stopped and warm CLI config access without launching or repairing (BUG-029)", async () => {
+      const home = join(base, "home");
+      const storeDir = join(base, "store");
+      mkdirSync(home, { recursive: true });
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        IPAB_STORE_DIR: storeDir,
+      };
+      const init = new State(dir, env);
+      init.setConfig("history.limit", 42);
+      init.close();
+
+      const invokeCli = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (text) => out.push(text),
+          err: (text) => err.push(text),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(
+          ["--state-dir", dir, "--store-data-dir", storeDir, ...args],
+          io,
+          env,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      const rootAccess = () =>
+        isWindows
+          ? acl([dir], "$acl.GetSecurityDescriptorSddlForm('Access')")
+          : lstatSync(dir).mode;
+      const beforeAcl = rootAccess();
+
+      // Stopped state root with unknown-child fails closed before daemon probe/launch.
+      const decoy = join(dir, "unknown-child");
+      writeFileSync(decoy, "unknown");
+      const stopped = await invokeCli(["config", "get", "--json"]);
+      expect(stopped.code).toBe(1);
+      expect(JSON.parse(stopped.out)).toMatchObject({
+        code: "UNSAFE_STATE_STORAGE",
+      });
+      expect(
+        lstatSync(join(dir, "swarm-daemon", "endpoint.json"), {
+          throwIfNoEntry: false,
+        }),
+      ).toBeUndefined();
+      expect(readFileSync(decoy, "utf8")).toBe("unknown");
+      expect(rootAccess()).toBe(beforeAcl);
+
+      // Removing unknown-child restores normal CLI access.
+      unlinkSync(decoy);
+      const cleanStopped = await invokeCli(["config", "get", "--json"]);
+      expect(cleanStopped.code).toBe(0);
+
+      // Warm running daemon must ALSO fail closed when an unknown top-level entry is added.
+      const warmService = await DaemonService.create({
+        stateDir: dir,
+        env,
+      });
+      let closeWarm: (() => Promise<void>) | undefined;
+      try {
+        closeWarm = await serveDaemon(dir, {
+          port: 0,
+          env,
+          publishEndpoint: true,
+          apiHandler: createDaemonApiHandler(warmService),
+        });
+        const warmOk = await invokeCli(["config", "get", "--json"]);
+        expect(warmOk.code).toBe(0);
+
+        writeFileSync(decoy, "warm-decoy");
+        const warmBlocked = await invokeCli(["config", "get", "--json"]);
+        expect(warmBlocked.code).toBe(1);
+        expect(JSON.parse(warmBlocked.out)).toMatchObject({
+          code: "UNSAFE_STATE_STORAGE",
+        });
+        expect(readFileSync(decoy, "utf8")).toBe("warm-decoy");
+
+        unlinkSync(decoy);
+        const warmRecovered = await invokeCli(["config", "get", "--json"]);
+        expect(warmRecovered.code).toBe(0);
+      } finally {
+        await closeWarm?.();
+        await warmService.close();
+      }
+    });
+
+    it.skipIf(!isWindows)(
+      "rejects a contained NTFS NUL decoy on normal CLI and doctor while preserving it and root ACLs (BUG-029)",
+      async () => {
+        const home = join(base, "home-nul");
+        const storeDir = join(base, "store-nul");
+        mkdirSync(home, { recursive: true });
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          IPAB_STORE_DIR: storeDir,
+        };
+        const init = new State(dir, env);
+        init.close();
+        const beforeAcl = acl(
+          [dir],
+          "$acl.GetSecurityDescriptorSddlForm('Access')",
+        );
+        const extendedNul = `\\\\?\\${join(dir, "NUL")}`;
+        writeFileSync(extendedNul, "nul-decoy");
+        try {
+          const out: string[] = [];
+          const err: string[] = [];
+          const code = await runCli(
+            [
+              "--state-dir",
+              dir,
+              "--store-data-dir",
+              storeDir,
+              "config",
+              "get",
+              "--json",
+            ],
+            {
+              out: (t) => out.push(t),
+              err: (t) => err.push(t),
+              tty: false,
+              confirm: () => Promise.resolve(false),
+            },
+            env,
+          );
+          expect(code).toBe(1);
+          expect(JSON.parse(out.join("\n"))).toMatchObject({
+            code: "UNSAFE_STATE_STORAGE",
+          });
+          expect(
+            lstatSync(join(dir, "swarm-daemon", "endpoint.json"), {
+              throwIfNoEntry: false,
+            }),
+          ).toBeUndefined();
+          expect(readFileSync(extendedNul, "utf8")).toBe("nul-decoy");
+          expect(
+            acl([dir], "$acl.GetSecurityDescriptorSddlForm('Access')"),
+          ).toBe(beforeAcl);
+
+          const roDoctor = await doctorDevice(dir, env, {
+            tty: false,
+            confirm: () => Promise.resolve(false),
+          });
+          expect(roDoctor.ready).toBe(false);
+          expect(roDoctor.checks.find((c) => c.id === "state")?.status).toBe(
+            "invalid",
+          );
+          const fixDoctor = await doctorDevice(dir, env, {
+            tty: false,
+            fix: true,
+            yes: true,
+            confirm: () => Promise.resolve(true),
+          });
+          expect(fixDoctor.ready).toBe(false);
+          expect(fixDoctor.checks.find((c) => c.id === "state")?.status).toBe(
+            "invalid",
+          );
+          expect(readFileSync(extendedNul, "utf8")).toBe("nul-decoy");
+        } finally {
+          unlinkSync(extendedNul);
+        }
+
+        const outAfter: string[] = [];
+        const recovered = await runCli(
+          [
+            "--state-dir",
+            dir,
+            "--store-data-dir",
+            storeDir,
+            "config",
+            "get",
+            "--json",
+          ],
+          {
+            out: (t) => outAfter.push(t),
+            err: () => {},
+            tty: false,
+            confirm: () => Promise.resolve(false),
+          },
+          env,
+        );
+        expect(recovered).toBe(0);
+      },
+    );
+
+    it("tolerates concurrent Hub registry atomic writes during normal CLI config and swarm list access (BUG-029)", async () => {
+      const home = join(base, "home-hub");
+      const storeDir = join(base, "store-hub");
+      mkdirSync(home, { recursive: true });
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        IPAB_STORE_DIR: storeDir,
+      };
+      const init = new State(dir, env);
+      init.close();
+
+      const invoke = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const code = await runCli(
+          ["--state-dir", dir, "--store-data-dir", storeDir, ...args],
+          {
+            out: (t) => out.push(t),
+            err: (t) => err.push(t),
+            tty: false,
+            confirm: () => Promise.resolve(false),
+          },
+          env,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      const hubOwner = "A".repeat(43);
+      const writerScript = `
+        import { saveHubSwarm } from './dist/hub-store.js';
+        const dir = process.argv[1];
+        const owner = process.argv[2];
+        for (let i = 0; i < 6; i++) {
+          await saveHubSwarm(dir, {
+            alias: 'hub-' + String(i),
+            url: 'https://hub-' + String(i) + '.example.test',
+            owner,
+            knownAuthorityEpoch: 1,
+          });
+        }
+      `;
+      const writerChild = promisify(execFile)(process.execPath, [
+        "--input-type=module",
+        "-e",
+        writerScript,
+        dir,
+        hubOwner,
+      ]);
+      pendingChildren = writerChild.catch(() => {});
+      const cliReads = Promise.all([
+        invoke(["config", "get", "--json"]),
+        invoke(["swarm", "list", "--json"]),
+        invoke(["config", "get", "--json"]),
+        invoke(["swarm", "list", "--json"]),
+      ]);
+      const [, results] = await Promise.all([writerChild, cliReads]);
+      expect(results.map((r) => ({ code: r.code, err: r.err }))).toEqual([
+        { code: 0, err: "" },
+        { code: 0, err: "" },
+        { code: 0, err: "" },
+        { code: 0, err: "" },
+      ]);
+      const swarms = await listHubSwarms(dir);
+      expect(swarms).toHaveLength(6);
+      expect(
+        readdirSync(dir).some(
+          (name) => name.endsWith(".tmp") || name.endsWith(".lock"),
+        ),
+      ).toBe(false);
+      privatePaths(
+        [dir],
+        [join(dir, ".ipab-state-v1"), join(dir, "state.sqlite")],
+      );
     });
 
     it("recognizes an old database before its first WAL checkpoint", () => {

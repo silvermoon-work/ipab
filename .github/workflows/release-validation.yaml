@@ -98,11 +98,12 @@ jobs:
         with:
           path: .turbo/release-build-cache
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
-      - name: Lint workspace
+      - name: Lint workspace and script tests
         if: matrix.suite == 'static'
         run: |
           pnpm build
           pnpm lint
+          pnpm test-scripts
       - name: Format, package, and type checks
         if: matrix.suite == 'workspace'
         run: pnpm exec run-p format-check check-static
@@ -114,6 +115,7 @@ jobs:
           case "$VALIDATION_SUITE" in
             cli)
               VITEST_MAX_WORKERS=4 pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1
+              pnpm test-e2e
               ;;
             workspace)
               pnpm exec turbo run test-coverage --filter='!@ipab/cli' --concurrency=2
@@ -126,9 +128,55 @@ jobs:
       - name: Package installation smoke
         if: matrix.suite == 'workspace'
         run: pnpm test-package-smoke
+  native-windows:
+    name: Full release / native Windows
+    needs: evidence
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace
+        run: pnpm build
+      - name: Full-journey real E2E on Windows
+        run: pnpm test-e2e
+      - name: Package installation smoke on Windows
+        run: pnpm test-package-smoke
+  native-macos:
+    name: Full release / native macOS
+    needs: evidence
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace
+        run: pnpm build
+      - name: Full-journey real E2E on macOS
+        run: pnpm test-e2e
+      - name: Package installation smoke on macOS
+        run: pnpm test-package-smoke
   release-verification:
     name: Release verification (v2)
-    needs: [evidence, full]
+    needs: [evidence, full, native-windows, native-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -137,8 +185,10 @@ jobs:
         env:
           EVIDENCE_RESULT: ${{ needs.evidence.result }}
           FULL_RESULT: ${{ needs.full.result }}
+          NATIVE_WINDOWS_RESULT: ${{ needs.native-windows.result }}
+          NATIVE_MACOS_RESULT: ${{ needs.native-macos.result }}
         run: |
-          if [ "$EVIDENCE_RESULT" != success ] || [ "$FULL_RESULT" != success ]; then
+          if [ "$EVIDENCE_RESULT" != success ] || [ "$FULL_RESULT" != success ] || [ "$NATIVE_WINDOWS_RESULT" != success ] || [ "$NATIVE_MACOS_RESULT" != success ]; then
             echo "::error::Exact-SHA target and every full release check must succeed."
             exit 1
           fi

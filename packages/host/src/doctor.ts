@@ -1,4 +1,4 @@
-import { access, constants, mkdir } from "node:fs/promises";
+import { access, chmod, constants, mkdir, stat } from "node:fs/promises";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   createKernelClient,
@@ -42,41 +42,102 @@ export async function doctorDevice(
   const stateDir = resolveKernelStateDir(stateDirInput);
 
   let stateDirReady = false;
+  let stateDirAccessible = false;
+  let accessError: unknown;
   try {
     await access(stateDir, constants.R_OK | constants.W_OK);
-    stateDirReady = true;
-    checks.push({
-      id: "state-dir",
-      status: "ok",
-      summary: `State directory is readable and writable: ${stateDir}`,
-    });
+    stateDirAccessible = true;
   } catch (cause) {
-    if (options.fix) {
+    accessError = cause;
+  }
+
+  if (stateDirAccessible) {
+    if (process.platform !== "win32") {
       try {
-        await mkdir(stateDir, { recursive: true });
-        await access(stateDir, constants.R_OK | constants.W_OK);
-        stateDirReady = true;
-        checks.push({
-          id: "state-dir",
-          status: "ok",
-          summary: `Created state directory: ${stateDir}`,
-        });
-      } catch (fixCause) {
+        const st = await stat(stateDir);
+        if ((st.mode & 0o077) !== 0) {
+          const modeOctal = (st.mode & 0o777).toString(8).padStart(4, "0");
+          if (options.fix) {
+            await chmod(stateDir, 0o700);
+            const fixed = await stat(stateDir);
+            if ((fixed.mode & 0o077) === 0) {
+              stateDirReady = true;
+              checks.push({
+                id: "state-dir",
+                status: "ok",
+                summary: `Fixed state directory permissions from ${modeOctal} to 0700: ${stateDir}`,
+              });
+            } else {
+              const fixedOctal = (fixed.mode & 0o777)
+                .toString(8)
+                .padStart(4, "0");
+              checks.push({
+                id: "state-dir",
+                status: "invalid",
+                summary: `State directory still has overly broad permissions (${fixedOctal}); expected 0700: ${stateDir}`,
+                detail: `Run \`chmod 0700 "${stateDir}"\` to restrict access to the current user.`,
+              });
+            }
+          } else {
+            checks.push({
+              id: "state-dir",
+              status: "invalid",
+              summary: `State directory has overly broad permissions (${modeOctal}); expected 0700: ${stateDir}`,
+              detail: `Run \`chmod 0700 "${stateDir}"\` or \`ipab doctor --fix\` to restrict access to the current user.`,
+            });
+          }
+        } else {
+          stateDirReady = true;
+          checks.push({
+            id: "state-dir",
+            status: "ok",
+            summary: `State directory is readable and writable: ${stateDir}`,
+          });
+        }
+      } catch (permCause) {
         checks.push({
           id: "state-dir",
           status: "invalid",
-          summary: `Cannot create or access state directory: ${stateDir}`,
-          detail: message(fixCause),
+          summary: `Cannot verify or repair state directory permissions: ${stateDir}`,
+          detail: message(permCause),
         });
       }
     } else {
+      stateDirReady = true;
       checks.push({
         id: "state-dir",
-        status: "missing",
-        summary: `State directory does not exist or is not accessible: ${stateDir}`,
-        detail: message(cause),
+        status: "ok",
+        summary: `State directory is readable and writable: ${stateDir}`,
       });
     }
+  } else if (options.fix) {
+    try {
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        await chmod(stateDir, 0o700);
+      }
+      await access(stateDir, constants.R_OK | constants.W_OK);
+      stateDirReady = true;
+      checks.push({
+        id: "state-dir",
+        status: "ok",
+        summary: `Created state directory: ${stateDir}`,
+      });
+    } catch (fixCause) {
+      checks.push({
+        id: "state-dir",
+        status: "invalid",
+        summary: `Cannot create or access state directory: ${stateDir}`,
+        detail: message(fixCause),
+      });
+    }
+  } else {
+    checks.push({
+      id: "state-dir",
+      status: "missing",
+      summary: `State directory does not exist or is not accessible: ${stateDir}`,
+      detail: message(accessError),
+    });
   }
 
   let binaryReady = false;

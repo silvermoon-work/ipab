@@ -19,10 +19,14 @@ const isolatedStateDir = join(isolationRoot, "state");
 
 realWriteFileSync(
   isolatedStoreConfig,
-  JSON.stringify({
-    backend: "local",
-    dataDir: join(isolationRoot, "blocks"),
-  }),
+  `${JSON.stringify(
+    {
+      backend: "local",
+      dataDir: join(isolationRoot, "blocks"),
+    },
+    null,
+    2,
+  )}\n`,
   "utf8",
 );
 

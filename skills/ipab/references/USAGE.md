@@ -105,9 +105,18 @@ ipab config set bundle.outputDir dist --json
 ipab config unset bundle.outputDir --json
 ```
 
+- **首次冷启动与私有状态目录要求**：在 POSIX 平台（macOS / Linux）上，
+  `--state-dir`（或 `IPAB_STATE_DIR`）指向的状态目录必须是当前用户独占的
+  `0700` 私有目录（`chmod 0700 <STATE_DIR>`）。推荐冷启动顺序：先执行
+  `ipab doctor --json` 检查环境（若目录尚不存在或权限过宽，运行
+  `ipab doctor --fix --json` 自动创建并修复为 `0700`），再执行
+  `ipab host run` 启动宿主，并用 `ipab host status --json` 确认就绪。
 - `host run` 在前台启动 L1 宿主壳，仅监听本地 UDS / Windows Named Pipe（零
   TCP）。支持 `--init-trust`、`--trust-root`、`--node-bin`、`--lease-ttl-ms`、
   `--max-bg-activities`、`--bg-idle-ttl-ms`、`--maintenance-interval-ms`。
+- `host stop` 异步触发优雅停机（立即返回 `{ "stopping": true }`）；如需确认
+  宿主与底层 `ipab-kernel` 已彻底退出，可随后执行 `ipab host status --json`
+  验证返回 `HOST_NOT_RUNNING`。
 - `host service-spec`
   生成只读、确定性的 OS 托管配置（`--platform darwin|linux|win32`、
   `--exec-path`、`--account`、`--trust-root`、`--node-bin`、`--init-trust`；

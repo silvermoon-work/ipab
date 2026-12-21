@@ -5,7 +5,7 @@ import {
   sign as cryptoSign,
   type KeyObject,
 } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 interface PublicJwk {
@@ -937,6 +937,83 @@ describe(
         } finally {
           await host.stop().catch(() => {});
           await chmod(rootPath, 0o666).catch(() => {});
+          await rm(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "rejects non-0400 and hard-linked --trust-root files on POSIX with trust.unavailable (REG-02)",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-l1-real-trust-neg-"),
+        );
+        const root = generateEd25519Identity();
+        const broadRootPath = path.join(workDir, "root-broad.jwk.json");
+        const linkedRootPath = path.join(workDir, "root-linked.jwk.json");
+        const hardlinkPath = path.join(workDir, "root-hardlink.jwk.json");
+        let hostBroad: L1Host | undefined;
+        let hostLinked: L1Host | undefined;
+
+        try {
+          // 1. Overly broad 0444 trust-root file rejected by real L0 kernel
+          const stateBroad = path.join(workDir, "state-broad");
+          await writeFile(
+            broadRootPath,
+            JSON.stringify(root.publicJwk),
+            "utf8",
+          );
+          await chmod(broadRootPath, 0o444);
+
+          hostBroad = new L1Host({
+            stateDir: stateBroad,
+            initTrust: true,
+            trustRoot: broadRootPath,
+            verifyDirectory: false,
+          });
+          await hostBroad.start();
+          const clientBroad = new L1IpcClient({
+            endpoint: hostBroad.getEndpoint(),
+          });
+          await expect(clientBroad.trustInspect()).rejects.toMatchObject({
+            code: "trust.unavailable",
+            httpStatus: 503,
+          });
+          await hostBroad.stop();
+          hostBroad = undefined;
+
+          // 2. Hard-linked 0400 trust-root file rejected by real L0 kernel
+          const stateLinked = path.join(workDir, "state-linked");
+          await writeFile(
+            linkedRootPath,
+            JSON.stringify(root.publicJwk),
+            "utf8",
+          );
+          await chmod(linkedRootPath, 0o400);
+          await link(linkedRootPath, hardlinkPath);
+
+          hostLinked = new L1Host({
+            stateDir: stateLinked,
+            initTrust: true,
+            trustRoot: linkedRootPath,
+            verifyDirectory: false,
+          });
+          await hostLinked.start();
+          const clientLinked = new L1IpcClient({
+            endpoint: hostLinked.getEndpoint(),
+          });
+          await expect(clientLinked.trustInspect()).rejects.toMatchObject({
+            code: "trust.unavailable",
+            httpStatus: 503,
+          });
+          await hostLinked.stop();
+          hostLinked = undefined;
+        } finally {
+          await hostBroad?.stop().catch(() => {});
+          await hostLinked?.stop().catch(() => {});
+          await chmod(broadRootPath, 0o666).catch(() => {});
+          await chmod(linkedRootPath, 0o666).catch(() => {});
           await rm(workDir, { recursive: true, force: true });
         }
       },

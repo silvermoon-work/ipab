@@ -17,7 +17,7 @@ import {
   type DeriveL1EndpointDeps,
 } from "../src/l1-endpoint.js";
 import { createL1HostApi } from "../src/l1-host-api.js";
-import { parseContentTargetQuery } from "../src/l1-ipc-stream.js";
+import { parseContentTargetQuery, sendJson } from "../src/l1-ipc-stream.js";
 import { L1IpcClient, L1IpcServer } from "../src/l1-ipc.js";
 
 const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
@@ -584,6 +584,134 @@ describe(
           for (const s of truncSockets) s.destroy();
           await new Promise<void>((resolve) => {
             truncServer.close(() => {
+              resolve();
+            });
+          });
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("enforces writeJsonAndClose 256 KiB drain cap and 1000ms grace timer for slow/no-EOF peers (REG-05)", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-bound-"));
+      try {
+        const ep = deriveL1Endpoint(
+          await mkdtemp(path.join(dir, "b-")),
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
+
+        let serverClosedResolve: (() => void) | null = null;
+        let serverBytesRead = 0;
+        const activeSockets = new Set<net.Socket>();
+        const srv = http.createServer((req, res) => {
+          const sock = req.socket;
+          activeSockets.add(sock);
+          serverBytesRead = 0;
+          sock.once("close", () => {
+            activeSockets.delete(sock);
+            serverBytesRead = sock.bytesRead;
+            serverClosedResolve?.();
+            serverClosedResolve = null;
+          });
+          sendJson(res, 422, {
+            error: {
+              code: "content.invalidGraph",
+              message: "early reject bounded close",
+              detail: null,
+            },
+          });
+        });
+
+        await new Promise<void>((resolve) => {
+          srv.listen(ep, resolve);
+        });
+
+        try {
+          // 1. 256 KiB drain cap: peer sends >256 KiB without EOF; server destroys socket boundedly.
+          const drainClosed = new Promise<void>((resolve) => {
+            serverClosedResolve = resolve;
+          });
+          const drainSock = net.connect({ path: ep, allowHalfOpen: true });
+          const drainRespChunks: Buffer[] = [];
+          const drainRespEnd = new Promise<void>((resolve) => {
+            drainSock.on("data", (c) => {
+              drainRespChunks.push(
+                typeof c === "string" ? Buffer.from(c, "utf8") : c,
+              );
+            });
+            drainSock.once("end", resolve);
+          });
+          drainSock.on("error", () => {
+            // Expected EPIPE/ECONNRESET once server destroys socket at drain cap.
+          });
+
+          await new Promise<void>((resolve) => {
+            drainSock.once("connect", resolve);
+          });
+          drainSock.write(
+            "POST /upload HTTP/1.1\r\n" +
+              "Host: localhost\r\n" +
+              "Content-Type: application/octet-stream\r\n" +
+              "Content-Length: 8388608\r\n\r\n",
+          );
+          const chunk16k = Buffer.alloc(16 * 1024, 0x61);
+          for (let i = 0; i < 32; i++) {
+            if (drainSock.destroyed || !drainSock.writable) break;
+            drainSock.write(chunk16k);
+            await new Promise((r) => setTimeout(r, 2));
+          }
+
+          await drainRespEnd;
+          await drainClosed;
+          drainSock.destroy();
+
+          const drainRespText = Buffer.concat(drainRespChunks).toString("utf8");
+          expect(drainRespText).toContain("422");
+          expect(drainRespText).toContain("content.invalidGraph");
+          expect(serverBytesRead).toBeLessThan(1024 * 1024);
+
+          // 2. 1000ms grace timer: peer sends headers only (no body, no EOF); server closes ~1000ms.
+          const graceClosed = new Promise<void>((resolve) => {
+            serverClosedResolve = resolve;
+          });
+          const t0 = Date.now();
+          const graceSock = net.connect({ path: ep, allowHalfOpen: true });
+          const graceRespChunks: Buffer[] = [];
+          const graceRespEnd = new Promise<void>((resolve) => {
+            graceSock.on("data", (c) => {
+              graceRespChunks.push(
+                typeof c === "string" ? Buffer.from(c, "utf8") : c,
+              );
+            });
+            graceSock.once("end", resolve);
+          });
+          graceSock.on("error", () => {});
+
+          await new Promise<void>((resolve) => {
+            graceSock.once("connect", resolve);
+          });
+          graceSock.write(
+            "POST /upload HTTP/1.1\r\n" +
+              "Host: localhost\r\n" +
+              "Content-Type: application/octet-stream\r\n" +
+              "Content-Length: 4096\r\n\r\n",
+          );
+
+          await graceRespEnd;
+          await graceClosed;
+          const elapsed = Date.now() - t0;
+          graceSock.destroy();
+
+          const graceRespText = Buffer.concat(graceRespChunks).toString("utf8");
+          expect(graceRespText).toContain("422");
+          expect(graceRespText).toContain("content.invalidGraph");
+          expect(elapsed).toBeGreaterThanOrEqual(800);
+          expect(elapsed).toBeLessThan(5_000);
+        } finally {
+          for (const s of activeSockets) s.destroy();
+          await new Promise<void>((resolve) => {
+            srv.close(() => {
               resolve();
             });
           });

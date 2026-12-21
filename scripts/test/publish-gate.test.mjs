@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse as parseWorkflowYaml } from "yaml";
 import {
   checkPublishContext,
   isReleaseBranch,
@@ -1198,5 +1199,163 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
     });
     assert.equal(badArgCode, 1);
     assert.match(badArgErr, /Expected a workflow filename/);
+  });
+
+  test("Counterexample 9: ci.yaml and release-validation.yaml satisfy workflow structural contracts", async () => {
+    function collectStepRuns(job) {
+      const steps = Array.isArray(job?.steps) ? job.steps : [];
+      return steps
+        .map((step) => (typeof step?.run === "string" ? step.run : ""))
+        .join("\n");
+    }
+
+    function normalizeNeeds(needs) {
+      if (Array.isArray(needs)) return needs;
+      if (typeof needs === "string") return [needs];
+      return [];
+    }
+
+    function assertWorkflowContracts({ ci, releaseValidation }) {
+      const ciJobs = ci?.jobs ?? {};
+      const requiredCiJobs = [
+        "check",
+        "check-windows",
+        "compatibility",
+        "e2e-core",
+      ];
+      for (const jobId of requiredCiJobs) {
+        assert.ok(ciJobs[jobId], `ci.yaml missing required job: ${jobId}`);
+      }
+      assert.match(
+        collectStepRuns(ciJobs["e2e-core"]),
+        /\bpnpm\s+test-e2e-core\b/,
+        "ci.yaml e2e-core job must execute `pnpm test-e2e-core`",
+      );
+      const ciVerify = ciJobs["ci-verification"];
+      assert.ok(ciVerify, "ci.yaml missing aggregate job: ci-verification");
+      const ciVerifyNeeds = normalizeNeeds(ciVerify.needs);
+      for (const jobId of requiredCiJobs) {
+        assert.ok(
+          ciVerifyNeeds.includes(jobId),
+          `ci.yaml ci-verification.needs must include ${jobId}`,
+        );
+      }
+
+      const rvJobs = releaseValidation?.jobs ?? {};
+      const requiredRvJobs = [
+        "evidence",
+        "full",
+        "native-windows",
+        "native-macos",
+      ];
+      for (const jobId of requiredRvJobs) {
+        assert.ok(
+          rvJobs[jobId],
+          `release-validation.yaml missing required job: ${jobId}`,
+        );
+      }
+      const fullRuns = collectStepRuns(rvJobs.full);
+      for (const cmd of ["test-scripts", "test-e2e", "test-package-smoke"]) {
+        assert.ok(
+          new RegExp(`\\bpnpm\\s+${cmd}\\b`).test(fullRuns),
+          `release-validation.yaml full job must execute pnpm ${cmd}`,
+        );
+      }
+      for (const [jobId, expectedOs] of [
+        ["native-windows", "windows-latest"],
+        ["native-macos", "macos-latest"],
+      ]) {
+        const job = rvJobs[jobId];
+        assert.equal(
+          job["runs-on"],
+          expectedOs,
+          `release-validation.yaml ${jobId} must run on ${expectedOs}`,
+        );
+        const runs = collectStepRuns(job);
+        assert.match(
+          runs,
+          /\bpnpm\s+test-e2e\b/,
+          `release-validation.yaml ${jobId} must execute pnpm test-e2e`,
+        );
+        assert.match(
+          runs,
+          /\bpnpm\s+test-package-smoke\b/,
+          `release-validation.yaml ${jobId} must execute pnpm test-package-smoke`,
+        );
+      }
+      const rvVerify = rvJobs["release-verification"];
+      assert.ok(
+        rvVerify,
+        "release-validation.yaml missing aggregate job: release-verification",
+      );
+      const rvVerifyNeeds = normalizeNeeds(rvVerify.needs);
+      for (const jobId of requiredRvJobs) {
+        assert.ok(
+          rvVerifyNeeds.includes(jobId),
+          `release-validation.yaml release-verification.needs must include ${jobId}`,
+        );
+      }
+    }
+
+    const ciRaw = await readFile(
+      join(REPO_ROOT, ".github", "workflows", "ci.yaml"),
+      "utf8",
+    );
+    const rvRaw = await readFile(
+      join(REPO_ROOT, ".github", "workflows", "release-validation.yaml"),
+      "utf8",
+    );
+    const ci = parseWorkflowYaml(ciRaw);
+    const releaseValidation = parseWorkflowYaml(rvRaw);
+
+    // Real workflows must pass
+    assertWorkflowContracts({ ci, releaseValidation });
+
+    // Counterexample A: dropping native-windows job must fail
+    const missingNativeWin = structuredClone(releaseValidation);
+    delete missingNativeWin.jobs["native-windows"];
+    assert.throws(
+      () =>
+        assertWorkflowContracts({ ci, releaseValidation: missingNativeWin }),
+      /missing required job: native-windows/,
+    );
+
+    // Counterexample B: omitting native-macos from release-verification.needs must fail
+    const omittedNeed = structuredClone(releaseValidation);
+    omittedNeed.jobs["release-verification"].needs = [
+      "evidence",
+      "full",
+      "native-windows",
+    ];
+    assert.throws(
+      () => assertWorkflowContracts({ ci, releaseValidation: omittedNeed }),
+      /release-verification\.needs must include native-macos/,
+    );
+
+    // Counterexample C: removing test-scripts from release-validation.yaml full job must fail
+    const missingTestScripts = structuredClone(releaseValidation);
+    missingTestScripts.jobs.full.steps = missingTestScripts.jobs.full.steps.map(
+      (s) =>
+        typeof s.run === "string"
+          ? { ...s, run: s.run.replaceAll("pnpm test-scripts", "") }
+          : s,
+    );
+    assert.throws(
+      () =>
+        assertWorkflowContracts({ ci, releaseValidation: missingTestScripts }),
+      /must execute pnpm test-scripts/,
+    );
+
+    // Counterexample D: omitting e2e-core from ci.yaml ci-verification.needs must fail
+    const omittedCiE2e = structuredClone(ci);
+    omittedCiE2e.jobs["ci-verification"].needs = [
+      "check",
+      "check-windows",
+      "compatibility",
+    ];
+    assert.throws(
+      () => assertWorkflowContracts({ ci: omittedCiE2e, releaseValidation }),
+      /ci-verification\.needs must include e2e-core/,
+    );
   });
 });

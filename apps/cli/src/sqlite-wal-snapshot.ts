@@ -284,6 +284,8 @@ export function validateSqliteWalSnapshot(
     let prevSalt2: number | undefined;
     let prevS0 = 0;
     let prevS1 = 0;
+    const boundaryDelta = (headerSalt1 - frameSalt1) >>> 0;
+    let delta1LastCommit = 0;
     for (let tailIndex = frameIndex; tailIndex <= totalFrames; tailIndex++) {
       if (tailIndex % ABORT_CHECK_INTERVAL_FRAMES === 0) {
         signal?.throwIfAborted();
@@ -350,6 +352,9 @@ export function validateSqliteWalSnapshot(
           };
         }
       }
+      if (delta === 1 && tailDbSize > 0) {
+        delta1LastCommit = tailIndex;
+      }
       prevDelta = delta;
       prevSalt1 = tailSalt1;
       prevSalt2 = tailSalt2;
@@ -364,6 +369,56 @@ export function validateSqliteWalSnapshot(
           "WAL contains an ambiguous prior-generation suffix without a validated current commit; retry on a quiescent snapshot.",
       };
     }
+
+    // Because SQLite overwrites the preceding generation's earlier frames
+    // (destroying the rolling checksum seed for the first recycled frame),
+    // cross-check an unoverwritten immediately-prior (delta === 1) committed
+    // boundary frame directly against its checkpointed main database page.
+    if (boundaryDelta === 1 && delta1LastCommit >= frameIndex) {
+      const boundaryOffset = WAL_HEADER_BYTES + (frameIndex - 1) * frameSize;
+      const boundaryPage = wal.readUInt32BE(boundaryOffset);
+      if (boundaryPage <= mainPageCount) {
+        let superseded = false;
+        for (let cur = 1; cur < frameIndex; cur++) {
+          const curOffset = WAL_HEADER_BYTES + (cur - 1) * frameSize;
+          if (wal.readUInt32BE(curOffset) === boundaryPage) {
+            superseded = true;
+            break;
+          }
+        }
+        if (!superseded) {
+          for (let j = frameIndex; j <= delta1LastCommit; j++) {
+            const jOffset = WAL_HEADER_BYTES + (j - 1) * frameSize;
+            const jPage = wal.readUInt32BE(jOffset);
+            const jDbSize = wal.readUInt32BE(jOffset + 4);
+            if (
+              (j > frameIndex && jPage === boundaryPage) ||
+              (jDbSize > 0 && jDbSize < boundaryPage)
+            ) {
+              superseded = true;
+              break;
+            }
+          }
+        }
+        if (!superseded) {
+          const mainPage = main.subarray(
+            (boundaryPage - 1) * pageSize,
+            boundaryPage * pageSize,
+          );
+          const boundaryData = wal.subarray(
+            boundaryOffset + WAL_FRAME_HEADER_BYTES,
+            boundaryOffset + frameSize,
+          );
+          if (!mainPage.equals(boundaryData)) {
+            return {
+              kind: "invalid",
+              reason: `WAL recycled tail frame ${String(frameIndex)} does not match its checkpointed main database page.`,
+            };
+          }
+        }
+      }
+    }
+
     recycledPriorGenerationFrames = totalFrames - frameIndex + 1;
     break;
   }

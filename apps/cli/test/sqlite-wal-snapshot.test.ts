@@ -278,6 +278,94 @@ describe("SQLite WAL snapshot validator", { tags: ["unit"] }, () => {
     });
   });
 
+  it("rejects payload corruption in an unoverwritten first recycled delta=1 frame while accepting superseded boundary frames (BUG-032 R2)", () => {
+    const main = makeMainDb(512, 3);
+    // Page 2 in main holds the checkpointed prior-generation page (fillByte 0x22).
+    main.fill(0x22, 512, 1024);
+    const currentSalt1 = 0x20000002;
+    const currentSalt2 = 0x11111111;
+    const priorSalt1 = 0x20000001;
+    const priorSalt2 = 0x22222222;
+
+    const recycledUnoverwritten = buildWal({
+      pageSize: 512,
+      checkpointSeq: 1,
+      salt1: currentSalt1,
+      salt2: currentSalt2,
+      frames: [
+        { pageNumber: 3, dbSize: 3, fillByte: 0x33 },
+        {
+          pageNumber: 2,
+          dbSize: 2,
+          fillByte: 0x22,
+          salt1: priorSalt1,
+          salt2: priorSalt2,
+          seed: [0x12345678, 0x9abcdef0],
+        },
+        {
+          pageNumber: 3,
+          dbSize: 3,
+          fillByte: 0x44,
+          salt1: priorSalt1,
+          salt2: priorSalt2,
+        },
+      ],
+    });
+
+    // Pristine recycled WAL matches checkpointed page 2 in main -> valid.
+    expect(
+      validateSqliteWalSnapshot(main, recycledUnoverwritten),
+    ).toMatchObject({
+      kind: "valid",
+      committedFrameCount: 1,
+      committedDbPages: 3,
+      recycledPriorGenerationFrames: 2,
+    });
+
+    // Corrupting byte +100 inside the FIRST recycled frame payload (stored checksum unchanged) -> invalid!
+    const corruptFirstRecycled = Buffer.from(recycledUnoverwritten);
+    const firstTailPayloadOffset = 32 + (24 + 512) + 24 + 100;
+    corruptFirstRecycled[firstTailPayloadOffset]! ^= 0xff;
+    expect(validateSqliteWalSnapshot(main, corruptFirstRecycled)).toMatchObject(
+      {
+        kind: "invalid",
+      },
+    );
+
+    // When the boundary frame's page WAS overwritten by a later frame in delta=1, main holds the newer page -> still valid.
+    const recycledSupersededInDelta1 = buildWal({
+      pageSize: 512,
+      checkpointSeq: 1,
+      salt1: currentSalt1,
+      salt2: currentSalt2,
+      frames: [
+        { pageNumber: 3, dbSize: 3, fillByte: 0x33 },
+        {
+          pageNumber: 2,
+          dbSize: 2,
+          fillByte: 0x11,
+          salt1: priorSalt1,
+          salt2: priorSalt2,
+          seed: [0x12345678, 0x9abcdef0],
+        },
+        {
+          pageNumber: 2,
+          dbSize: 3,
+          fillByte: 0x22,
+          salt1: priorSalt1,
+          salt2: priorSalt2,
+        },
+      ],
+    });
+    expect(
+      validateSqliteWalSnapshot(main, recycledSupersededInDelta1),
+    ).toMatchObject({
+      kind: "valid",
+      committedFrameCount: 1,
+      recycledPriorGenerationFrames: 2,
+    });
+  });
+
   it("rejects nonempty WAL without usable main DB and all header/frame corruption vectors", () => {
     const main = makeMainDb(512, 2);
     const goodWal = buildWal({

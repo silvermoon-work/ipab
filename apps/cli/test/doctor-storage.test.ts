@@ -332,6 +332,37 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
     ).toBe("not-checked");
     expect(await snapshot()).toEqual(tailBefore);
     expect(await readdir(stateDir)).not.toContain("state.sqlite-shm");
+
+    // Corrupting byte +100 of the FIRST recycled prior-generation frame (stored checksum unchanged) must also fail closed (BUG-032 R2).
+    const pageSize = wal.readUInt32BE(8);
+    const frameSize = 24 + pageSize;
+    const headerSalt1 = wal.readUInt32BE(16);
+    const headerSalt2 = wal.readUInt32BE(20);
+    let firstRecycledOffset = -1;
+    for (let offset = 32; offset < wal.length; offset += frameSize) {
+      if (
+        wal.readUInt32BE(offset + 8) !== headerSalt1 ||
+        wal.readUInt32BE(offset + 12) !== headerSalt2
+      ) {
+        firstRecycledOffset = offset;
+        break;
+      }
+    }
+    expect(firstRecycledOffset).toBeGreaterThan(32);
+    const damagedFirstTail = Buffer.from(wal);
+    damagedFirstTail[firstRecycledOffset + 24 + 100]! ^= 0xff;
+    await writeFile(walFile, damagedFirstTail, { mode: 0o600 });
+    const firstTailBefore = await snapshot();
+    const firstTailReport = await doctorDevice(stateDir, env, options());
+    expect(firstTailReport.ready).toBe(false);
+    expect(firstTailReport.checks.find((c) => c.id === "state")?.status).toBe(
+      "invalid",
+    );
+    expect(
+      firstTailReport.checks.find((c) => c.id === "system-console")?.status,
+    ).toBe("not-checked");
+    expect(await snapshot()).toEqual(firstTailBefore);
+    expect(await readdir(stateDir)).not.toContain("state.sqlite-shm");
   });
 
   it("diagnoses qualified unmarked legacy split-schema WAL snapshots read-only without adopting or repairing on --fix (BUG-031)", async () => {

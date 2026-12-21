@@ -45,7 +45,10 @@ import {
   PreviewThumbnailRegistry,
 } from "../src/daemon-preview-assets.js";
 import { SessionRegistry } from "../src/daemon-session-registry.js";
-import { buildStaticAssetCsp } from "../src/daemon-static-assets.js";
+import {
+  buildStaticAssetCsp,
+  resolveStaticAssetCspPolicy,
+} from "../src/daemon-static-assets.js";
 import { Ownership } from "../src/history.js";
 import { ContextServer } from "../src/ipc.js";
 import { deriveBundle, OutputSpace } from "../src/space.js";
@@ -1188,9 +1191,12 @@ describe(
       }
     }, 20_000);
 
-    it("TC-C20: buildStaticAssetCsp expands only img-src for /ui/preview/thumbnail/ and /ui/preview/snapshot/ with zero loosening elsewhere", async () => {
+    it("TC-C20: buildStaticAssetCsp grants /ui/preview/ img-src strictly on allowPreviewImages === true with zero loosening elsewhere", async () => {
       const digest = await sha256.digest(UTF8.encode("valid-static-cid"));
       const validCid = CID.createV1(raw.code, digest).toString();
+      const staticToken = "a".repeat(48);
+      const staticAssetsPrefix = `/ui/s/${staticToken}/a/`;
+      const staticDocumentPrefix = `/ui/s/${staticToken}/d/`;
 
       const parseDirectives = (csp: string): Map<string, string> => {
         const map = new Map<string, string>();
@@ -1203,52 +1209,148 @@ describe(
         return map;
       };
 
-      for (const [hostHeader, origin, expectedImgPreviewSources] of [
+      const tokenSet = (value: string | undefined): string[] =>
+        (value ?? "").split(/\s+/).filter(Boolean);
+
+      for (const [
+        hostHeader,
+        origin,
+        expectedImgPreviewSources,
+        expectedStaticAssetsSources,
+      ] of [
         [
           "127.0.0.1:43210",
           "http://127.0.0.1:43210",
           "http://127.0.0.1:43210/ui/preview/thumbnail/ http://127.0.0.1:43210/ui/preview/snapshot/",
+          `http://127.0.0.1:43210${staticAssetsPrefix}`,
         ],
         [
           "localhost:43210",
           "http://localhost:43210",
           "http://localhost:43210/ui/preview/thumbnail/ http://127.0.0.1:43210/ui/preview/thumbnail/ http://localhost:43210/ui/preview/snapshot/ http://127.0.0.1:43210/ui/preview/snapshot/",
+          `http://localhost:43210${staticAssetsPrefix} http://127.0.0.1:43210${staticAssetsPrefix}`,
         ],
       ] as const) {
-        const csp = buildStaticAssetCsp(43210, hostHeader, validCid);
-        const directives = parseDirectives(csp);
         const scoped = `${origin}/ui/r/${validCid}/`;
-        expect(directives.get("img-src")).toBe(
-          `data: blob: ${scoped} ${expectedImgPreviewSources}`,
-        );
-        expect(directives.get("default-src")).toBe("'none'");
-        expect(directives.get("script-src")).toBe(
-          `'unsafe-inline' 'wasm-unsafe-eval' ${scoped}`,
-        );
-        expect(directives.get("style-src")).toBe(`'unsafe-inline' ${scoped}`);
-        expect(directives.get("connect-src")).toBe(scoped);
-        expect(directives.get("frame-src")).toBe("'none'");
-        expect(directives.get("object-src")).toBe("'none'");
-        expect(directives.get("base-uri")).toBe("'none'");
-        expect(directives.get("form-action")).toBe("'none'");
-        for (const [name, value] of directives) {
-          if (name !== "img-src") {
+
+        // 1. Bare, embed-only, static assets/document, and non-boolean truthy allowPreviewImages emit ZERO /ui/preview/
+        for (const policy of [
+          undefined,
+          { allowEmbedFrames: true },
+          { staticAssetsPrefix },
+          { staticDocumentPrefix },
+          {
+            allowEmbedFrames: true,
+            staticAssetsPrefix,
+            staticDocumentPrefix,
+          },
+          { allowPreviewImages: "true" as unknown as boolean },
+          { allowPreviewImages: 1 as unknown as boolean },
+        ]) {
+          const csp = buildStaticAssetCsp(43210, hostHeader, validCid, policy);
+          expect(csp).not.toContain("/ui/preview/");
+          const directives = parseDirectives(csp);
+          const expectedImg =
+            policy &&
+            "staticAssetsPrefix" in policy &&
+            policy.staticAssetsPrefix
+              ? `data: blob: ${scoped} ${expectedStaticAssetsSources}`
+              : `data: blob: ${scoped}`;
+          expect(directives.get("img-src")).toBe(expectedImg);
+        }
+
+        // 2. Preview-only and mixed policies append ONLY the exact /ui/preview/ img-src tokens; all other directives stay identical
+        for (const basePolicy of [
+          {},
+          { allowEmbedFrames: true },
+          { staticAssetsPrefix },
+          { staticDocumentPrefix },
+          {
+            allowEmbedFrames: true,
+            staticAssetsPrefix,
+            staticDocumentPrefix,
+          },
+        ]) {
+          const withoutPreview = parseDirectives(
+            buildStaticAssetCsp(43210, hostHeader, validCid, basePolicy),
+          );
+          const withPreviewCsp = buildStaticAssetCsp(
+            43210,
+            hostHeader,
+            validCid,
+            { ...basePolicy, allowPreviewImages: true },
+          );
+          const withPreview = parseDirectives(withPreviewCsp);
+          const expectedImg =
+            "staticAssetsPrefix" in basePolicy && basePolicy.staticAssetsPrefix
+              ? `data: blob: ${scoped} ${expectedImgPreviewSources} ${expectedStaticAssetsSources}`
+              : `data: blob: ${scoped} ${expectedImgPreviewSources}`;
+          expect(withPreview.get("img-src")).toBe(expectedImg);
+
+          // No duplicate source tokens in img-src
+          const imgTokens = tokenSet(withPreview.get("img-src"));
+          expect(new Set(imgTokens).size).toBe(imgTokens.length);
+
+          // Every non-img-src directive matches the corresponding non-preview policy verbatim and never mentions /ui/preview/
+          expect([...withPreview.keys()]).toEqual([...withoutPreview.keys()]);
+          for (const [name, value] of withPreview) {
+            if (name === "img-src") continue;
+            expect(value, `directive ${name}`).toBe(withoutPreview.get(name));
             expect(value, `directive ${name}`).not.toContain("/ui/preview/");
           }
         }
       }
 
-      // Invalid ports / invalid CIDs fall back safely without emitting any /ui/preview/ prefix
-      for (const [badPort, badCid] of [
-        [undefined, validCid],
-        [0, validCid],
-        [70000, validCid],
-        [43210, "invalid!!cid"],
+      // 3. Invalid ports, invalid CIDs, or missing/mismatched Host never emit /ui/preview/ even when allowPreviewImages: true
+      for (const [badPort, badHost, badCid] of [
+        [undefined, "127.0.0.1:43210", validCid],
+        [0, "127.0.0.1:43210", validCid],
+        [70000, "127.0.0.1:43210", validCid],
+        [43210, "127.0.0.1:43210", "invalid!!cid"],
+        [43210, undefined, validCid],
+        [43210, "127.0.0.1:9999", validCid],
+        [43210, "evil.example:43210", validCid],
       ] as const) {
-        const csp = buildStaticAssetCsp(badPort, "127.0.0.1:43210", badCid);
+        const csp = buildStaticAssetCsp(badPort, badHost, badCid, {
+          allowPreviewImages: true,
+        });
         expect(csp).not.toContain("/ui/preview/");
-        expect(csp).toContain("img-src data: blob: 'none';");
       }
+
+      // 4. Cache-Control priority: bare immutable < preview-only/embed no-cache < static no-store
+      expect(resolveStaticAssetCspPolicy().cacheControl).toBe(
+        "private, max-age=31536000, immutable",
+      );
+      expect(
+        resolveStaticAssetCspPolicy({ allowPreviewImages: true }).cacheControl,
+      ).toBe("private, no-cache");
+      expect(
+        resolveStaticAssetCspPolicy({
+          allowPreviewImages: true,
+          allowEmbedFrames: true,
+        }).cacheControl,
+      ).toBe("private, no-cache");
+      expect(
+        resolveStaticAssetCspPolicy({
+          allowPreviewImages: true,
+          staticAssetsPrefix,
+        }).cacheControl,
+      ).toBe("private, no-store");
+      expect(
+        resolveStaticAssetCspPolicy({
+          allowPreviewImages: true,
+          staticDocumentPrefix,
+        }).cacheControl,
+      ).toBe("private, no-store");
+      expect(
+        resolveStaticAssetCspPolicy({
+          allowPreviewImages: "true" as unknown as boolean,
+        }),
+      ).toEqual({
+        allowEmbedFrames: false,
+        allowPreviewImages: false,
+        cacheControl: "private, max-age=31536000, immutable",
+      });
     });
 
     it("TC-C21: POST /v1/bundles/card-previews, MCP fs_stat/fs_get, and BundleCardPreviewCache LRU & transient semantics", async () => {

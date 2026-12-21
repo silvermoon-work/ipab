@@ -329,14 +329,15 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
     const fakeCid =
       "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
-    // assets mode only: allows img/media/font/connect, keeps frame-src 'none'
+    // assets mode only: allows img/media/font/connect, keeps frame-src 'none', and does NOT grant /ui/preview/
     const assetsCsp = buildStaticAssetCsp(4321, "127.0.0.1:4321", fakeCid, {
       allowEmbedFrames: false,
       staticAssetsPrefix: assetsPrefix,
     });
     expect(assetsCsp).toContain(
-      `img-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/snapshot/ http://127.0.0.1:4321${assetsPrefix}`,
+      `img-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321${assetsPrefix};`,
     );
+    expect(assetsCsp).not.toContain("/ui/preview/");
     expect(assetsCsp).toContain(
       `media-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321${assetsPrefix}`,
     );
@@ -348,7 +349,23 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
     );
     expect(assetsCsp).toContain("frame-src 'none'");
 
-    // document mode on localhost: covers BOTH localhost and 127.0.0.1 origins, never /ui/r/
+    // assets mode + explicit allowPreviewImages: appends /ui/preview/ before staticAssetsPrefix on img-src only
+    const assetsWithPreviewCsp = buildStaticAssetCsp(
+      4321,
+      "127.0.0.1:4321",
+      fakeCid,
+      {
+        allowEmbedFrames: false,
+        allowPreviewImages: true,
+        staticAssetsPrefix: assetsPrefix,
+      },
+    );
+    expect(assetsWithPreviewCsp).toContain(
+      `img-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/snapshot/ http://127.0.0.1:4321${assetsPrefix};`,
+    );
+    expect(assetsWithPreviewCsp).toContain("frame-src 'none'");
+
+    // document mode on localhost: covers BOTH localhost and 127.0.0.1 origins, never /ui/r/ or /ui/preview/
     const localhostDocCsp = buildStaticAssetCsp(
       4321,
       "localhost:4321",
@@ -365,6 +382,7 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
     expect(localhostDocCsp).toContain(
       `http://localhost:4321${assetsPrefix} http://127.0.0.1:4321${assetsPrefix}`,
     );
+    expect(localhostDocCsp).not.toContain("/ui/preview/");
     expect(localhostDocCsp).not.toContain(
       `frame-src http://127.0.0.1:4321${STATIC_ASSET_ROUTE_PREFIX}`,
     );
@@ -406,6 +424,284 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
     expect(defaultHostDocRespCsp).toContain(
       `script-src 'unsafe-inline' 'wasm-unsafe-eval' http://127.0.0.1:4321/ui/s/${token}/d/${mountId}/;`,
     );
+  });
+
+  it("enforces independent in-memory allowPreviewImages viewGrants across observe/embed/static, detached, child non-inheritance, key rotation, TTL, and revocation", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "ipab-preview-grant-unit-"));
+    try {
+      const consoleAppCid =
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      const ordinaryAppCid =
+        "bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4";
+      const assetCid =
+        "bafkreia2bm3l7b5y33w6a3o7o7l6l2k5m7x3v7c3x5m7k3v5c7m3k5v7c3";
+
+      const embedCapable = new Set<string>();
+      let previewCapable = new Set<string>();
+      const registry = new SessionRegistry({
+        stateDir: workDir,
+        isRunEmbedCapable: (runId, appCid) =>
+          embedCapable.has(`${runId}:${appCid}`),
+        isRunPreviewCapable: (runId, appCid) =>
+          previewCapable.has(`${runId}:${appCid}`),
+      });
+
+      const sessionsMap = (
+        registry as unknown as {
+          sessions: Map<string, Record<string, unknown>>;
+        }
+      ).sessions;
+
+      const makeSession = (
+        sessionId: string,
+        runId: string,
+        appCid: string,
+        status: "active" | "detached" | "finished" = "active",
+      ) => ({
+        sessionId,
+        runId,
+        mode: "exec",
+        origin: "daemon",
+        status,
+        appCid,
+        assetsBundleCid: assetCid,
+        assetsBundleCids: [assetCid],
+        views: [
+          {
+            uri: "ui://ipab/system-console",
+            name: "Console",
+            assetEntry: "console.html",
+          },
+        ],
+        invalidAssetRootViewUris: new Set<string>(),
+        resolvedAssetBundles: new Map([
+          [
+            "resources/mcp",
+            {
+              assetsBundleCid: assetCid,
+              htmlEntries: ["console.html"],
+            },
+          ],
+        ]),
+        inlineAssetViews: new Map<string, { cid: string; bytes: Uint8Array }>(),
+        embeddedViewports: new Map<
+          string,
+          { embedId: string; expiresAt: number }
+        >(),
+      });
+
+      const basePath = `/ui/r/${assetCid}/console.html`;
+      const extractKey = (framePath: string | null): string => {
+        expect(framePath).toContain("?viewGrant=");
+        return new URL(`http://127.0.0.1${framePath!}`).searchParams.get(
+          "viewGrant",
+        )!;
+      };
+
+      // 1. Observe-only (preview=true, embed=false) vs embed-only (preview=false, embed=true) separation
+      sessionsMap.set(
+        "sess-preview",
+        makeSession("sess-preview", "sess-preview", consoleAppCid),
+      );
+      sessionsMap.set(
+        "sess-embed-only",
+        makeSession("sess-embed-only", "sess-embed-only", ordinaryAppCid),
+      );
+      previewCapable.add(`sess-preview:${consoleAppCid}`);
+      embedCapable.add(`sess-embed-only:${ordinaryAppCid}`);
+
+      const previewFrame = registry.resolveViewFramePath(
+        "sess-preview",
+        "ui://ipab/system-console",
+      );
+      const previewKey = extractKey(previewFrame);
+      expect(registry.resolveViewGrant(previewKey, basePath)).toEqual({
+        allowEmbedFrames: false,
+        allowPreviewImages: true,
+      });
+
+      const embedOnlyFrame = registry.resolveViewFramePath(
+        "sess-embed-only",
+        "ui://ipab/system-console",
+      );
+      const embedOnlyKey = extractKey(embedOnlyFrame);
+      expect(embedOnlyKey).not.toBe(previewKey);
+      expect(registry.resolveViewGrant(embedOnlyKey, basePath)).toEqual({
+        allowEmbedFrames: true,
+        allowPreviewImages: false,
+      });
+
+      // 2. Reuse when unchanged; detached status keeps preview grant valid
+      expect(
+        registry.resolveViewFramePath(
+          "sess-preview",
+          "ui://ipab/system-console",
+        ),
+      ).toBe(previewFrame);
+      sessionsMap.get("sess-preview")!.status = "detached";
+      expect(registry.resolveViewGrant(previewKey, basePath)).toEqual({
+        allowEmbedFrames: false,
+        allowPreviewImages: true,
+      });
+
+      // 3. Mismatched runId !== sessionId or invalid appCid never receives preview
+      sessionsMap.set(
+        "sess-mismatch-run",
+        makeSession("sess-mismatch-run", "other-run", consoleAppCid),
+      );
+      previewCapable.add(`other-run:${consoleAppCid}`);
+      expect(
+        registry.resolveViewFramePath(
+          "sess-mismatch-run",
+          "ui://ipab/system-console",
+        ),
+      ).toBe(basePath);
+
+      sessionsMap.set(
+        "sess-bad-cid",
+        makeSession("sess-bad-cid", "sess-bad-cid", "not-a-cid"),
+      );
+      previewCapable.add("sess-bad-cid:not-a-cid");
+      expect(
+        registry.resolveViewFramePath(
+          "sess-bad-cid",
+          "ui://ipab/system-console",
+        ),
+      ).toBe(basePath);
+
+      // 4. Embedded child view does NOT inherit preview (embedId present -> allowPreviewImages: false; embedId === null -> bare)
+      embedCapable.add(`sess-preview:${consoleAppCid}`);
+      (
+        sessionsMap.get("sess-preview")!.embeddedViewports as Map<
+          string,
+          unknown
+        >
+      ).set("embed-child-1", {
+        embedId: "embed-child-1",
+        viewUri: "ui://ipab/system-console",
+        surfaceToken: {
+          kind: "scoped-token",
+          expiresAtMs: Date.now() + 60_000,
+        },
+      });
+      const childEmbedPath = registry.resolveViewFramePath(
+        "sess-preview",
+        "ui://ipab/system-console",
+        "embed-child-1",
+      );
+      const childKey = extractKey(childEmbedPath);
+      expect(childKey).not.toBe(previewKey);
+      expect(registry.resolveViewGrant(childKey, basePath)).toEqual({
+        allowEmbedFrames: true,
+        allowPreviewImages: false,
+      });
+      expect(
+        registry.resolveViewFramePath(
+          "sess-preview",
+          "ui://ipab/system-console",
+          null,
+        ),
+      ).toBe(basePath);
+
+      // 5. Rotating capability (e.g. losing preview while keeping embed/static) invalidates old key rather than upgrading/downgrading in place
+      const staticChannel = createMockChannelPair();
+      await registry
+        .createStaticContentChannel("sess-preview", "sess-preview")
+        .onOpen(staticChannel.serverEndpoint, {
+          appCid: consoleAppCid,
+          metadata: { modes: ["assets"] },
+          signal: new AbortController().signal,
+        });
+      // Opening static channel invalidates previous previewKey
+      expect(registry.resolveViewGrant(previewKey, basePath)).toBeNull();
+
+      const previewAndStaticFrame = registry.resolveViewFramePath(
+        "sess-preview",
+        "ui://ipab/system-console",
+      );
+      const previewAndStaticKey = extractKey(previewAndStaticFrame);
+      expect(
+        registry.resolveViewGrant(previewAndStaticKey, basePath),
+      ).toMatchObject({
+        allowEmbedFrames: true,
+        allowPreviewImages: true,
+      });
+
+      // Losing preview capability while embed + static remain active MUST reject old key on resolveViewGrant
+      previewCapable = new Set<string>();
+      expect(
+        registry.resolveViewGrant(previewAndStaticKey, basePath),
+      ).toBeNull();
+      // Re-issuing produces a brand-new key without preview
+      const downgradedFrame = registry.resolveViewFramePath(
+        "sess-preview",
+        "ui://ipab/system-console",
+      );
+      const downgradedKey = extractKey(downgradedFrame);
+      expect(downgradedKey).not.toBe(previewAndStaticKey);
+      expect(registry.resolveViewGrant(downgradedKey, basePath)).toMatchObject({
+        allowEmbedFrames: true,
+        allowPreviewImages: false,
+      });
+
+      // 6. revokePreviewViewGrants removes ONLY preview keys and leaves non-preview keys intact
+      previewCapable.add(`sess-preview:${consoleAppCid}`);
+      const reissuedPreviewFrame = registry.resolveViewFramePath(
+        "sess-preview",
+        "ui://ipab/system-console",
+      );
+      const reissuedPreviewKey = extractKey(reissuedPreviewFrame);
+      expect(reissuedPreviewKey).not.toBe(downgradedKey);
+      // Old downgraded key was deleted upon re-issue
+      expect(registry.resolveViewGrant(downgradedKey, basePath)).toBeNull();
+
+      registry.revokePreviewViewGrants();
+      expect(
+        registry.resolveViewGrant(reissuedPreviewKey, basePath),
+      ).toBeNull();
+      // Non-preview session's embedOnlyKey survives revokePreviewViewGrants untouched
+      expect(registry.resolveViewGrant(embedOnlyKey, basePath)).toEqual({
+        allowEmbedFrames: true,
+        allowPreviewImages: false,
+      });
+
+      // 7. TTL expiration invalidates preview key
+      const ttlFrame = registry.resolveViewFramePath(
+        "sess-preview",
+        "ui://ipab/system-console",
+      );
+      const ttlKey = extractKey(ttlFrame);
+      const viewGrantsMap = (
+        registry as unknown as {
+          assetsService: {
+            viewGrants: Map<string, { expires: number }>;
+          };
+        }
+      ).assetsService.viewGrants;
+      viewGrantsMap.get(ttlKey)!.expires = Date.now() - 1;
+      expect(registry.resolveViewGrant(ttlKey, basePath)).toBeNull();
+
+      await staticChannel.close();
+      // 8. Finished session revokes existing preview grant and never resolves a frame path
+      const activeBeforeFinishKey = extractKey(
+        registry.resolveViewFramePath(
+          "sess-preview",
+          "ui://ipab/system-console",
+        ),
+      );
+      sessionsMap.get("sess-preview")!.status = "finished";
+      expect(
+        registry.resolveViewGrant(activeBeforeFinishKey, basePath),
+      ).toBeNull();
+      expect(
+        registry.resolveViewFramePath(
+          "sess-preview",
+          "ui://ipab/system-console",
+        ),
+      ).toBeNull();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });
 

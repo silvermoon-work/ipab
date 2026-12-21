@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { CID } from "multiformats/cid";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { resolveLocalBundleInput } from "../authoring.js";
 import { classifyOpenDocumentTarget } from "../open-document-target.js";
@@ -305,6 +306,20 @@ type MatchedDaemonRoute = {
 
 export class DaemonHttpRouter {
   constructor(private readonly ctx: DaemonHttpRouterHost) {}
+
+  private effectiveCanonicalConsoleCid(): string | null {
+    const item = this.ctx
+      .effectiveItems({ includeSecrets: false })
+      .find((entry) => entry.key === "console.cid");
+    if (typeof item?.value !== "string") return null;
+    const trimmed = item.value.trim();
+    if (!trimmed) return null;
+    try {
+      return CID.parse(trimmed).toV1().toString();
+    } catch {
+      return trimmed;
+    }
+  }
 
   async handleRequest(
     request: IncomingMessage,
@@ -1281,6 +1296,10 @@ export class DaemonHttpRouter {
               optionalBoolean(body, "fromString") ??
               typeof normalized === "string";
             const parsed = parseValue(key, normalized, fromString);
+            const previousConsoleCid =
+              key === "console.cid"
+                ? this.effectiveCanonicalConsoleCid()
+                : null;
             if (key === "store.gateway") {
               await this.ctx.applyStoreGatewayConfig({
                 action: "set",
@@ -1291,6 +1310,12 @@ export class DaemonHttpRouter {
               if (key === "swarm.default") {
                 await this.ctx.hubManager.clearLegacyDefaultAlias();
               }
+            }
+            if (
+              key === "console.cid" &&
+              this.effectiveCanonicalConsoleCid() !== previousConsoleCid
+            ) {
+              this.ctx.sessionRegistry.revokePreviewViewGrants();
             }
             const updated = this.ctx
               .effectiveItems()
@@ -1314,10 +1339,20 @@ export class DaemonHttpRouter {
           params: { key: rawKey },
           handler: async () => {
             const key = configKey(rawKey);
+            const previousConsoleCid =
+              key === "console.cid"
+                ? this.effectiveCanonicalConsoleCid()
+                : null;
             if (key === "store.gateway") {
               await this.ctx.applyStoreGatewayConfig({ action: "reset" });
             } else {
               this.ctx.state.resetConfig(key);
+            }
+            if (
+              key === "console.cid" &&
+              this.effectiveCanonicalConsoleCid() !== previousConsoleCid
+            ) {
+              this.ctx.sessionRegistry.revokePreviewViewGrants();
             }
             const updated = this.ctx
               .effectiveItems()

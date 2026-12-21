@@ -40,6 +40,7 @@ export interface SessionAssetsHost {
   requireSession(id: string): InternalSession;
   getPreferredViewUri(id: string): string | null;
   isSessionEmbedCapable(sessionId: string): boolean;
+  isRunPreviewCapable?: (runId: string, appCid: string) => boolean;
   activateSession(session: InternalSession): boolean;
   promoteEphemeralSession(sessionId: string): void;
   emitSessionState(session: InternalSession): void;
@@ -60,6 +61,7 @@ export class SessionAssetsAndViewsService {
       viewUri: string;
       path: string;
       embedId?: string;
+      allowPreviewImages: boolean;
       staticSessionToken?: string;
       staticModesKey?: string;
       expires: number;
@@ -67,6 +69,24 @@ export class SessionAssetsAndViewsService {
   >();
 
   constructor(private readonly ctx: SessionAssetsHost) {}
+
+  private isSessionPreviewCapable(
+    session: InternalSession | undefined,
+    embedId?: string,
+  ): boolean {
+    return (
+      embedId === undefined &&
+      session !== undefined &&
+      (session.status === "active" || session.status === "detached") &&
+      typeof session.runId === "string" &&
+      session.runId.length > 0 &&
+      session.runId === session.sessionId &&
+      typeof session.appCid === "string" &&
+      session.appCid.length > 0 &&
+      canonicalizeCid(session.appCid) !== null &&
+      this.ctx.isRunPreviewCapable?.(session.runId, session.appCid) === true
+    );
+  }
 
   resetSessionAssetBundles(session: InternalSession): void {
     this.revokeViewGrants(session.sessionId);
@@ -291,6 +311,14 @@ export class SessionAssetsAndViewsService {
     }
   }
 
+  revokePreviewViewGrants(): void {
+    for (const [key, g] of this.viewGrants) {
+      if (g.allowPreviewImages) {
+        this.viewGrants.delete(key);
+      }
+    }
+  }
+
   renewViewGrantsForEmbed(
     sessionId: string,
     embedId: string,
@@ -339,14 +367,16 @@ export class SessionAssetsAndViewsService {
       return null;
     }
     const allowEmbedFrames = this.ctx.isSessionEmbedCapable(g.sessionId);
+    const allowPreviewImages = this.isSessionPreviewCapable(s, g.embedId);
     const staticGrant = this.ctx.staticContentRegistry.getSessionGrantInfo(
       g.sessionId,
     );
-    if (!allowEmbedFrames && !staticGrant) {
+    if (!allowEmbedFrames && !staticGrant && !allowPreviewImages) {
       this.viewGrants.delete(key);
       return null;
     }
     if (
+      g.allowPreviewImages !== allowPreviewImages ||
       (g.staticSessionToken ?? undefined) !==
         (staticGrant?.sessionToken ?? undefined) ||
       (g.staticModesKey ?? "") !== (staticGrant?.modesKey ?? "")
@@ -364,6 +394,7 @@ export class SessionAssetsAndViewsService {
     g.expires = Math.max(g.expires, slidingExpires, embedExpires);
     return {
       allowEmbedFrames,
+      allowPreviewImages,
       ...(staticGrant?.assetsPrefix !== undefined
         ? { staticAssetsPrefix: staticGrant.assetsPrefix }
         : {}),
@@ -480,6 +511,8 @@ export class SessionAssetsAndViewsService {
     const allowEmbedFrames = s
       ? this.ctx.isSessionEmbedCapable(s.sessionId)
       : false;
+    const allowPreviewImages =
+      embedId === null ? false : this.isSessionPreviewCapable(s, embedId);
     const staticGrant = s
       ? this.ctx.staticContentRegistry.getSessionGrantInfo(s.sessionId)
       : null;
@@ -487,7 +520,7 @@ export class SessionAssetsAndViewsService {
       !path ||
       !uri ||
       !s?.runId ||
-      (!allowEmbedFrames && !staticGrant) ||
+      (!allowEmbedFrames && !staticGrant && !allowPreviewImages) ||
       embedId === null ||
       !s.views.some((view) => view.uri === uri) ||
       !/\.html?$/i.test(path)
@@ -507,19 +540,34 @@ export class SessionAssetsAndViewsService {
       nowMs + this.ctx.embedManager.limits.surfaceTokenTtlMs,
       embedExpires,
     );
+    let reusedKey: string | null = null;
     for (const [key, g] of this.viewGrants) {
-      if (g.expires <= nowMs) this.viewGrants.delete(key);
-      else if (
+      if (g.expires <= nowMs) {
+        this.viewGrants.delete(key);
+        continue;
+      }
+      if (
         g.sessionId === s.sessionId &&
         g.viewUri === uri &&
-        g.embedId === embedId &&
-        g.path === path &&
-        (g.staticSessionToken ?? undefined) === staticSessionToken &&
-        (g.staticModesKey ?? "") === staticModesKey
+        g.embedId === embedId
       ) {
-        g.expires = Math.max(g.expires, nextExpires);
-        return `${path}?viewGrant=${key}`;
+        if (
+          reusedKey === null &&
+          g.runId === s.runId &&
+          g.path === path &&
+          g.allowPreviewImages === allowPreviewImages &&
+          (g.staticSessionToken ?? undefined) === staticSessionToken &&
+          (g.staticModesKey ?? "") === staticModesKey
+        ) {
+          g.expires = Math.max(g.expires, nextExpires);
+          reusedKey = key;
+        } else {
+          this.viewGrants.delete(key);
+        }
       }
+    }
+    if (reusedKey !== null) {
+      return `${path}?viewGrant=${reusedKey}`;
     }
     const key = randomBytes(24).toString("base64url");
     this.viewGrants.set(key, {
@@ -528,6 +576,7 @@ export class SessionAssetsAndViewsService {
       viewUri: uri,
       path,
       ...(embedId ? { embedId } : {}),
+      allowPreviewImages,
       ...(staticSessionToken !== undefined ? { staticSessionToken } : {}),
       ...(staticModesKey.length > 0 ? { staticModesKey } : {}),
       expires: nextExpires,

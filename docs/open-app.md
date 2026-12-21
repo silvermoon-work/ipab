@@ -531,7 +531,19 @@ Runtime safety boundaries remain strictly enforced for ordinary Apps:
   parent's authorized Swarm; local file paths, arbitrary URLs, Console Apps,
   direct self-embedding, and multi-hop cycles are rejected.
 - Concurrency quotas, sandboxed iframes, run-scoped `viewGrant` tokens, and
-  cascade teardown when the parent run ends are always enforced.
+  cascade teardown when the parent run ends are always enforced. `viewGrant`
+  tracks `allowEmbedFrames`, `allowPreviewImages`, and `ipab.static` prefixes
+  independently: bare `/ui/r/` pages and ordinary Apps (including embedded child
+  Views) never receive `/ui/preview/` `img-src` sources; only a top-level View
+  belonging to an active run with a valid `daemon.observe` System Console grant
+  (`console.cid` / `IPAB_CONSOLE_CID` exact canonical CID match) receives
+  `/ui/preview/thumbnail/` and `/ui/preview/snapshot/` in `img-src`
+  (`Cache-Control: private, no-cache`, or `private, no-store` when `ipab.static`
+  is active; bare static assets remain `private, max-age=31536000, immutable`).
+  Revoking a `viewGrant` (e.g., on `console.cid` change, channel change, or run
+  exit) blocks future protected View navigations independently from
+  `PreviewThumbnailRegistry` scope revocation (`403` once zero active scopes
+  reference a content CID).
 - Ordinary Apps (including any App registered under `ipab/apps/console` whose
   canonical CID does not match `console.cid` / `IPAB_CONSOLE_CID`) never receive
   System Console host control-plane privileges (`daemon.observe`,

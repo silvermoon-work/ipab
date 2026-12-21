@@ -304,6 +304,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly getConfiguredConsoleCidFn: (() => string | null) | undefined;
 
   private readonly isRunEmbedCapableFn: SessionRegistryOptions["isRunEmbedCapable"];
+  private readonly isRunPreviewCapableFn: SessionRegistryOptions["isRunPreviewCapable"];
 
   private readonly resolveScopedTarget: SessionRegistryOptions["resolveScopedTarget"];
 
@@ -1825,6 +1826,10 @@ export class SessionRegistry implements EmbedRegistryHost {
     this.assetsService.revokeViewGrants(sessionId, embedId);
   }
 
+  revokePreviewViewGrants(): void {
+    this.assetsService.revokePreviewViewGrants();
+  }
+
   renewViewGrantsForEmbed(
     sessionId: string,
     embedId: string,
@@ -2137,6 +2142,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       options.embedLimits?.maxEmbedsPerParent !== undefined;
     this.getConfiguredConsoleCidFn = options.getConfiguredConsoleCid;
     this.isRunEmbedCapableFn = options.isRunEmbedCapable;
+    this.isRunPreviewCapableFn = options.isRunPreviewCapable;
     this.resolveScopedTarget = options.resolveScopedTarget;
     if (options.retainEmbedSave) this.retainEmbedSave = options.retainEmbedSave;
     if (options.beginEmbedSave) this.beginEmbedSave = options.beginEmbedSave;
@@ -2197,6 +2203,8 @@ export class SessionRegistry implements EmbedRegistryHost {
       requireSession: (id) => this.requireSession(id),
       getPreferredViewUri: (id) => this.getPreferredViewUri(id),
       isSessionEmbedCapable: (id) => this.isSessionEmbedCapable(id),
+      isRunPreviewCapable: (runId, appCid) =>
+        this.isRunPreviewCapableFn?.(runId, appCid) === true,
       activateSession: (session) => this.activateSession(session),
       promoteEphemeralSession: (id) => {
         this.promoteEphemeralSession(id);

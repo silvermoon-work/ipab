@@ -2837,3 +2837,114 @@ describe(
     });
   },
 );
+
+describe(
+  "Daemon Browser Host viewGrant query preservation (mock)",
+  { tags: ["mock"] },
+  () => {
+    it("preserves exact ?viewGrant query string on initial iframe render and tab re-selection", () => {
+      const consolePath = `/ui/r/${FAKE_BUNDLE_CID}/console.html?viewGrant=preview-grant-key-123`;
+      const altPath = `/ui/r/${FAKE_BUNDLE_CID}/alt.html?viewGrant=alt-grant-key-456`;
+
+      const html = renderBrowserHostHtml({
+        sessionId: "sess-console",
+        nonce: "grant-nonce",
+        viewToken: "view-token-1",
+        mode: "exec",
+        status: "active",
+        target: null,
+        views: [
+          { uri: "ui://ipab/system-console", name: "Console" },
+          { uri: "ui://ipab/alt", name: "Alt" },
+        ],
+        activeViewUri: "ui://ipab/system-console",
+        viewFramePaths: {
+          "ui://ipab/system-console": consolePath,
+          "ui://ipab/alt": altPath,
+        },
+      });
+
+      // Initial iframe src preserves exact ?viewGrant=...
+      expect(html).toContain(`src="${consolePath}"`);
+
+      const script = /<script nonce="grant-nonce">([\s\S]*?)<\/script>/.exec(
+        html,
+      )?.[1];
+      expect(script).toBeTruthy();
+
+      class MockHTMLButtonElement {
+        readonly attrs: Record<string, string>;
+        readonly classList = {
+          active: false,
+          toggle: (_name: string, force?: boolean) => {
+            this.classList.active = Boolean(force);
+          },
+        };
+        constructor(uri: string) {
+          this.attrs = { "data-view-uri": uri };
+        }
+        getAttribute(name: string): string | null {
+          return this.attrs[name] ?? null;
+        }
+      }
+
+      const btnConsole = new MockHTMLButtonElement("ui://ipab/system-console");
+      const btnAlt = new MockHTMLButtonElement("ui://ipab/alt");
+      const frame = {
+        src: consolePath,
+        contentWindow: { postMessage: vi.fn() },
+        style: { minHeight: "" },
+      };
+      let onTabClick: ((event: { target: unknown }) => void) | undefined;
+      const tabsEl = {
+        addEventListener(
+          type: string,
+          listener: (event: { target: unknown }) => void,
+        ) {
+          if (type === "click") onTabClick = listener;
+        },
+        querySelectorAll() {
+          return [btnConsole, btnAlt];
+        },
+      };
+      const elements: Record<string, unknown> = {
+        "app-frame": frame,
+        "view-tabs": tabsEl,
+      };
+
+      runInNewContext(script!, {
+        URL,
+        Date,
+        HTMLButtonElement: MockHTMLButtonElement,
+        setInterval: () => 1,
+        clearInterval() {},
+        fetch: vi.fn(() =>
+          Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+        ),
+        document: {
+          getElementById: (id: string) => elements[id] ?? null,
+        },
+        window: {
+          location: {
+            href: "http://127.0.0.1:8080/ui/sessions/sess-console",
+          },
+          history: { replaceState() {} },
+          addEventListener() {},
+        },
+      });
+
+      expect(onTabClick).toBeTypeOf("function");
+      // Switch to Alt tab -> preserves exact ?viewGrant query string
+      onTabClick!({ target: btnAlt });
+      expect(frame.src).toBe(altPath);
+      expect(btnAlt.classList.active).toBe(true);
+      expect(btnConsole.classList.active).toBe(false);
+
+      // Re-select Console tab -> preserves exact ?viewGrant query string
+      onTabClick!({ target: btnConsole });
+      expect(frame.src).toBe(consolePath);
+      expect(btnConsole.classList.active).toBe(true);
+      expect(btnAlt.classList.active).toBe(false);
+    });
+  },
+);

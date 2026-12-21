@@ -815,6 +815,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     );
     expect(resolveStaticAssetCspPolicy({ allowEmbedFrames: true })).toEqual({
       allowEmbedFrames: true,
+      allowPreviewImages: false,
       cacheControl: "private, no-cache",
     });
     expect(
@@ -824,6 +825,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       }),
     ).toEqual({
       allowEmbedFrames: true,
+      allowPreviewImages: false,
       cacheControl: "no-store",
     });
 

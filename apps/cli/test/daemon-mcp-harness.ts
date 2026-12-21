@@ -525,7 +525,10 @@ export async function startHarness(
     apiHandler: createDaemonApiHandler(service),
     mcpHandler: (request, response) =>
       mcpServer.handleHttpRequest(request, response),
-    browserHostHandler: createDaemonBrowserHostHandler(registry),
+    browserHostHandler: createDaemonBrowserHostHandler(registry, {
+      previewRegistry: service.previewThumbnailRegistry,
+      resolvePreviewCid: (cid, opts) => service.resolvePreviewCid(cid, opts),
+    }),
     hasActiveWork: () =>
       service.hasActiveWork() || mcpServer.hasActiveViewports(),
     status: () => ({

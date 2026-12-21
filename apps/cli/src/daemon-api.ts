@@ -1590,6 +1590,24 @@ export class DaemonService {
           return false;
         }
       },
+      isRunPreviewCapable: (runId, appCid) => {
+        const active = this.activeRuns.get(runId);
+        if (
+          !active ||
+          active.finished ||
+          active.record.appCid !== appCid ||
+          !active.consoleGrant ||
+          active.consoleGrant.runId !== runId
+        ) {
+          return false;
+        }
+        try {
+          this.systemConsole.assertPreviewAuthorized(active.consoleGrant);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       resolveScopedTarget: (runId, spec, signal) =>
         this.runsCoordinator.resolveScopedTarget(runId, spec, signal),
       retainEmbedSave: (parent, child, cid, live, verified, retrying) =>

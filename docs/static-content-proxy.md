@@ -124,22 +124,50 @@ App 后端通过标准 ABI v1 `context.openChannel("ipab.static", { metadata })`
 ### 3.3 与 `/ui/r/` 视图 `viewGrant` 的联动
 
 - 裸 `/ui/r/<cid>/...`（不带
-  `?viewGrant=`，含所有 JS/CSS/WASM/图片等子资源）**100% 保持原样**（`Cache-Control: private, max-age=31536000, immutable`、`frame-src 'none'`）；非法、过期、跨路径或已吊销的
-  `?viewGrant=` 统一返回 `404` + `no-store` + `frame-src 'none'`。
-- 普通活跃会话默认具备受限嵌入能力（`allowEmbedFrames: true`），HTML 入口携带绑定
-  `sessionId`、`runId`、`viewUri` 与 `path` 的 `?viewGrant=<key>`，返回
-  `Cache-Control: private, no-cache`，仅将 `frame-src` 放行至当前端口的回环
-  `/ui/r/`，不包含 `/ui/s/`。
-- 启用 `ipab.static` 的会话自动刷新
-  `?viewGrant=<key>`（读文件前后均校验），缓存策略升级为
-  `Cache-Control: private, no-store`：
-  - `assets` 档：仅在 `img-src` / `media-src` / `font-src` / `connect-src`
-    中追加本会话 `/ui/s/<token>/a/` 前缀，不额外放行 `/ui/s/` 的 `frame-src`。
-  - `document` 档：仅在 `frame-src` 中精确追加本会话 `/ui/s/<token>/d/`
-    前缀（与 `allowEmbedFrames` 的 `/ui/r/` 放行彼此独立、互不提权）。
-  - 当请求 `Host` 为 `localhost:<port>` 时，CSP 同时覆盖
-    `http://localhost:<port>/ui/s/...` 与 `http://127.0.0.1:<port>/ui/s/...`。
-- 打开或关闭 `ipab.static` 通道时，旧的 `viewGrant` 自动失效并刷新。
+  `?viewGrant=`，含所有 JS/CSS/WASM/图片等子资源）**100% 保持原样**（`Cache-Control: private, max-age=31536000, immutable`、`frame-src 'none'`、`img-src`
+  不含 `/ui/preview/`）；非法、空值、重复、过期、跨路径或已吊销的
+  `?viewGrant=` 统一返回 `404` + `no-store` +
+  `frame-src 'none'`，不降级为裸页面。
+- `?viewGrant=<key>`
+  承载三项**彼此独立、互不提权**的视图权限位（读文件前后均实时校验）：
+  1. `allowEmbedFrames`（普通活跃会话默认具备受限嵌入能力）：HTML 入口携带绑定
+     `sessionId`、`runId`、`viewUri` 与 `path` 的 `?viewGrant=<key>`，返回
+     `Cache-Control: private, no-cache`，仅将 `frame-src` 放行至当前端口的回环
+     `/ui/r/`，不包含 `/ui/s/` 或 `/ui/preview/`。
+  2. `allowPreviewImages`（仅授予经 `console.cid` / `IPAB_CONSOLE_CID` 精确 CID
+     锚定且持有活跃 `daemon.observe` Console Grant 的顶层会话视图；普通 App
+     与嵌入子 App 均不授予、不继承）：仅在 `img-src` 追加精确端口的
+     `/ui/preview/thumbnail/` 与 `/ui/preview/snapshot/`
+     前缀（`127.0.0.1:<port>`
+     仅放行 `127.0.0.1`，`localhost:<port>` 同时放行 `localhost` 与
+     `127.0.0.1`），不放宽 `connect-src`、`frame-src` 等其他指令；无 static
+     前缀时返回 `Cache-Control: private, no-cache`。页面允许加载与服务端
+     `PreviewThumbnailRegistry` 按 scope 登记（未登记 CID 返回
+     `403`）是两道独立校验。
+  3. `ipab.static` 静态通道（与 `allowEmbedFrames`、`allowPreviewImages`
+     独立）：启用后自动刷新
+     `?viewGrant=<key>`，缓存策略优先升级为 `Cache-Control: private, no-store`：
+     - `assets` 档：仅在 `img-src` / `media-src` / `font-src` / `connect-src`
+       中追加本会话 `/ui/s/<token>/a/` 前缀，不额外放行 `/ui/s/` 的
+       `frame-src`，也不附送 `/ui/preview/`。
+     - `document` 档：仅在 `frame-src` 中精确追加本会话 `/ui/s/<token>/d/`
+       前缀（与 `allowEmbedFrames` 的 `/ui/r/` 放行彼此独立、互不提权）。
+     - 当请求 `Host` 为 `localhost:<port>` 时，CSP 同时覆盖
+       `http://localhost:<port>/ui/s/...` 与
+       `http://127.0.0.1:<port>/ui/s/...`。
+- **两类撤销与缓存范围**：
+  - 视图 `viewGrant` 撤销：会话结束／清理、静态通道开关、`console.cid` 有效规范
+    CID 变更（即时移除含 `allowPreviewImages` 的 key，防止 `A→B→A`
+    复活）、inline HTML 变更或 TTL 过期均使旧 key 立刻失效（后续受保护导航
+    `404` + `no-store`）；但不追溯改写已加载文档，也不替代图片 scope 生命周期。
+  - 预览图片 scope 撤销：会话／run 结束时回收对应 scope 引用，仅当某规范内容
+    CID 没有任何活跃 scope 登记时，直接请求 `/ui/preview/*` 才返回
+    `403`（不影响仍由其他 scope 持有的同 CID 或浏览器已缓存的 `immutable`
+    图片）。
+  - 缓存范围：裸资源 `private, max-age=31536000, immutable`；`allowEmbedFrames`
+    或仅 `allowPreviewImages` 的授权 HTML 为 `private, no-cache`；存在任意有效
+    `ipab.static` 前缀时优先 `private, no-store`。升级前浏览器已缓存的裸
+    `immutable` 页面需新网络响应才能观察新 CSP。
 
 ## 4. 零拷贝流式读取与 HTTP `Range` 语义
 

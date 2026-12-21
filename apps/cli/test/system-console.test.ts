@@ -958,6 +958,19 @@ describe(
       expect(() => host.assertEmbedAuthorized(observeOnlyGrant)).toThrow(
         /session\.embed/,
       );
+      expect(host.assertPreviewAuthorized(fullGrant)).toBe(fullGrant);
+      expect(host.assertPreviewAuthorized(observeOnlyGrant)).toBe(
+        observeOnlyGrant,
+      );
+      expect(() => host.assertPreviewAuthorized(embedOnly)).toThrow(
+        /daemon\.observe/,
+      );
+      expect(() => host.assertPreviewAuthorized(null)).toThrow(
+        expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }),
+      );
+      expect(() => host.assertPreviewAuthorized(undefined)).toThrow(
+        expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }),
+      );
       await expect(
         host.query(embedOnly, { kind: "overview" }, signal),
       ).rejects.toThrow(/daemon\.observe/);
@@ -1000,6 +1013,21 @@ describe(
       expect(() =>
         host.assertEmbedAuthorized({ ...fullGrant, appCid: "invalid" }),
       ).toThrow(expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }));
+      expect(() => badHost.assertPreviewAuthorized(fullGrant)).toThrow(
+        expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }),
+      );
+      expect(() =>
+        host.assertPreviewAuthorized({ ...fullGrant, appCid: "invalid" }),
+      ).toThrow(expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }));
+      expect(() =>
+        host.assertPreviewAuthorized({ ...fullGrant, generation: "gen-old" }),
+      ).toThrow(expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }));
+      expect(() =>
+        host.assertPreviewAuthorized({ ...fullGrant, runId: "run-inactive" }),
+      ).toThrow(expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }));
+      expect(() => host.assertPreviewAuthorized(closeOnly)).toThrow(
+        /daemon\.observe/,
+      );
 
       // Null grant rejected
       await expect(

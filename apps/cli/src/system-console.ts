@@ -1483,6 +1483,12 @@ export class SystemConsoleHost {
     return this.assertAuthorized(grant, "session.embed");
   }
 
+  assertPreviewAuthorized(
+    grant: ConsoleGrant | null | undefined,
+  ): ConsoleGrant {
+    return this.assertAuthorized(grant, "daemon.observe");
+  }
+
   private async withConcurrencySlot<T>(
     runId: string,
     action: () => Promise<T>,

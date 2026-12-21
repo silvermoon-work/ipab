@@ -221,7 +221,12 @@ describe(
       );
       expect(mocks.authorize).toHaveBeenCalledWith("scope-a", cid);
       expect(formatted.thumbnail?.url).toContain("127.0.0.1:9999");
+      expect(formatted.thumbnail?.url).not.toContain("?");
+      expect(formatted.thumbnail?.url).not.toContain("viewGrant");
       expect(formatted.snapshots).toHaveLength(1);
+      expect(formatted.snapshots[0]?.url).toContain("127.0.0.1:9999");
+      expect(formatted.snapshots[0]?.url).not.toContain("?");
+      expect(formatted.snapshots[0]?.url).not.toContain("viewGrant");
 
       const plain = adapter.formatDaemonCardPreview(makePreview(cid, false));
       expect(plain.thumbnail).toBeNull();

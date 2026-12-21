@@ -1409,9 +1409,8 @@ describe(
           `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedScope};`,
         );
         expect(csp).toContain(`style-src 'unsafe-inline' ${expectedScope};`);
-        expect(csp).toContain(
-          `img-src data: blob: ${expectedScope} http://127.0.0.1:${String(port)}/ui/preview/thumbnail/ http://127.0.0.1:${String(port)}/ui/preview/snapshot/;`,
-        );
+        expect(csp).toContain(`img-src data: blob: ${expectedScope};`);
+        expect(csp).not.toContain("/ui/preview/");
         expect(csp).toContain(`font-src data: ${expectedScope};`);
         expect(csp).toContain(`media-src data: blob: ${expectedScope};`);
         expect(csp).toContain(`worker-src blob: ${expectedScope};`);
@@ -1436,14 +1435,10 @@ describe(
       expect(localhostCsp).not.toMatch(bareLocalhostOriginPattern);
       expect(localhostCsp).not.toContain(otherAssetsCid);
       expect(localhostCsp).toContain(
-        `img-src data: blob: ${expectedLocalhostScope} http://localhost:${String(port)}/ui/preview/thumbnail/ http://127.0.0.1:${String(port)}/ui/preview/thumbnail/ http://localhost:${String(port)}/ui/preview/snapshot/ http://127.0.0.1:${String(port)}/ui/preview/snapshot/;`,
+        `img-src data: blob: ${expectedLocalhostScope};`,
       );
-      expect(
-        localhostCsp
-          .split(";")
-          .filter((d) => !d.trim().startsWith("img-src"))
-          .join(";"),
-      ).not.toContain("127.0.0.1");
+      expect(localhostCsp).not.toContain("/ui/preview/");
+      expect(localhostCsp).not.toContain("127.0.0.1");
       expect(localhostCsp).toContain(
         `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope};`,
       );
@@ -2271,14 +2266,9 @@ describe(
         `style-src 'unsafe-inline' ${expectedLocalhostScope};`,
       );
       expect(localhostCsp).toContain(
-        `img-src data: blob: ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://localhost:4321/ui/preview/snapshot/ http://127.0.0.1:4321/ui/preview/snapshot/;`,
+        `img-src data: blob: ${expectedLocalhostScope};`,
       );
-      expect(
-        localhostCsp
-          .split(";")
-          .filter((d) => !d.trim().startsWith("img-src"))
-          .join(";"),
-      ).not.toContain("/ui/preview/");
+      expect(localhostCsp).not.toContain("/ui/preview/");
       expect(localhostCsp).toContain("frame-src 'none';");
       expect(localhostCsp).toContain(
         `font-src data: ${expectedLocalhostScope};`,
@@ -2292,25 +2282,58 @@ describe(
       expect(localhostCsp).toContain(`connect-src ${expectedLocalhostScope};`);
       expect(localhostCsp).not.toMatch(/http:\/\/localhost:4321(?:;|\s|$)/);
 
+      const localhostPreviewCsp = buildStaticAssetCsp(
+        4321,
+        "LOCALHOST:4321",
+        FAKE_BUNDLE_CID,
+        { allowPreviewImages: true },
+      );
+      expect(localhostPreviewCsp).toContain(
+        `img-src data: blob: ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://localhost:4321/ui/preview/snapshot/ http://127.0.0.1:4321/ui/preview/snapshot/;`,
+      );
+      expect(
+        localhostPreviewCsp
+          .split(";")
+          .filter((d) => !d.trim().startsWith("img-src"))
+          .join(";"),
+      ).not.toContain("/ui/preview/");
+
       const loopbackCsp = buildStaticAssetCsp(
         4321,
         "127.0.0.1:4321",
         FAKE_BUNDLE_CID,
       );
       expect(loopbackCsp).toContain(
+        `img-src data: blob: ${expectedLoopbackScope};`,
+      );
+      expect(loopbackCsp).not.toContain("/ui/preview/");
+      expect(loopbackCsp).toContain(`connect-src ${expectedLoopbackScope};`);
+      expect(loopbackCsp).not.toMatch(/http:\/\/127\.0\.0\.1:4321(?:;|\s|$)/);
+
+      const loopbackPreviewCsp = buildStaticAssetCsp(
+        4321,
+        "127.0.0.1:4321",
+        FAKE_BUNDLE_CID,
+        { allowPreviewImages: true },
+      );
+      expect(loopbackPreviewCsp).toContain(
         `img-src data: blob: ${expectedLoopbackScope} http://127.0.0.1:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/snapshot/;`,
       );
       expect(
-        loopbackCsp
+        loopbackPreviewCsp
           .split(";")
           .filter((d) => !d.trim().startsWith("img-src"))
           .join(";"),
       ).not.toContain("/ui/preview/");
-      expect(loopbackCsp).toContain(`connect-src ${expectedLoopbackScope};`);
-      expect(loopbackCsp).not.toMatch(/http:\/\/127\.0\.0\.1:4321(?:;|\s|$)/);
+
       expect(buildStaticAssetCsp(4321, undefined, FAKE_BUNDLE_CID)).toContain(
         `connect-src ${expectedLoopbackScope};`,
       );
+      expect(
+        buildStaticAssetCsp(4321, undefined, FAKE_BUNDLE_CID, {
+          allowPreviewImages: true,
+        }),
+      ).not.toContain("/ui/preview/");
 
       // Invalid/missing port falls back to 'none'
       for (const badPort of [undefined, 0, -1, 1.5, 65536, Number.NaN]) {
@@ -2507,7 +2530,7 @@ describe(
         );
         expect(await invokeActive(`/ui/r/${FAKE_BUNDLE_CID}`)).toBe(307);
 
-        // Policy sanitization, custom cacheControl, allowEmbedFrames CSP, duplicate viewGrant, legacy verifyViewGrant fallback, and async grant revocation
+        // Policy sanitization, custom cacheControl, allowEmbedFrames/allowPreviewImages CSP, duplicate viewGrant, legacy verifyViewGrant fallback, and async grant revocation
         const validToken = "a".repeat(48);
         expect(
           resolveStaticAssetCspPolicy({
@@ -2517,6 +2540,7 @@ describe(
           }),
         ).toEqual({
           allowEmbedFrames: false,
+          allowPreviewImages: false,
           cacheControl: "private, max-age=60",
         });
         expect(
@@ -2526,6 +2550,16 @@ describe(
           }),
         ).toEqual({
           allowEmbedFrames: true,
+          allowPreviewImages: false,
+          cacheControl: "private, no-cache",
+        });
+        expect(
+          resolveStaticAssetCspPolicy({
+            allowPreviewImages: true,
+          }),
+        ).toEqual({
+          allowEmbedFrames: false,
+          allowPreviewImages: true,
           cacheControl: "private, no-cache",
         });
 
@@ -2538,23 +2572,31 @@ describe(
         expect(embedCsp).toContain(
           "frame-src http://127.0.0.1:4321/ui/r/ http://localhost:4321/ui/r/;",
         );
+        expect(embedCsp).not.toContain("/ui/preview/");
         expect(
           buildStaticAssetCsp(0, "127.0.0.1:4321", FAKE_BUNDLE_CID, {
             allowEmbedFrames: true,
           }),
         ).toContain("frame-src 'none';");
 
-        // Duplicate viewGrant query params -> 404
+        // Duplicate or empty viewGrant query params -> 404
         expect(
           await invokeActive(
             `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=g1&viewGrant=g2`,
           ),
         ).toBe(404);
+        expect(
+          await invokeActive(`/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=`),
+        ).toBe(404);
 
-        // Legacy registry exposing only verifyViewGrant (without resolveViewGrant) + async grant revocation during file read
+        // Mock registry for handleStaticAssetRequest grant/method/revocation matrix
         const invokeMockRegistry = async (
           url: string,
           mockReg: Record<string, unknown>,
+          opts?: {
+            method?: string;
+            headers?: Record<string, string>;
+          },
         ) => {
           let statusCode = 0;
           let headers: Record<string, string> = {};
@@ -2571,8 +2613,11 @@ describe(
           await handleStaticAssetRequest(
             {
               url,
-              method: "GET",
-              headers: { host: "127.0.0.1:8080" },
+              method: opts?.method ?? "GET",
+              headers: {
+                host: "127.0.0.1:8080",
+                ...(opts?.headers ?? {}),
+              },
               socket: { localPort: 8080 },
             } as unknown as Parameters<typeof handleStaticAssetRequest>[0],
             res as unknown as Parameters<typeof handleStaticAssetRequest>[1],
@@ -2582,21 +2627,113 @@ describe(
           return { statusCode, headers };
         };
 
+        const htmlBytes = Buffer.from(
+          "<html><body>ok-preview-test</body></html>",
+          "utf8",
+        );
+        const makeMockFileReg = (
+          extra: Record<string, unknown>,
+        ): Record<string, unknown> => ({
+          hasActiveAssetBundleCid: () => true,
+          readActiveAssetBundleFile: () =>
+            Promise.resolve({ kind: "file", bytes: htmlBytes }),
+          ...extra,
+        });
+
+        // Bare request with forged query params/headers -> 200 immutable, NO /ui/preview/
+        const forgedBare = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?allowPreviewImages=true&preview=1`,
+          makeMockFileReg({ resolveViewGrant: () => null }),
+          { headers: { "x-ipab-allow-preview": "true" } },
+        );
+        expect(forgedBare.statusCode).toBe(200);
+        expect(forgedBare.headers["cache-control"]).toBe(
+          "private, max-age=31536000, immutable",
+        );
+        expect(forgedBare.headers["content-security-policy"]).not.toContain(
+          "/ui/preview/",
+        );
+
+        // Ordinary issued key (embed-only, allowPreviewImages: false) -> NO /ui/preview/
+        const ordinaryKey = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=ordinary-embed`,
+          makeMockFileReg({
+            resolveViewGrant: () => ({
+              allowEmbedFrames: true,
+              allowPreviewImages: false,
+            }),
+          }),
+        );
+        expect(ordinaryKey.statusCode).toBe(200);
+        expect(ordinaryKey.headers["cache-control"]).toBe("private, no-cache");
+        expect(ordinaryKey.headers["content-security-policy"]).not.toContain(
+          "/ui/preview/",
+        );
+
+        // Preview-only key -> exact /ui/preview/ img-src across GET, HEAD, and Range 206
+        const previewReg = makeMockFileReg({
+          resolveViewGrant: (key: string, path: string) =>
+            key === "preview-ok" &&
+            path === `/ui/r/${FAKE_BUNDLE_CID}/index.html`
+              ? { allowEmbedFrames: false, allowPreviewImages: true }
+              : null,
+        });
+        const previewGet = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=preview-ok`,
+          previewReg,
+        );
+        const previewHead = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=preview-ok`,
+          previewReg,
+          { method: "HEAD" },
+        );
+        const previewRange = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=preview-ok`,
+          previewReg,
+          { headers: { range: "bytes=0-9" } },
+        );
+        expect(previewGet.statusCode).toBe(200);
+        expect(previewHead.statusCode).toBe(200);
+        expect(previewRange.statusCode).toBe(206);
+        expect(previewGet.headers["cache-control"]).toBe("private, no-cache");
+        expect(previewGet.headers["content-security-policy"]).toContain(
+          `img-src data: blob: http://127.0.0.1:8080/ui/r/${FAKE_BUNDLE_CID}/ http://127.0.0.1:8080/ui/preview/thumbnail/ http://127.0.0.1:8080/ui/preview/snapshot/;`,
+        );
+        expect(previewGet.headers["content-security-policy"]).toContain(
+          "frame-src 'none';",
+        );
+        expect(previewHead.headers["content-security-policy"]).toBe(
+          previewGet.headers["content-security-policy"],
+        );
+        expect(previewRange.headers["content-security-policy"]).toBe(
+          previewGet.headers["content-security-policy"],
+        );
+
+        // Wrong path with valid preview key -> 404, no-store, frame-src 'none', no /ui/preview/
+        const wrongPathPreview = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/other.html?viewGrant=preview-ok`,
+          previewReg,
+        );
+        expect(wrongPathPreview.statusCode).toBe(404);
+        expect(wrongPathPreview.headers["cache-control"]).toBe("no-store");
+        expect(wrongPathPreview.headers["content-security-policy"]).toContain(
+          "frame-src 'none';",
+        );
+        expect(
+          wrongPathPreview.headers["content-security-policy"],
+        ).not.toContain("/ui/preview/");
+
+        // Legacy registry exposing only verifyViewGrant (without resolveViewGrant) -> embed only, NEVER preview
         const legacyOk = await invokeMockRegistry(
           `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=legacy-ok`,
-          {
-            verifyViewGrant: () => true,
-            hasActiveAssetBundleCid: () => true,
-            readActiveAssetBundleFile: () =>
-              Promise.resolve({
-                kind: "file",
-                bytes: Buffer.from("<html>ok</html>", "utf8"),
-              }),
-          },
+          makeMockFileReg({ verifyViewGrant: () => true }),
         );
         expect(legacyOk.statusCode).toBe(200);
         expect(legacyOk.headers["content-security-policy"]).toContain(
           "frame-src http://127.0.0.1:8080/ui/r/ http://localhost:8080/ui/r/;",
+        );
+        expect(legacyOk.headers["content-security-policy"]).not.toContain(
+          "/ui/preview/",
         );
 
         const legacyDenied = await invokeMockRegistry(
@@ -2609,13 +2746,17 @@ describe(
           },
         );
         expect(legacyDenied.statusCode).toBe(404);
+        expect(legacyDenied.headers["cache-control"]).toBe("no-store");
 
+        // Async preview grant revocation mid-read -> 404, no-store, no /ui/preview/
         let grantAlive = true;
         const revokedMidRead = await invokeMockRegistry(
           `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=race`,
           {
             resolveViewGrant: () =>
-              grantAlive ? { allowEmbedFrames: true } : null,
+              grantAlive
+                ? { allowEmbedFrames: false, allowPreviewImages: true }
+                : null,
             hasActiveAssetBundleCid: () => true,
             readActiveAssetBundleFile: () => {
               grantAlive = false;
@@ -2627,6 +2768,10 @@ describe(
           },
         );
         expect(revokedMidRead.statusCode).toBe(404);
+        expect(revokedMidRead.headers["cache-control"]).toBe("no-store");
+        expect(revokedMidRead.headers["content-security-policy"]).not.toContain(
+          "/ui/preview/",
+        );
 
         // No readAssetBundleFile on runHost -> returns not-found
         expect(

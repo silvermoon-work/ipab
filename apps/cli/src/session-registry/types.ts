@@ -717,6 +717,7 @@ export type ReadAssetBundleFileResult =
 
 export interface VerifiedViewGrant {
   readonly allowEmbedFrames: boolean;
+  readonly allowPreviewImages?: boolean;
   readonly staticAssetsPrefix?: string;
   readonly staticDocumentPrefix?: string;
 }
@@ -880,6 +881,7 @@ export interface SessionRegistryOptions {
   readonly getMaxEmbedsPerParent?: () => number;
   readonly getConfiguredConsoleCid?: () => string | null;
   readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
+  readonly isRunPreviewCapable?: (runId: string, appCid: string) => boolean;
   readonly resolveScopedTarget?: (
     runId: string,
     spec: EmbedSessionTargetSpec,

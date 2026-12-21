@@ -1206,12 +1206,21 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
       return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
 
+    function stripShellComments(runText) {
+      if (typeof runText !== "string") return "";
+      return runText
+        .split(/\r?\n/)
+        .map((line) => line.replace(/(^|\s)#.*$/, "$1"))
+        .join("\n");
+    }
+
     function hasExactPnpmScript(runText, scriptName) {
       if (typeof runText !== "string") return false;
+      const activeRun = stripShellComments(runText);
       return new RegExp(
         `(?:^|[\\s;&|])pnpm\\s+${escapeRegExp(scriptName)}(?=$|[\\s;&|])`,
         "m",
-      ).test(runText);
+      ).test(activeRun);
     }
 
     function collectStepRuns(job) {
@@ -1227,7 +1236,12 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
       return [];
     }
 
-    function suiteStepExecutesScript(steps, suiteName, scriptName) {
+    function suiteStepExecutesScript(job, suiteName, scriptName) {
+      const matrixSuites = job?.strategy?.matrix?.suite;
+      if (!Array.isArray(matrixSuites) || !matrixSuites.includes(suiteName)) {
+        return false;
+      }
+      const steps = Array.isArray(job?.steps) ? job.steps : [];
       const eqRe = new RegExp(`matrix\\.suite\\s*==\\s*['"]${suiteName}['"]`);
       const neqStaticRe = /matrix\.suite\s*!=\s*['"]static['"]/;
       const caseBranchRe = new RegExp(
@@ -1240,7 +1254,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           return hasExactPnpmScript(step.run, scriptName);
         }
         if (suiteName !== "static" && (cond === "" || neqStaticRe.test(cond))) {
-          const match = caseBranchRe.exec(step.run);
+          const match = caseBranchRe.exec(stripShellComments(step.run));
           if (match) {
             return hasExactPnpmScript(match[1], scriptName);
           }
@@ -1256,6 +1270,11 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
       requiredJobs,
     ) {
       assert.ok(job, `${workflowName} missing aggregate job: ${jobName}`);
+      const jobIf = typeof job.if === "string" ? job.if.trim() : "";
+      assert.ok(
+        /^(?:\$\{\{\s*always\(\)\s*\}\}|always\(\))$/.test(jobIf),
+        `${workflowName} ${jobName} must declare if: always()`,
+      );
       const declaredNeeds = normalizeNeeds(job.needs);
       for (const jobId of requiredJobs) {
         assert.ok(
@@ -1268,7 +1287,9 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
       const gateStep = steps.find(
         (step) =>
           typeof step?.run === "string" &&
-          /(?:^|[\s;&|])exit\s+1(?=$|[\s;&|])/m.test(step.run),
+          /(?:^|[\s;&|])exit\s+1(?=$|[\s;&|])/m.test(
+            stripShellComments(step.run),
+          ),
       );
       assert.ok(
         gateStep,
@@ -1277,7 +1298,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
 
       const env =
         gateStep.env && typeof gateStep.env === "object" ? gateStep.env : {};
-      const runText = gateStep.run;
+      const runText = stripShellComments(gateStep.run);
 
       for (const jobId of requiredJobs) {
         const needsExprRe = new RegExp(
@@ -1341,19 +1362,16 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           `release-validation.yaml missing required job: ${jobId}`,
         );
       }
-      const fullSteps = Array.isArray(rvJobs.full?.steps)
-        ? rvJobs.full.steps
-        : [];
       assert.ok(
-        suiteStepExecutesScript(fullSteps, "static", "test-scripts"),
+        suiteStepExecutesScript(rvJobs.full, "static", "test-scripts"),
         "release-validation.yaml full job static suite must execute pnpm test-scripts",
       );
       assert.ok(
-        suiteStepExecutesScript(fullSteps, "cli", "test-e2e"),
+        suiteStepExecutesScript(rvJobs.full, "cli", "test-e2e"),
         "release-validation.yaml full job cli suite must execute exact pnpm test-e2e (not test-e2e-core)",
       );
       assert.ok(
-        suiteStepExecutesScript(fullSteps, "workspace", "test-package-smoke"),
+        suiteStepExecutesScript(rvJobs.full, "workspace", "test-package-smoke"),
         "release-validation.yaml full job workspace suite must execute pnpm test-package-smoke",
       );
 
@@ -1522,6 +1540,42 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           releaseValidation: droppedRvPropagation,
         }),
       /release-verification must check needs\.native-macos\.result != success/,
+    );
+
+    // Counterexample I: removing `cli` from full job's strategy.matrix.suite must fail
+    const missingCliSuite = structuredClone(releaseValidation);
+    missingCliSuite.jobs.full.strategy.matrix.suite =
+      missingCliSuite.jobs.full.strategy.matrix.suite.filter(
+        (suite) => suite !== "cli",
+      );
+    assert.throws(
+      () => assertWorkflowContracts({ ci, releaseValidation: missingCliSuite }),
+      /full job cli suite must execute exact pnpm test-e2e/,
+    );
+
+    // Counterexample J: removing `if: always()` from ci-verification must fail
+    const missingCiAlways = structuredClone(ci);
+    delete missingCiAlways.jobs["ci-verification"].if;
+    assert.throws(
+      () => assertWorkflowContracts({ ci: missingCiAlways, releaseValidation }),
+      /ci-verification must declare if: always\(\)/,
+    );
+
+    // Counterexample K: commenting out `pnpm test-e2e` as `# pnpm test-e2e` must fail
+    const commentedFullE2e = structuredClone(releaseValidation);
+    commentedFullE2e.jobs.full.steps = commentedFullE2e.jobs.full.steps.map(
+      (s) =>
+        typeof s.run === "string"
+          ? {
+              ...s,
+              run: s.run.replaceAll("pnpm test-e2e", "# pnpm test-e2e"),
+            }
+          : s,
+    );
+    assert.throws(
+      () =>
+        assertWorkflowContracts({ ci, releaseValidation: commentedFullE2e }),
+      /full job cli suite must execute exact pnpm test-e2e/,
     );
   });
 });

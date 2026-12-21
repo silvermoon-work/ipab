@@ -12,6 +12,7 @@ import { parseJsonStdout } from "../harness/env-isolation.mjs";
 import { isPidAlive } from "../harness/process-ownership.mjs";
 
 const SERVICE_ID = "svc-echo";
+const CRASH_SERVICE_ID = "svc-crash";
 
 function generateEd25519Identity() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -83,13 +84,42 @@ function assertTrustDenied(result, label) {
   );
 }
 
-async function waitForPidExit(pid, timeoutMs = 8_000) {
+async function waitForPidExit(pid, timeoutMs = 8_000, signal) {
+  signal?.throwIfAborted();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) return true;
-    await delay(50);
+    await delay(50, undefined, signal ? { signal } : undefined);
+    signal?.throwIfAborted();
   }
   return !isPidAlive(pid);
+}
+
+async function waitForCircuitOpen(ctx, serviceId, timeoutMs = 60_000) {
+  ctx.signal?.throwIfAborted();
+  const deadline = Date.now() + timeoutMs;
+  let lastView = null;
+  while (Date.now() < deadline) {
+    const res = await ctx.execIpab(["service", "inspect", serviceId, "--json"]);
+    assert.equal(
+      res.exitCode,
+      0,
+      `service inspect ${serviceId} failed while polling circuit breaker: ${res.stderr || res.stdout}`,
+    );
+    lastView = parseJsonStdout(res, `service inspect ${serviceId}`);
+    if (lastView?.runtime?.status === "failed") {
+      return lastView;
+    }
+    await delay(
+      1_000,
+      undefined,
+      ctx.signal ? { signal: ctx.signal } : undefined,
+    );
+    ctx.signal?.throwIfAborted();
+  }
+  throw new Error(
+    `Timed out waiting for ${serviceId} to enter failed circuit-open state; last inspect: ${JSON.stringify(lastView)}`,
+  );
 }
 
 async function startHostRun(ctx, extraArgs = []) {
@@ -408,7 +438,208 @@ export async function run(ctx) {
     const removed = parseJsonStdout(removeRes, "service remove");
     assert.equal(removed.removed, true);
 
-    // 9. Clean host stop & zero residual processes
+    // 9. Real crash-looping App: import -> approve -> register -> authorize -> enable -> start
+    //    -> automatic retries trip circuit breaker (`failed`, stopped retrying)
+    //    -> subsequent `service start` rejected with CIRCUIT_OPEN
+    //    -> `service reset-failed` resets to `stopped` with consecutiveFailures === 0
+    const crashAppDir = path.join(ctx.workDir, "crash-app");
+    const crashImportRes = await ctx.execIpab([
+      "bundle",
+      "import",
+      crashAppDir,
+      "--json",
+    ]);
+    assert.equal(
+      crashImportRes.exitCode,
+      0,
+      `bundle import crash-app failed: ${crashImportRes.stderr || crashImportRes.stdout}`,
+    );
+    const crashCid = parseJsonStdout(
+      crashImportRes,
+      "bundle import crash-app",
+    ).cid;
+    assert.match(crashCid, /^bafy/);
+
+    const crashEvalBeforeRes = await ctx.execIpab([
+      "trust",
+      "evaluate",
+      crashCid,
+      "--json",
+    ]);
+    assert.equal(crashEvalBeforeRes.exitCode, 0);
+    const crashEvalBefore = parseJsonStdout(
+      crashEvalBeforeRes,
+      "trust evaluate crash-app before",
+    );
+    assert.equal(crashEvalBefore.trusted, false);
+
+    const approveCrashPath = path.join(ctx.workDir, "approve-crash.jws");
+    await writeFile(
+      approveCrashPath,
+      signApprove(
+        deviceKey,
+        root.keyId,
+        "1",
+        crashCid,
+        null,
+        "2",
+        crashEvalBefore.barrier,
+      ),
+      "utf8",
+    );
+    const applyCrashRes = await ctx.execIpab([
+      "trust",
+      "apply",
+      approveCrashPath,
+      "--json",
+    ]);
+    assert.equal(
+      applyCrashRes.exitCode,
+      0,
+      `trust apply crash-app failed: ${applyCrashRes.stderr || applyCrashRes.stdout}`,
+    );
+
+    const regCrashRes = await ctx.execIpab([
+      "service",
+      "register",
+      CRASH_SERVICE_ID,
+      crashCid,
+      "--restart-policy",
+      "on-failure",
+      "--json",
+    ]);
+    assert.equal(
+      regCrashRes.exitCode,
+      0,
+      `service register ${CRASH_SERVICE_ID} failed: ${regCrashRes.stderr || regCrashRes.stdout}`,
+    );
+
+    const authCrashRes = await ctx.execIpab([
+      "service",
+      "authorize",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.equal(
+      authCrashRes.exitCode,
+      0,
+      `service authorize ${CRASH_SERVICE_ID} failed: ${authCrashRes.stderr || authCrashRes.stdout}`,
+    );
+
+    const enableCrashRes = await ctx.execIpab([
+      "service",
+      "enable",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.equal(
+      enableCrashRes.exitCode,
+      0,
+      `service enable ${CRASH_SERVICE_ID} failed: ${enableCrashRes.stderr || enableCrashRes.stdout}`,
+    );
+
+    const startCrashRes = await ctx.execIpab([
+      "service",
+      "start",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.equal(
+      startCrashRes.exitCode,
+      0,
+      `service start ${CRASH_SERVICE_ID} failed: ${startCrashRes.stderr || startCrashRes.stdout}`,
+    );
+
+    const failedView = await waitForCircuitOpen(ctx, CRASH_SERVICE_ID, 60_000);
+    assert.equal(failedView.runtime.status, "failed");
+    assert.ok(
+      failedView.runtime.consecutiveFailures >= 5,
+      `Expected >= 5 consecutive failures to open circuit, got ${String(failedView.runtime.consecutiveFailures)}`,
+    );
+    assert.equal(
+      failedView.runtime.nextRetryAt,
+      null,
+      "Circuit-open service must clear nextRetryAt and stop retrying",
+    );
+    assert.equal(
+      failedView.activeRun,
+      null,
+      "Circuit-open service must have no activeRun",
+    );
+
+    // Confirm service has truly stopped retrying (failure count stays flat)
+    await delay(
+      1_500,
+      undefined,
+      ctx.signal ? { signal: ctx.signal } : undefined,
+    );
+    const recheckRes = await ctx.execIpab([
+      "service",
+      "inspect",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.equal(recheckRes.exitCode, 0);
+    const rechecked = parseJsonStdout(recheckRes, "service inspect recheck");
+    assert.equal(rechecked.runtime.status, "failed");
+    assert.equal(
+      rechecked.runtime.consecutiveFailures,
+      failedView.runtime.consecutiveFailures,
+      "Circuit-open service must not keep retrying",
+    );
+
+    // Starting while circuit is open MUST fail with CIRCUIT_OPEN
+    const startWhileOpenRes = await ctx.execIpab([
+      "service",
+      "start",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.notEqual(
+      startWhileOpenRes.exitCode,
+      0,
+      "service start must reject while circuit is open",
+    );
+    assert.match(
+      `${startWhileOpenRes.stdout}\n${startWhileOpenRes.stderr}`,
+      /CIRCUIT_OPEN/,
+      `Expected CIRCUIT_OPEN error on start while failed, got: ${startWhileOpenRes.stdout}\n${startWhileOpenRes.stderr}`,
+    );
+
+    // `service reset-failed` resets to stopped with consecutiveFailures === 0
+    const resetRes = await ctx.execIpab([
+      "service",
+      "reset-failed",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.equal(
+      resetRes.exitCode,
+      0,
+      `service reset-failed failed: ${resetRes.stderr || resetRes.stdout}`,
+    );
+    const resetView = parseJsonStdout(resetRes, "service reset-failed");
+    assert.equal(resetView.runtime.status, "stopped");
+    assert.equal(resetView.runtime.consecutiveFailures, 0);
+    assert.equal(resetView.runtime.nextRetryAt, null);
+
+    const removeCrashRes = await ctx.execIpab([
+      "service",
+      "remove",
+      CRASH_SERVICE_ID,
+      "--json",
+    ]);
+    assert.equal(
+      removeCrashRes.exitCode,
+      0,
+      `service remove ${CRASH_SERVICE_ID} failed: ${removeCrashRes.stderr || removeCrashRes.stdout}`,
+    );
+    assert.equal(
+      parseJsonStdout(removeCrashRes, "service remove crash").removed,
+      true,
+    );
+
+    // 10. Clean host stop & zero residual processes
     const hostStopRes = await ctx.execIpab(["host", "stop", "--json"]);
     assert.equal(
       hostStopRes.exitCode,
@@ -417,14 +648,14 @@ export async function run(ctx) {
     );
     if (typeof hostChild.pid === "number") {
       assert.equal(
-        await waitForPidExit(hostChild.pid, 8_000),
+        await waitForPidExit(hostChild.pid, 8_000, ctx.signal),
         true,
         `L1 host process (pid=${hostChild.pid}) did not exit cleanly`,
       );
     }
     if (typeof ctx.state.kernelPid === "number") {
       assert.equal(
-        await waitForPidExit(ctx.state.kernelPid, 8_000),
+        await waitForPidExit(ctx.state.kernelPid, 8_000, ctx.signal),
         true,
         `ipab-kernel process (pid=${ctx.state.kernelPid}) did not exit cleanly`,
       );

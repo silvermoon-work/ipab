@@ -1,0 +1,6 @@
+title: Crash Service App
+description:
+  Minimal executable App Bundle that exits immediately with non-zero code 42 to
+  verify L1 Service Manager exponential backoff and circuit-breaker tripping.
+entry: index.mjs
+type: type.yaml

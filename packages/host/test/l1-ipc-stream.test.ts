@@ -593,11 +593,11 @@ describe(
       }
     });
 
-    it("enforces writeJsonAndClose 256 KiB drain cap and 1000ms grace timer for slow/no-EOF peers (REG-05)", async () => {
-      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-bound-"));
+    it("enforces writeJsonAndClose 256 KiB drain cap before 1000ms grace timer for streaming peers (REG-05)", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-drain-cap-"));
       try {
         const ep = deriveL1Endpoint(
-          await mkdtemp(path.join(dir, "b-")),
+          await mkdtemp(path.join(dir, "d-")),
           FAST_WIN_ENDPOINT_DEPS,
         ).endpoint;
 
@@ -617,7 +617,7 @@ describe(
           sendJson(res, 422, {
             error: {
               code: "content.invalidGraph",
-              message: "early reject bounded close",
+              message: "early reject drain cap",
               detail: null,
             },
           });
@@ -628,7 +628,6 @@ describe(
         });
 
         try {
-          // 1. 256 KiB drain cap: peer sends >256 KiB without EOF; server destroys socket boundedly.
           const drainClosed = new Promise<void>((resolve) => {
             serverClosedResolve = resolve;
           });
@@ -649,33 +648,97 @@ describe(
           await new Promise<void>((resolve) => {
             drainSock.once("connect", resolve);
           });
+          const t0 = Date.now();
           drainSock.write(
             "POST /upload HTTP/1.1\r\n" +
               "Host: localhost\r\n" +
               "Content-Type: application/octet-stream\r\n" +
-              "Content-Length: 8388608\r\n\r\n",
+              "Content-Length: 4194304\r\n\r\n",
           );
+          // Stream > 1 MiB (96 * 16 KiB = 1.5 MiB) without sleeping so drain cap trips far before 1000ms.
           const chunk16k = Buffer.alloc(16 * 1024, 0x61);
-          for (let i = 0; i < 32; i++) {
+          for (let i = 0; i < 96; i++) {
             if (drainSock.destroyed || !drainSock.writable) break;
-            drainSock.write(chunk16k);
-            await new Promise((r) => setTimeout(r, 2));
+            const ok = drainSock.write(chunk16k);
+            if (!ok) {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  drainSock.off("drain", done);
+                  drainSock.off("close", done);
+                  drainSock.off("error", done);
+                  resolve();
+                };
+                drainSock.once("drain", done);
+                drainSock.once("close", done);
+                drainSock.once("error", done);
+              });
+            }
           }
 
           await drainRespEnd;
           await drainClosed;
+          const elapsed = Date.now() - t0;
           drainSock.destroy();
 
           const drainRespText = Buffer.concat(drainRespChunks).toString("utf8");
           expect(drainRespText).toContain("422");
           expect(drainRespText).toContain("content.invalidGraph");
-          expect(serverBytesRead).toBeLessThan(1024 * 1024);
+          // Must close via 256 KiB drain cap well before the 1000ms grace timer.
+          expect(elapsed).toBeLessThan(500);
+          // Bounded by 256 KiB drain cap + reasonable HTTP/socket chunking tolerance.
+          expect(serverBytesRead).toBeGreaterThanOrEqual(256 * 1024);
+          expect(serverBytesRead).toBeLessThanOrEqual(512 * 1024);
+        } finally {
+          for (const s of activeSockets) s.destroy();
+          await new Promise<void>((resolve) => {
+            srv.close(() => {
+              resolve();
+            });
+          });
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
 
-          // 2. 1000ms grace timer: peer sends headers only (no body, no EOF); server closes ~1000ms.
+    it("enforces writeJsonAndClose 1000ms grace timer when peer stops sending without EOF (REG-05)", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-grace-timer-"));
+      try {
+        const ep = deriveL1Endpoint(
+          await mkdtemp(path.join(dir, "g-")),
+          FAST_WIN_ENDPOINT_DEPS,
+        ).endpoint;
+
+        let serverClosedResolve: (() => void) | null = null;
+        let serverBytesRead = 0;
+        const activeSockets = new Set<net.Socket>();
+        const srv = http.createServer((req, res) => {
+          const sock = req.socket;
+          activeSockets.add(sock);
+          serverBytesRead = 0;
+          sock.once("close", () => {
+            activeSockets.delete(sock);
+            serverBytesRead = sock.bytesRead;
+            serverClosedResolve?.();
+            serverClosedResolve = null;
+          });
+          sendJson(res, 422, {
+            error: {
+              code: "content.invalidGraph",
+              message: "early reject grace timer",
+              detail: null,
+            },
+          });
+        });
+
+        await new Promise<void>((resolve) => {
+          srv.listen(ep, resolve);
+        });
+
+        try {
           const graceClosed = new Promise<void>((resolve) => {
             serverClosedResolve = resolve;
           });
-          const t0 = Date.now();
           const graceSock = net.connect({ path: ep, allowHalfOpen: true });
           const graceRespChunks: Buffer[] = [];
           const graceRespEnd = new Promise<void>((resolve) => {
@@ -691,12 +754,15 @@ describe(
           await new Promise<void>((resolve) => {
             graceSock.once("connect", resolve);
           });
+          const t0 = Date.now();
+          // Send small payload (< 256 KiB) and keep write side open without EOF.
           graceSock.write(
             "POST /upload HTTP/1.1\r\n" +
               "Host: localhost\r\n" +
               "Content-Type: application/octet-stream\r\n" +
-              "Content-Length: 4096\r\n\r\n",
+              "Content-Length: 65536\r\n\r\n",
           );
+          graceSock.write(Buffer.alloc(4 * 1024, 0x62));
 
           await graceRespEnd;
           await graceClosed;
@@ -706,6 +772,7 @@ describe(
           const graceRespText = Buffer.concat(graceRespChunks).toString("utf8");
           expect(graceRespText).toContain("422");
           expect(graceRespText).toContain("content.invalidGraph");
+          expect(serverBytesRead).toBeLessThan(256 * 1024);
           expect(elapsed).toBeGreaterThanOrEqual(800);
           expect(elapsed).toBeLessThan(5_000);
         } finally {

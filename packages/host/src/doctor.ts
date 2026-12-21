@@ -1,4 +1,4 @@
-import { access, chmod, constants, mkdir, stat } from "node:fs/promises";
+import { access, constants, lstat, mkdir, open } from "node:fs/promises";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   createKernelClient,
@@ -9,6 +9,27 @@ import {
 
 function message(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+function isEnoent(cause: unknown): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "code" in cause &&
+    (cause as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+function formatOctalMode(mode: number): string {
+  return (mode & 0o777).toString(8).padStart(4, "0");
+}
+
+function posixDirOpenFlags(): number {
+  const dirFlag =
+    typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0;
+  const noFollowFlag =
+    typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  return constants.O_RDONLY | dirFlag | noFollowFlag;
 }
 
 export type CheckStatus = "ok" | "missing" | "invalid" | "warning";
@@ -42,57 +63,91 @@ export async function doctorDevice(
   const stateDir = resolveKernelStateDir(stateDirInput);
 
   let stateDirReady = false;
-  let stateDirAccessible = false;
-  let accessError: unknown;
+  let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
+  let lstatError: unknown;
   try {
-    await access(stateDir, constants.R_OK | constants.W_OK);
-    stateDirAccessible = true;
+    existingStat = await lstat(stateDir);
   } catch (cause) {
-    accessError = cause;
+    lstatError = cause;
   }
 
-  if (stateDirAccessible) {
-    if (process.platform !== "win32") {
+  if (existingStat !== null) {
+    if (existingStat.isSymbolicLink()) {
+      checks.push({
+        id: "state-dir",
+        status: "invalid",
+        summary: `State directory must not be a symbolic link: ${stateDir}`,
+        detail: `Replace the symbolic link with a real directory owned by the current user (0700 on POSIX).`,
+      });
+    } else if (!existingStat.isDirectory()) {
+      checks.push({
+        id: "state-dir",
+        status: "invalid",
+        summary: `State directory path is not a directory: ${stateDir}`,
+        detail: `Remove or relocate the existing non-directory entry and create a real directory at "${stateDir}".`,
+      });
+    } else if (process.platform !== "win32") {
       try {
-        const st = await stat(stateDir);
-        if ((st.mode & 0o077) !== 0) {
-          const modeOctal = (st.mode & 0o777).toString(8).padStart(4, "0");
-          if (options.fix) {
-            await chmod(stateDir, 0o700);
-            const fixed = await stat(stateDir);
-            if ((fixed.mode & 0o077) === 0) {
+        const handle = await open(stateDir, posixDirOpenFlags());
+        try {
+          const fdStat = await handle.stat();
+          if (!fdStat.isDirectory()) {
+            checks.push({
+              id: "state-dir",
+              status: "invalid",
+              summary: `State directory path is not a directory: ${stateDir}`,
+            });
+          } else {
+            const mode = fdStat.mode & 0o777;
+            if (mode !== 0o700) {
+              const modeOctal = formatOctalMode(mode);
+              if (options.fix) {
+                await handle.chmod(0o700);
+                const fixed = await handle.stat();
+                const fixedMode = fixed.mode & 0o777;
+                if (fixedMode === 0o700) {
+                  await access(
+                    stateDir,
+                    constants.R_OK | constants.W_OK | constants.X_OK,
+                  );
+                  stateDirReady = true;
+                  checks.push({
+                    id: "state-dir",
+                    status: "ok",
+                    summary: `Fixed state directory permissions from ${modeOctal} to 0700: ${stateDir}`,
+                  });
+                } else {
+                  const fixedOctal = formatOctalMode(fixedMode);
+                  checks.push({
+                    id: "state-dir",
+                    status: "invalid",
+                    summary: `State directory still has invalid permissions (${fixedOctal}); expected 0700: ${stateDir}`,
+                    detail: `Run \`chmod 0700 "${stateDir}"\` to restrict access to the current user.`,
+                  });
+                }
+              } else {
+                checks.push({
+                  id: "state-dir",
+                  status: "invalid",
+                  summary: `State directory has invalid permissions (${modeOctal}); expected 0700: ${stateDir}`,
+                  detail: `Run \`chmod 0700 "${stateDir}"\` or \`ipab doctor --fix\` to restrict access to the current user.`,
+                });
+              }
+            } else {
+              await access(
+                stateDir,
+                constants.R_OK | constants.W_OK | constants.X_OK,
+              );
               stateDirReady = true;
               checks.push({
                 id: "state-dir",
                 status: "ok",
-                summary: `Fixed state directory permissions from ${modeOctal} to 0700: ${stateDir}`,
-              });
-            } else {
-              const fixedOctal = (fixed.mode & 0o777)
-                .toString(8)
-                .padStart(4, "0");
-              checks.push({
-                id: "state-dir",
-                status: "invalid",
-                summary: `State directory still has overly broad permissions (${fixedOctal}); expected 0700: ${stateDir}`,
-                detail: `Run \`chmod 0700 "${stateDir}"\` to restrict access to the current user.`,
+                summary: `State directory is readable and writable: ${stateDir}`,
               });
             }
-          } else {
-            checks.push({
-              id: "state-dir",
-              status: "invalid",
-              summary: `State directory has overly broad permissions (${modeOctal}); expected 0700: ${stateDir}`,
-              detail: `Run \`chmod 0700 "${stateDir}"\` or \`ipab doctor --fix\` to restrict access to the current user.`,
-            });
           }
-        } else {
-          stateDirReady = true;
-          checks.push({
-            id: "state-dir",
-            status: "ok",
-            summary: `State directory is readable and writable: ${stateDir}`,
-          });
+        } finally {
+          await handle.close();
         }
       } catch (permCause) {
         checks.push({
@@ -103,20 +158,46 @@ export async function doctorDevice(
         });
       }
     } else {
-      stateDirReady = true;
-      checks.push({
-        id: "state-dir",
-        status: "ok",
-        summary: `State directory is readable and writable: ${stateDir}`,
-      });
+      try {
+        await access(stateDir, constants.R_OK | constants.W_OK);
+        stateDirReady = true;
+        checks.push({
+          id: "state-dir",
+          status: "ok",
+          summary: `State directory is readable and writable: ${stateDir}`,
+        });
+      } catch (accessErr) {
+        checks.push({
+          id: "state-dir",
+          status: "invalid",
+          summary: `State directory is not readable and writable: ${stateDir}`,
+          detail: message(accessErr),
+        });
+      }
     }
-  } else if (options.fix) {
+  } else if (options.fix && isEnoent(lstatError)) {
     try {
       await mkdir(stateDir, { recursive: true, mode: 0o700 });
       if (process.platform !== "win32") {
-        await chmod(stateDir, 0o700);
+        const handle = await open(stateDir, posixDirOpenFlags());
+        try {
+          await handle.chmod(0o700);
+          const created = await handle.stat();
+          if ((created.mode & 0o777) !== 0o700) {
+            throw new Error(
+              `Created state directory has mode ${formatOctalMode(created.mode)}; expected 0700`,
+            );
+          }
+        } finally {
+          await handle.close();
+        }
+        await access(
+          stateDir,
+          constants.R_OK | constants.W_OK | constants.X_OK,
+        );
+      } else {
+        await access(stateDir, constants.R_OK | constants.W_OK);
       }
-      await access(stateDir, constants.R_OK | constants.W_OK);
       stateDirReady = true;
       checks.push({
         id: "state-dir",
@@ -134,9 +215,9 @@ export async function doctorDevice(
   } else {
     checks.push({
       id: "state-dir",
-      status: "missing",
+      status: isEnoent(lstatError) ? "missing" : "invalid",
       summary: `State directory does not exist or is not accessible: ${stateDir}`,
-      detail: message(accessError),
+      detail: message(lstatError),
     });
   }
 

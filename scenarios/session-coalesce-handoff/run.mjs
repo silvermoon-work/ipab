@@ -74,11 +74,13 @@ function signApprove(
   });
 }
 
-async function waitForPidExit(pid, timeoutMs = 8_000) {
+async function waitForPidExit(pid, timeoutMs = 8_000, signal) {
+  signal?.throwIfAborted();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) return true;
-    await delay(50);
+    await delay(50, undefined, signal ? { signal } : undefined);
+    signal?.throwIfAborted();
   }
   return !isPidAlive(pid);
 }
@@ -477,14 +479,14 @@ export async function run(ctx) {
     );
     if (typeof hostChild.pid === "number") {
       assert.equal(
-        await waitForPidExit(hostChild.pid, 8_000),
+        await waitForPidExit(hostChild.pid, 8_000, ctx.signal),
         true,
         `L1 host process (pid=${hostChild.pid}) did not exit cleanly`,
       );
     }
     if (typeof ctx.state.kernelPid === "number") {
       assert.equal(
-        await waitForPidExit(ctx.state.kernelPid, 8_000),
+        await waitForPidExit(ctx.state.kernelPid, 8_000, ctx.signal),
         true,
         `ipab-kernel process (pid=${ctx.state.kernelPid}) did not exit cleanly`,
       );

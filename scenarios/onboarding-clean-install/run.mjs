@@ -6,11 +6,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseJsonStdout, REPO_ROOT } from "../harness/env-isolation.mjs";
 import { isPidAlive } from "../harness/process-ownership.mjs";
 
-async function waitForPidExit(pid, timeoutMs = 8_000) {
+async function waitForPidExit(pid, timeoutMs = 8_000, signal) {
+  signal?.throwIfAborted();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) return true;
-    await delay(50);
+    await delay(50, undefined, signal ? { signal } : undefined);
+    signal?.throwIfAborted();
   }
   return !isPidAlive(pid);
 }
@@ -294,7 +296,7 @@ export async function run(ctx) {
   );
 
   if (typeof hostChild.pid === "number") {
-    const hostExited = await waitForPidExit(hostChild.pid, 8_000);
+    const hostExited = await waitForPidExit(hostChild.pid, 8_000, ctx.signal);
     assert.equal(
       hostExited,
       true,
@@ -302,7 +304,11 @@ export async function run(ctx) {
     );
   }
   if (typeof ctx.state.kernelPid === "number") {
-    const kernelExited = await waitForPidExit(ctx.state.kernelPid, 8_000);
+    const kernelExited = await waitForPidExit(
+      ctx.state.kernelPid,
+      8_000,
+      ctx.signal,
+    );
     assert.equal(
       kernelExited,
       true,

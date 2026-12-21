@@ -1202,6 +1202,18 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
   });
 
   test("Counterexample 9: ci.yaml and release-validation.yaml satisfy workflow structural contracts", async () => {
+    function escapeRegExp(str) {
+      return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function hasExactPnpmScript(runText, scriptName) {
+      if (typeof runText !== "string") return false;
+      return new RegExp(
+        `(?:^|[\\s;&|])pnpm\\s+${escapeRegExp(scriptName)}(?=$|[\\s;&|])`,
+        "m",
+      ).test(runText);
+    }
+
     function collectStepRuns(job) {
       const steps = Array.isArray(job?.steps) ? job.steps : [];
       return steps
@@ -1215,6 +1227,82 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
       return [];
     }
 
+    function suiteStepExecutesScript(steps, suiteName, scriptName) {
+      const eqRe = new RegExp(`matrix\\.suite\\s*==\\s*['"]${suiteName}['"]`);
+      const neqStaticRe = /matrix\.suite\s*!=\s*['"]static['"]/;
+      const caseBranchRe = new RegExp(
+        `(?:^|\\n)\\s*${escapeRegExp(suiteName)}\\)\\s*([\\s\\S]*?);;`,
+      );
+      return steps.some((step) => {
+        if (typeof step?.run !== "string") return false;
+        const cond = typeof step.if === "string" ? step.if : "";
+        if (eqRe.test(cond)) {
+          return hasExactPnpmScript(step.run, scriptName);
+        }
+        if (suiteName !== "static" && (cond === "" || neqStaticRe.test(cond))) {
+          const match = caseBranchRe.exec(step.run);
+          if (match) {
+            return hasExactPnpmScript(match[1], scriptName);
+          }
+        }
+        return false;
+      });
+    }
+
+    function assertAggregateFailurePropagation(
+      workflowName,
+      jobName,
+      job,
+      requiredJobs,
+    ) {
+      assert.ok(job, `${workflowName} missing aggregate job: ${jobName}`);
+      const declaredNeeds = normalizeNeeds(job.needs);
+      for (const jobId of requiredJobs) {
+        assert.ok(
+          declaredNeeds.includes(jobId),
+          `${workflowName} ${jobName}.needs must include ${jobId}`,
+        );
+      }
+
+      const steps = Array.isArray(job.steps) ? job.steps : [];
+      const gateStep = steps.find(
+        (step) =>
+          typeof step?.run === "string" &&
+          /(?:^|[\s;&|])exit\s+1(?=$|[\s;&|])/m.test(step.run),
+      );
+      assert.ok(
+        gateStep,
+        `${workflowName} ${jobName} must contain a step that exits 1 on failure`,
+      );
+
+      const env =
+        gateStep.env && typeof gateStep.env === "object" ? gateStep.env : {};
+      const runText = gateStep.run;
+
+      for (const jobId of requiredJobs) {
+        const needsExprRe = new RegExp(
+          `\\$\\{\\{\\s*needs\\.${escapeRegExp(jobId)}\\.result\\s*\\}\\}`,
+        );
+        const mappedEnvVars = Object.entries(env)
+          .filter(([, val]) => typeof val === "string" && needsExprRe.test(val))
+          .map(([key]) => key);
+
+        const checkedViaEnv = mappedEnvVars.some((envVar) =>
+          new RegExp(
+            `["']?\\$(?:${escapeRegExp(envVar)}|\\{${escapeRegExp(envVar)}\\})["']?\\s*!=\\s*["']?success["']?`,
+          ).test(runText),
+        );
+        const checkedDirectly = new RegExp(
+          `\\$\\{\\{\\s*needs\\.${escapeRegExp(jobId)}\\.result\\s*\\}\\}["']?\\s*!=\\s*["']?success["']?`,
+        ).test(runText);
+
+        assert.ok(
+          checkedViaEnv || checkedDirectly,
+          `${workflowName} ${jobName} must check needs.${jobId}.result != success and exit 1`,
+        );
+      }
+    }
+
     function assertWorkflowContracts({ ci, releaseValidation }) {
       const ciJobs = ci?.jobs ?? {};
       const requiredCiJobs = [
@@ -1226,20 +1314,19 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
       for (const jobId of requiredCiJobs) {
         assert.ok(ciJobs[jobId], `ci.yaml missing required job: ${jobId}`);
       }
-      assert.match(
-        collectStepRuns(ciJobs["e2e-core"]),
-        /\bpnpm\s+test-e2e-core\b/,
+      assert.ok(
+        hasExactPnpmScript(
+          collectStepRuns(ciJobs["e2e-core"]),
+          "test-e2e-core",
+        ),
         "ci.yaml e2e-core job must execute `pnpm test-e2e-core`",
       );
-      const ciVerify = ciJobs["ci-verification"];
-      assert.ok(ciVerify, "ci.yaml missing aggregate job: ci-verification");
-      const ciVerifyNeeds = normalizeNeeds(ciVerify.needs);
-      for (const jobId of requiredCiJobs) {
-        assert.ok(
-          ciVerifyNeeds.includes(jobId),
-          `ci.yaml ci-verification.needs must include ${jobId}`,
-        );
-      }
+      assertAggregateFailurePropagation(
+        "ci.yaml",
+        "ci-verification",
+        ciJobs["ci-verification"],
+        requiredCiJobs,
+      );
 
       const rvJobs = releaseValidation?.jobs ?? {};
       const requiredRvJobs = [
@@ -1254,13 +1341,22 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           `release-validation.yaml missing required job: ${jobId}`,
         );
       }
-      const fullRuns = collectStepRuns(rvJobs.full);
-      for (const cmd of ["test-scripts", "test-e2e", "test-package-smoke"]) {
-        assert.ok(
-          new RegExp(`\\bpnpm\\s+${cmd}\\b`).test(fullRuns),
-          `release-validation.yaml full job must execute pnpm ${cmd}`,
-        );
-      }
+      const fullSteps = Array.isArray(rvJobs.full?.steps)
+        ? rvJobs.full.steps
+        : [];
+      assert.ok(
+        suiteStepExecutesScript(fullSteps, "static", "test-scripts"),
+        "release-validation.yaml full job static suite must execute pnpm test-scripts",
+      );
+      assert.ok(
+        suiteStepExecutesScript(fullSteps, "cli", "test-e2e"),
+        "release-validation.yaml full job cli suite must execute exact pnpm test-e2e (not test-e2e-core)",
+      );
+      assert.ok(
+        suiteStepExecutesScript(fullSteps, "workspace", "test-package-smoke"),
+        "release-validation.yaml full job workspace suite must execute pnpm test-package-smoke",
+      );
+
       for (const [jobId, expectedOs] of [
         ["native-windows", "windows-latest"],
         ["native-macos", "macos-latest"],
@@ -1272,29 +1368,21 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           `release-validation.yaml ${jobId} must run on ${expectedOs}`,
         );
         const runs = collectStepRuns(job);
-        assert.match(
-          runs,
-          /\bpnpm\s+test-e2e\b/,
-          `release-validation.yaml ${jobId} must execute pnpm test-e2e`,
+        assert.ok(
+          hasExactPnpmScript(runs, "test-e2e"),
+          `release-validation.yaml ${jobId} must execute exact pnpm test-e2e (not test-e2e-core)`,
         );
-        assert.match(
-          runs,
-          /\bpnpm\s+test-package-smoke\b/,
+        assert.ok(
+          hasExactPnpmScript(runs, "test-package-smoke"),
           `release-validation.yaml ${jobId} must execute pnpm test-package-smoke`,
         );
       }
-      const rvVerify = rvJobs["release-verification"];
-      assert.ok(
-        rvVerify,
-        "release-validation.yaml missing aggregate job: release-verification",
+      assertAggregateFailurePropagation(
+        "release-validation.yaml",
+        "release-verification",
+        rvJobs["release-verification"],
+        requiredRvJobs,
       );
-      const rvVerifyNeeds = normalizeNeeds(rvVerify.needs);
-      for (const jobId of requiredRvJobs) {
-        assert.ok(
-          rvVerifyNeeds.includes(jobId),
-          `release-validation.yaml release-verification.needs must include ${jobId}`,
-        );
-      }
     }
 
     const ciRaw = await readFile(
@@ -1356,6 +1444,84 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
     assert.throws(
       () => assertWorkflowContracts({ ci: omittedCiE2e, releaseValidation }),
       /ci-verification\.needs must include e2e-core/,
+    );
+
+    // Counterexample E: mutating `pnpm test-e2e` to `pnpm test-e2e-core` in full job (cli suite) must fail
+    const downgradedFullE2e = structuredClone(releaseValidation);
+    downgradedFullE2e.jobs.full.steps = downgradedFullE2e.jobs.full.steps.map(
+      (s) =>
+        typeof s.run === "string"
+          ? {
+              ...s,
+              run: s.run.replaceAll("pnpm test-e2e", "pnpm test-e2e-core"),
+            }
+          : s,
+    );
+    assert.throws(
+      () =>
+        assertWorkflowContracts({ ci, releaseValidation: downgradedFullE2e }),
+      /full job cli suite must execute exact pnpm test-e2e/,
+    );
+
+    // Counterexample F: mutating `pnpm test-e2e` to `pnpm test-e2e-core` in native-windows must fail
+    const downgradedNativeE2e = structuredClone(releaseValidation);
+    downgradedNativeE2e.jobs["native-windows"].steps = downgradedNativeE2e.jobs[
+      "native-windows"
+    ].steps.map((s) =>
+      typeof s.run === "string"
+        ? { ...s, run: s.run.replaceAll("pnpm test-e2e", "pnpm test-e2e-core") }
+        : s,
+    );
+    assert.throws(
+      () =>
+        assertWorkflowContracts({ ci, releaseValidation: downgradedNativeE2e }),
+      /native-windows must execute exact pnpm test-e2e/,
+    );
+
+    // Counterexample G: keeping needs in ci-verification but dropping needs.e2e-core.result failure check must fail
+    const droppedCiPropagation = structuredClone(ci);
+    droppedCiPropagation.jobs["ci-verification"].steps =
+      droppedCiPropagation.jobs["ci-verification"].steps.map((s) =>
+        typeof s.run === "string"
+          ? {
+              ...s,
+              run: s.run.replace(
+                /\s*\|\|\s*\[\s*"\$E2E_CORE_RESULT"\s*!=\s*success\s*\]/,
+                "",
+              ),
+            }
+          : s,
+      );
+    assert.throws(
+      () =>
+        assertWorkflowContracts({
+          ci: droppedCiPropagation,
+          releaseValidation,
+        }),
+      /ci-verification must check needs\.e2e-core\.result != success/,
+    );
+
+    // Counterexample H: keeping needs in release-verification but dropping needs.native-macos.result check must fail
+    const droppedRvPropagation = structuredClone(releaseValidation);
+    droppedRvPropagation.jobs["release-verification"].steps =
+      droppedRvPropagation.jobs["release-verification"].steps.map((s) =>
+        typeof s.run === "string"
+          ? {
+              ...s,
+              run: s.run.replace(
+                /\s*\|\|\s*\[\s*"\$NATIVE_MACOS_RESULT"\s*!=\s*success\s*\]/,
+                "",
+              ),
+            }
+          : s,
+      );
+    assert.throws(
+      () =>
+        assertWorkflowContracts({
+          ci,
+          releaseValidation: droppedRvPropagation,
+        }),
+      /release-verification must check needs\.native-macos\.result != success/,
     );
   });
 });

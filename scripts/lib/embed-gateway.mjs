@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const GATEWAY_DIST_DIR = join(REPO_ROOT, "packages", "gateway", "dist");
+const GATEWAY_SRC_DIR = join(REPO_ROOT, "packages", "gateway", "src");
 
 const RELATIVE_SPECIFIER_RE =
   /(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.[^"']+)["']/g;
@@ -57,12 +58,18 @@ export function embedGatewayDist(targetDistDir, options) {
     );
   }
   const dest = join(targetDistDir, "internal", "gateway");
+  const srcDest = join(targetDistDir, "internal", "src");
   rmSync(dest, { recursive: true, force: true });
+  rmSync(srcDest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
+  mkdirSync(srcDest, { recursive: true });
 
   const entries = options?.entries;
   if (!entries || entries.length === 0) {
     cpSync(GATEWAY_DIST_DIR, dest, { recursive: true });
+    if (existsSync(GATEWAY_SRC_DIR)) {
+      cpSync(GATEWAY_SRC_DIR, srcDest, { recursive: true });
+    }
     return;
   }
 
@@ -76,6 +83,15 @@ export function embedGatewayDist(targetDistDir, options) {
       const out = join(dest, rel);
       mkdirSync(dirname(out), { recursive: true });
       cpSync(src, out);
+    }
+    // Copy corresponding TypeScript source so distributed .js.map and .d.ts.map
+    // relative `"../src/<file>.ts"` references resolve to real files in the package.
+    const relTs = `${relative(GATEWAY_DIST_DIR, base)}.ts`;
+    const tsSrc = join(GATEWAY_SRC_DIR, relTs);
+    if (existsSync(tsSrc)) {
+      const tsOut = join(srcDest, relTs);
+      mkdirSync(dirname(tsOut), { recursive: true });
+      cpSync(tsSrc, tsOut);
     }
   }
 }

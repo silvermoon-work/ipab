@@ -105,6 +105,7 @@ export interface L1HostApiDeps {
   readonly serviceManager: L1ServiceManager;
   readonly activityManager: L1ActivityManager;
   readonly handoffNote: L1HandoffNoteService;
+  readonly onTrustMutationStart?: () => void;
   readonly onTrustMutated?: () => void | Promise<void>;
   readonly openEventStream?: (
     endpoint: string,
@@ -302,6 +303,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         guardWork(() =>
           enqueueTrustMutation(async () => {
             assertLocalOnly(ctx, "trust.install");
+            deps.onTrustMutationStart?.();
             try {
               return await deps
                 .getKernelClient()
@@ -420,6 +422,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
                   403,
                 );
               }
+              deps.onTrustMutationStart?.();
               try {
                 await kernelClient.trust.install(
                   { roster: rawRoster },
@@ -439,11 +442,14 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
               400,
             );
           }
-          const result = await deps
-            .getKernelClient()
-            .trust.apply({ decision: rawDecision }, { signal: ctx.signal });
-          await deps.onTrustMutated?.();
-          return result;
+          deps.onTrustMutationStart?.();
+          try {
+            return await deps
+              .getKernelClient()
+              .trust.apply({ decision: rawDecision }, { signal: ctx.signal });
+          } finally {
+            await deps.onTrustMutated?.();
+          }
         }),
     },
 

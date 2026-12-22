@@ -133,6 +133,7 @@ export interface TestLeafIdentity {
   readonly certDer: Buffer;
   readonly certPem: string;
   readonly certSha256: string;
+  readonly memberX: string;
 }
 
 export function createTestLeafIdentity(
@@ -221,6 +222,9 @@ export function createTestLeafIdentity(
     certDer,
     certPem,
     certSha256: computeCertSha256(certDer),
+    memberX: encodeBase64Url(
+      createHash("sha256").update(`hot:${options.deviceId}`).digest(),
+    ),
   };
 }
 
@@ -236,10 +240,13 @@ export interface TestAuthorityFixture {
     readonly generation: number | bigint;
     readonly epoch: number | bigint;
     readonly members: readonly string[];
+    readonly memberKeys?: Readonly<Record<string, string>>;
   }): string;
   signDirectory(input: {
     readonly serial: number | bigint;
+    readonly minGeneration?: number | bigint;
     readonly members: readonly TestLeafIdentity[];
+    readonly memberKeys?: Readonly<Record<string, string>>;
     readonly expiresAt?: string;
     readonly issuedAt?: string;
     readonly overrideSigningKey?: KeyObject;
@@ -268,7 +275,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
     directoryPublicKeyPem,
     directoryKeyFingerprint,
 
-    signRoster({ generation, epoch, members }) {
+    signRoster({ generation, epoch, members, memberKeys }) {
       const header = encodeBase64Url(
         Buffer.from(
           JSON.stringify({
@@ -284,7 +291,18 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
             root: rootKeyId,
             generation: String(generation),
             epoch: String(epoch),
-            members: [...members],
+            members: members.map((deviceId) => ({
+              deviceId,
+              key: {
+                kty: "OKP",
+                crv: "Ed25519",
+                x:
+                  memberKeys?.[deviceId] ??
+                  encodeBase64Url(
+                    createHash("sha256").update(`hot:${deviceId}`).digest(),
+                  ),
+              },
+            })),
           }),
         ),
       );
@@ -295,7 +313,9 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
 
     signDirectory({
       serial,
+      minGeneration,
       members,
+      memberKeys,
       expiresAt,
       overrideSigningKey,
       overrideRoot,
@@ -310,13 +330,15 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
         v: 1,
         root: overrideRoot ?? rootKeyId,
         serial: String(serial),
-        minGeneration: "0",
+        minGeneration: String(minGeneration ?? 0),
         expiresAt: expIso,
         members: members.map((m) => ({
           deviceId: m.deviceId,
-          memberX: encodeBase64Url(
-            createHash("sha256").update(`hot:${m.deviceId}`).digest(),
-          ),
+          memberX:
+            memberKeys?.[m.deviceId] ??
+            encodeBase64Url(
+              createHash("sha256").update(`hot:${m.deviceId}`).digest(),
+            ),
           certDer: encodeBase64Url(m.certDer),
         })),
       };

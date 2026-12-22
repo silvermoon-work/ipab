@@ -390,6 +390,9 @@ export class L1Host {
         serviceManager,
         activityManager,
         handoffNote,
+        onTrustMutationStart: () => {
+          membershipSource.invalidate();
+        },
         onTrustMutated: async () => {
           membershipSource.invalidate();
           await gatewayLifecycleRef?.refreshMembership();

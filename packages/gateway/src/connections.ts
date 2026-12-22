@@ -89,6 +89,8 @@ export class GatewayConnectionManager {
     readonly epoch: bigint;
     readonly rosterDigest: string;
   } | null = null;
+  private readonly revokedTupleMinSerials = new Map<string, bigint>();
+  private requiredDirectoryMinGeneration: bigint | undefined = undefined;
   private authorizedByDeviceId = new Map<string, DirectoryMemberEntry>();
   private authorizedByCertSha256 = new Map<string, DirectoryMemberEntry>();
 
@@ -130,6 +132,7 @@ export class GatewayConnectionManager {
     this.fallbackPollIntervalMs = options.fallbackPollIntervalMs ?? 1_000;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.onAvailabilityChanged = options.onAvailabilityChanged;
+    this.membership.setDirectorySerial?.(this.directory.serial);
   }
 
   attachServer(server: https.Server): void {
@@ -189,6 +192,7 @@ export class GatewayConnectionManager {
     this.unsubscribeInvalidate = this.membership.onInvalidate(() => {
       this.invalidateNow();
     });
+    this.ensureFallbackPoll();
   }
 
   getAuthorizedLeafPems(): string[] {
@@ -226,6 +230,7 @@ export class GatewayConnectionManager {
    */
   async refreshNow(): Promise<void> {
     if (this.stopped) return;
+    this.ensureFallbackPoll();
     this.fenceEpoch += 1;
     this.frozen = true;
     this.refreshNeeded = true;
@@ -284,14 +289,6 @@ export class GatewayConnectionManager {
       this.applyFailure("ROSTER_GENERATION_BELOW_DIRECTORY_MINIMUM");
       return;
     }
-    if (
-      !this.selfDeviceId ||
-      !nextSnapshot.members.has(this.selfDeviceId) ||
-      !this.directory.membersByDeviceId.has(this.selfDeviceId)
-    ) {
-      this.applyFailure("SELF_NOT_MEMBER");
-      return;
-    }
     if (this.highestSeen) {
       if (
         nextSnapshot.generation < this.highestSeen.generation ||
@@ -309,6 +306,110 @@ export class GatewayConnectionManager {
         return;
       }
     }
+
+    // Merge persisted tuple invalidations & epoch-gap requirements from MembershipSource.
+    if (nextSnapshot.revokedTupleMinSerials) {
+      for (const [k, minSerial] of nextSnapshot.revokedTupleMinSerials) {
+        const prev = this.revokedTupleMinSerials.get(k);
+        if (prev === undefined || minSerial > prev) {
+          this.revokedTupleMinSerials.set(k, minSerial);
+        }
+      }
+    }
+    if (nextSnapshot.requiredDirectoryMinGeneration !== undefined) {
+      if (
+        this.requiredDirectoryMinGeneration === undefined ||
+        nextSnapshot.requiredDirectoryMinGeneration >
+          this.requiredDirectoryMinGeneration
+      ) {
+        this.requiredDirectoryMinGeneration =
+          nextSnapshot.requiredDirectoryMinGeneration;
+      }
+    }
+    if (
+      this.highestSeen &&
+      nextSnapshot.epoch > this.highestSeen.epoch &&
+      nextSnapshot.generation > this.highestSeen.generation + 1n
+    ) {
+      if (
+        this.requiredDirectoryMinGeneration === undefined ||
+        nextSnapshot.generation > this.requiredDirectoryMinGeneration
+      ) {
+        this.requiredDirectoryMinGeneration = nextSnapshot.generation;
+      }
+    }
+
+    // Record newly removed (root, deviceId, memberX) tuples (including self) before any rejection.
+    const recordRemovedTuple = (deviceId: string, memberX: string): void => {
+      if (!memberX) return;
+      const tupleKey = `${this.directory.root}|${deviceId}|${memberX}`;
+      const existing = this.revokedTupleMinSerials.get(tupleKey);
+      if (existing === undefined || this.directory.serial > existing) {
+        this.revokedTupleMinSerials.set(tupleKey, this.directory.serial);
+        void Promise.resolve(
+          this.membership.recordRevokedTupleSerial?.(
+            tupleKey,
+            this.directory.serial,
+          ),
+        ).catch(() => {});
+      }
+    };
+
+    if (this.snapshot) {
+      for (const prevDevId of this.snapshot.members) {
+        const prevMemberX =
+          this.snapshot.memberKeys?.get(prevDevId) ??
+          this.directory.membersByDeviceId.get(prevDevId)?.memberX;
+        const nextMemberX = nextSnapshot.memberKeys?.get(prevDevId);
+        if (
+          prevMemberX &&
+          (!nextSnapshot.members.has(prevDevId) || nextMemberX !== prevMemberX)
+        ) {
+          recordRemovedTuple(prevDevId, prevMemberX);
+        }
+      }
+    }
+
+    const selfDeviceId = this.selfDeviceId;
+    const selfDirEntry = selfDeviceId
+      ? this.directory.membersByDeviceId.get(selfDeviceId)
+      : undefined;
+    const selfRosterMemberX = selfDeviceId
+      ? nextSnapshot.memberKeys?.get(selfDeviceId)
+      : undefined;
+    const selfAuthorized =
+      selfDeviceId !== undefined &&
+      selfDirEntry !== undefined &&
+      nextSnapshot.members.has(selfDeviceId) &&
+      selfRosterMemberX !== undefined &&
+      selfRosterMemberX === selfDirEntry.memberX;
+
+    if (!selfAuthorized) {
+      if (selfDeviceId && selfDirEntry) {
+        recordRemovedTuple(selfDeviceId, selfDirEntry.memberX);
+      }
+      this.applyFailure("SELF_NOT_MEMBER");
+      return;
+    }
+
+    const selfTupleKey = `${this.directory.root}|${selfDirEntry.deviceId}|${selfDirEntry.memberX}`;
+    const selfInvalidatedSerial = this.revokedTupleMinSerials.get(selfTupleKey);
+    if (
+      selfInvalidatedSerial !== undefined &&
+      this.directory.serial <= selfInvalidatedSerial
+    ) {
+      this.applyFailure("SELF_REENDORSEMENT_REQUIRED");
+      return;
+    }
+
+    if (
+      this.requiredDirectoryMinGeneration !== undefined &&
+      this.directory.minGeneration < this.requiredDirectoryMinGeneration
+    ) {
+      this.applyFailure("DIRECTORY_MIN_GENERATION_BELOW_EPOCH_GAP");
+      return;
+    }
+
     this.highestSeen = {
       root: nextSnapshot.root,
       generation: nextSnapshot.generation,
@@ -320,10 +421,20 @@ export class GatewayConnectionManager {
     const nextByCert = new Map<string, DirectoryMemberEntry>();
     for (const deviceId of nextSnapshot.members) {
       const entry = this.directory.membersByDeviceId.get(deviceId);
-      if (entry) {
-        nextByDevice.set(entry.deviceId, entry);
-        nextByCert.set(entry.certSha256, entry);
+      const rosterMemberX = nextSnapshot.memberKeys?.get(deviceId);
+      if (!entry || !rosterMemberX || entry.memberX !== rosterMemberX) {
+        continue;
       }
+      const tupleKey = `${nextSnapshot.root}|${deviceId}|${entry.memberX}`;
+      const invalidatedSerial = this.revokedTupleMinSerials.get(tupleKey);
+      if (
+        invalidatedSerial !== undefined &&
+        this.directory.serial <= invalidatedSerial
+      ) {
+        continue;
+      }
+      nextByDevice.set(entry.deviceId, entry);
+      nextByCert.set(entry.certSha256, entry);
     }
 
     this.snapshot = nextSnapshot;
@@ -331,7 +442,7 @@ export class GatewayConnectionManager {
     this.authorizedByCertSha256 = nextByCert;
     this.frozen = false;
     this.unavailableReason = null;
-    this.clearFallbackPoll();
+    this.ensureFallbackPoll();
 
     if (this.server) {
       this.server.setSecureContext(
@@ -364,8 +475,12 @@ export class GatewayConnectionManager {
   private ensureFallbackPoll(): void {
     if (this.fallbackPollTimer || this.stopped) return;
     this.fallbackPollTimer = setInterval(() => {
-      if (!this.stopped && this.frozen) {
+      if (this.stopped) return;
+      if (this.frozen) {
         this.invalidateNow();
+      } else if (!this.refreshInFlight) {
+        this.refreshNeeded = true;
+        this.refreshInFlight = this.runRefreshLoop();
       }
     }, this.fallbackPollIntervalMs);
     this.fallbackPollTimer.unref();

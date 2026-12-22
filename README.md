@@ -131,7 +131,10 @@ Gateway 工作台，永不静默回退本地）；完整命令帮助可通过
 `@ipab/ipfs-store`）已退出本仓源码与 npm 交付，不再推荐用于新安装或新建部署。
 
 - **边界说明**：主仓退出交付**不等同于**下游生态仓已完成脱离，也**不等同于**存量
-  自托管 Hub 服务已下线。后续独立 Sync App 与 Host 可选 Gateway 尚未在此实现。
+  自托管 Hub 服务已下线。可选 mTLS Gateway（私有包 `@ipab/gateway`，默认关闭并
+  编译期嵌入 `@ipab/host` 与
+  `@ipab/cli`）已作为 Host 的可选远端入口实现；后续独立
+  Sync App 尚未在此实现。
 - **存量部署迁移风险**：若仍有运行中的 `ipab-hub` 实例，停机前须另行授权并完成
   备份与恢复演练、隔离导入、路径与 CID 核对、历史保留策略确认、成员权限重新审批
   （不得自动继承旧成员权限）及客户端试切与回退验证。
@@ -145,7 +148,8 @@ Gateway 工作台，永不静默回退本地）；完整命令帮助可通过
 
 本仓（`silvermoon-work/ipab`）严格定位为 **L1 Host
 Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
-及未来可选 Gateway）**。长期协议与仓库分工遵循**“协议跟随能力提供方”**原则：
+及私有内嵌可选 Gateway
+`@ipab/gateway`）**。长期协议与仓库分工遵循**“协议跟随能力提供方”**原则：
 
 - **子进程传输 ABI 归
   `ipab-kernel`**：L0 内核（`ipab-kernel@0.3.0`）仅提供透明 NDJSON 子进程传输通道，其传输 ABI 由

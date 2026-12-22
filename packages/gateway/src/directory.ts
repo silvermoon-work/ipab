@@ -55,6 +55,7 @@ export interface VerifiedRosterJws {
   readonly generation: bigint;
   readonly epoch: bigint;
   readonly members: ReadonlySet<string>;
+  readonly memberKeys: ReadonlyMap<string, string>;
   readonly rosterDigest: string;
   readonly rawRosterJws: string;
 }
@@ -651,6 +652,7 @@ export function verifyRosterJws(
   const epoch = parseU64(p.epoch ?? 0n, "epoch");
 
   const members = new Set<string>();
+  const memberKeys = new Map<string, string>();
   const rawMembers = Array.isArray(p.members)
     ? p.members
     : Array.isArray(p.devices)
@@ -681,6 +683,22 @@ export function verifyRosterJws(
               : null;
       if (id && id.trim()) {
         members.add(id);
+        const keyObj = obj.key;
+        if (
+          keyObj !== null &&
+          typeof keyObj === "object" &&
+          !Array.isArray(keyObj)
+        ) {
+          const jwk = keyObj as Record<string, unknown>;
+          if (
+            jwk.kty === "OKP" &&
+            jwk.crv === "Ed25519" &&
+            typeof jwk.x === "string" &&
+            jwk.x.length > 0
+          ) {
+            memberKeys.set(id, jwk.x);
+          }
+        }
       }
     }
   }
@@ -694,6 +712,7 @@ export function verifyRosterJws(
     generation,
     epoch,
     members,
+    memberKeys,
     rosterDigest,
     rawRosterJws,
   };

@@ -186,11 +186,6 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       epoch: 1,
       members: ["dev-self", "dev-peer"],
     });
-    const selfRemoved = auth.signRoster({
-      generation: 3,
-      epoch: 3,
-      members: ["dev-peer"],
-    });
     const gen3Valid = auth.signRoster({
       generation: 3,
       epoch: 2,
@@ -217,15 +212,6 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     const snap1 = await s1.readCurrent();
     expect(snap1.generation).toBe(2n);
 
-    // Self-removal on refresh fails closed
-    inspect.mockResolvedValueOnce({
-      root: auth.rootKeyId,
-      generation: "3",
-      epoch: "3",
-      roster: selfRemoved,
-    });
-    await expect(s1.readCurrent()).rejects.toThrow(/not present in the active/);
-
     // Null roster fails closed when selfDeviceId/watermark is active
     inspect.mockResolvedValueOnce({
       root: auth.rootKeyId,
@@ -235,7 +221,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     });
     await expect(s1.readCurrent()).rejects.toThrow(/no active signed roster/);
 
-    // Simulated restart: fresh GatewayMembershipSource loads persisted watermark
+    // Simulated restart: fresh GatewayMembershipSource loads persisted watermark (gen=2, epoch=2)
     const s2 = makeSource();
     // Generation rollback rejected across restart
     inspect.mockResolvedValueOnce({
@@ -292,6 +278,66 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     const snap3 = await s2.readCurrent();
     expect(snap3.generation).toBe(3n);
 
+    // Explicit tuple serial recording (idempotent when <= existing) and epoch-gap persistence across restart
+    s2.setDirectorySerial(2n);
+    const tupleKey = `${auth.rootKeyId}|dev-peer|test-x`;
+    await s2.recordRevokedTupleSerial(tupleKey, 2n);
+    await s2.recordRevokedTupleSerial(tupleKey, 1n);
+
+    const gen6EpochGap = auth.signRoster({
+      generation: 6,
+      epoch: 5,
+      members: ["dev-self"],
+    });
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "6",
+      epoch: "5",
+      roster: gen6EpochGap,
+    });
+    const snap6 = await s2.readCurrent();
+    expect(snap6.requiredDirectoryMinGeneration).toBe(6n);
+    expect(snap6.revokedTupleMinSerials?.get(tupleKey)).toBe(2n);
+
+    const sReloaded = makeSource();
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "6",
+      epoch: "5",
+      roster: gen6EpochGap,
+    });
+    const snap6Reloaded = await sReloaded.readCurrent();
+    expect(snap6Reloaded.requiredDirectoryMinGeneration).toBe(6n);
+    expect(snap6Reloaded.revokedTupleMinSerials?.get(tupleKey)).toBe(2n);
+
+    // Self-removal on refresh fails closed AND persists watermark (gen=7, epoch=7) before rejecting
+    const selfRemovedGen7 = auth.signRoster({
+      generation: 7,
+      epoch: 7,
+      members: ["dev-peer"],
+    });
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "7",
+      epoch: "7",
+      roster: selfRemovedGen7,
+    });
+    await expect(sReloaded.readCurrent()).rejects.toThrow(
+      /not present in the active/,
+    );
+
+    // Rolling back to gen=6 epoch=5 after persisted self-removal is rejected across restart
+    const sAfterSelfRemoval = makeSource();
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "6",
+      epoch: "5",
+      roster: gen6EpochGap,
+    });
+    await expect(sAfterSelfRemoval.readCurrent()).rejects.toThrow(
+      /Roster rollback detected/,
+    );
+
     // Corrupt watermark file fails closed on restart
     await writeFile(watermarkPath, "{not-valid-json", "utf8");
     const s3 = makeSource();
@@ -346,6 +392,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     const trustInstall = vi
       .fn()
       .mockImplementation((inp: { roster?: string }) => {
+        cleanupEvents.push("kernel-install");
         if (inp.roster === rosterGen2) {
           currentAuthority = {
             root: auth.rootKeyId,
@@ -356,6 +403,9 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
         }
         return Promise.resolve({ root: currentAuthority.root });
       });
+    const onTrustMutationStart = vi.fn().mockImplementation(() => {
+      cleanupEvents.push("fence-start");
+    });
     const onTrustMutated = vi.fn().mockImplementation(async () => {
       await new Promise((r) => setTimeout(r, 15));
       cleanupEvents.push("cleanup-done");
@@ -383,6 +433,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       handoffNote: {} as unknown as L1HostApiDeps["handoffNote"],
       isStopping: () => false,
       requestShutdown: onShutdown,
+      onTrustMutationStart,
       onTrustMutated,
     };
     const api = createL1HostApi(deps);
@@ -492,8 +543,14 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       });
     }
     expect(trustInstall).toHaveBeenCalledTimes(1);
+    expect(onTrustMutationStart).toHaveBeenCalledTimes(1);
     expect(onTrustMutated).toHaveBeenCalledTimes(1);
-    expect(cleanupEvents).toEqual(["cleanup-done", "caller-resolved"]);
+    expect(cleanupEvents).toEqual([
+      "fence-start",
+      "kernel-install",
+      "cleanup-done",
+      "caller-resolved",
+    ]);
 
     // D3 serialized revalidation edge cases:
     // 0. Empty roster string -> 400 INVALID_INPUT
@@ -797,6 +854,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
           generation: 1n,
           epoch: 1n,
           members: new Set(["dev-host"]),
+          memberKeys: new Map([["dev-host", leaf.memberX]]),
           rawRosterJws: auth.signRoster({
             generation: 1,
             epoch: 1,

@@ -11,6 +11,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -731,13 +732,18 @@ for (const name of names) {
             expiresAt: new Date(Date.now() + 7 * 86_400_000)
               .toISOString()
               .replace(/\.\d{3}Z$/, "Z"),
-            members: [hostLeaf, clientLeaf].map((m) => ({
-              deviceId: m.deviceId,
-              memberX: createHash("sha256")
-                .update(`hot:${m.deviceId}`)
-                .digest("base64url"),
-              certDer: m.certDer.toString("base64url"),
-            })),
+            members: [
+              {
+                deviceId: hostLeaf.deviceId,
+                memberX: hostHot.publicJwk.x,
+                certDer: hostLeaf.certDer.toString("base64url"),
+              },
+              {
+                deviceId: clientLeaf.deviceId,
+                memberX: clientHot.publicJwk.x,
+                certDer: clientLeaf.certDer.toString("base64url"),
+              },
+            ],
           }),
           "utf8",
         ).toString("base64url");
@@ -1022,6 +1028,44 @@ for (const name of names) {
             statusToolText.includes(hostDeviceId),
             `Remote MCP host_status tool must return target deviceId ${hostDeviceId}`,
           );
+
+          // 5. GW-30: Verify embedded Gateway source maps resolve to existing packaged sources.
+          for (const pkgName of ["host", "cli"]) {
+            const gwDistDir = join(
+              process.cwd(),
+              "node_modules",
+              "@ipab",
+              pkgName,
+              "dist",
+              "internal",
+              "gateway",
+            );
+            const mapEntries = (await readdir(gwDistDir)).filter((f) =>
+              f.endsWith(".map"),
+            );
+            assert.ok(
+              mapEntries.length > 0,
+              `Expected embedded gateway source maps in @ipab/${pkgName}`,
+            );
+            for (const mapFile of mapEntries) {
+              const mapPath = join(gwDistDir, mapFile);
+              const parsed = JSON.parse(await readFile(mapPath, "utf8"));
+              assert.ok(
+                Array.isArray(parsed.sources) && parsed.sources.length > 0,
+                `Empty sources array in ${mapPath}`,
+              );
+              for (const srcRel of parsed.sources) {
+                await access(join(gwDistDir, srcRel));
+              }
+              if (mapFile.endsWith(".js.map")) {
+                assert.ok(
+                  Array.isArray(parsed.sourcesContent) &&
+                    parsed.sourcesContent.length === parsed.sources.length,
+                  `Missing sourcesContent in ${mapPath}`,
+                );
+              }
+            }
+          }
         } finally {
           await liveHost.stop();
         }

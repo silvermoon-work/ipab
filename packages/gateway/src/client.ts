@@ -1,4 +1,4 @@
-import { createPublicKey } from "node:crypto";
+import { createPublicKey, type KeyObject } from "node:crypto";
 import type { Readable } from "node:stream";
 import {
   HostError,
@@ -17,10 +17,16 @@ import {
 } from "@ipab/host-client";
 import {
   verifyDirectoryEnvelope,
+  verifyRosterJws,
   type DirectoryMemberEntry,
   type VerifiedGatewayDirectory,
 } from "./directory.js";
-import { loadGatewayIdentity, type LoadedGatewayIdentity } from "./identity.js";
+import {
+  loadGatewayIdentity,
+  updateGatewayIdentityProjection,
+  type LoadedGatewayIdentity,
+  type LocalVerifiedRosterProjection,
+} from "./identity.js";
 import { RemoteHostTransport } from "./remote-transport.js";
 import { getRemote, normalizeGatewayOrigin } from "./remotes.js";
 
@@ -274,6 +280,151 @@ export interface ResolveRemoteOptions {
   readonly remotesPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly nowMs?: number;
+  readonly rootPublicKey?: KeyObject | string;
+}
+
+export interface PreflightRemoteHostOptions {
+  readonly client: WorkbenchClient;
+  readonly directory: VerifiedGatewayDirectory;
+  readonly target: DirectoryMemberEntry;
+  readonly selfDeviceId: string;
+  readonly localProjection: LocalVerifiedRosterProjection | null;
+  readonly rootPublicKey?: KeyObject | string;
+  readonly persistProjection?: (
+    projection: LocalVerifiedRosterProjection,
+  ) => Promise<void>;
+}
+
+/**
+ * Perform mandatory remote host preflight:
+ * 1. `GET /v1/host/status`: confirm target deviceId, trust availability, and no shutdown fence.
+ * 2. `POST /v1/trust/inspect`: verify signed Roster JWS against pinned Authority root,
+ *    directory minGeneration, `(root, deviceId, memberX)` for target and self, and
+ *    anti-rollback / anti-divergence against local verified projection.
+ */
+export async function preflightRemoteHost(
+  options: PreflightRemoteHostOptions,
+): Promise<{
+  readonly status: L1HostStatusResponse;
+  readonly projection: LocalVerifiedRosterProjection;
+}> {
+  const { client, directory, target, selfDeviceId, localProjection } = options;
+  const status = await client.hostStatus();
+  if (status.deviceId !== target.deviceId) {
+    throw new RemoteError(
+      `Remote host deviceId "${status.deviceId}" does not match expected target "${target.deviceId}".`,
+      "REMOTE_IDENTITY_MISMATCH",
+    );
+  }
+  if (status.trustUnavailable || status.shutdownFence) {
+    throw new RemoteError(
+      "Remote host trust state is unavailable or host is shutting down.",
+      "REMOTE_UNAVAILABLE",
+    );
+  }
+
+  const authority = await client.trustInspect();
+  if (authority.root !== directory.root) {
+    throw new RemoteError(
+      `Remote Authority root "${authority.root}" does not match pinned root "${directory.root}".`,
+      "REMOTE_ROOT_MISMATCH",
+    );
+  }
+  if (typeof authority.roster !== "string" || authority.roster.length === 0) {
+    throw new RemoteError(
+      "Remote Authority did not provide a signed roster JWS during preflight.",
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+
+  const verified = verifyRosterJws(
+    authority.roster,
+    directory.root,
+    options.rootPublicKey,
+  );
+  const authorityGen = BigInt(authority.generation);
+  const authorityEpoch = BigInt(authority.epoch);
+  if (
+    verified.generation !== authorityGen ||
+    verified.epoch !== authorityEpoch
+  ) {
+    throw new RemoteError(
+      "Remote Authority metadata does not match its signed roster JWS.",
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+  if (verified.generation < directory.minGeneration) {
+    throw new RemoteError(
+      `Remote roster generation ${verified.generation.toString()} is below directory minimum ${directory.minGeneration.toString()}.`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+
+  const targetRosterKey = verified.memberKeys.get(target.deviceId);
+  if (
+    !verified.members.has(target.deviceId) ||
+    targetRosterKey !== target.memberX
+  ) {
+    throw new RemoteError(
+      `Remote target (${directory.root}, ${target.deviceId}) is not authorized with expected memberX in signed roster.`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+
+  const selfDirEntry = directory.membersByDeviceId.get(selfDeviceId);
+  const selfRosterKey = verified.memberKeys.get(selfDeviceId);
+  if (
+    !verified.members.has(selfDeviceId) ||
+    (selfDirEntry !== undefined && selfRosterKey !== selfDirEntry.memberX)
+  ) {
+    throw new RemoteError(
+      `Local client (${directory.root}, ${selfDeviceId}) is not authorized in remote signed roster.`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+
+  if (localProjection) {
+    if (localProjection.root !== verified.root) {
+      throw new RemoteError(
+        "Remote roster root does not match local verified projection root.",
+        "REMOTE_ROOT_MISMATCH",
+      );
+    }
+    const localGen = BigInt(localProjection.generation);
+    const localEpoch = BigInt(localProjection.epoch);
+    if (verified.generation < localGen || verified.epoch < localEpoch) {
+      throw new RemoteError(
+        `Remote roster rollback detected: observed (gen=${verified.generation.toString()}, epoch=${verified.epoch.toString()}) < local projection (gen=${localGen.toString()}, epoch=${localEpoch.toString()}).`,
+        "REMOTE_ROSTER_ROLLBACK",
+      );
+    }
+    if (
+      verified.generation === localGen &&
+      (verified.epoch !== localEpoch ||
+        verified.rosterDigest !== localProjection.rosterDigest)
+    ) {
+      throw new RemoteError(
+        `Remote roster divergence detected at generation ${verified.generation.toString()}.`,
+        "REMOTE_ROSTER_DIVERGENCE",
+      );
+    }
+  }
+
+  const nextProjection: LocalVerifiedRosterProjection = {
+    root: verified.root,
+    generation: verified.generation.toString(),
+    epoch: verified.epoch.toString(),
+    rosterDigest: verified.rosterDigest,
+  };
+  const shouldPersist =
+    !localProjection ||
+    verified.generation > BigInt(localProjection.generation) ||
+    verified.epoch > BigInt(localProjection.epoch);
+  if (shouldPersist && options.persistProjection) {
+    await options.persistProjection(nextProjection);
+  }
+
+  return { status, projection: nextProjection };
 }
 
 function resolveTargetFromIdentity(
@@ -311,13 +462,14 @@ function resolveTargetFromIdentity(
   return { directory, target };
 }
 
-/**
- * Connect to a remote Gateway by alias (from `remotes.json`) or explicit descriptor fields.
- * Strictly fails closed if alias, identity, directory, or target device is missing or invalid.
- */
-export async function connectRemoteHost(
+async function resolveAndConnectRemoteHost(
   options: ResolveRemoteOptions,
-): Promise<RemoteHostConnection> {
+): Promise<{
+  readonly conn: RemoteHostConnection;
+  readonly identity: LoadedGatewayIdentity;
+  readonly directory: VerifiedGatewayDirectory;
+  readonly target: DirectoryMemberEntry;
+}> {
   const { descriptor } = options;
   let origin = descriptor.origin;
   let deviceId = descriptor.deviceId;
@@ -348,13 +500,13 @@ export async function connectRemoteHost(
     ...(options.env ? { env: options.env } : {}),
     ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
   });
-  const { target } = resolveTargetFromIdentity(
+  const { directory, target } = resolveTargetFromIdentity(
     identity,
     deviceId,
     options.nowMs,
   );
 
-  return connectRemoteHostDirect({
+  const conn = connectRemoteHostDirect({
     origin: normalizedOrigin,
     targetDeviceId: deviceId,
     targetLeafPem: target.certPem,
@@ -364,17 +516,31 @@ export async function connectRemoteHost(
       certPem: identity.certPem,
     },
   });
+  return { conn, identity, directory, target };
+}
+
+/**
+ * Connect to a remote Gateway by alias (from `remotes.json`) or explicit descriptor fields.
+ * Strictly fails closed if alias, identity, directory, or target device is missing or invalid.
+ */
+export async function connectRemoteHost(
+  options: ResolveRemoteOptions,
+): Promise<RemoteHostConnection> {
+  const { conn } = await resolveAndConnectRemoteHost(options);
+  return conn;
 }
 
 /**
  * Create a `RemoteWorkbenchConnector` for `withWorkbench` that routes remote targets
- * strictly through `@ipab/gateway` mTLS without any local fallback.
+ * strictly through `@ipab/gateway` mTLS without any local fallback, enforcing status
+ * and signed-roster preflight against the local verified projection before running `fn`.
  */
 export function createRemoteWorkbenchConnector(options?: {
   readonly credentialsDir?: string;
   readonly remotesPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly nowMs?: number;
+  readonly rootPublicKey?: KeyObject | string;
 }): RemoteWorkbenchConnector {
   return {
     async connect<T>(
@@ -382,16 +548,40 @@ export function createRemoteWorkbenchConnector(options?: {
       _mode: WorkbenchMode,
       fn: (client: WorkbenchClient) => Promise<T>,
     ): Promise<T> {
-      const conn = await connectRemoteHost({
-        descriptor,
-        ...(options?.credentialsDir
-          ? { credentialsDir: options.credentialsDir }
-          : {}),
-        ...(options?.remotesPath ? { remotesPath: options.remotesPath } : {}),
-        ...(options?.env ? { env: options.env } : {}),
-        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-      });
+      const { conn, identity, directory, target } =
+        await resolveAndConnectRemoteHost({
+          descriptor,
+          ...(options?.credentialsDir
+            ? { credentialsDir: options.credentialsDir }
+            : {}),
+          ...(options?.remotesPath ? { remotesPath: options.remotesPath } : {}),
+          ...(options?.env ? { env: options.env } : {}),
+          ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+          ...(options?.rootPublicKey !== undefined
+            ? { rootPublicKey: options.rootPublicKey }
+            : {}),
+        });
       try {
+        await preflightRemoteHost({
+          client: conn.client,
+          directory,
+          target,
+          selfDeviceId: identity.deviceId,
+          localProjection: identity.lastRosterProjection,
+          ...(options?.rootPublicKey !== undefined
+            ? { rootPublicKey: options.rootPublicKey }
+            : {}),
+          persistProjection: async (projection) => {
+            await updateGatewayIdentityProjection({
+              alias: identity.alias,
+              projection,
+              ...(options?.credentialsDir
+                ? { credentialsDir: options.credentialsDir }
+                : {}),
+              ...(options?.env ? { env: options.env } : {}),
+            });
+          },
+        });
         return await fn(conn.client);
       } finally {
         conn.close();
@@ -405,9 +595,29 @@ export async function probeRemoteHost(options: ResolveRemoteOptions): Promise<{
   readonly targetDeviceId: string;
   readonly status: L1HostStatusResponse;
 }> {
-  const conn = await connectRemoteHost(options);
+  const { conn, identity, directory, target } =
+    await resolveAndConnectRemoteHost(options);
   try {
-    const status = await conn.client.hostStatus();
+    const { status } = await preflightRemoteHost({
+      client: conn.client,
+      directory,
+      target,
+      selfDeviceId: identity.deviceId,
+      localProjection: identity.lastRosterProjection,
+      ...(options.rootPublicKey !== undefined
+        ? { rootPublicKey: options.rootPublicKey }
+        : {}),
+      persistProjection: async (projection) => {
+        await updateGatewayIdentityProjection({
+          alias: identity.alias,
+          projection,
+          ...(options.credentialsDir
+            ? { credentialsDir: options.credentialsDir }
+            : {}),
+          ...(options.env ? { env: options.env } : {}),
+        });
+      },
+    });
     return {
       origin: conn.origin,
       targetDeviceId: conn.targetDeviceId,

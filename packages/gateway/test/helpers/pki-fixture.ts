@@ -236,11 +236,13 @@ export interface TestAuthorityFixture {
     readonly generation: number | bigint;
     readonly epoch: number | bigint;
     readonly members: readonly string[];
+    readonly memberKeys?: Readonly<Record<string, string>>;
   }): string;
   signDirectory(input: {
     readonly serial: number | bigint;
     readonly minGeneration?: number | bigint;
     readonly members: readonly Pick<TestLeafIdentity, "deviceId" | "certDer">[];
+    readonly memberKeys?: Readonly<Record<string, string>>;
     readonly expiresAt?: string;
     readonly issuedAt?: string;
     readonly overrideSigningKey?: KeyObject;
@@ -269,7 +271,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
     directoryPublicKeyPem,
     directoryKeyFingerprint,
 
-    signRoster({ generation, epoch, members }) {
+    signRoster({ generation, epoch, members, memberKeys }) {
       const header = encodeBase64Url(
         Buffer.from(
           JSON.stringify({
@@ -285,7 +287,22 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
             root: rootKeyId,
             generation: String(generation),
             epoch: String(epoch),
-            members: [...members],
+            members: members.map((item) =>
+              typeof item === "string"
+                ? {
+                    deviceId: item,
+                    key: {
+                      kty: "OKP",
+                      crv: "Ed25519",
+                      x:
+                        memberKeys?.[item] ??
+                        encodeBase64Url(
+                          createHash("sha256").update(`hot:${item}`).digest(),
+                        ),
+                    },
+                  }
+                : item,
+            ),
           }),
         ),
       );
@@ -298,6 +315,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
       serial,
       minGeneration,
       members,
+      memberKeys,
       expiresAt,
       overrideSigningKey,
       overrideRoot,
@@ -316,9 +334,11 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
         expiresAt: expIso,
         members: members.map((m) => ({
           deviceId: m.deviceId,
-          memberX: encodeBase64Url(
-            createHash("sha256").update(`hot:${m.deviceId}`).digest(),
-          ),
+          memberX:
+            memberKeys?.[m.deviceId] ??
+            encodeBase64Url(
+              createHash("sha256").update(`hot:${m.deviceId}`).digest(),
+            ),
           certDer: encodeBase64Url(m.certDer),
         })),
       };

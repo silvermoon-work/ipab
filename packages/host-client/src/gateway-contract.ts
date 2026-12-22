@@ -10,6 +10,12 @@ export interface GatewayMembershipSnapshot {
   readonly generation: bigint;
   readonly epoch: bigint;
   readonly members: ReadonlySet<string>;
+  /** Optional map of deviceId -> Ed25519 JWK.x from the signed L0 roster. */
+  readonly memberKeys?: ReadonlyMap<string, string>;
+  /** Optional persisted invalidation serials keyed by `${root}|${deviceId}|${memberX}`. */
+  readonly revokedTupleMinSerials?: ReadonlyMap<string, bigint>;
+  /** Optional minimum directory `minGeneration` required after an epoch continuity gap. */
+  readonly requiredDirectoryMinGeneration?: bigint;
   readonly rawRosterJws: string;
   readonly rosterDigest: string;
 }
@@ -21,6 +27,13 @@ export interface GatewayMembershipSnapshot {
 export interface MembershipSource {
   readCurrent(signal?: AbortSignal): Promise<GatewayMembershipSnapshot>;
   onInvalidate(cb: () => void): () => void;
+  /** Optional hook informing the source of the active directory serial for removed-tuple invalidation. */
+  setDirectorySerial?(serial: bigint): void;
+  /** Optional hook to persist a removed tuple's invalidation directory serial across restarts. */
+  recordRevokedTupleSerial?(
+    tupleKey: string,
+    minDirectorySerial: bigint,
+  ): void | Promise<void>;
 }
 
 /**

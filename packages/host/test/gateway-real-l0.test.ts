@@ -5,12 +5,20 @@ import {
   sign as cryptoSign,
   type KeyObject,
 } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { connectRemoteHostDirect, importGatewayIdentity } from "@ipab/gateway";
+import { RemoteError } from "@ipab/host-client";
 import { L1Host } from "../src/l1-host.js";
 import {
   createTestAuthorityFixture,
@@ -186,9 +194,15 @@ describe(
         const memberBLeaf = createTestLeafIdentity({ deviceId: memberBId });
         const memberCLeaf = createTestLeafIdentity({ deviceId: memberCId });
 
+        const memberKeys: Readonly<Record<string, string>> = {
+          [hostDeviceId]: hostHotKey.publicJwk.x,
+          [memberBId]: memberBHotKey.publicJwk.x,
+          [memberCId]: memberCHotKey.publicJwk.x,
+        };
         const rawDirectory = dirAuth.signDirectory({
           serial: 1,
           members: [hostLeaf, memberBLeaf, memberCLeaf],
+          memberKeys,
           overrideRoot: root.keyId,
         });
 
@@ -262,6 +276,7 @@ describe(
           });
           const clientB = connB.client;
           const clientC = connC.client;
+          let nextGen = 4;
 
           try {
             // Both B and C succeed over real mTLS against real L0/L1.
@@ -408,7 +423,6 @@ describe(
             const hasBAtGen3 = decodedGen3Payload.members.some(
               (m) => m.deviceId === memberBId,
             );
-            let nextGen = 4;
             if (!hasBAtGen3) {
               const reinstate = signRealRoster(root, String(nextGen), "2", [
                 { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
@@ -419,82 +433,543 @@ describe(
               nextGen += 1;
             }
 
-            // 4. Reconnect B, open active SSE stream, then C revokes B via remote trust.apply({ roster })
-            //    and verify post-install cleanup is AWAITED before reply returns.
-            const acB2 = new AbortController();
-            let bStream2Ended = false;
-            const bSse2 = await clientB.openEvents({
-              topics: "*",
-              sessions: "*",
-              signal: acB2.signal,
-            });
-            const bStream2Task = (async () => {
-              try {
-                for await (const chunk of bSse2.bytes) {
-                  void chunk;
-                  // Wait for server-initiated termination.
-                }
-              } catch {
-                // Expected on revocation.
-              } finally {
-                bStream2Ended = true;
-              }
-            })();
-            await new Promise((r) => setTimeout(r, 200));
-            expect(bStream2Ended).toBe(false);
-
-            const revokeEpoch = String(nextGen);
-            const revokeRoster = signRealRoster(
-              root,
-              String(nextGen),
-              revokeEpoch,
-              [
-                { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
-                { deviceId: memberCId, key: memberCHotKey.publicJwk },
-              ],
-            );
-            const revokeStartMs = performance.now();
-            const applyResult = await clientC.trustApply({
-              roster: revokeRoster,
-            });
-            expect(applyResult.changed).toBe(true);
-
-            // B's active SSE must already be terminated within GW-08 <= 1s bound.
-            await waitFor(() => bStream2Ended, 1_000, 10);
-            expect(performance.now() - revokeStartMs).toBeLessThanOrEqual(
-              1_000,
-            );
-            await bStream2Task;
-
-            // Revoked B cannot call remote trust.apply or host.status.
-            const futureRoster = signRealRoster(
-              root,
-              String(nextGen + 1),
-              revokeEpoch,
-              [
-                { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
-                { deviceId: memberBId, key: memberBHotKey.publicJwk },
-                { deviceId: memberCId, key: memberCHotKey.publicJwk },
-              ],
-            );
-            await expect(
-              clientB.trustApply({ roster: futureRoster }),
-            ).rejects.toThrow();
-
-            // Real L0 Authority reflects exact final generation/epoch.
-            const finalAuth = await clientC.trustInspect();
-            expect(finalAuth.generation).toBe(String(nextGen));
-            expect(finalAuth.epoch).toBe(revokeEpoch);
+            // 4. Re-endorsement continuity: B was revoked under directory serial=1, so
+            //    even though B is back in the L0 roster, B MUST remain rejected under the
+            //    unchanged serial=1 directory!
+            await expect(clientB.hostStatus()).rejects.toThrow();
 
             acB1.abort();
-            acB2.abort();
             acC.abort();
             await cStreamTask;
           } finally {
             connB.close();
             connC.close();
           }
+
+          // Phase 4: Re-endorse B with a fresh serial=2 directory, restart host,
+          // verify B IS admitted, then C revokes B via remote trust.apply({ roster })
+          // and verify post-install cleanup is AWAITED before reply returns.
+          await host.stop();
+
+          const rawDirectory2 = dirAuth.signDirectory({
+            serial: 2,
+            minGeneration: 1,
+            members: [hostLeaf, memberBLeaf, memberCLeaf],
+            memberKeys,
+            overrideRoot: root.keyId,
+          });
+          await writeFile(directoryPath, rawDirectory2);
+          await importGatewayIdentity({
+            alias: "host-a",
+            deviceId: hostDeviceId,
+            keyPem: hostLeaf.keyPem,
+            leafDer: hostLeaf.certDer,
+            directoryJson: rawDirectory2,
+            directoryPublicKeyPem: dirAuth.directoryPublicKeyPem,
+            expectedRoot: root.keyId,
+            expectedDirectoryKeyFingerprint: dirAuth.directoryKeyFingerprint,
+            env,
+          });
+
+          const host2 = new L1Host({
+            stateDir,
+            trustRoot: rootPath,
+            verifyDirectory: false,
+            maintenanceIntervalMs: 0,
+            trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
+            env,
+          });
+          try {
+            const liveStatus2 = await host2.start();
+            expect(liveStatus2.gateway.state).toBe("listening");
+            const connB2 = connectRemoteHostDirect({
+              origin,
+              targetDeviceId: hostDeviceId,
+              targetLeafPem: hostLeaf.certPem,
+              targetLeafSha256: hostLeaf.certSha256,
+              clientIdentity: {
+                keyPem: memberBLeaf.keyPem,
+                certPem: memberBLeaf.certPem,
+              },
+            });
+            const connC2 = connectRemoteHostDirect({
+              origin,
+              targetDeviceId: hostDeviceId,
+              targetLeafPem: hostLeaf.certPem,
+              targetLeafSha256: hostLeaf.certSha256,
+              clientIdentity: {
+                keyPem: memberCLeaf.keyPem,
+                certPem: memberCLeaf.certPem,
+              },
+            });
+            try {
+              // B is now admitted under serial=2!
+              const bStatus2 = await connB2.client.hostStatus();
+              expect(bStatus2.deviceId).toBe(hostDeviceId);
+
+              const acB2 = new AbortController();
+              let bStream2Ended = false;
+              const bSse2 = await connB2.client.openEvents({
+                topics: "*",
+                sessions: "*",
+                signal: acB2.signal,
+              });
+              const bStream2Task = (async () => {
+                try {
+                  for await (const chunk of bSse2.bytes) {
+                    void chunk;
+                  }
+                } catch {
+                  // Expected on revocation.
+                } finally {
+                  bStream2Ended = true;
+                }
+              })();
+              await new Promise((r) => setTimeout(r, 200));
+              expect(bStream2Ended).toBe(false);
+
+              const revokeEpoch = String(nextGen);
+              const revokeRoster = signRealRoster(
+                root,
+                String(nextGen),
+                revokeEpoch,
+                [
+                  { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+                  { deviceId: memberCId, key: memberCHotKey.publicJwk },
+                ],
+              );
+              const revokeStartMs = performance.now();
+              const applyResult = await connC2.client.trustApply({
+                roster: revokeRoster,
+              });
+              expect(applyResult.changed).toBe(true);
+
+              // B's active SSE must already be terminated within GW-08 <= 1s bound.
+              await waitFor(() => bStream2Ended, 1_000, 10);
+              expect(performance.now() - revokeStartMs).toBeLessThanOrEqual(
+                1_000,
+              );
+              await bStream2Task;
+
+              // Revoked B cannot call remote trust.apply or host.status.
+              const futureRoster = signRealRoster(
+                root,
+                String(nextGen + 1),
+                revokeEpoch,
+                [
+                  { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+                  { deviceId: memberBId, key: memberBHotKey.publicJwk },
+                  { deviceId: memberCId, key: memberCHotKey.publicJwk },
+                ],
+              );
+              await expect(
+                connB2.client.trustApply({ roster: futureRoster }),
+              ).rejects.toThrow();
+
+              // Real L0 Authority reflects exact final generation/epoch.
+              const finalAuth = await connC2.client.trustInspect();
+              expect(finalAuth.generation).toBe(String(nextGen));
+              expect(finalAuth.epoch).toBe(revokeEpoch);
+              acB2.abort();
+            } finally {
+              connB2.close();
+              connC2.close();
+            }
+          } finally {
+            await host2.stop();
+          }
         } finally {
+          await host.stop().catch(() => {});
+          await rm(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "GW-09: real L0 host self-revocation records self removal tuple before rejecting and drops all remote peers",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-gw-real-l0-selfrev-"),
+        );
+        const stateDir = path.join(workDir, "state");
+        const envDir = path.join(workDir, "gw-home");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          IPAB_GATEWAY_CONFIG_DIR: envDir,
+          XDG_CONFIG_HOME: envDir,
+          APPDATA: envDir,
+          HOME: envDir,
+          USERPROFILE: envDir,
+        };
+
+        const root = generateEd25519Identity();
+        const hostHotKey = generateEd25519Identity();
+        const memberBHotKey = generateEd25519Identity();
+        const rootPath = path.join(workDir, "trust-root.jwk.json");
+        await writeFile(rootPath, JSON.stringify(root.publicJwk), "utf8");
+        await chmod(rootPath, 0o400);
+
+        const memberBId = randomUUID();
+        const localCtx = {
+          source: "local" as const,
+          signal: new AbortController().signal,
+        };
+
+        let hostDeviceId: string;
+        const bootHost = new L1Host({
+          stateDir,
+          trustRoot: rootPath,
+          initTrust: true,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+        });
+        try {
+          const bootStatus = await bootHost.start();
+          hostDeviceId = bootStatus.deviceId;
+          const gen1 = signRealRoster(root, "1", "1", [
+            { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+            { deviceId: memberBId, key: memberBHotKey.publicJwk },
+          ]);
+          await bootHost.getHostApi().trust.install({ roster: gen1 }, localCtx);
+        } finally {
+          await bootHost.stop();
+        }
+
+        const dirAuth = createTestAuthorityFixture();
+        const hostLeaf = createTestLeafIdentity({ deviceId: hostDeviceId });
+        const memberBLeaf = createTestLeafIdentity({ deviceId: memberBId });
+        const rawDir = dirAuth.signDirectory({
+          serial: 1,
+          members: [hostLeaf, memberBLeaf],
+          memberKeys: {
+            [hostDeviceId]: hostHotKey.publicJwk.x,
+            [memberBId]: memberBHotKey.publicJwk.x,
+          },
+          overrideRoot: root.keyId,
+        });
+
+        await mkdir(path.join(stateDir, "gateway"), { recursive: true });
+        await writeFile(
+          path.join(stateDir, "gateway", "directory.json"),
+          rawDir,
+        );
+        await importGatewayIdentity({
+          alias: "host-selfrev",
+          deviceId: hostDeviceId,
+          keyPem: hostLeaf.keyPem,
+          leafDer: hostLeaf.certDer,
+          directoryJson: rawDir,
+          directoryPublicKeyPem: dirAuth.directoryPublicKeyPem,
+          expectedRoot: root.keyId,
+          expectedDirectoryKeyFingerprint: dirAuth.directoryKeyFingerprint,
+          env,
+        });
+
+        const port = await allocateFreePort();
+        await writeFile(
+          path.join(stateDir, "config.json"),
+          JSON.stringify(
+            {
+              "gateway.enabled": true,
+              "gateway.host": "127.0.0.1",
+              "gateway.port": port,
+              "gateway.identityRef": "ref:host-selfrev",
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        );
+
+        const host = new L1Host({
+          stateDir,
+          trustRoot: rootPath,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
+          env,
+        });
+
+        try {
+          const st = await host.start();
+          expect(st.gateway.state).toBe("listening");
+
+          const connB = connectRemoteHostDirect({
+            origin: `https://127.0.0.1:${String(port)}`,
+            targetDeviceId: hostDeviceId,
+            targetLeafPem: hostLeaf.certPem,
+            targetLeafSha256: hostLeaf.certSha256,
+            clientIdentity: {
+              keyPem: memberBLeaf.keyPem,
+              certPem: memberBLeaf.certPem,
+            },
+          });
+
+          try {
+            const bStatus = await connB.client.hostStatus();
+            expect(bStatus.deviceId).toBe(hostDeviceId);
+
+            const acB = new AbortController();
+            let bEnded = false;
+            const sse = await connB.client.openEvents({
+              topics: "*",
+              sessions: "*",
+              signal: acB.signal,
+            });
+            const sseTask = (async () => {
+              try {
+                for await (const chunk of sse.bytes) {
+                  void chunk;
+                }
+              } catch {
+                // Expected on self-revocation.
+              } finally {
+                bEnded = true;
+              }
+            })();
+            await new Promise((r) => setTimeout(r, 150));
+            expect(bEnded).toBe(false);
+
+            // Install real L0 roster gen=2 removing host A itself ({B} only)
+            const gen2NoSelf = signRealRoster(root, "2", "2", [
+              { deviceId: memberBId, key: memberBHotKey.publicJwk },
+            ]);
+            await host
+              .getHostApi()
+              .trust.install({ roster: gen2NoSelf }, localCtx);
+
+            // Active peer SSE must terminate and Gateway must reject subsequent calls
+            await waitFor(() => bEnded, 1_500, 10);
+            await sseTask;
+            await expect(connB.client.hostStatus()).rejects.toThrow();
+
+            // Verify self removal tuple was persisted in roster-watermark.json BEFORE rejection
+            const wmRaw = await readFile(
+              path.join(stateDir, "gateway", "roster-watermark.json"),
+              "utf8",
+            );
+            const wm = JSON.parse(wmRaw) as {
+              revokedTupleMinSerials?: Record<string, string>;
+            };
+            const selfTupleKey = `${root.keyId}|${hostDeviceId}|${hostHotKey.publicJwk.x}`;
+            expect(wm.revokedTupleMinSerials?.[selfTupleKey]).toBe("1");
+            acB.abort();
+          } finally {
+            connB.close();
+          }
+        } finally {
+          await host.stop();
+          await rm(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "GW-27: real L0 content.commit transport drop after bytes sent returns REMOTE_COMMIT_OUTCOME_UNKNOWN without retry",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-gw-real-l0-gw27-"),
+        );
+        const stateDir = path.join(workDir, "state");
+        const envDir = path.join(workDir, "gw-home");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          IPAB_GATEWAY_CONFIG_DIR: envDir,
+          XDG_CONFIG_HOME: envDir,
+          APPDATA: envDir,
+          HOME: envDir,
+          USERPROFILE: envDir,
+        };
+
+        const root = generateEd25519Identity();
+        const hostHotKey = generateEd25519Identity();
+        const memberBHotKey = generateEd25519Identity();
+        const rootPath = path.join(workDir, "trust-root.jwk.json");
+        await writeFile(rootPath, JSON.stringify(root.publicJwk), "utf8");
+        await chmod(rootPath, 0o400);
+
+        const memberBId = randomUUID();
+        const localCtx = {
+          source: "local" as const,
+          signal: new AbortController().signal,
+        };
+
+        let hostDeviceId: string;
+        const bootHost = new L1Host({
+          stateDir,
+          trustRoot: rootPath,
+          initTrust: true,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+        });
+        try {
+          const bootStatus = await bootHost.start();
+          hostDeviceId = bootStatus.deviceId;
+          const gen1 = signRealRoster(root, "1", "1", [
+            { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+            { deviceId: memberBId, key: memberBHotKey.publicJwk },
+          ]);
+          await bootHost.getHostApi().trust.install({ roster: gen1 }, localCtx);
+        } finally {
+          await bootHost.stop();
+        }
+
+        const dirAuth = createTestAuthorityFixture();
+        const hostLeaf = createTestLeafIdentity({ deviceId: hostDeviceId });
+        const memberBLeaf = createTestLeafIdentity({ deviceId: memberBId });
+        const rawDir = dirAuth.signDirectory({
+          serial: 1,
+          members: [hostLeaf, memberBLeaf],
+          memberKeys: {
+            [hostDeviceId]: hostHotKey.publicJwk.x,
+            [memberBId]: memberBHotKey.publicJwk.x,
+          },
+          overrideRoot: root.keyId,
+        });
+
+        await mkdir(path.join(stateDir, "gateway"), { recursive: true });
+        await writeFile(
+          path.join(stateDir, "gateway", "directory.json"),
+          rawDir,
+        );
+        await importGatewayIdentity({
+          alias: "host-gw27",
+          deviceId: hostDeviceId,
+          keyPem: hostLeaf.keyPem,
+          leafDer: hostLeaf.certDer,
+          directoryJson: rawDir,
+          directoryPublicKeyPem: dirAuth.directoryPublicKeyPem,
+          expectedRoot: root.keyId,
+          expectedDirectoryKeyFingerprint: dirAuth.directoryKeyFingerprint,
+          env,
+        });
+
+        const gwPort = await allocateFreePort();
+        await writeFile(
+          path.join(stateDir, "config.json"),
+          JSON.stringify(
+            {
+              "gateway.enabled": true,
+              "gateway.host": "127.0.0.1",
+              "gateway.port": gwPort,
+              "gateway.identityRef": "ref:host-gw27",
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        );
+
+        const host = new L1Host({
+          stateDir,
+          trustRoot: rootPath,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
+          env,
+        });
+
+        // Transparent TCP proxy in front of real mTLS Gateway that drops the response
+        // on the first commit request after forwarding client bytes, proving zero retry
+        // and REMOTE_COMMIT_OUTCOME_UNKNOWN against real L0.
+        let dropOnUpstreamResponse = false;
+        let proxyConnections = 0;
+        const proxyServer = net.createServer((clientSock) => {
+          proxyConnections += 1;
+          const upstreamSock = net.connect(gwPort, "127.0.0.1");
+          clientSock.on("data", (chunk) => {
+            upstreamSock.write(chunk);
+          });
+          upstreamSock.on("data", (chunk) => {
+            if (dropOnUpstreamResponse) {
+              dropOnUpstreamResponse = false;
+              clientSock.destroy();
+              upstreamSock.destroy();
+              return;
+            }
+            clientSock.write(chunk);
+          });
+          clientSock.on("error", () => upstreamSock.destroy());
+          upstreamSock.on("error", () => clientSock.destroy());
+          clientSock.on("close", () => upstreamSock.destroy());
+          upstreamSock.on("close", () => clientSock.destroy());
+        });
+
+        try {
+          const st = await host.start();
+          expect(st.gateway.state).toBe("listening");
+
+          const proxyPort = await new Promise<number>((resolve, reject) => {
+            proxyServer.listen(0, "127.0.0.1", () => {
+              const addr = proxyServer.address();
+              if (!addr || typeof addr === "string") {
+                reject(new Error("Failed to bind proxy"));
+              } else {
+                resolve(addr.port);
+              }
+            });
+          });
+
+          const connB = connectRemoteHostDirect({
+            origin: `https://127.0.0.1:${String(proxyPort)}`,
+            targetDeviceId: hostDeviceId,
+            targetLeafPem: hostLeaf.certPem,
+            targetLeafSha256: hostLeaf.certSha256,
+            clientIdentity: {
+              keyPem: memberBLeaf.keyPem,
+              certPem: memberBLeaf.certPem,
+            },
+          });
+
+          try {
+            const putRes = await connB.client.uploadFile(
+              Buffer.from("gw27-real-l0-payload\n", "utf8"),
+            );
+            const snap = await connB.client.content.snapshot();
+            const connectionsBeforeCommit = proxyConnections;
+
+            // Arm proxy to sever the TLS stream on the commit response after request bytes are sent.
+            dropOnUpstreamResponse = true;
+            let caught: unknown;
+            try {
+              await connB.client.content.commit({
+                expectedHead: snap.headCid,
+                changes: [
+                  {
+                    kind: "bind",
+                    path: "/gw27.txt",
+                    cid: putRes.cid,
+                    expect: { kind: "absent" },
+                  },
+                ],
+              });
+            } catch (err) {
+              caught = err;
+            }
+
+            expect(caught).toBeInstanceOf(RemoteError);
+            expect((caught as RemoteError).code).toBe(
+              "REMOTE_COMMIT_OUTCOME_UNKNOWN",
+            );
+            // Must NOT retry the commit!
+            expect(
+              proxyConnections - connectionsBeforeCommit,
+            ).toBeLessThanOrEqual(1);
+
+            // Re-inspect real L0 head over a clean call to confirm state is readable
+            const afterSnap = await connB.client.content.snapshot();
+            expect(afterSnap.headCid).toBeTruthy();
+          } finally {
+            connB.close();
+          }
+        } finally {
+          await new Promise<void>((resolve) => {
+            proxyServer.close(() => {
+              resolve();
+            });
+          });
           await host.stop();
           await rm(workDir, { recursive: true, force: true });
         }

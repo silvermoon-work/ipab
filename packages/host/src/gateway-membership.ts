@@ -21,6 +21,9 @@ interface RosterWatermark {
   readonly generation: bigint;
   readonly epoch: bigint;
   readonly rosterDigest: string;
+  readonly activeMembers: Readonly<Record<string, string>>;
+  readonly revokedTupleMinSerials: Readonly<Record<string, string>>;
+  readonly requiredDirectoryMinGeneration?: bigint;
 }
 
 interface PersistedRosterWatermark {
@@ -28,10 +31,26 @@ interface PersistedRosterWatermark {
   readonly generation: string;
   readonly epoch: string;
   readonly rosterDigest: string;
+  readonly activeMembers?: Readonly<Record<string, string>>;
+  readonly revokedTupleMinSerials?: Readonly<Record<string, string>>;
+  readonly requiredDirectoryMinGeneration?: string;
 }
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function parseStringRecord(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function parseWatermarkJson(raw: string): RosterWatermark {
@@ -52,11 +71,21 @@ function parseWatermarkJson(raw: string): RosterWatermark {
   ) {
     throw new Error("Persisted roster watermark has invalid fields.");
   }
+  const reqMinGen =
+    typeof rec.requiredDirectoryMinGeneration === "string" &&
+    /^\d+$/.test(rec.requiredDirectoryMinGeneration)
+      ? BigInt(rec.requiredDirectoryMinGeneration)
+      : undefined;
   return {
     root: rec.root,
     generation: BigInt(rec.generation),
     epoch: BigInt(rec.epoch),
     rosterDigest: rec.rosterDigest,
+    activeMembers: parseStringRecord(rec.activeMembers),
+    revokedTupleMinSerials: parseStringRecord(rec.revokedTupleMinSerials),
+    ...(reqMinGen !== undefined
+      ? { requiredDirectoryMinGeneration: reqMinGen }
+      : {}),
   };
 }
 
@@ -76,11 +105,16 @@ export class GatewayMembershipSource implements MembershipSource {
   private readonly listeners = new Set<() => void>();
   private watermark: RosterWatermark | null = null;
   private watermarkLoaded = false;
+  private currentDirectorySerial: bigint | null = null;
 
   constructor(options: GatewayMembershipSourceOptions) {
     this.getKernelClient = options.getKernelClient;
     this.selfDeviceId = options.selfDeviceId;
     this.watermarkPath = options.watermarkPath;
+  }
+
+  setDirectorySerial(serial: bigint): void {
+    this.currentDirectorySerial = serial;
   }
 
   private async ensureWatermarkLoaded(): Promise<RosterWatermark | null> {
@@ -119,6 +153,14 @@ export class GatewayMembershipSource implements MembershipSource {
       generation: next.generation.toString(),
       epoch: next.epoch.toString(),
       rosterDigest: next.rosterDigest,
+      activeMembers: next.activeMembers,
+      revokedTupleMinSerials: next.revokedTupleMinSerials,
+      ...(next.requiredDirectoryMinGeneration !== undefined
+        ? {
+            requiredDirectoryMinGeneration:
+              next.requiredDirectoryMinGeneration.toString(),
+          }
+        : {}),
     };
     const dir = path.dirname(this.watermarkPath);
     await mkdir(dir, { recursive: true });
@@ -129,6 +171,25 @@ export class GatewayMembershipSource implements MembershipSource {
     });
     await rename(tmpPath, this.watermarkPath);
     this.watermark = next;
+  }
+
+  async recordRevokedTupleSerial(
+    tupleKey: string,
+    minDirectorySerial: bigint,
+  ): Promise<void> {
+    const current = await this.ensureWatermarkLoaded();
+    if (!current) return;
+    const prevRaw = current.revokedTupleMinSerials[tupleKey];
+    if (prevRaw !== undefined && BigInt(prevRaw) >= minDirectorySerial) {
+      return;
+    }
+    await this.persistWatermark({
+      ...current,
+      revokedTupleMinSerials: {
+        ...current.revokedTupleMinSerials,
+        [tupleKey]: minDirectorySerial.toString(),
+      },
+    });
   }
 
   async readCurrent(signal?: AbortSignal): Promise<GatewayMembershipSnapshot> {
@@ -151,6 +212,7 @@ export class GatewayMembershipSource implements MembershipSource {
         generation: authorityGeneration,
         epoch: authorityEpoch,
         members: new Set<string>(),
+        memberKeys: new Map<string, string>(),
         rawRosterJws: "",
         rosterDigest: sha256Hex(""),
       };
@@ -169,12 +231,6 @@ export class GatewayMembershipSource implements MembershipSource {
     }
 
     const members = new Set(verified.members);
-    if (this.selfDeviceId && !members.has(this.selfDeviceId)) {
-      throw new Error(
-        `Host self deviceId "${this.selfDeviceId}" is not present in the active L0 roster.`,
-      );
-    }
-
     const rosterDigest = sha256Hex(authority.roster);
     if (prevWatermark) {
       if (prevWatermark.root !== authority.root) {
@@ -201,17 +257,88 @@ export class GatewayMembershipSource implements MembershipSource {
       }
     }
 
+    const activeMembers: Record<string, string> = {};
+    for (const devId of members) {
+      activeMembers[devId] = verified.memberKeys.get(devId) ?? "";
+    }
+
+    const nextRevokedTupleMinSerials: Record<string, string> = {
+      ...(prevWatermark?.revokedTupleMinSerials ?? {}),
+    };
+    let revokedChanged = false;
+    if (prevWatermark) {
+      const invalidationSerial = this.currentDirectorySerial ?? 1n;
+      for (const [prevDevId, prevMemberX] of Object.entries(
+        prevWatermark.activeMembers,
+      )) {
+        if (!prevMemberX) continue;
+        const currentMemberX = activeMembers[prevDevId];
+        if (!members.has(prevDevId) || currentMemberX !== prevMemberX) {
+          const tupleKey = `${authority.root}|${prevDevId}|${prevMemberX}`;
+          const existingRaw = nextRevokedTupleMinSerials[tupleKey];
+          const existing =
+            existingRaw !== undefined && /^\d+$/.test(existingRaw)
+              ? BigInt(existingRaw)
+              : 0n;
+          if (invalidationSerial > existing) {
+            nextRevokedTupleMinSerials[tupleKey] =
+              invalidationSerial.toString();
+            revokedChanged = true;
+          }
+        }
+      }
+    }
+
+    let requiredDirectoryMinGeneration =
+      prevWatermark?.requiredDirectoryMinGeneration;
+    if (
+      prevWatermark &&
+      authorityEpoch > prevWatermark.epoch &&
+      authorityGeneration > prevWatermark.generation + 1n
+    ) {
+      if (
+        requiredDirectoryMinGeneration === undefined ||
+        authorityGeneration > requiredDirectoryMinGeneration
+      ) {
+        requiredDirectoryMinGeneration = authorityGeneration;
+      }
+    }
+
     const shouldAdvance =
       !prevWatermark ||
       authorityGeneration > prevWatermark.generation ||
-      authorityEpoch > prevWatermark.epoch;
+      authorityEpoch > prevWatermark.epoch ||
+      revokedChanged;
     if (shouldAdvance) {
       await this.persistWatermark({
         root: authority.root,
         generation: authorityGeneration,
         epoch: authorityEpoch,
         rosterDigest,
+        activeMembers,
+        revokedTupleMinSerials: nextRevokedTupleMinSerials,
+        ...(requiredDirectoryMinGeneration !== undefined
+          ? { requiredDirectoryMinGeneration }
+          : {}),
       });
+    }
+
+    // Record self removal in watermark BEFORE rejecting self-membership.
+    if (this.selfDeviceId && !members.has(this.selfDeviceId)) {
+      throw new Error(
+        `Host self deviceId "${this.selfDeviceId}" is not present in the active L0 roster.`,
+      );
+    }
+
+    const revokedMap = new Map<string, bigint>();
+    const persistedRevoked =
+      this.watermark?.revokedTupleMinSerials ??
+      prevWatermark?.revokedTupleMinSerials ??
+      {};
+    for (const [k, v] of Object.entries(persistedRevoked)) {
+      if (/^\d+$/.test(v)) {
+        revokedMap.set(k, BigInt(v));
+      }
     }
 
     return {
@@ -219,6 +346,11 @@ export class GatewayMembershipSource implements MembershipSource {
       generation: authorityGeneration,
       epoch: authorityEpoch,
       members,
+      memberKeys: verified.memberKeys,
+      ...(revokedMap.size > 0 ? { revokedTupleMinSerials: revokedMap } : {}),
+      ...(requiredDirectoryMinGeneration !== undefined
+        ? { requiredDirectoryMinGeneration }
+        : {}),
       rawRosterJws: authority.roster,
       rosterDigest,
     };

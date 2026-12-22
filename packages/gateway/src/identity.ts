@@ -27,6 +27,13 @@ const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VERSION_RE = /^v[1-9]\d*$/;
 const OPENSSL_3_RE = /^OpenSSL\s+3\.(\d+)\.(\d+)/;
 
+export interface LocalVerifiedRosterProjection {
+  readonly root: string;
+  readonly generation: string;
+  readonly epoch: string;
+  readonly rosterDigest: string;
+}
+
 export interface GatewayIdentityInstanceFile {
   readonly v: 1;
   readonly alias: string;
@@ -35,6 +42,7 @@ export interface GatewayIdentityInstanceFile {
   readonly expectedRoot?: string;
   readonly directoryKeyFingerprint?: string;
   readonly lastDirectorySerial?: string;
+  readonly lastRosterProjection?: LocalVerifiedRosterProjection;
   readonly updatedAt: string;
 }
 
@@ -52,6 +60,7 @@ export interface LoadedGatewayIdentity {
   readonly expectedRoot: string | null;
   readonly directoryKeyFingerprint: string | null;
   readonly lastDirectorySerial: bigint | null;
+  readonly lastRosterProjection: LocalVerifiedRosterProjection | null;
 }
 
 export interface GatewayIdentitySummary {
@@ -734,7 +743,50 @@ export async function loadGatewayIdentity(options: {
       instance.lastDirectorySerial !== undefined
         ? BigInt(instance.lastDirectorySerial)
         : null,
+    lastRosterProjection: instance.lastRosterProjection ?? null,
   };
+}
+
+export async function updateGatewayIdentityProjection(options: {
+  readonly alias: string;
+  readonly projection: LocalVerifiedRosterProjection;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+  const alias = validateIdentityAlias(options.alias);
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  await assertNotSymlink(rootDir);
+  const aliasDir = join(rootDir, alias);
+  try {
+    await assertNotSymlink(aliasDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      throw new RemoteError(
+        `Gateway identity "${alias}" not found.`,
+        "REMOTE_IDENTITY_NOT_FOUND",
+      );
+    }
+    throw err;
+  }
+  const existing = await readInstanceFile(aliasDir);
+  if (!existing) {
+    throw new RemoteError(
+      `Gateway identity "${alias}" not found.`,
+      "REMOTE_IDENTITY_NOT_FOUND",
+    );
+  }
+  const nextInstance: GatewayIdentityInstanceFile = {
+    ...existing,
+    lastRosterProjection: options.projection,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeAtomicPrivateFile(
+    join(aliasDir, "instance.json"),
+    JSON.stringify(nextInstance, null, 2) + "\n",
+  );
 }
 
 export async function showGatewayIdentity(options: {

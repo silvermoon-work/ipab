@@ -11,12 +11,21 @@ import {
   type HostCallContext,
   type MembershipSource,
 } from "@ipab/host-client";
-import { connectRemoteHost } from "../src/client.js";
+import {
+  connectRemoteHost,
+  createRemoteWorkbenchConnector,
+} from "../src/client.js";
+import { GatewayConnectionManager } from "../src/connections.js";
 import {
   computeCertSha256,
   verifyDirectoryEnvelope,
+  verifyRosterJws,
 } from "../src/directory.js";
-import { importGatewayIdentity, loadGatewayIdentity } from "../src/identity.js";
+import {
+  importGatewayIdentity,
+  loadGatewayIdentity,
+  updateGatewayIdentityProjection,
+} from "../src/identity.js";
 import { startGatewayServer, type GatewayServerHandle } from "../src/server.js";
 import {
   createTestAuthorityFixture,
@@ -72,11 +81,13 @@ function createStubMembership(
         epoch,
         members: [...members],
       });
+      const verified = verifyRosterJws(rawRosterJws, auth.rootKeyId);
       return Promise.resolve({
         root: auth.rootKeyId,
         generation,
         epoch,
         members: new Set(members),
+        memberKeys: verified.memberKeys,
         rawRosterJws,
         rosterDigest: computeCertSha256(Buffer.from(rawRosterJws, "utf8")),
       });
@@ -931,6 +942,626 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       await expect(
         c.downloadFile({ target: { root: "bafy-missing", path: "/" } }),
       ).rejects.toThrow();
+    } finally {
+      conn.close();
+    }
+  });
+
+  it("GW-06: enforces (root, deviceId, memberX) for self & peers, removed-tuple serial invalidation, and epoch gap continuity", async () => {
+    const auth = createTestAuthorityFixture();
+    const srvLeaf = createTestLeafIdentity({ deviceId: "dev-server" });
+    const cliLeaf = createTestLeafIdentity({ deviceId: "dev-client" });
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      minGeneration: 1,
+      members: [srvLeaf, cliLeaf],
+    });
+    const verifiedDir = verifyDirectoryEnvelope(dirRaw, {
+      directorySigningPublicKey: auth.directoryPublicKeyPem,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      expectedRoot: auth.rootKeyId,
+    });
+
+    const srvEntry = verifiedDir.membersByDeviceId.get("dev-server")!;
+    const cliEntry = verifiedDir.membersByDeviceId.get("dev-client")!;
+
+    let snap: GatewayMembershipSnapshot = {
+      root: auth.rootKeyId,
+      generation: 1n,
+      epoch: 1n,
+      members: new Set(["dev-server", "dev-client"]),
+      memberKeys: new Map([
+        ["dev-server", srvEntry.memberX],
+        ["dev-client", "wrong-peer-member-x"],
+      ]),
+      rawRosterJws: "",
+      rosterDigest: "d1",
+    };
+    const recordedRemovals: Array<{ tupleKey: string; serial: bigint }> = [];
+    const membership: MembershipSource = {
+      readCurrent: () => Promise.resolve(snap),
+      onInvalidate: () => () => {},
+      recordRevokedTupleSerial: (tupleKey, serial) => {
+        recordedRemovals.push({ tupleKey, serial });
+      },
+    };
+
+    const mgr = new GatewayConnectionManager({
+      directory: verifiedDir,
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      membership,
+    });
+
+    // 1. Peer with mismatched memberX is NOT admitted (only self is authorized)
+    await mgr.refreshNow();
+    expect(mgr.isFrozen()).toBe(false);
+    expect(mgr.getAuthorizedLeafPems()).toHaveLength(1);
+
+    // 2. Peer with matching memberX IS admitted
+    snap = {
+      ...snap,
+      generation: 2n,
+      epoch: 1n,
+      memberKeys: new Map([
+        ["dev-server", srvEntry.memberX],
+        ["dev-client", cliEntry.memberX],
+      ]),
+      rosterDigest: "d2",
+    };
+    await mgr.refreshNow();
+    expect(mgr.getAuthorizedLeafPems()).toHaveLength(2);
+
+    // 3. Remove peer in gen=3 -> tuple recorded at serial=1; re-adding in gen=4 with same serial=1 stays rejected!
+    snap = {
+      ...snap,
+      generation: 3n,
+      epoch: 2n,
+      members: new Set(["dev-server"]),
+      memberKeys: new Map([["dev-server", srvEntry.memberX]]),
+      rosterDigest: "d3",
+    };
+    await mgr.refreshNow();
+    expect(mgr.getAuthorizedLeafPems()).toHaveLength(1);
+    expect(
+      recordedRemovals.some(
+        (r) =>
+          r.tupleKey === `${auth.rootKeyId}|dev-client|${cliEntry.memberX}` &&
+          r.serial === 1n,
+      ),
+    ).toBe(true);
+
+    snap = {
+      ...snap,
+      generation: 4n,
+      epoch: 2n,
+      members: new Set(["dev-server", "dev-client"]),
+      memberKeys: new Map([
+        ["dev-server", srvEntry.memberX],
+        ["dev-client", cliEntry.memberX],
+      ]),
+      rosterDigest: "d4",
+    };
+    await mgr.refreshNow();
+    expect(mgr.getAuthorizedLeafPems()).toHaveLength(1);
+
+    // 4. Epoch gap (gen 4 -> 6, epoch 2 -> 5, skipping gen 5) requires directory.minGeneration >= 6 -> fails closed
+    snap = {
+      ...snap,
+      generation: 6n,
+      epoch: 5n,
+      members: new Set(["dev-server"]),
+      memberKeys: new Map([["dev-server", srvEntry.memberX]]),
+      rosterDigest: "d5",
+    };
+    await mgr.refreshNow();
+    expect(mgr.isFrozen()).toBe(true);
+    expect(mgr.getUnavailableReason()).toBe(
+      "DIRECTORY_MIN_GENERATION_BELOW_EPOCH_GAP",
+    );
+
+    // 5. Self memberX mismatch records self removal tuple BEFORE rejecting with SELF_NOT_MEMBER
+    snap = {
+      ...snap,
+      generation: 7n,
+      epoch: 5n,
+      members: new Set(["dev-server"]),
+      memberKeys: new Map([["dev-server", "wrong-self-member-x"]]),
+      rosterDigest: "d6",
+    };
+    await mgr.refreshNow();
+    expect(mgr.isFrozen()).toBe(true);
+    expect(mgr.getUnavailableReason()).toBe("SELF_NOT_MEMBER");
+    expect(
+      recordedRemovals.some(
+        (r) =>
+          r.tupleKey === `${auth.rootKeyId}|dev-server|${srvEntry.memberX}` &&
+          r.serial === 1n,
+      ),
+    ).toBe(true);
+
+    // 6. Fresh manager merges persisted revokedTupleMinSerials and requiredDirectoryMinGeneration
+    const persistedSnap: GatewayMembershipSnapshot = {
+      root: auth.rootKeyId,
+      generation: 7n,
+      epoch: 5n,
+      members: new Set(["dev-server", "dev-client"]),
+      memberKeys: new Map([
+        ["dev-server", srvEntry.memberX],
+        ["dev-client", cliEntry.memberX],
+      ]),
+      rawRosterJws: "",
+      rosterDigest: "d7",
+      revokedTupleMinSerials: new Map([
+        [`${auth.rootKeyId}|dev-server|${srvEntry.memberX}`, 1n],
+      ]),
+      requiredDirectoryMinGeneration: 7n,
+    };
+    const mgr2 = new GatewayConnectionManager({
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      directory: verifiedDir,
+      selfDeviceId: "dev-server",
+      membership: {
+        readCurrent: () => Promise.resolve(persistedSnap),
+        onInvalidate: () => () => {},
+      },
+    });
+    await mgr2.refreshNow();
+    expect(mgr2.isFrozen()).toBe(true);
+    expect(mgr2.getUnavailableReason()).toBe("SELF_REENDORSEMENT_REQUIRED");
+    await mgr2.drainAndClose(50);
+
+    await mgr.drainAndClose(50);
+  });
+
+  it("GW-06: createRemoteWorkbenchConnector runs status and signed-roster preflight against local verified projection before callback", async () => {
+    const dir = await makeTempDir();
+    const auth = createTestAuthorityFixture();
+    const srvLeaf = createTestLeafIdentity({ deviceId: "dev-server" });
+    const cliLeaf = createTestLeafIdentity({ deviceId: "dev-client" });
+
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      minGeneration: 1,
+      members: [srvLeaf, cliLeaf],
+    });
+    const verifiedDir = verifyDirectoryEnvelope(dirRaw, {
+      directorySigningPublicKey: auth.directoryPublicKeyPem,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      expectedRoot: auth.rootKeyId,
+    });
+
+    await importGatewayIdentity({
+      alias: "cli-preflight",
+      deviceId: "dev-client",
+      keyPem: cliLeaf.keyPem,
+      leafDer: cliLeaf.certDer,
+      directoryJson: dirRaw,
+      directoryPublicKeyPem: auth.directoryPublicKeyPem,
+      expectedRoot: auth.rootKeyId,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      credentialsDir: dir,
+    });
+
+    let servedRosterGen = 2;
+    let servedAuthorityGen: number | null = null;
+    const servedRosterEpoch = 1;
+    let servedRosterMembers = ["dev-server", "dev-client"];
+    let servedRosterNull = false;
+    let servedMemberKeys: Record<string, string> | undefined;
+    let servedDeviceId = "dev-server";
+    let servedTrustUnavailable = false;
+    let servedShutdownFence = false;
+
+    const membership = createStubMembership(auth, ["dev-server", "dev-client"]);
+    const hostApi = {
+      host: {
+        status: () =>
+          Promise.resolve({
+            deviceId: servedDeviceId,
+            trustUnavailable: servedTrustUnavailable,
+            shutdownFence: servedShutdownFence,
+          }),
+      },
+      trust: {
+        inspect: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation: String(servedAuthorityGen ?? servedRosterGen),
+            epoch: String(servedRosterEpoch),
+            roster: servedRosterNull
+              ? null
+              : auth.signRoster({
+                  generation: servedRosterGen,
+                  epoch: servedRosterEpoch,
+                  members: servedRosterMembers,
+                  ...(servedMemberKeys ? { memberKeys: servedMemberKeys } : {}),
+                }),
+          }),
+      },
+    } as unknown as HostApi;
+
+    const server = await startGatewayServer({
+      hostApi,
+      membership: membership.source,
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      directory: verifiedDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+    });
+    activeServers.push(server);
+
+    const connector = createRemoteWorkbenchConnector({
+      credentialsDir: dir,
+      rootPublicKey: auth.rootPublicKey,
+    });
+    const descriptor = {
+      name: "srv",
+      origin: server.origin,
+      deviceId: "dev-server",
+      identityRef: "cli-preflight",
+    };
+
+    // 1. Valid gen=2 preflight succeeds and persists local projection
+    let callbackRan = 0;
+    await connector.connect(descriptor, "existing", () => {
+      callbackRan += 1;
+      return Promise.resolve("ok");
+    });
+    expect(callbackRan).toBe(1);
+
+    // 2. Rollback to gen=1 fails preflight BEFORE callback runs
+    servedRosterGen = 1;
+    await expect(
+      connector.connect(descriptor, "existing", () => {
+        callbackRan += 1;
+        return Promise.resolve("should-not-run");
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_ROLLBACK" });
+    expect(callbackRan).toBe(1);
+
+    // 3. Same-gen=2 divergence (different members) fails preflight BEFORE callback runs
+    servedRosterGen = 2;
+    servedRosterMembers = ["dev-server"];
+    await expect(
+      connector.connect(descriptor, "existing", () => {
+        callbackRan += 1;
+        return Promise.resolve("should-not-run");
+      }),
+    ).rejects.toThrow(RemoteError);
+    expect(callbackRan).toBe(1);
+
+    // 4. Status deviceId mismatch fails preflight BEFORE callback runs
+    servedRosterMembers = ["dev-server", "dev-client"];
+    servedDeviceId = "dev-impostor";
+    await expect(
+      connector.connect(descriptor, "existing", () => {
+        callbackRan += 1;
+        return Promise.resolve("should-not-run");
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_MISMATCH" });
+    expect(callbackRan).toBe(1);
+
+    // 5. Status trustUnavailable or shutdownFence fails preflight
+    servedDeviceId = "dev-server";
+    servedTrustUnavailable = true;
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE" });
+    servedTrustUnavailable = false;
+    servedShutdownFence = true;
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE" });
+    servedShutdownFence = false;
+
+    // 6. Missing signed roster, metadata/JWS mismatch, target memberX mismatch, self memberX mismatch
+    servedRosterNull = true;
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+    servedRosterNull = false;
+
+    servedAuthorityGen = 99;
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+    servedAuthorityGen = null;
+
+    servedMemberKeys = { "dev-server": "wrong-target-x" };
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    servedMemberKeys = { "dev-client": "wrong-self-x" };
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+    servedMemberKeys = undefined;
+
+    // 7. updateGatewayIdentityProjection rejects unknown alias, and root mismatch in local projection rejects preflight
+    await expect(
+      updateGatewayIdentityProjection({
+        alias: "nonexistent-alias",
+        projection: {
+          root: "other-root",
+          generation: "2",
+          epoch: "1",
+          rosterDigest: "d",
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_NOT_FOUND" });
+
+    await updateGatewayIdentityProjection({
+      alias: "cli-preflight",
+      projection: {
+        root: "other-root",
+        generation: "2",
+        epoch: "1",
+        rosterDigest: "d",
+      },
+      credentialsDir: dir,
+    });
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
+    expect(callbackRan).toBe(1);
+
+    // 5. Additional preflight fail-closed branches: trustUnavailable, root mismatch,
+    //    null roster, authority/roster gen mismatch, target/self missing, same-gen divergence
+    const { preflightRemoteHost } = await import("../src/client.js");
+    const validRosterGen2 = auth.signRoster({
+      generation: 2,
+      epoch: 1,
+      members: ["dev-server", "dev-client"],
+    });
+    const baseClient = {
+      hostStatus: () =>
+        Promise.resolve({
+          deviceId: "dev-server",
+          trustUnavailable: false,
+          shutdownFence: false,
+        }),
+      trustInspect: () =>
+        Promise.resolve({
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "1",
+          roster: validRosterGen2,
+        }),
+    };
+    const basePreflightOpts = {
+      client: baseClient as never,
+      directory: verifiedDir,
+      target: verifiedDir.membersByDeviceId.get("dev-server")!,
+      selfDeviceId: "dev-client",
+      localProjection: null,
+      rootPublicKey: auth.rootPublicKey,
+    };
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        client: {
+          ...baseClient,
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-server",
+              trustUnavailable: true,
+              shutdownFence: false,
+            }),
+        } as never,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        client: {
+          ...baseClient,
+          trustInspect: () =>
+            Promise.resolve({
+              root: "wrong-root",
+              generation: "2",
+              epoch: "1",
+              roster: validRosterGen2,
+            }),
+        } as never,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        client: {
+          ...baseClient,
+          trustInspect: () =>
+            Promise.resolve({
+              root: auth.rootKeyId,
+              generation: "2",
+              epoch: "1",
+              roster: null,
+            }),
+        } as never,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        client: {
+          ...baseClient,
+          trustInspect: () =>
+            Promise.resolve({
+              root: auth.rootKeyId,
+              generation: "99",
+              epoch: "1",
+              roster: validRosterGen2,
+            }),
+        } as never,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        directory: { ...verifiedDir, minGeneration: 5n },
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    const rosterNoTarget = auth.signRoster({
+      generation: 2,
+      epoch: 1,
+      members: ["dev-client"],
+    });
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        client: {
+          ...baseClient,
+          trustInspect: () =>
+            Promise.resolve({
+              root: auth.rootKeyId,
+              generation: "2",
+              epoch: "1",
+              roster: rosterNoTarget,
+            }),
+        } as never,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        localProjection: {
+          root: "other-root",
+          generation: "2",
+          epoch: "1",
+          rosterDigest: "abc",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        localProjection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "1",
+          rosterDigest: "different-digest",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+  });
+
+  it("GW-10: periodic fallback poll detects missed invalidation event and terminates active peer within <= 2s", async () => {
+    const dir = await makeTempDir();
+    const auth = createTestAuthorityFixture();
+    const srvLeaf = createTestLeafIdentity({ deviceId: "dev-server" });
+    const cliLeaf = createTestLeafIdentity({ deviceId: "dev-client" });
+
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      minGeneration: 1,
+      members: [srvLeaf, cliLeaf],
+    });
+    const verifiedDir = verifyDirectoryEnvelope(dirRaw, {
+      directorySigningPublicKey: auth.directoryPublicKeyPem,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      expectedRoot: auth.rootKeyId,
+    });
+    const memberKeys = new Map(
+      [...verifiedDir.membersByDeviceId.values()].map((m) => [
+        m.deviceId,
+        m.memberX,
+      ]),
+    );
+
+    await importGatewayIdentity({
+      alias: "cli-poll",
+      deviceId: "dev-client",
+      keyPem: cliLeaf.keyPem,
+      leafDer: cliLeaf.certDer,
+      directoryJson: dirRaw,
+      directoryPublicKeyPem: auth.directoryPublicKeyPem,
+      expectedRoot: auth.rootKeyId,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      credentialsDir: dir,
+    });
+
+    // Membership source that NEVER fires onInvalidate (simulates missed kernel event)
+    let members = new Set(["dev-server", "dev-client"]);
+    let generation = 1n;
+    let epoch = 1n;
+    const silentMembership: MembershipSource = {
+      readCurrent: () =>
+        Promise.resolve({
+          root: auth.rootKeyId,
+          generation,
+          epoch,
+          members: new Set(members),
+          memberKeys,
+          rawRosterJws: "",
+          rosterDigest: `gen-${generation.toString()}-${[...members].join(",")}`,
+        }),
+      onInvalidate: () => () => {},
+    };
+
+    const { api } = createStubHostApi();
+    const server = await startGatewayServer({
+      hostApi: api,
+      membership: silentMembership,
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      directory: verifiedDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+      fallbackPollIntervalMs: 250,
+    });
+    activeServers.push(server);
+
+    const conn = await connectRemoteHost({
+      descriptor: {
+        name: "srv",
+        origin: server.origin,
+        deviceId: "dev-server",
+        identityRef: "cli-poll",
+      },
+      credentialsDir: dir,
+    });
+
+    try {
+      const handle = await conn.client.openEvents({
+        topics: "*",
+        sessions: "*",
+      });
+      const iter = handle.bytes[Symbol.asyncIterator]();
+      const first = await iter.next();
+      expect(first.done).toBe(false);
+
+      // Silently revoke dev-client WITHOUT firing onInvalidate
+      const revokeStartMs = performance.now();
+      members = new Set(["dev-server"]);
+      generation = 2n;
+      epoch = 2n;
+
+      // Active SSE stream must be terminated by periodic fallback poll within GW-10 <= 2s
+      const ended = await Promise.race([
+        iter.next().then(
+          (r) => (r.done ? "done" : "more"),
+          () => "error",
+        ),
+        new Promise<string>((r) =>
+          setTimeout(() => {
+            r("timeout");
+          }, 2_000),
+        ),
+      ]);
+      const elapsedMs = performance.now() - revokeStartMs;
+      expect(ended).not.toBe("timeout");
+      expect(elapsedMs).toBeLessThanOrEqual(2_000);
+
+      await expect(conn.client.hostStatus()).rejects.toThrow();
     } finally {
       conn.close();
     }

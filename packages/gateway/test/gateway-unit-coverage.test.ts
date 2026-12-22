@@ -456,6 +456,18 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       expectedRoot: auth.rootKeyId,
     });
 
+    const dirMemberKeys = (vDir: typeof verifiedDir) =>
+      new Map(
+        [...vDir.membersByDeviceId.values()].map((m) => [
+          m.deviceId,
+          m.memberX,
+        ]),
+      );
+    const signedRoster1 = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-srv", "dev-cli"],
+    });
     const membership: MembershipSource = {
       readCurrent: () =>
         Promise.resolve({
@@ -463,11 +475,8 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           generation: 1n,
           epoch: 1n,
           members: new Set(["dev-srv", "dev-cli"]),
-          rawRosterJws: auth.signRoster({
-            generation: 1,
-            epoch: 1,
-            members: ["dev-srv", "dev-cli"],
-          }),
+          memberKeys: dirMemberKeys(verifiedDir),
+          rawRosterJws: signedRoster1,
           rosterDigest: "d",
         }),
       onInvalidate: () => () => {},
@@ -479,6 +488,17 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           Promise.resolve({
             deviceId: "dev-srv",
             stateDir: dir,
+            trustUnavailable: false,
+            shutdownFence: false,
+          }),
+      },
+      trust: {
+        inspect: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation: "1",
+            epoch: "1",
+            roster: signedRoster1,
           }),
       },
     } as unknown as HostApi;
@@ -1122,6 +1142,12 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       expectedRoot: auth.rootKeyId,
     });
 
+    const cliMemberKeys = new Map(
+      [...verifiedDir.membersByDeviceId.values()].map((m) => [
+        m.deviceId,
+        m.memberX,
+      ]),
+    );
     const membership: MembershipSource = {
       readCurrent() {
         return Promise.resolve({
@@ -1129,6 +1155,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           generation: 1n,
           epoch: 1n,
           members: new Set(["dev-cli"]),
+          memberKeys: cliMemberKeys,
           rosterDigest: "d1",
           rawRosterJws: "",
         });
@@ -1281,6 +1308,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       generation: 3n,
       epoch: 2n,
       members: new Set(["dev-cli"]),
+      memberKeys: cliMemberKeys,
       rosterDigest: "digest-gen3-a",
       rawRosterJws: "",
     };
@@ -1313,7 +1341,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     await mgrMono.refreshNow();
     expect(reasons.at(-1)).toBe("ROSTER_ROLLBACK_DETECTED");
 
-    // 3. Host self removed from roster -> SELF_NOT_MEMBER
+    // 3. Host self removed from roster -> SELF_NOT_MEMBER (records self tuple invalidation)
     dynamicSnap = {
       ...dynamicSnap,
       generation: 4n,
@@ -1323,7 +1351,87 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     };
     await mgrMono.refreshNow();
     expect(reasons.at(-1)).toBe("SELF_NOT_MEMBER");
+
+    const cliDirMemberX = verifiedDir.membersByDeviceId.get("dev-cli")!.memberX;
+    // 4. Self re-added at same directory serial -> SELF_REENDORSEMENT_REQUIRED
+    dynamicSnap = {
+      ...dynamicSnap,
+      generation: 5n,
+      epoch: 3n,
+      members: new Set(["dev-cli"]),
+      memberKeys: new Map([["dev-cli", cliDirMemberX]]),
+      rosterDigest: "digest-gen5-self-back",
+    };
+    await mgrMono.refreshNow();
+    expect(reasons.at(-1)).toBe("SELF_REENDORSEMENT_REQUIRED");
     await mgrMono.drainAndClose(50);
+
+    // 5. Epoch continuity gap (> +1) without covering directory.minGeneration -> DIRECTORY_MIN_GENERATION_BELOW_EPOCH_GAP
+    const gapReasons: (string | null)[] = [];
+    let gapSnap = {
+      root: auth.rootKeyId,
+      generation: 1n,
+      epoch: 1n,
+      members: new Set(["dev-cli"]),
+      memberKeys: new Map([["dev-cli", cliDirMemberX]]),
+      rosterDigest: "gap-g1",
+      rawRosterJws: "",
+    };
+    const mgrGap = new GatewayConnectionManager({
+      directory: verifiedDir,
+      identity: { keyPem: cliLeaf.keyPem, certPem: cliLeaf.certPem },
+      membership: {
+        readCurrent: () => Promise.resolve(gapSnap),
+        onInvalidate: () => () => {},
+      },
+      onAvailabilityChanged: (_ok, reason) => {
+        gapReasons.push(reason);
+      },
+    });
+    await mgrGap.refreshNow();
+    expect(gapReasons.at(-1)).toBeNull();
+    gapSnap = {
+      ...gapSnap,
+      generation: 5n,
+      epoch: 4n,
+      rosterDigest: "gap-g5",
+    };
+    await mgrGap.refreshNow();
+    expect(gapReasons.at(-1)).toBe("DIRECTORY_MIN_GENERATION_BELOW_EPOCH_GAP");
+    await mgrGap.drainAndClose(50);
+
+    // 6. Persisted revokedTupleMinSerials & requiredDirectoryMinGeneration from MembershipSource
+    const persistedReasons: (string | null)[] = [];
+    const mgrPersisted = new GatewayConnectionManager({
+      directory: verifiedDir,
+      identity: { keyPem: cliLeaf.keyPem, certPem: cliLeaf.certPem },
+      membership: {
+        readCurrent: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation: 2n,
+            epoch: 2n,
+            members: new Set(["dev-cli"]),
+            memberKeys: new Map([["dev-cli", cliDirMemberX]]),
+            revokedTupleMinSerials: new Map([
+              [
+                `${auth.rootKeyId}|dev-cli|${cliDirMemberX}`,
+                verifiedDir.serial,
+              ],
+            ]),
+            requiredDirectoryMinGeneration: 10n,
+            rosterDigest: "persisted-g2",
+            rawRosterJws: "",
+          }),
+        onInvalidate: () => () => {},
+      },
+      onAvailabilityChanged: (_ok, reason) => {
+        persistedReasons.push(reason);
+      },
+    });
+    await mgrPersisted.refreshNow();
+    expect(persistedReasons.at(-1)).toBe("SELF_REENDORSEMENT_REQUIRED");
+    await mgrPersisted.drainAndClose(50);
     await mgrLow.drainAndClose(50);
   });
 
@@ -1413,6 +1521,12 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           generation: 1n,
           epoch: 1n,
           members: new Set(["dev-srv", "dev-cli"]),
+          memberKeys: new Map(
+            [...verifiedDir.membersByDeviceId.values()].map((m) => [
+              m.deviceId,
+              m.memberX,
+            ]),
+          ),
           rosterDigest: "d1",
           rawRosterJws: "",
         });
@@ -1762,6 +1876,12 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     let currentMembers = new Set(["dev-1", "dev-2"]);
     let invalidateCb: (() => void) | null = null;
     let currentGen = 1n;
+    const dynMemberKeys = new Map(
+      [...verifiedDir.membersByDeviceId.values()].map((m) => [
+        m.deviceId,
+        m.memberX,
+      ]),
+    );
     const dynMembership: MembershipSource = {
       readCurrent() {
         return Promise.resolve({
@@ -1769,6 +1889,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           generation: currentGen,
           epoch: 1n,
           members: new Set(currentMembers),
+          memberKeys: dynMemberKeys,
           rosterDigest: [...currentMembers].join(","),
           rawRosterJws: "",
         });
@@ -1854,6 +1975,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
             generation: 1n,
             epoch: 1n,
             members: new Set(["dev-1", "dev-2"]),
+            memberKeys: dynMemberKeys,
             rosterDigest: "r",
             rawRosterJws: "",
           });
@@ -1921,6 +2043,17 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     });
 
     // connections.ts: connection / secureConnection limits, close cleanup, unauthorized peer, getters, stopped no-ops
+    const finalMemberKeys = new Map(
+      [...verifiedDir.membersByDeviceId.values()].map((m) => [
+        m.deviceId,
+        m.memberX,
+      ]),
+    );
+    const finalRoster1 = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-1", "dev-2"],
+    });
     const membership: MembershipSource = {
       readCurrent() {
         return Promise.resolve({
@@ -1928,8 +2061,9 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           generation: 1n,
           epoch: 1n,
           members: new Set(["dev-1", "dev-2"]),
+          memberKeys: finalMemberKeys,
           rosterDigest: "d1",
-          rawRosterJws: "",
+          rawRosterJws: finalRoster1,
         });
       },
       onInvalidate() {
@@ -2056,7 +2190,23 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       stateDir: dir,
       signal: new AbortController().signal,
       hostApi: {
-        host: { status: () => Promise.resolve({ deviceId: "dev-1" }) },
+        host: {
+          status: () =>
+            Promise.resolve({
+              deviceId: "dev-1",
+              trustUnavailable: false,
+              shutdownFence: false,
+            }),
+        },
+        trust: {
+          inspect: () =>
+            Promise.resolve({
+              root: auth.rootKeyId,
+              generation: "1",
+              epoch: "1",
+              roster: finalRoster1,
+            }),
+        },
       } as unknown as HostApi,
       membership,
       deviceId: "dev-1",
@@ -2136,6 +2286,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
             generation: mGen,
             epoch: 1n,
             members: new Set(mSet),
+            memberKeys: finalMemberKeys,
             rosterDigest: [...mSet].join(","),
             rawRosterJws: "",
           };

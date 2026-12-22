@@ -88,7 +88,8 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
 
 ### 2.3 `State` 层隔离与持久化
 
-1. **远端列表与全量列表分离**（[apps/cli/src/state.ts](../apps/cli/src/state.ts)）：
+1. **远端列表与全量列表分离**（历史路径
+   `apps/cli/src/state.ts`，0.3.0 已移除）：
    - `state.swarms()` 保持仅返回 SQLite `swarms` 表中的远端注册 Swarm，确保
      `swarmDaemon`、`updateAccountProfile`、`doctor`
      等遍历远端 Swarm 的逻辑天然跳过 `local`。
@@ -151,7 +152,7 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
   - 计算 `valueCid({ root })`，先 retain 根 CID，再调用
     `state.initLocalSwarmHead(...)`。若并发进程已率先初始化，则使用已落库的记录并清理本次多余 hold。
 
-### 2.5 读写与搜索路径（[apps/cli/src/swarm.ts](../apps/cli/src/swarm.ts)）
+### 2.5 读写与搜索路径（历史路径 `apps/cli/src/swarm.ts`，0.3.0 已移除）
 
 1. **HEAD 读取（`localHeader` / `swarmHeader`）**：
    - 当 `isLocalSwarm(configUrl)` 时，直接走本地分支：
@@ -208,7 +209,7 @@ SID（不封闭继承 DACL）；验证失败不修复父目录或覆盖原文件
      - `ipab swarm rm local`（已在 `State.removeSwarm` 层拦截）
      - Hub 远程管理操作（`swarm member set/rm`、`swarm request *`、`swarm authority update`）
 
-### 2.6 CLI 表现（[apps/cli/src/cli.ts](../apps/cli/src/cli.ts)）
+### 2.6 CLI 表现（[apps/cli/src/cli.ts](../../apps/cli/src/cli.ts)）
 
 - **`swarm list`**：
   - 始终包含 `local`（放在列表首位）；

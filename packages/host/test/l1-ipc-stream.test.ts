@@ -679,11 +679,14 @@ describe(
             }
           };
 
-          sock.on("error", (err) => {
+          sock.on("error", (err: NodeJS.ErrnoException) => {
             if (!frameComplete) {
               fail(err);
+              return;
             }
-            // Expected EPIPE/ECONNRESET only after full error frame was received.
+            if (err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+              throw err;
+            }
           });
           sock.on("data", onData);
           sock.once("end", onEnd);
@@ -900,9 +903,13 @@ describe(
             }
           };
 
-          sock.on("error", (err) => {
+          sock.on("error", (err: NodeJS.ErrnoException) => {
             if (!frameComplete) {
               fail(err);
+              return;
+            }
+            if (err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+              throw err;
             }
           });
           sock.on("data", onData);
@@ -1042,7 +1049,7 @@ describe(
                   "Content-Type: application/octet-stream\r\n" +
                   "Content-Length: 4096\r\n\r\n",
               );
-              sock.end(Buffer.alloc(4 * 1024, 0x63));
+              sock.end(Buffer.alloc(1024, 0x63));
             } else {
               sock.write(
                 "POST /upload HTTP/1.1\r\n" +
@@ -1058,7 +1065,7 @@ describe(
             expect(frame.statusCode).toBe(422);
             expect(closedAt - t0).toBeLessThan(500);
             if (scenario === "early-eof") {
-              expect(bytesRead).toBeLessThan(256 * 1024);
+              expect(bytesRead).toBeLessThan(4096);
             } else {
               expect(bytesRead).toBeGreaterThanOrEqual(256 * 1024);
               expect(bytesRead).toBeLessThanOrEqual(512 * 1024);

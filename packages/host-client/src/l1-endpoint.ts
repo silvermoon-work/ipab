@@ -1,12 +1,13 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import type { UnixEndpointOptions } from "./host-types.js";
-
-const execFileAsync = promisify(execFile);
+import {
+  ensureWindowsSecureDirectory,
+  verifyWindowsDirectoryAcl,
+} from "./l1-windows-acl.js";
 
 const WIN_KERNEL_PIPE_PATTERN =
   /^\\\\\.\\pipe\\ipab-([0-9a-f]{64})-([0-9a-f]{32})$/;
@@ -301,71 +302,6 @@ export function deriveL1Endpoint(
   };
 }
 
-const WIN_VERIFY_ACL_PS_BODY = `
-$item = Get-Item -LiteralPath $dir -Force
-if (-not $item.PSIsContainer) { throw "NOT_DIRECTORY" }
-if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
-$acl = Get-Acl -LiteralPath $dir
-$currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$ownerObj = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-if ($null -eq $ownerObj) { throw "OWNER_MISSING" }
-$ownerSid = $ownerObj.Value
-if ($ownerSid -ne $currentSid) { throw "OWNER_MISMATCH:$ownerSid" }
-$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-if ($null -eq $rules -or $rules.Count -eq 0) { throw "EMPTY_DACL" }
-$fullMask = [int][System.Security.AccessControl.FileSystemRights]::FullControl
-$bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-$hasValidCurrentFull = $false
-foreach ($rule in $rules) {
-  $sid = $rule.IdentityReference.Value
-  if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
-    throw "DENY_ACE:$sid"
-  }
-  if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
-    throw "UNEXPECTED_ACE_TYPE:$sid"
-  }
-  if ($sid -ne $currentSid) {
-    throw "OTHER_PRINCIPAL_ACE:$sid"
-  }
-  $rightsInt = [int]$rule.FileSystemRights
-  $hasFull = (($rightsInt -band $fullMask) -eq $fullMask)
-  $hasInherit = (($rule.InheritanceFlags -band $bothInherit) -eq $bothInherit)
-  $noSpecialProp = ($rule.PropagationFlags -eq [System.Security.AccessControl.PropagationFlags]::None)
-  if ($hasFull -and $hasInherit -and $noSpecialProp) {
-    $hasValidCurrentFull = $true
-  }
-}
-if (-not $hasValidCurrentFull) { throw "MISSING_OWNER_FULL_CONTROL" }
-`;
-
-function mapWindowsAclError(dirPath: string, err: unknown): L1EndpointError {
-  const stderr =
-    typeof err === "object" &&
-    err !== null &&
-    "stderr" in err &&
-    typeof (err as { stderr?: unknown }).stderr === "string"
-      ? (err as { stderr: string }).stderr
-      : err instanceof Error
-        ? err.message
-        : String(err);
-  if (stderr.includes("SYMLINK_REJECTED")) {
-    return new L1EndpointError(
-      "SYMLINK_REJECTED",
-      `Refusing reparse point / symlink directory: ${dirPath}`,
-    );
-  }
-  if (stderr.includes("NOT_DIRECTORY")) {
-    return new L1EndpointError(
-      "INSECURE_DIRECTORY",
-      `Expected a directory at ${dirPath}.`,
-    );
-  }
-  return new L1EndpointError(
-    "ACL_VIOLATION",
-    `Windows directory ACL check failed for ${dirPath}: ${stderr.trim()}`,
-  );
-}
-
 /**
  * Verify Windows directory ownership and DACL via PowerShell `Get-Acl`.
  * Rejects reparse points/symlinks, verifies owner equals the current user SID,
@@ -375,79 +311,13 @@ function mapWindowsAclError(dirPath: string, err: unknown): L1EndpointError {
 export async function defaultVerifyWindowsDirectoryAcl(
   dirPath: string,
 ): Promise<void> {
-  const psScript = `$ErrorActionPreference = 'Stop'\n$dir = $env:IPAB_L1_DIR\n${WIN_VERIFY_ACL_PS_BODY}`;
-  try {
-    await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      {
-        windowsHide: true,
-        env: { ...process.env, IPAB_L1_DIR: dirPath },
-      },
-    );
-  } catch (err) {
-    throw mapWindowsAclError(dirPath, err);
-  }
+  await verifyWindowsDirectoryAcl(dirPath);
 }
 
 async function defaultEnsureWindowsSecureDirectory(
   dirPath: string,
 ): Promise<void> {
-  const psScript = `
-$ErrorActionPreference = 'Stop'
-$dir = $env:IPAB_L1_DIR
-$currentSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$existingTarget = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-if ($null -eq $existingTarget) {
-  $toCreate = New-Object System.Collections.Generic.List[string]
-  $cursor = $dir
-  while ($cursor -and $null -eq (Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue)) {
-    $toCreate.Add($cursor)
-    $parent = Split-Path -Parent $cursor
-    if (-not $parent -or $parent -eq $cursor) { break }
-    $cursor = $parent
-  }
-  $anchorItem = if ($cursor) { Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue } else { $null }
-  if ($null -eq $anchorItem) { throw "MISSING_ROOT_ANCHOR" }
-  if (-not $anchorItem.PSIsContainer) { throw "NOT_DIRECTORY" }
-  if ($anchorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
-  $sec = New-Object System.Security.AccessControl.DirectorySecurity
-  $sec.SetOwner($currentSidObj)
-  $sec.SetAccessRuleProtection($true, $false)
-  $bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-    $currentSidObj,
-    [System.Security.AccessControl.FileSystemRights]::FullControl,
-    $bothInherit,
-    [System.Security.AccessControl.PropagationFlags]::None,
-    [System.Security.AccessControl.AccessControlType]::Allow
-  )
-  $sec.AddAccessRule($rule)
-  for ($i = $toCreate.Count - 1; $i -ge 0; $i--) {
-    $seg = $toCreate[$i]
-    $segItem = Get-Item -LiteralPath $seg -Force -ErrorAction SilentlyContinue
-    if ($null -ne $segItem) {
-      if (-not $segItem.PSIsContainer) { throw "NOT_DIRECTORY" }
-      if ($segItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
-      continue
-    }
-    [void][System.IO.Directory]::CreateDirectory($seg, $sec)
-  }
-}
-${WIN_VERIFY_ACL_PS_BODY}
-`;
-  try {
-    await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      {
-        windowsHide: true,
-        env: { ...process.env, IPAB_L1_DIR: dirPath },
-      },
-    );
-  } catch (err) {
-    throw mapWindowsAclError(dirPath, err);
-  }
+  await ensureWindowsSecureDirectory(dirPath);
 }
 
 /**

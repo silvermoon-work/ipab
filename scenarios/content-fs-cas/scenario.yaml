@@ -10,6 +10,6 @@ platforms:
   - win32
 budgets:
   prepare: 15000
-  run: 120000
-  verify: 60000
+  run: 45000
+  verify: 20000
   cleanup: 15000

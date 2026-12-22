@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import {
+  access,
   chmod,
   mkdir,
   mkdtemp,
@@ -24,6 +25,7 @@ import {
   L1EndpointError,
   resolveKernelStateDir,
 } from "../src/index.js";
+import { ensureWindowsSecureDirectorySegments } from "../src/l1-windows-acl.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -440,5 +442,93 @@ describe(
         await rm(base, { recursive: true, force: true });
       }
     });
+
+    it(
+      "verifies intermediate directory owner/DACL level-by-level including concurrent existence on Windows",
+      { timeout: 30_000 },
+      async () => {
+        if (process.platform !== "win32") return;
+        const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-mid-"));
+        try {
+          // Multi-level creation: every intermediate segment has verified exclusive current-user ACL
+          const multiLvl1 = path.join(base, "multi-lvl1");
+          const multiLvl2 = path.join(multiLvl1, "lvl2");
+          const multiLeaf = path.join(multiLvl2, "state");
+          await expect(ensureSecureDirectory(multiLeaf)).resolves.toBe(
+            multiLeaf,
+          );
+          await expect(
+            defaultVerifyWindowsDirectoryAcl(multiLvl1),
+          ).resolves.toBeUndefined();
+          await expect(
+            defaultVerifyWindowsDirectoryAcl(multiLvl2),
+          ).resolves.toBeUndefined();
+          await expect(
+            defaultVerifyWindowsDirectoryAcl(multiLeaf),
+          ).resolves.toBeUndefined();
+
+          // Concurrent-existence: insecure intermediate segment fails closed BEFORE descending
+          const raceBadMid = path.join(base, "race-bad-mid");
+          const raceBadChild = path.join(raceBadMid, "state");
+          await mkdir(raceBadMid);
+          const raceBadSddlBefore = await getWindowsSddl(raceBadMid);
+          await expect(
+            ensureWindowsSecureDirectorySegments(
+              base,
+              [raceBadMid, raceBadChild],
+              raceBadChild,
+            ),
+          ).rejects.toMatchObject({ code: "ACL_VIOLATION" });
+          expect(await getWindowsSddl(raceBadMid)).toBe(raceBadSddlBefore);
+          await expect(access(raceBadChild)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+
+          // Concurrent-existence: intermediate junction fails closed BEFORE descending
+          const raceLinkMid = path.join(base, "race-link-mid");
+          const raceLinkChild = path.join(raceLinkMid, "state");
+          await symlink(multiLeaf, raceLinkMid, "junction");
+          await expect(
+            ensureWindowsSecureDirectorySegments(
+              base,
+              [raceLinkMid, raceLinkChild],
+              raceLinkChild,
+            ),
+          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+          await expect(access(raceLinkChild)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+
+          // Concurrent-existence: intermediate file fails closed BEFORE descending
+          const raceFileMid = path.join(base, "race-file-mid");
+          const raceFileChild = path.join(raceFileMid, "state");
+          await writeFile(raceFileMid, "not-a-dir");
+          await expect(
+            ensureWindowsSecureDirectorySegments(
+              base,
+              [raceFileMid, raceFileChild],
+              raceFileChild,
+            ),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+          // Concurrent-existence: valid secure intermediate segment succeeds and creates child
+          const raceGoodMid = path.join(base, "race-good-mid");
+          const raceGoodChild = path.join(raceGoodMid, "state");
+          await ensureSecureDirectory(raceGoodMid);
+          await expect(
+            ensureWindowsSecureDirectorySegments(
+              base,
+              [raceGoodMid, raceGoodChild],
+              raceGoodChild,
+            ),
+          ).resolves.toBeUndefined();
+          await expect(
+            defaultVerifyWindowsDirectoryAcl(raceGoodChild),
+          ).resolves.toBeUndefined();
+        } finally {
+          await rm(base, { recursive: true, force: true });
+        }
+      },
+    );
   },
 );

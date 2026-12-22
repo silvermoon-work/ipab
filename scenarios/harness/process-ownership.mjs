@@ -257,7 +257,7 @@ export function createProcessOwnership({
           cwd: rootDir,
           env,
           cliBinPath,
-          timeoutMs: 3_000,
+          timeoutMs: process.platform === "win32" ? 10_000 : 3_000,
         },
       );
       if (statusRes.timedOut) {
@@ -335,7 +335,10 @@ export function createProcessOwnership({
               cwd: rootDir,
               env,
               cliBinPath,
-              timeoutMs: Math.min(5_000, timeoutMs),
+              timeoutMs: Math.min(
+                process.platform === "win32" ? 10_000 : 5_000,
+                timeoutMs,
+              ),
             },
           );
           hostStopExitCode = stopRes.exitCode;
@@ -386,8 +389,18 @@ export function createProcessOwnership({
     }
 
     // 5. Verify zero residual processes among tracked/discovered PIDs.
+    // Skip ChildProcess instances already reaped by Node (exitCode/signalCode set)
+    // to avoid false positives from aggressive OS PID reuse on Windows.
     const residualPids = [];
     for (const [pid, label] of trackedPids.entries()) {
+      const childEntry = trackedChildren.get(pid);
+      if (
+        childEntry &&
+        (childEntry.child.exitCode !== null ||
+          childEntry.child.signalCode !== null)
+      ) {
+        continue;
+      }
       if (isPidAliveFn(pid)) {
         residualPids.push({ pid, label });
       }

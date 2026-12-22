@@ -1,6 +1,6 @@
 {
   "name": "@ipab/app-protocol",
-  "version": "0.2.0-rc.0",
+  "version": "0.3.0-rc.0",
   "private": false,
   "description": "Zero-dependency Kernel ABI 1.0.0 child-process stdin/stdout protocol types, constants, codecs and validators.",
   "keywords": [

@@ -1,5 +1,10 @@
 # Swarm State Bundle, templates, skills and registry
 
+> **历史归档提示（0.3.0）**：本文档描述的前代 `swarmRootSchema` 四路径硬编码
+> （含 `ipab/templates/*`、`ipab/skills/*`）及 `@ipab/bundle/swarm-state` 已在
+> 0.3.0 移除，由 L0 `ipab-kernel` 单机单树内容面取代。仅供历史溯源参考，**不代表
+> 当前 0.3.0 实现契约**。
+
 Swarm Names are the only mutable naming authority. Names are flat paths: `ipab`
 and `ipab/templates/node` coexist; neither is a directory lookup. New Swarms
 have no bootstrap Name: their State CID is an ordinary UnixFS Content Bundle
@@ -10,7 +15,7 @@ configuration. There is no recursive Meta lookup, external prefix URI or
 cross-Swarm prefix.
 
 > Historical note: the former built-in Swarm Explorer app has been retired
-> (archived design: [Swarm Explorer](archive/swarm-explorer.md)).
+> (archived design: [Swarm Explorer](swarm-explorer.md)).
 
 ## Exact State Bundle type
 

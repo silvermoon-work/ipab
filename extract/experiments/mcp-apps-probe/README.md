@@ -28,7 +28,9 @@ Desktop、Cursor 及本地浏览器**中实测 **MCP Apps（`io.modelcontextprot
     "mcp-apps-probe": {
       "type": "stdio",
       "command": "node",
-      "args": ["<path-to-ipab-repo>/experiments/mcp-apps-probe/server.mjs"]
+      "args": [
+        "<path-to-ipab-repo>/extract/experiments/mcp-apps-probe/server.mjs"
+      ]
     }
   }
 }
@@ -63,7 +65,9 @@ Desktop、Cursor 及本地浏览器**中实测 **MCP Apps（`io.modelcontextprot
   "mcpServers": {
     "mcp-apps-probe": {
       "command": "node",
-      "args": ["<path-to-ipab-repo>/experiments/mcp-apps-probe/server.mjs"]
+      "args": [
+        "<path-to-ipab-repo>/extract/experiments/mcp-apps-probe/server.mjs"
+      ]
     }
   }
 }
@@ -79,7 +83,7 @@ Desktop、Cursor 及本地浏览器**中实测 **MCP Apps（`io.modelcontextprot
 直接启动内置仿真宿主：
 
 ```bash
-node experiments/mcp-apps-probe/server.mjs --http 3947
+node extract/experiments/mcp-apps-probe/server.mjs --http 3947
 ```
 
 在浏览器打开

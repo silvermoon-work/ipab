@@ -1,5 +1,9 @@
 # Built-in Local Swarm Technical Design
 
+> **历史归档提示（0.3.0）**：本文档记录的是前代内置单机 Local Swarm 与旧版 TS
+> 回环 Daemon 的设计实现，已被 0.3.0 **L0 `ipab-kernel` + 零 TCP L1 本地宿主壳**
+> 取代。仅供历史溯源参考，**不代表当前 0.3.0 实现契约**。
+
 ## 当前 CLI 写入语义
 
 `fs set PATH CID` 直接绑定已有 CID；互斥的 `fs set PATH --source SOURCE` 显式

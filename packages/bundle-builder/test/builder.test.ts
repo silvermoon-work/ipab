@@ -350,7 +350,7 @@ describe("deterministic bounded UnixFS CAR construction", () => {
     "builds the Agent Skill example with its complete type and unchanged Markdown resources",
     { tags: ["release-e2e"] },
     async () => {
-      const directory = resolve("../../examples/agent-skill");
+      const directory = resolve("../../extract/examples/agent-skill");
       const manifest = parseBundleManifest(
         await readFile(join(directory, ".bundle.yaml")),
       );

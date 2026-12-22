@@ -154,7 +154,8 @@ App／Template 的准确类型 alias 仍用于类型检查，不是可运行 Bun
 不在用户 SQLite 伪造 Store owner，也不联网确认 Kubo pin。
 SOURCE 与 JSON `builtin:true` 区分其来源；保留 builtin 命名空间，
 add/delete/rename 均拒绝修改。普通用户 pin 的 retain／恢复规则不变。
-Meta、模板与单一 Names 注册表契约见 [Swarm Meta](swarm-meta.md)。
+Meta、模板与单一 Names 注册表契约见
+[Swarm Meta（已归档）](archive/swarm-meta.md)。
 
 <a id="node-app-profile"></a>
 

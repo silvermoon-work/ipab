@@ -632,9 +632,13 @@ export async function scaffoldFiles(
   const ensure = async (path: string) => {
     const first = await mkdir(path, { recursive: true });
     if (first) {
-      let current = first;
+      let current = first.startsWith("\\\\?\\UNC\\")
+        ? `\\\\${first.slice(8)}`
+        : first.startsWith("\\\\?\\")
+          ? first.slice(4)
+          : first;
       createdDirectories.push(current);
-      for (const part of relative(first, path).split(sep).filter(Boolean)) {
+      for (const part of relative(current, path).split(sep).filter(Boolean)) {
         current = join(current, part);
         createdDirectories.push(current);
       }

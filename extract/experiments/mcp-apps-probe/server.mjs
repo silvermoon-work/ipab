@@ -3,8 +3,8 @@
  * Zero-dependency MCP Apps Capability Probe & Benchmark Server.
  *
  * Usage:
- *   node experiments/mcp-apps-probe/server.mjs              # stdio MCP server (for VS Code / Claude Desktop)
- *   node experiments/mcp-apps-probe/server.mjs --http 3947  # Streamable HTTP (/mcp) + Multi-Host CSP Simulator (/)
+ *   node extract/experiments/mcp-apps-probe/server.mjs              # stdio MCP server (for VS Code / Claude Desktop)
+ *   node extract/experiments/mcp-apps-probe/server.mjs --http 3947  # Streamable HTTP (/mcp) + Multi-Host CSP Simulator (/)
  */
 
 import http from "node:http";

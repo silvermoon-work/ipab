@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import {
   HostApiError,
   isHostFailureError,
@@ -183,6 +184,14 @@ export function attachDisconnectAbort(
 const MAX_EARLY_REJECT_DRAIN_BYTES = 256 * 1024;
 const EARLY_REJECT_CLOSE_GRACE_MS = 1_000;
 
+const earlyClosingSockets = new WeakSet<Socket>();
+
+export function isEarlyClosingSocket(
+  socket: Socket | null | undefined,
+): boolean {
+  return socket != null && earlyClosingSockets.has(socket);
+}
+
 function writeJsonAndClose(
   res: ServerResponse,
   statusCode: number,
@@ -210,51 +219,103 @@ function writeJsonAndClose(
   }
 
   // Early rejection while the client is still writing its request body:
-  // pause reading, prevent Node's resOnFinish from immediately calling
-  // socket.destroy() (which triggers EPIPE on UDS/Named Pipe before the client
-  // reads the error response), half-close the server->client write side once
-  // flushed, and release the socket boundedly on peer EOF or drain cap.
-  req.pause();
-  res.shouldKeepAlive = true;
-  res.writeHead(statusCode, {
-    "Content-Type": MEDIA_TYPE_JSON,
-    "Content-Length": String(data.length),
-    ...extraHeaders,
-  });
-  res.end(data, () => {
-    if (socket.destroyed) return;
-    socket.end();
-    if (req.complete || req.readableEnded || socket.readableEnded) {
+  // establish bounded consumption BEFORE res.end() so Node's resOnFinish does
+  // not call req._dump() or immediately destroy the socket before the client
+  // reads the error response. Do not call socket.end() (half-close on Windows
+  // named pipes can abort the read side prematurely); instead, the complete
+  // HTTP frame signals response completion and bounded socket.destroy() closes
+  // the connection.
+  earlyClosingSockets.add(socket);
+
+  let flushed = false;
+  let stopRequested = false;
+  let settled = false;
+  let drained = 0;
+
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    req.off("data", onData);
+    req.off("end", onInputEnd);
+    req.off("aborted", cleanup);
+    req.off("error", cleanup);
+    socket.off("end", onInputEnd);
+    socket.off("error", cleanup);
+    socket.off("close", cleanup);
+    earlyClosingSockets.delete(socket);
+    if (!socket.destroyed) {
       socket.destroy();
-      return;
     }
-    let drained = 0;
-    const finish = () => {
-      clearTimeout(timer);
-      req.off("data", onData);
-      req.off("end", finish);
-      socket.off("end", finish);
-      socket.off("error", finish);
-      socket.off("close", finish);
-      if (!socket.destroyed) {
-        socket.destroy();
-      }
-    };
-    const onData = (chunk: Buffer) => {
-      drained += chunk.length;
-      if (drained >= MAX_EARLY_REJECT_DRAIN_BYTES) {
-        finish();
-      }
-    };
-    const timer = setTimeout(finish, EARLY_REJECT_CLOSE_GRACE_MS);
-    timer.unref();
-    req.on("data", onData);
-    req.once("end", finish);
-    socket.once("end", finish);
-    socket.once("error", finish);
-    socket.once("close", finish);
+  };
+
+  const requestStop = () => {
+    if (settled || stopRequested) return;
+    stopRequested = true;
+    req.off("data", onData);
+    req.pause();
+    socket.pause();
+    if (flushed) {
+      cleanup();
+    }
+  };
+
+  const onData = (chunk: Buffer | string) => {
+    if (settled || stopRequested) return;
+    drained +=
+      typeof chunk === "string"
+        ? Buffer.byteLength(chunk, "utf8")
+        : chunk.length;
+    if (drained >= MAX_EARLY_REJECT_DRAIN_BYTES) {
+      requestStop();
+    }
+  };
+
+  const onInputEnd = () => {
+    requestStop();
+  };
+
+  const timer = setTimeout(cleanup, EARLY_REJECT_CLOSE_GRACE_MS);
+  timer.unref();
+
+  req.on("data", onData);
+  req.once("end", onInputEnd);
+  req.once("aborted", cleanup);
+  req.once("error", cleanup);
+  socket.once("end", onInputEnd);
+  socket.once("error", cleanup);
+  socket.once("close", cleanup);
+
+  if (req.readableEnded || socket.readableEnded) {
+    requestStop();
+  } else {
     req.resume();
-  });
+  }
+
+  try {
+    res.shouldKeepAlive = true;
+    res.writeHead(statusCode, {
+      "Content-Type": MEDIA_TYPE_JSON,
+      "Content-Length": String(data.length),
+      ...extraHeaders,
+    });
+    res.end(data, () => {
+      if (settled) return;
+      flushed = true;
+      if (
+        stopRequested ||
+        socket.destroyed ||
+        req.complete ||
+        req.readableEnded ||
+        socket.readableEnded
+      ) {
+        cleanup();
+      }
+    });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }
 
 export function sendJson(

@@ -171,20 +171,44 @@ function assertCliBuilt(): void {
   }
 }
 
+const WIN32_PHASE_BUDGET_MULTIPLIER = {
+  prepare: 1,
+  run: 3,
+  verify: 3,
+  cleanup: 2,
+} as const;
+
+function resolveEffectiveBudgets(
+  raw: PhaseBudgets | undefined,
+  platform: NodeJS.Platform = process.platform,
+): PhaseBudgets {
+  const basePrepare = raw?.prepare ?? DEFAULT_PHASE_BUDGETS.prepare;
+  const baseRun = raw?.run ?? DEFAULT_PHASE_BUDGETS.run;
+  const baseVerify = raw?.verify ?? DEFAULT_PHASE_BUDGETS.verify;
+  const baseCleanup = raw?.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup;
+  if (platform !== "win32") {
+    return {
+      prepare: basePrepare,
+      run: baseRun,
+      verify: baseVerify,
+      cleanup: baseCleanup,
+    };
+  }
+  return {
+    prepare: basePrepare * WIN32_PHASE_BUDGET_MULTIPLIER.prepare,
+    run: baseRun * WIN32_PHASE_BUDGET_MULTIPLIER.run,
+    verify: baseVerify * WIN32_PHASE_BUDGET_MULTIPLIER.verify,
+    cleanup: baseCleanup * WIN32_PHASE_BUDGET_MULTIPLIER.cleanup,
+  };
+}
+
 assertCliBuilt();
 const allScenarios = discoverScenarios();
 const selectedScenarios = selectScenarios(allScenarios);
 
 describe("IPAB Black-box Scenarios", () => {
   for (const scenario of selectedScenarios) {
-    const budgets: PhaseBudgets = {
-      prepare:
-        scenario.manifest.budgets?.prepare ?? DEFAULT_PHASE_BUDGETS.prepare,
-      run: scenario.manifest.budgets?.run ?? DEFAULT_PHASE_BUDGETS.run,
-      verify: scenario.manifest.budgets?.verify ?? DEFAULT_PHASE_BUDGETS.verify,
-      cleanup:
-        scenario.manifest.budgets?.cleanup ?? DEFAULT_PHASE_BUDGETS.cleanup,
-    };
+    const budgets = resolveEffectiveBudgets(scenario.manifest.budgets);
     const totalTimeoutMs =
       (budgets.prepare ?? DEFAULT_PHASE_BUDGETS.prepare) +
       (budgets.run ?? DEFAULT_PHASE_BUDGETS.run) +

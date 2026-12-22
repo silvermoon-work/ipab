@@ -503,9 +503,7 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       process.chdir(lpDir);
       expect(await prepareCliAppReference("my-app")).toEqual({
         app: "my-app",
-        appLocalFallbackPath: await import("node:fs/promises").then((m) =>
-          m.realpath(bareDir),
-        ),
+        appLocalFallbackPath: path.resolve("my-app"),
       });
       expect(await resolveLocalPathIfPresent("my-swarm:entry")).toBe(
         "my-swarm:entry",

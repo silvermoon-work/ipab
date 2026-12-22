@@ -58,17 +58,36 @@
 
 ## 1. 仓库边界与 6 包交付清单
 
-本仓（`silvermoon-work/ipab`）为 IPAB 核心内核与宿主仓，workspace 为
-`apps/*` 与 `packages/*`，交付 **6 个公开 npm 包**（根包保持 `private: true`）：
+本仓（`silvermoon-work/ipab`）严格定位为 **L1 Host
+Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
+及未来可选 Gateway）**，workspace 为 `apps/*` 与 `packages/*`，0.3.0 阶段交付
+**6 个公开 npm 包**（根包保持 `private: true`）：
 
-| 目录                      | 包名                   | 角色                                                                          |
-| ------------------------- | ---------------------- | ----------------------------------------------------------------------------- |
-| `packages/app-protocol`   | `@ipab/app-protocol`   | Layer 0 权威 App ABI/IPC 契约与唯一 `IpabAbiError`（零运行期依赖）            |
-| `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG         |
-| `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器                                  |
-| `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具        |
-| `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选 Gateway 槽 |
-| `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，零 `@ipab/kernel` 直接依赖）                 |
+**长期协议与仓库分工原则（协议跟随能力提供方）**：
+
+- **子进程传输 ABI 归
+  `ipab-kernel`**：L0 内核（`ipab-kernel@0.3.0`）仅提供透明 NDJSON 子进程传输通道，其传输 ABI 由
+  `ipab-kernel` 定义并演进；
+- **上层宿主与 App 协议归本仓（Host）**：当前 Host
+  API（`packages/host-client/src/host-api.ts`）以及未来若 Host 提供 Open /
+  MCP 等上层 App 协议能力，相关协议定义均归属本仓；
+- **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
+  负责承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
+
+| 分类                    | 目录                      | 包名                   | 角色与 0.3.0 后去向                                                                                                                                                                        |
+| ----------------------- | ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **L1 核心（长期留仓）** | `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选 Gateway 槽                                                                                                              |
+| **L1 核心（长期留仓）** | `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                     |
+| **L1 核心（长期留仓）** | `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，零 `@ipab/kernel` 直接依赖）                                                                                                                              |
+| **0.3.0 暂留待抽离**    | `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                    |
+| **0.3.0 暂留待抽离**    | `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                             |
+| **0.3.0 暂留待退役**    | `packages/app-protocol`   | `@ipab/app-protocol`   | 旧版 Daemon ↔ App ABI v1 兼容契约（零运行期依赖；既非当前 Host API 亦非当前 Kernel 子进程 ABI，主仓内已无服务端实现与直接调用）；0.3.0 后确认下游兼容性后直接退役（**不迁往 `ipab-sdk`**） |
+
+- **非 npm 待抽离资产暂存区（`extract/`）**：原根级 `templates/*`（→
+  `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与
+  `experiments/mcp-apps-probe`（→ `ipab-testlab`）已统一迁入
+  [`extract/`](../extract/README.md)；该目录**不是** pnpm
+  workspace 成员，也不随主仓 npm 发布。
 
 跨仓与离线构建边界：
 
@@ -128,14 +147,15 @@
 
 - 原子 JSON 写入、新锁文件与下载暂存文件在 Windows 上通过独占创建继承已验证父目录
   ACL，避免每次写入启动 PowerShell 重写单文件 ACL。接受继承前必须验证父目录属主与
-  当前账号独占的可继承 FullControl；失败不缓存也不隐式修复，进程生命周期内缓存
-  成功结果并在设备/inode/创建时间变化时重验。POSIX 保留逐文件 mode/owner 保护。
+  当前账号独占的可继承 FullControl；不合规的既有目录直接拒绝且不隐式修复，当前验证器
+  不做进程内成功或失败缓存。POSIX 保留逐文件 mode/owner 保护。
 - 保留以下必要边界（原 `packages/hub-protocol/src/node/protected-files.ts`
   已随 `@ipab/hub-protocol` 退役）：
-  - `apps/cli/src/l1-endpoint.ts`：Windows 状态目录属主与可继承 DACL 校验及
+  - `packages/host/src/l1-endpoint.ts` 与
+    `packages/host-client/src/l1-endpoint.ts`：Windows 状态目录属主与可继承 DACL 校验及
     工作台独占锁（非每次 SQL 或宿主机维护 tick 钩子）。日常子命令按需读写，
     不把每条命令变成全目录诊断。
-  - `apps/cli/src/l1-os-service.ts`：仅生成确定性、无副作用的 OS 托管描述文本
+  - `packages/host/src/l1-os-service.ts`：仅生成确定性、无副作用的 OS 托管描述文本
     （含 Windows SCM `New-Service` / `sc.exe failure` 命令示例），不启动进程。
   - Windows ACL 测试夹具保持真实系统检查并隐藏控制台窗口，不用跨平台 mock 替代。
 
@@ -146,7 +166,7 @@
   [schedule.json](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)，
   最高稳定 LTS Lithium，v26 支持至 2029-04-30）。升级 `.node-version` 前必须
   重新获取 1 小时内的新鲜官方证据。
-- **消费者最低 Node**：根 `package.json` 与全部 4 个代码包的 `engines.node`
+- **消费者最低 Node**：根 `package.json` 与全部 6 个代码包的 `engines.node`
   统一为 `>=22.20.0`；不得未经授权自动提高消费者最低版本。
 - **pnpm 与依赖管理**：使用根 `packageManager`（`pnpm@12.29.0`）；共享第三方
   依赖放入 `pnpm-workspace.yaml` 的 `catalog`，内部跨包依赖使用 `workspace:*`；
@@ -177,11 +197,11 @@
      `typecheck`、全仓 `lint` 与成员
      `test-ci`（`--tags-filter "(unit or mock) and !release-e2e"`），
      不执行耗时 E2E 或生成部分覆盖率。
-   - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 4 包隔离
+   - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 6 包隔离
      安装 smoke 由 `pnpm check-release` 及远端 `release-validation.yaml`
      强制执行。
    - `scripts/package-smoke.mjs` 仅通过公开包导出（`exports`）与已安装二进制
-     入口验证全部 4 包（禁止绕过 `exports` 导入包内私有 `dist/*` 文件）。
+     入口验证全部 6 包（禁止绕过 `exports` 导入包内私有 `dist/*` 文件）。
 
 ## 6. 工程门禁与测试纪律
 
@@ -190,8 +210,10 @@
   `test`、`test-ci`、`test-coverage`、`lint-package`），不含已退役 Kubo 变量或
   零包死任务；`.gitattributes` 统一文本文件 LF。
 - **0.3.0 测试基线与演进范围**：
-  - 0.3.0 测试体系演进与覆盖率基线聚焦 **目标保留四包**：`@ipab/app-protocol`、
-    `@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/cli`。
+  - 0.3.0 测试体系演进与覆盖率基线覆盖
+    **全部 6 个交付包**：L1 宿主与访问层核心包
+    （`@ipab/host`、`@ipab/host-client`、`@ipab/cli`）以及 0.3.0 暂留非核心包
+    （`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/app-protocol`）。
   - TS `@ipab/ipfs-store` 与 `@ipab/hub`、`@ipab/hub-protocol` 已退出主仓源码与
     0.3.0 发布（Hub 行为保护与维护留在 `release/0.2.0` 分支），不为这三包保留
     或补建测试基线。
@@ -246,10 +268,10 @@
   分支对准确提交 SHA 手动触发三环境（默认 Node、`22.20.0`、`24.11.1`）× 三分组
   （`static`、`cli`、`workspace`）完整验证（显式拒绝 `main` 及其他非发布分支），
   核对 `inputs.sha === GITHUB_SHA === HEAD` 及 `origin/${GITHUB_REF_NAME}` 祖先
-  关系，覆盖四项 90% 覆盖率、全部 E2E 与 4 包安装 smoke，9 项全部成功才产生
+  关系，覆盖四项 90% 覆盖率、全部 E2E 与 6 包安装 smoke，9 项全部成功才产生
   `Release verification (v2)`；日常 `CI verification (v2)` 与旧
   `Release verification (v1)` 不是完整发布证据。
-- **单包 npm 发布（`publish-npm.yaml`）**：全部 4 个交付包均配置
+- **单包 npm 发布（`publish-npm.yaml`）**：全部 6 个交付包均配置
   `deliverable.yaml`（`type: npm`）与
   `prepublishOnly: node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml`
   （共享门禁实现位于 `scripts/lib/publish-gate.mjs`，单元测试位于

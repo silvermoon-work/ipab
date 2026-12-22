@@ -331,7 +331,7 @@ ipab template render ipab://work/templates/custom custom-app --param enabled=tru
 不是运行时 builtin lookup 或 fallback。目录、自足单根 CAR、可用准确 CID
 无需 Swarm；IPAB URI 沿用显式域优先规则。
 缺失／无效 Meta 对依赖操作报错，升级不自动改写已有 Swarm。
-准确 Meta 类型与安全迁移见 [Swarm Meta](swarm-meta.md)。
+准确 Meta 类型与安全迁移见 [Swarm Meta（已归档）](archive/swarm-meta.md)。
 init 从不执行 hooks、安装依赖、构建、运行 App 或自动 pin。
 成功 JSON 的 `templateCid` 是所选模板的准确内容 CID，kind 为 `project-init`。
 不返回生成内容的 `schemaCid`：通用模板的输出不一定是 App 或 Bundle。
@@ -396,10 +396,11 @@ date 及任意自定义 JavaScript filter 不支持。未带后缀的普通文�
 1 MiB 分配与累计输出，以及 1 秒渲染时间；定期让出事件循环检查取消，
 失败或取消不留下已创建项目文件。
 
-模板源码分别位于 [templates/node](../templates/node)、
-[templates/web-app](../templates/web-app)、
-[templates/mcp-app](../templates/mcp-app) 和
-[templates/open-app](../templates/open-app)。`web-app` 是真实 Liquid Template
+模板源码分别位于 [extract/templates/node](../extract/templates/node)、
+[extract/templates/web-app](../extract/templates/web-app)、
+[extract/templates/mcp-app](../extract/templates/mcp-app) 和
+[extract/templates/open-app](../extract/templates/open-app)。`web-app`
+是真实 Liquid Template
 Bundle，包含 Vite + 原生 TypeScript 前端、自包含 Node 后端和
 `ipab.yaml`；`mcp-app` 与 `open-app` 分别是基于 `@ipab/mcp-apps-sdk` 与
 `@ipab/open-sdk` 的零端口单轨 MCP App / Open App 模板。`node`／`web-app`／
@@ -881,13 +882,13 @@ HOME 下受保护 `.ipab/skills` 保存来源配置 URL／Name／CID、文件指
 会明确阻止 Skills 操作。旧 v5 根配置没有就地迁移命令：必须新建已播种 Swarm，
 显式重发审查后的 Names；发布用户 Name ipab 不改变根配置。仅旧 v2/v3/v4 的
 standalone Meta 可显式发布新类型并核对 `--expect`。按
-[分类型迁移](swarm-meta.md#existing-swarms-and-migration)
+[分类型迁移](archive/swarm-meta.md#existing-swarms-and-migration)
 操作，不使用硬编码 fallback。
 Bundle 的安装与 Agent 正文加载是独立步骤，没有通用
 `default: true` frontmatter 或安装后自动修改 Agent 配置的行为。
 
-[示例目录](../examples/agent-skill)提供可复用的完整
-[类型定义](../examples/agent-skill/.bundle-type.yaml)，示例 manifest 选择
+[示例目录](../extract/examples/agent-skill)提供可复用的完整
+[类型定义](../extract/examples/agent-skill/.bundle-type.yaml)，示例 manifest 选择
 `SKILL.md`、
 `contentType: text/markdown`，遵循
 [Agent Skills 字段规范](https://agentskills.io/specification)：

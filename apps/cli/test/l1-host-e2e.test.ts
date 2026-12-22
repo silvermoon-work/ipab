@@ -159,9 +159,10 @@ describe(
       "exits foreground host run with code 0 on host stop, propagates L1 errors in CLI, and keeps post-stop host status read-only (ISS-009, ISS-012, ISS-016)",
       { timeout: 60_000 },
       async () => {
-        const stateDir = await mkdtemp(
+        const rootDir = await mkdtemp(
           path.join(tmpdir(), "ipab-l1-cli-host-e2e-"),
         );
+        const stateDir = path.join(rootDir, "state");
 
         const runCliProc = async (
           args: string[],
@@ -302,7 +303,7 @@ describe(
             hostChild.kill();
             await hostExited;
           }
-          await rm(stateDir, {
+          await rm(rootDir, {
             recursive: true,
             force: true,
             maxRetries: 8,
@@ -316,9 +317,10 @@ describe(
       "terminates attached managed L0 with zero residual processes on host stop after L1 crash-restart (ISS-018)",
       { timeout: 60_000 },
       async () => {
-        const stateDir = await mkdtemp(
+        const rootDir = await mkdtemp(
           path.join(tmpdir(), "ipab-l1-attach-stop-e2e-"),
         );
+        const stateDir = path.join(rootDir, "state");
 
         const runCliProc = async (
           args: string[],
@@ -494,7 +496,7 @@ describe(
               // Already exited.
             }
           }
-          await rm(stateDir, {
+          await rm(rootDir, {
             recursive: true,
             force: true,
             maxRetries: 8,

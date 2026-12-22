@@ -4,22 +4,22 @@
     "test": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/examples/agent-skill/**",
-        "!$TURBO_ROOT$/examples/agent-skill/dist/**"
+        "$TURBO_ROOT$/extract/examples/agent-skill/**",
+        "!$TURBO_ROOT$/extract/examples/agent-skill/dist/**"
       ]
     },
     "test-ci": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/examples/agent-skill/**",
-        "!$TURBO_ROOT$/examples/agent-skill/dist/**"
+        "$TURBO_ROOT$/extract/examples/agent-skill/**",
+        "!$TURBO_ROOT$/extract/examples/agent-skill/dist/**"
       ]
     },
     "test-coverage": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/examples/agent-skill/**",
-        "!$TURBO_ROOT$/examples/agent-skill/dist/**"
+        "$TURBO_ROOT$/extract/examples/agent-skill/**",
+        "!$TURBO_ROOT$/extract/examples/agent-skill/dist/**"
       ]
     }
   }

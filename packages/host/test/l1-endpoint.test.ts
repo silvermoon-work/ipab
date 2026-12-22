@@ -358,12 +358,12 @@ describe(
 
             // Real ensureSecureDirectory with default deps (Windows) on fresh dir
             const freshDir = path.join(root, "fresh-win-dir");
-            try {
-              await ensureSecureDirectory(freshDir);
-            } catch (err) {
-              // On runners where temp dir inherits broad Users write ACE, ACL_VIOLATION is expected.
-              expect(err).toMatchObject({ code: "ACL_VIOLATION" });
-            }
+            await expect(ensureSecureDirectory(freshDir)).resolves.toBe(
+              freshDir,
+            );
+            await expect(ensureSecureDirectory(freshDir)).resolves.toBe(
+              freshDir,
+            );
           }
         } finally {
           await rm(root, { recursive: true, force: true });

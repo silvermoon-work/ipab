@@ -1,5 +1,10 @@
 # Bundle runtime
 
+> **0.3.0 仓库边界说明**：`@ipab/bundle` 为 0.3.0 期间暂留于
+> `silvermoon-work/ipab`（L1 Host Daemon 核心仓）的内容工具包，计划在 0.3.0
+> 发布后抽离至独立生态仓库 `silvermoon-work/ipab-bundle`（当前保持包名、导出与
+> 发布门禁不变）。
+
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
 single-block type definitions offline over caller-supplied block resolvers
 (`resolveCid`), with no dependency on the retired `@ipab/ipfs-store`. Callers
@@ -101,7 +106,7 @@ budget. Body syntax, links and referenced resources are not parsed or loaded.
 File reads preserve all original bytes.
 
 There is no default-based Markdown generation. See the
-[Agent Skill example](../../examples/agent-skill) and
+[Agent Skill example](../../extract/examples/agent-skill) and
 [authoring reference](../../docs/reference.md#agent-skill-bundle) for a complete
 reusable Skill type definition.
 

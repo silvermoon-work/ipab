@@ -1,5 +1,9 @@
 # Session-Scoped Static Content Proxy (`ipab.static` & `/ui/s/`)
 
+> **历史归档提示（0.3.0）**：本文档描述的前代回环 HTTP Daemon 静态资源代理与
+> `/ui/s/` 机制已被 0.3.0 **零 TCP / 零 Web 宿主 L1 本地宿主壳**取代。仅供历史
+> 溯源参考，**不代表当前 0.3.0 实现契约**。
+
 本文档定义 IPAB Daemon 面向所有 MCP / Open
 App 的通用**会话级静态资源登记与流式暴露机制**（Session-Scoped Static Resource
 Registration），支持大图、音视频 HTTP

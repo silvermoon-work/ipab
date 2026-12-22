@@ -1,12 +1,13 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import type { UnixEndpointOptions } from "./host-types.js";
-
-const execFileAsync = promisify(execFile);
+import {
+  ensureWindowsSecureDirectory,
+  verifyWindowsDirectoryAcl,
+} from "./l1-windows-acl.js";
 
 const WIN_KERNEL_PIPE_PATTERN =
   /^\\\\\.\\pipe\\ipab-([0-9a-f]{64})-([0-9a-f]{32})$/;
@@ -88,29 +89,34 @@ function queryWindowsCanonicalAndSid(stateDir: string): {
   canonical: string;
   sid: string;
 } {
+  // Use in-memory Reflection.Emit P/Invoke instead of Add-Type so we avoid
+  // spawning csc.exe and writing temporary DLLs on every call.
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
-    'Add-Type -TypeDefinition @"',
-    "using System; using System.Runtime.InteropServices; using System.Text;",
-    "public static class IpabWin32 {",
-    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
-    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);',
-    '  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr hObject);',
-    "}",
-    '"@',
-    "$h = [IpabWin32]::CreateFileW($env:IPAB_STATE_DIR_INPUT, 0x120089, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)",
+    "$ab = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'IpabWin32Asm'), [Reflection.Emit.AssemblyBuilderAccess]::Run)",
+    "$mb = $ab.DefineDynamicModule('IpabWin32Mod')",
+    "$tb = $mb.DefineType('IpabWin32', 'Public, Abstract, Sealed')",
+    "$ma = [Reflection.MethodAttributes]'Public, Static, PinvokeImpl'",
+    "$cc = [Runtime.InteropServices.CallingConvention]::Winapi",
+    "$cs = [Runtime.InteropServices.CharSet]::Unicode",
+    "$ps = [Reflection.MethodImplAttributes]::PreserveSig",
+    "$tb.DefinePInvokeMethod('CreateFileW', 'kernel32.dll', $ma, 'Standard', [IntPtr], @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr]), $cc, $cs).SetImplementationFlags($ps)",
+    "$tb.DefinePInvokeMethod('GetFinalPathNameByHandleW', 'kernel32.dll', $ma, 'Standard', [uint32], @([IntPtr], [Text.StringBuilder], [uint32], [uint32]), $cc, $cs).SetImplementationFlags($ps)",
+    "$tb.DefinePInvokeMethod('CloseHandle', 'kernel32.dll', $ma, 'Standard', [bool], @([IntPtr]), $cc, $cs).SetImplementationFlags($ps)",
+    "$t = $tb.CreateType()",
+    "$h = $t::CreateFileW($env:IPAB_STATE_DIR_INPUT, [uint32]0x120089, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02000000, [IntPtr]::Zero)",
     "if ($h -eq [IntPtr](-1)) { throw 'Failed to open Windows state directory handle' }",
     "try {",
-    "  $need = [IpabWin32]::GetFinalPathNameByHandleW($h, $null, 0, 1)",
+    "  $need = $t::GetFinalPathNameByHandleW($h, $null, [uint32]0, [uint32]1)",
     "  if ($need -eq 0) { throw 'GetFinalPathNameByHandleW failed' }",
     "  $sb = New-Object System.Text.StringBuilder ([int]$need)",
-    "  $written = [IpabWin32]::GetFinalPathNameByHandleW($h, $sb, $need, 1)",
+    "  $written = $t::GetFinalPathNameByHandleW($h, $sb, $need, [uint32]1)",
     "  $canon = $sb.ToString(0, [int]$written)",
     "  if ($canon.EndsWith('\\') -and -not $canon.EndsWith('}\\')) { $canon = $canon.TrimEnd('\\') }",
     "  $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
     '  [Console]::WriteLine($canon + "`n" + $sid)',
-    "} finally { [void][IpabWin32]::CloseHandle($h) }",
+    "} finally { [void]$t::CloseHandle($h) }",
   ].join("\n");
   const stdout = execFileSync(
     "powershell.exe",
@@ -158,12 +164,14 @@ export function canonicalizeStateDir(stateDir: string): string {
   return real.length > 1 ? real.replace(/\/+$/, "") : real;
 }
 
-function defaultDeriveWindowsKernelEndpoint(stateDir: string): string {
+function defaultDeriveWindowsEndpointInfo(stateDir: string): {
+  canonical: string;
+  sid: string;
+} {
   if (!fs.statSync(stateDir).isDirectory()) {
     throw new Error(`State directory path is not a directory: ${stateDir}`);
   }
-  const { canonical, sid } = queryWindowsCanonicalAndSid(stateDir);
-  return `\\\\.\\pipe\\ipab-${computeSidHash(sid)}-${computeStateHash(canonical)}`;
+  return queryWindowsCanonicalAndSid(stateDir);
 }
 
 /**
@@ -239,26 +247,36 @@ export function deriveL1Endpoint(
   const platform = deps.platform ?? process.platform;
 
   if (platform === "win32") {
-    const kernelEndpoint = (
-      deps.deriveKernelEndpointFn ?? defaultDeriveWindowsKernelEndpoint
-    )(stateDir);
-    const match = WIN_KERNEL_PIPE_PATTERN.exec(kernelEndpoint);
-    if (!match) {
-      throw new L1EndpointError(
-        "INVALID_PATH",
-        `Unexpected Windows kernel endpoint format: ${kernelEndpoint}`,
-      );
+    if (deps.deriveKernelEndpointFn) {
+      const kernelEndpoint = deps.deriveKernelEndpointFn(stateDir);
+      const match = WIN_KERNEL_PIPE_PATTERN.exec(kernelEndpoint);
+      if (!match) {
+        throw new L1EndpointError(
+          "INVALID_PATH",
+          `Unexpected Windows kernel endpoint format: ${kernelEndpoint}`,
+        );
+      }
+      const sidHash = match[1]!;
+      const stateHash = match[2]!;
+      const canonicalDir = deps.canonicalize
+        ? deps.canonicalize(stateDir)
+        : stateDir;
+      return {
+        stateDir,
+        canonicalDir,
+        stateHash,
+        endpoint: `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
+      };
     }
-    const sidHash = match[1]!;
-    const stateHash = match[2]!;
-    const canonicalDir = deps.canonicalize
-      ? deps.canonicalize(stateDir)
-      : stateDir;
+
+    const { canonical, sid } = defaultDeriveWindowsEndpointInfo(stateDir);
+    const stateHash = computeStateHash(canonical);
+    const endpoint = deriveL1WindowsEndpoint(canonical, sid);
     return {
       stateDir,
-      canonicalDir,
+      canonicalDir: deps.canonicalize ? deps.canonicalize(stateDir) : canonical,
       stateHash,
-      endpoint: `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
+      endpoint,
     };
   }
 
@@ -291,73 +309,28 @@ export function deriveL1Endpoint(
 
 /**
  * Verify Windows directory ownership and DACL via PowerShell `Get-Acl`.
- * Rejects reparse points/symlinks and ensures the owner matches the current user SID.
+ * Rejects reparse points/symlinks, verifies owner equals the current user SID,
+ * and requires exclusive inheritable FullControl (OI|CI, PropagationFlags=None)
+ * for the current user with no other principals or Deny ACEs.
  */
 export async function defaultVerifyWindowsDirectoryAcl(
   dirPath: string,
 ): Promise<void> {
-  const psScript = `
-$ErrorActionPreference = 'Stop'
-$dir = $env:IPAB_L1_DIR
-$item = Get-Item -LiteralPath $dir -Force
-if (-not $item.PSIsContainer) { throw "NOT_DIRECTORY" }
-if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
-$acl = Get-Acl -LiteralPath $dir
-$currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-if ($ownerSid -ne $currentSid) { throw "OWNER_MISMATCH:$ownerSid" }
-$hasCurrentFull = $false
-foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-  if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
-    $sid = $rule.IdentityReference.Value
-    if ($sid -eq $currentSid -and ($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl)) {
-      $hasCurrentFull = $true
-    }
-    if ($sid -eq 'S-1-1-0' -or $sid -eq 'S-1-5-11' -or $sid -eq 'S-1-5-32-545') {
-      if ($rule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl)) {
-        throw "BROAD_WRITE_ACE:$sid"
-      }
-    }
-  }
+  await verifyWindowsDirectoryAcl(dirPath);
 }
-if (-not $hasCurrentFull) { throw "MISSING_OWNER_FULL_CONTROL" }
-`;
-  try {
-    await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      {
-        windowsHide: true,
-        env: { ...process.env, IPAB_L1_DIR: dirPath },
-      },
-    );
-  } catch (err) {
-    const stderr =
-      typeof err === "object" &&
-      err !== null &&
-      "stderr" in err &&
-      typeof (err as { stderr?: unknown }).stderr === "string"
-        ? (err as { stderr: string }).stderr
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    if (stderr.includes("SYMLINK_REJECTED")) {
-      throw new L1EndpointError(
-        "SYMLINK_REJECTED",
-        `Refusing reparse point / symlink directory: ${dirPath}`,
-      );
-    }
-    throw new L1EndpointError(
-      "ACL_VIOLATION",
-      `Windows directory ACL check failed for ${dirPath}: ${stderr.trim()}`,
-    );
-  }
+
+async function defaultEnsureWindowsSecureDirectory(
+  dirPath: string,
+): Promise<void> {
+  await ensureWindowsSecureDirectory(dirPath);
 }
 
 /**
  * Create (if missing) and verify a private directory for L1 host state or Unix socket.
  * - POSIX: rejects symlinks, verifies owner === euid, verifies mode 0700 (no group/other bits).
- * - Windows: verifies non-reparse directory owned by current user without broad write ACEs.
+ * - Windows: atomically creates missing directories with a controlled current-user exclusive
+ *   inheritable FullControl security descriptor, and verifies non-reparse ownership and DACL
+ *   read-only on existing directories without implicitly repairing them.
  */
 export async function ensureSecureDirectory(
   dirPathInput: string,
@@ -378,6 +351,28 @@ export async function ensureSecureDirectory(
         `Cannot inspect directory ${dirPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  if (platform === "win32" && !deps.verifyWindowsAcl) {
+    if (!existed) {
+      await defaultEnsureWindowsSecureDirectory(dirPath);
+      return dirPath;
+    }
+    const stat = await lstat(dirPath);
+    if (stat.isSymbolicLink()) {
+      throw new L1EndpointError(
+        "SYMLINK_REJECTED",
+        `Refusing symlink directory: ${dirPath}`,
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new L1EndpointError(
+        "INSECURE_DIRECTORY",
+        `Expected a directory at ${dirPath}.`,
+      );
+    }
+    await defaultVerifyWindowsDirectoryAcl(dirPath);
+    return dirPath;
   }
 
   if (!existed) {
@@ -405,9 +400,7 @@ export async function ensureSecureDirectory(
   }
 
   if (platform === "win32") {
-    const verifyWindowsAcl =
-      deps.verifyWindowsAcl ?? defaultVerifyWindowsDirectoryAcl;
-    await verifyWindowsAcl(dirPath);
+    await deps.verifyWindowsAcl!(dirPath);
     return dirPath;
   }
 

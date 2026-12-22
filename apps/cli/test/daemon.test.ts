@@ -5,6 +5,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type * as ChildProcess from "node:child_process";
+import type * as NodeFs from "node:fs";
 import {
   createDaemonSignalShutdownHandler,
   daemonResponsive,
@@ -27,12 +28,21 @@ import * as privateFiles from "../src/swarm-files.js";
 const mocks = vi.hoisted(() => ({
   spawn: vi.fn<typeof ChildProcess.spawn>(),
   spawnSync: vi.fn<typeof ChildProcess.spawnSync>(),
+  existsSync: vi.fn<typeof NodeFs.existsSync>(),
 }));
 vi.mock("node:child_process", async (original) => ({
   ...(await original<typeof ChildProcess>()),
   spawn: mocks.spawn,
   spawnSync: mocks.spawnSync,
 }));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof NodeFs>();
+  mocks.existsSync.mockImplementation(fs.existsSync);
+  return {
+    ...fs,
+    existsSync: mocks.existsSync,
+  };
+});
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
   return {
@@ -557,79 +567,94 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
   });
 
   it("BUG-036: WMI Windows launcher sets ShowWindow=0 and CreateFlags=DETACHED_PROCESS, hides PowerShell worker with null profile env, and suppresses fallback", async () => {
-    const fakeSysRoot = join(stateDir, "fake-windows");
-    const psDir = join(fakeSysRoot, "System32", "WindowsPowerShell", "v1.0");
-    await mkdir(psDir, { recursive: true });
-    await writeFile(join(psDir, "powershell.exe"), "");
-
-    mocks.spawnSync.mockReturnValueOnce({
-      pid: 0,
-      output: [],
-      stdout: `${String(SYNTHETIC_CHILD_PID)}\n`,
-      stderr: "",
-      status: 0,
-      signal: null,
-    });
-
-    const wmiEndpoint = {
-      pid: SYNTHETIC_CHILD_PID,
-      port: 44123,
-      url: "http://127.0.0.1:44123/",
-      stateDir,
-      token: "b".repeat(64),
-    };
-    await ensureDaemon(
-      stateDir,
-      {
-        SystemRoot: fakeSysRoot,
-        PSModulePath: "C:\\ShouldBeStripped",
-        USERPROFILE: "C:\\ShouldBeRedirected",
-      },
-      undefined,
-      {
-        platform: "win32",
-        probe: () =>
-          Promise.resolve(
-            mocks.spawnSync.mock.calls.length > 0
-              ? { endpoint: wmiEndpoint }
-              : { endpoint: null, category: "endpoint_missing" },
-          ),
-        isAlive: () => true,
-      },
+    const fakeSysRoot = "C:\\FakeWindows";
+    const expectedPsPath = join(
+      fakeSysRoot,
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
     );
-
-    expect(mocks.spawn).not.toHaveBeenCalled();
-    expect(mocks.spawnSync).toHaveBeenCalledOnce();
-    const psArgs = mocks.spawnSync.mock.calls[0]?.[1] as string[];
-    const psOpts = mocks.spawnSync.mock.calls[0]?.[2] as Record<
-      string,
-      unknown
-    >;
-    expect(psOpts).toMatchObject({
-      cwd: fakeSysRoot,
-      windowsHide: true,
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const psEnv = psOpts.env as Record<string, string | undefined>;
-    expect(psEnv.HOME).toBe("\\\\.\\NUL");
-    expect(psEnv.USERPROFILE).toBe("\\\\.\\NUL");
-    expect(psEnv.APPDATA).toBe("\\\\.\\NUL");
-    expect(psEnv.LOCALAPPDATA).toBe("\\\\.\\NUL");
-    expect(
-      Object.keys(psEnv).some((k) => k.toLowerCase() === "psmodulepath"),
-    ).toBe(false);
-
-    const encIdx = psArgs.indexOf("-EncodedCommand");
-    expect(encIdx).toBeGreaterThan(-1);
-    const decodedScript = Buffer.from(psArgs[encIdx + 1]!, "base64").toString(
-      "utf16le",
+    const defaultExistsSync = mocks.existsSync.getMockImplementation();
+    mocks.existsSync.mockImplementation((target) =>
+      String(target) === expectedPsPath
+        ? true
+        : (defaultExistsSync?.(target) ?? false),
     );
-    expect(decodedScript).toContain("$startup.ShowWindow = [uint16]0");
-    expect(decodedScript).toContain("$startup.CreateFlags = [uint32]8");
-    expect(decodedScript).not.toContain("Start-Process");
-    expect(decodedScript).not.toContain("CREATE_NEW_CONSOLE");
-    expect(decodedScript).not.toContain("CREATE_NO_WINDOW");
+    try {
+      mocks.spawnSync.mockReturnValueOnce({
+        pid: 0,
+        output: [],
+        stdout: `${String(SYNTHETIC_CHILD_PID)}\n`,
+        stderr: "",
+        status: 0,
+        signal: null,
+      });
+
+      const wmiEndpoint = {
+        pid: SYNTHETIC_CHILD_PID,
+        port: 44123,
+        url: "http://127.0.0.1:44123/",
+        stateDir,
+        token: "b".repeat(64),
+      };
+      await ensureDaemon(
+        stateDir,
+        {
+          SystemRoot: fakeSysRoot,
+          PSModulePath: "C:\\ShouldBeStripped",
+          USERPROFILE: "C:\\ShouldBeRedirected",
+        },
+        undefined,
+        {
+          platform: "win32",
+          probe: () =>
+            Promise.resolve(
+              mocks.spawnSync.mock.calls.length > 0
+                ? { endpoint: wmiEndpoint }
+                : { endpoint: null, category: "endpoint_missing" },
+            ),
+          isAlive: () => true,
+        },
+      );
+
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(mocks.spawnSync).toHaveBeenCalledOnce();
+      const psArgs = mocks.spawnSync.mock.calls[0]?.[1] as string[];
+      const psOpts = mocks.spawnSync.mock.calls[0]?.[2] as Record<
+        string,
+        unknown
+      >;
+      expect(psOpts).toMatchObject({
+        cwd: fakeSysRoot,
+        windowsHide: true,
+        shell: false,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const psEnv = psOpts.env as Record<string, string | undefined>;
+      expect(psEnv.HOME).toBe("\\\\.\\NUL");
+      expect(psEnv.USERPROFILE).toBe("\\\\.\\NUL");
+      expect(psEnv.APPDATA).toBe("\\\\.\\NUL");
+      expect(psEnv.LOCALAPPDATA).toBe("\\\\.\\NUL");
+      expect(
+        Object.keys(psEnv).some((k) => k.toLowerCase() === "psmodulepath"),
+      ).toBe(false);
+
+      const encIdx = psArgs.indexOf("-EncodedCommand");
+      expect(encIdx).toBeGreaterThan(-1);
+      const decodedScript = Buffer.from(psArgs[encIdx + 1]!, "base64").toString(
+        "utf16le",
+      );
+      expect(decodedScript).toContain("$startup.ShowWindow = [uint16]0");
+      expect(decodedScript).toContain("$startup.CreateFlags = [uint32]8");
+      expect(decodedScript).not.toContain("Start-Process");
+      expect(decodedScript).not.toContain("CREATE_NEW_CONSOLE");
+      expect(decodedScript).not.toContain("CREATE_NO_WINDOW");
+    } finally {
+      if (defaultExistsSync) {
+        mocks.existsSync.mockImplementation(defaultExistsSync);
+      }
+    }
   });
   it("validates loopback URLs, port ranges, EADDRINUSE, HEAD requests, and 403 paths on serveDaemon", async () => {
     const { openLoopbackUrl } = await import("../src/daemon.js");

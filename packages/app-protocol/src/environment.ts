@@ -54,16 +54,15 @@ export function readKernelEndpoint(env: AppEnv): KernelEndpoint {
  */
 export function validateArgv(argv: readonly string[]): void {
   const input: unknown = argv;
+  let list: unknown[];
   let length: number;
   try {
     if (!Array.isArray(input)) {
-      throw new AppProtocolError("INVALID_ARGV");
+      throw new Error("not-array");
     }
-    length = input.length;
-  } catch (error) {
-    if (error instanceof AppProtocolError) {
-      throw error;
-    }
+    list = input;
+    length = list.length;
+  } catch {
     throw new AppProtocolError("INVALID_ARGV");
   }
   if (length > MAX_ARGV_ITEMS) {
@@ -74,14 +73,11 @@ export function validateArgv(argv: readonly string[]): void {
   for (let i = 0; i < length; i += 1) {
     let item: unknown;
     try {
-      if (!Object.prototype.hasOwnProperty.call(input, i)) {
-        throw new AppProtocolError("INVALID_ARGV");
+      if (!Object.prototype.hasOwnProperty.call(list, i)) {
+        throw new Error("sparse");
       }
-      item = input[i];
-    } catch (error) {
-      if (error instanceof AppProtocolError) {
-        throw error;
-      }
+      item = list[i];
+    } catch {
       throw new AppProtocolError("INVALID_ARGV");
     }
     if (

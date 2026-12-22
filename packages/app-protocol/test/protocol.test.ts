@@ -861,6 +861,22 @@ describe(
         "INVALID_ENDPOINT",
         endpointMarker,
       );
+
+      // Caller-thrown AppProtocolError with another code/custom message must also normalize to fresh INVALID_ENDPOINT.
+      const forgedEnvMarker = "FORGED_ENV_PROTOCOL_ERROR_5123";
+      const forgedEnv = Object.defineProperty({}, KERNEL_ENDPOINT_ENV, {
+        enumerable: true,
+        get: () => {
+          const forged = new AppProtocolError("FRAME_TOO_LARGE");
+          forged.message = forgedEnvMarker;
+          throw forged;
+        },
+      }) as Record<string, string | undefined>;
+      expectProtocolError(
+        () => readKernelEndpoint(forgedEnv),
+        "INVALID_ENDPOINT",
+        forgedEnvMarker,
+      );
     });
 
     it("enforces argv item count, UTF-8 byte sum, compact JSON limit, NUL, Unicode, and dense array rules", () => {
@@ -952,6 +968,44 @@ describe(
         },
         "INVALID_ARGV",
         proxyMarker,
+      );
+
+      // Caller-thrown AppProtocolError from dense index getter or Proxy length trap must normalize to fresh INVALID_ARGV.
+      const forgedArgvMarker = "FORGED_ARGV_PROTOCOL_ERROR_6234";
+      const forgedArgv: string[] = ["ok"];
+      Object.defineProperty(forgedArgv, 0, {
+        enumerable: true,
+        get: () => {
+          const forged = new AppProtocolError("FRAME_TOO_LARGE");
+          forged.message = forgedArgvMarker;
+          throw forged;
+        },
+      });
+      expectProtocolError(
+        () => {
+          validateArgv(forgedArgv);
+        },
+        "INVALID_ARGV",
+        forgedArgvMarker,
+      );
+
+      const forgedProxyMarker = "FORGED_PROXY_PROTOCOL_ERROR_8345";
+      const forgedProxy = new Proxy([] as string[], {
+        get: (_target, prop) => {
+          if (prop === "length") {
+            const forged = new AppProtocolError("ARGV_TOO_MANY");
+            forged.message = forgedProxyMarker;
+            throw forged;
+          }
+          return undefined;
+        },
+      });
+      expectProtocolError(
+        () => {
+          validateArgv(forgedProxy);
+        },
+        "INVALID_ARGV",
+        forgedProxyMarker,
       );
     });
   },

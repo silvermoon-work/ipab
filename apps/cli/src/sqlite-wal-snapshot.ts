@@ -279,12 +279,37 @@ export function validateSqliteWalSnapshot(
       };
     }
 
+    const boundaryDelta = (headerSalt1 - frameSalt1) >>> 0;
+    if (boundaryDelta > checkpointSeq) {
+      let [contS0, contS1] = walChecksumBytes(
+        wal,
+        offset,
+        8,
+        bigEndianChecksum,
+        runningS0,
+        runningS1,
+      );
+      [contS0, contS1] = walChecksumBytes(
+        wal,
+        offset + WAL_FRAME_HEADER_BYTES,
+        pageSize,
+        bigEndianChecksum,
+        contS0,
+        contS1,
+      );
+      if (contS0 === storedFrameS0 && contS1 === storedFrameS1) {
+        return {
+          kind: "invalid",
+          reason: `WAL frame ${String(frameIndex)} checksum matches active rolling chain despite mismatched salts.`,
+        };
+      }
+    }
+
     let prevDelta = 0;
     let prevSalt1: number | undefined;
     let prevSalt2: number | undefined;
     let prevS0 = 0;
     let prevS1 = 0;
-    const boundaryDelta = (headerSalt1 - frameSalt1) >>> 0;
     let delta1LastCommit = 0;
     for (let tailIndex = frameIndex; tailIndex <= totalFrames; tailIndex++) {
       if (tailIndex % ABORT_CHECK_INTERVAL_FRAMES === 0) {
@@ -310,7 +335,9 @@ export function validateSqliteWalSnapshot(
       }
 
       const delta = (headerSalt1 - tailSalt1) >>> 0;
-      if (delta < 1 || delta > checkpointSeq || tailSalt2 === headerSalt2) {
+      // A writer's checkpoint counter need not span older surviving WAL slots.
+      // Compare unsigned salt ages to each other, not to checkpointSeq.
+      if (delta === 0 || tailSalt2 === headerSalt2) {
         return {
           kind: "invalid",
           reason: `WAL frame ${String(tailIndex)} salt does not match the WAL header or a valid prior generation.`,

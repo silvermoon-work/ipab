@@ -158,18 +158,23 @@ for (const field of [
 ]) {
   assert.equal(Object.keys(protocolManifest[field] ?? {}).length, 0);
 }
-const protocolRoot = await import("@ipab/app-protocol");
-const protocolWire = await import("@ipab/app-protocol/protocol");
-assert.equal(protocolRoot.IpabAbiError, protocolWire.IpabAbiError);
-assert.throws(
-  () => protocolWire.validateChannelPayload({ invalid: 1n }),
-  protocolRoot.IpabAbiError,
+assert.deepEqual(
+  Object.keys(protocolManifest.exports).sort(),
+  [".", "./package.json"],
+  "@ipab/app-protocol must expose only '.' and './package.json'",
 );
-for (const subpath of [".", "./protocol"]) {
-  await import(
-    new URL(protocolManifest.exports[subpath].import, protocolManifestUrl)
-  );
-}
+const protocolRoot = await import("@ipab/app-protocol");
+const encodedStop = protocolRoot.encodeDownFrame({ kind: "stop" });
+assert.deepEqual(protocolRoot.parseDownFrame(encodedStop), { kind: "stop" });
+assert.throws(
+  () =>
+    protocolRoot.parseUpFrame(new TextEncoder().encode('{"kind":"stop"}\n')),
+  (err) =>
+    err instanceof protocolRoot.AppProtocolError && err.code === "INVALID_KIND",
+);
+await import(
+  new URL(protocolManifest.exports["."].import, protocolManifestUrl)
+);
 for (const name of names) {
   const pkg = JSON.parse(
     await readFile(join("node_modules", name, "package.json"), "utf8"),

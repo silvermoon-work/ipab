@@ -1,985 +1,733 @@
 import { describe, expect, it } from "vitest";
 import {
-  IPAB_ABI_VERSION,
-  IPAB_BACKGROUND_RETENTION_CAPABILITY,
-  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
-  IPAB_RETENTION_DEFAULT_TTL_MS,
-  IPAB_RETENTION_MAX_TTL_MS,
-  IPAB_RETENTION_MIN_TTL_MS,
-  IPAB_RETENTION_REASON_MAX_CHARS,
-  IPAB_SHUTDOWN_CODE_MAX_CHARS,
-  IPAB_SHUTDOWN_GRACE_MAX_MS,
-  IPAB_SHUTDOWN_GRACE_MIN_MS,
-  IPAB_SHUTDOWN_REASON_MAX_CHARS,
-  IpabAbiError,
+  AppProtocolError,
+  KERNEL_ENDPOINT_ENV,
+  MAX_ARGV_BYTES,
+  MAX_ARGV_ITEMS,
+  MAX_ARGV_JSON_BYTES,
+  MAX_FRAME_BYTES,
+  MAX_GLOBAL_WAITERS,
+  MAX_PAYLOAD_BYTES,
+  MAX_REQUEST_TIMEOUT_MS,
+  MAX_SESSION_WAITERS,
+  MAX_SESSION_WRITE_QUEUE_BYTES,
+  MIN_REQUEST_TIMEOUT_MS,
+  NOTIFY_WRITE_TIMEOUT_MS,
+  STOP_GRACE_MS,
+  decodePayloadBytes,
+  encodeDownFrame,
+  encodePayloadBytes,
+  encodeUpFrame,
+  isDownFrame,
+  isId,
+  isPayload,
+  isUpFrame,
+  parseDownFrame,
+  parseUpFrame,
+  readKernelEndpoint,
+  validateArgv,
+  type AppPort,
+  type AppPortHandlers,
+  type AppProtocolErrorCode,
+  type Down,
+  type DownFrame,
+  type Payload,
+  type Up,
+  type UpFrame,
 } from "../src/index.js";
-import {
-  IpabAbiError as ProtocolError,
-  IPAB_CHANNEL_MAX_IN_FLIGHT,
-  IPAB_CHANNEL_NAME_PATTERN,
-  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
-  IPAB_EMBED_CHANNEL_NAME,
-  IPAB_MCP_CHANNEL_NAME,
-  IPAB_RETENTION_REQUEST_ID_MAX_CHARS,
-  IPAB_SHUTDOWN_CODE_PATTERN,
-  IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
-  IPAB_STATIC_CHANNEL_NAME,
-  SESSION_RETENTION_OWNERS,
-  SHUTDOWN_REQUEST_REASONS,
-  isChannelCloseFrame,
-  isChannelMessageFrame,
-  isIpabAbiErrorCode,
-  isReservedIpabChannel,
-  isRetentionReleaseFrame,
-  isRetentionReleaseRequestFrame,
-  isRetentionResponseFrame,
-  isRetentionSetFrame,
-  isRetentionSetRequestFrame,
-  isRpcReplyFrame,
-  isRpcRequestFrame,
-  isSessionBackgroundRetention,
-  isSessionRetentionOwner,
-  isShutdownCancelFrame,
-  isShutdownRequestFrame,
-  isShutdownRequestReason,
-  isShutdownResponseFrame,
-  isValidChannelName,
-  isValidRetentionReason,
-  isValidRetentionTtlMs,
-  parseAppCapabilityDeclaration,
-  sanitizeShutdownCode,
-  sanitizeShutdownReason,
-  validateChannelPayload,
-} from "../src/protocol.js";
 
-describe("application IPC protocol utilities", { tags: ["unit"] }, () => {
-  it("uses the same error constructor for root and protocol validation", () => {
-    expect(ProtocolError).toBe(IpabAbiError);
-    const cause = new Error("transport stopped");
-    const error = new IpabAbiError("OPERATION_ABORTED", "Stopped", { cause });
-    expect(error).toBeInstanceOf(ProtocolError);
-    expect(error.cause).toBe(cause);
-    expect(() => validateChannelPayload({ invalid: 1n })).toThrow(IpabAbiError);
-  });
-  it("exports expected channel protocol constants", () => {
-    expect(IPAB_CHANNEL_MAX_IN_FLIGHT).toBe(64);
-    expect(IPAB_CHANNEL_PRE_LISTENER_BUFFER).toBe(64);
-    expect(IPAB_CHANNEL_NAME_PATTERN).toBeInstanceOf(RegExp);
-  });
+const VALID_ID = "550e8400-e29b-41d4-a716-446655440000";
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
-  it("validates channel names and reserved ipab.* prefix", () => {
-    const valid = [
-      IPAB_MCP_CHANNEL_NAME,
-      IPAB_STATIC_CHANNEL_NAME,
-      IPAB_EMBED_CHANNEL_NAME,
-      "ipab.test.echo",
-      "ipab.sys.sessions",
-      "acme.ext_1-beta",
-      "acme.ext_1-beta/v2",
-      "a",
-      `a${"b".repeat(63)}`,
-    ];
-    for (const name of valid) {
-      expect(isValidChannelName(name)).toBe(true);
-    }
+function expectProtocolError(
+  fn: () => unknown,
+  code: AppProtocolErrorCode,
+  forbiddenInput?: string,
+): void {
+  let caught: unknown;
+  try {
+    fn();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect(caught).toBeInstanceOf(AppProtocolError);
+  const protocolError = caught as AppProtocolError;
+  expect(protocolError.name).toBe("AppProtocolError");
+  expect(protocolError.code).toBe(code);
+  if (forbiddenInput !== undefined) {
+    expect(protocolError.message).not.toContain(forbiddenInput);
+  }
+}
 
-    const invalid = [
-      "",
-      "Ipab.mcp",
-      "1chan",
-      "ipab mcp",
-      "ipab/mcp",
-      "ipab.embed/v0",
-      "ipab.embed/v1/extra",
-      ".leading",
-      `a${"b".repeat(64)}`,
-    ];
-    for (const name of invalid) {
-      expect(isValidChannelName(name)).toBe(false);
-    }
-
-    expect(isReservedIpabChannel(IPAB_MCP_CHANNEL_NAME)).toBe(true);
-    expect(isReservedIpabChannel(IPAB_EMBED_CHANNEL_NAME)).toBe(true);
-    expect(isReservedIpabChannel(IPAB_STATIC_CHANNEL_NAME)).toBe(true);
-    expect(isReservedIpabChannel("ipab.sys.daemon")).toBe(true);
-    expect(isReservedIpabChannel("acme.channel")).toBe(false);
-    expect(isReservedIpabChannel("ipab")).toBe(false);
-  });
-
-  it("validates RPC request and reply frames with kind discriminators", () => {
-    expect(
-      isRpcRequestFrame({
-        version: 1,
-        kind: "rpc.request",
-        id: 1,
-        operation: "handshake",
-        args: { clientAbiVersion: 1 },
-      }),
-    ).toBe(true);
-    expect(
-      isRpcRequestFrame({
-        version: 1,
-        id: 1,
-        operation: "handshake",
-        args: {},
-      }),
-    ).toBe(false);
-    expect(
-      isRpcRequestFrame({
-        version: 1,
-        kind: "rpc.request",
-        id: 0,
-        operation: "handshake",
-        args: {},
-      }),
-    ).toBe(false);
-    expect(
-      isRpcReplyFrame({
-        version: 1,
-        kind: "rpc.reply",
-        id: 1,
-        result: { ok: true },
-      }),
-    ).toBe(true);
-    expect(
-      isRpcReplyFrame({
-        version: 1,
-        kind: "rpc.reply",
-        id: 1,
-        error: "Unsupported",
-        errorCode: "ABI_UNSUPPORTED",
-      }),
-    ).toBe(true);
-    expect(
-      isRpcReplyFrame({
-        version: 1,
-        id: 1,
-        result: null,
-      }),
-    ).toBe(false);
-  });
-
-  it("parses App capability declarations semantically and preserves extensibility", () => {
-    expect(
-      parseAppCapabilityDeclaration({
-        version: 1,
-        capabilities: ["session.embed"],
-      }),
-    ).toEqual({
-      version: 1,
-      capabilities: ["session.embed"],
-    });
-    expect(
-      parseAppCapabilityDeclaration({
-        capabilities: ["session.embed", "acme.future_cap-1"],
-        version: 1,
-      }),
-    ).toEqual({
-      version: 1,
-      capabilities: ["session.embed", "acme.future_cap-1"],
-    });
-    expect(
-      parseAppCapabilityDeclaration({ version: 1, capabilities: [] }),
-    ).toEqual({
-      version: 1,
-      capabilities: [],
-    });
-    for (const bad of [
-      null,
-      [],
-      { version: 2, capabilities: ["session.embed"] },
-      { version: 1, capabilities: ["session.embed"], extra: true },
-      { version: 1 },
-      { capabilities: [] },
-      { version: 1, capabilities: "session.embed" },
-      { version: 1, capabilities: ["INVALID"] },
-      { version: 1, capabilities: ["session.embed", "session.embed"] },
-      { version: 1, capabilities: [123] },
-    ]) {
-      expect(() => parseAppCapabilityDeclaration(bad)).toThrow(IpabAbiError);
-    }
-  });
-
-  it("validates IpabAbiErrorCode values", () => {
-    for (const code of [
-      "ABI_UNSUPPORTED",
-      "CHANNEL_UNSUPPORTED",
-      "CHANNEL_FORBIDDEN",
-      "CHANNEL_ALREADY_OPEN",
-      "CHANNEL_CLOSED",
-      "CHANNEL_PAYLOAD_INVALID",
-      "CHANNEL_BACKPRESSURE",
-      "OPERATION_ABORTED",
-      "OPERATION_FAILED",
-    ]) {
-      expect(isIpabAbiErrorCode(code)).toBe(true);
-    }
-    expect(isIpabAbiErrorCode("UNKNOWN_CODE")).toBe(false);
-    expect(isIpabAbiErrorCode(123)).toBe(false);
-  });
-
-  it("validates JSON-RPC channel payloads and UTF-8 byte limits", () => {
-    const shared = { tag: "ok" };
-    const validPayload = {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { a: shared, b: shared, list: [null, true, 42, "你好"] },
-    };
-
-    const validated = validateChannelPayload(validPayload);
-    expect(validated.message).toBe(validPayload);
-    expect(validated.byteLength).toBe(
-      new TextEncoder().encode(JSON.stringify(validPayload)).byteLength,
-    );
-
-    // Multi-byte UTF-8 exact and +1 byte boundary
-    const utf8Obj = { text: "中".repeat(4) }; // {"text":"中中中中"} = 11 + 12 = 23 bytes
-    const exactBytes = new TextEncoder().encode(
-      JSON.stringify(utf8Obj),
-    ).byteLength;
-    expect(exactBytes).toBe(23);
-    expect(validateChannelPayload(utf8Obj, exactBytes).byteLength).toBe(23);
-    expect(() => validateChannelPayload(utf8Obj, exactBytes - 1)).toThrowError(
-      IpabAbiError,
-    );
-    try {
-      validateChannelPayload(utf8Obj, exactBytes - 1);
-    } catch (err) {
-      expect((err as IpabAbiError).code).toBe("CHANNEL_PAYLOAD_INVALID");
-    }
-
-    // Invalid maxFrameBytes
-    for (const badLimit of [
-      0,
-      -5,
-      1.5,
-      IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES + 1,
-    ]) {
-      expect(() => validateChannelPayload({}, badLimit)).toThrowError(
-        IpabAbiError,
-      );
-    }
-
-    // Reject non-plain objects and non-JSON values
-    const circular: Record<string, unknown> = {};
-    circular.self = circular;
-
-    const sparse = new Array<number>(2);
-    sparse[0] = 1;
-
-    const withSymbolKey: Record<PropertyKey, unknown> = { a: 1 };
-    withSymbolKey[Symbol("secret")] = 2;
-
-    const invalidPayloads: unknown[] = [
-      null,
-      undefined,
-      "string",
-      42,
-      [1, 2, 3],
-      new Date(),
-      { fn: () => undefined },
-      { sym: Symbol("x") },
-      { big: 1n },
-      { undef: undefined },
-      { nan: Number.NaN },
-      { inf: Number.POSITIVE_INFINITY },
-      { nested: new Map() },
-      { sparse },
-      withSymbolKey,
-      circular,
-    ];
-
-    for (const payload of invalidPayloads) {
-      try {
-        validateChannelPayload(payload);
-        expect.unreachable("Expected CHANNEL_PAYLOAD_INVALID");
-      } catch (err) {
-        expect(err).toBeInstanceOf(IpabAbiError);
-        expect((err as IpabAbiError).code).toBe("CHANNEL_PAYLOAD_INVALID");
-      }
-    }
-  });
-
-  it("identifies channel.message and channel.close frames without misclassifying legacy frames", () => {
-    const msgFrame = {
-      version: 1,
-      kind: "channel.message",
-      channelId: "ch-1",
-      payload: { jsonrpc: "2.0", method: "ping" },
-    };
-    const closeFrame = {
-      version: 1,
-      kind: "channel.close",
-      channelId: "ch-1",
-      reason: "normal",
-    };
-    const closeFrameNoReason = {
-      version: 1,
-      kind: "channel.close",
-      channelId: "ch-2",
-    };
-    const legacyRequest = {
-      version: 1,
-      id: 1,
-      operation: "get",
-      args: {},
-    };
-    const legacyReply = {
-      version: 1,
-      id: 1,
-      result: null,
-    };
-
-    expect(isChannelMessageFrame(msgFrame)).toBe(true);
-    expect(isChannelCloseFrame(msgFrame)).toBe(false);
-
-    expect(isChannelCloseFrame(closeFrame)).toBe(true);
-    expect(isChannelCloseFrame(closeFrameNoReason)).toBe(true);
-    expect(isChannelMessageFrame(closeFrame)).toBe(false);
-
-    for (const nonChannel of [
-      null,
-      undefined,
-      "frame",
-      legacyRequest,
-      legacyReply,
-      { version: 2, kind: "channel.message", channelId: "ch-1", payload: {} },
-      { version: 1, kind: "channel.message", channelId: "", payload: {} },
-      { version: 1, kind: "channel.message", channelId: "ch-1", payload: [] },
-      { version: 1, kind: "channel.close", channelId: "", reason: "bad" },
-      { version: 1, kind: "channel.close", channelId: "ch-1", reason: 123 },
-    ]) {
-      expect(isChannelMessageFrame(nonChannel)).toBe(false);
-      expect(isChannelCloseFrame(nonChannel)).toBe(false);
-    }
+describe("@ipab/app-protocol v2 constants", { tags: ["unit"] }, () => {
+  it("exports normative Kernel ABI 1.0.0 §5.1–§5.2 constants", () => {
+    expect(MAX_FRAME_BYTES).toBe(131_072);
+    expect(MAX_PAYLOAD_BYTES).toBe(65_536);
+    expect(STOP_GRACE_MS).toBe(5_000);
+    expect(MIN_REQUEST_TIMEOUT_MS).toBe(1);
+    expect(MAX_REQUEST_TIMEOUT_MS).toBe(120_000);
+    expect(NOTIFY_WRITE_TIMEOUT_MS).toBe(5_000);
+    expect(MAX_SESSION_WAITERS).toBe(32);
+    expect(MAX_SESSION_WRITE_QUEUE_BYTES).toBe(1_048_576);
+    expect(MAX_GLOBAL_WAITERS).toBe(256);
+    expect(MAX_ARGV_ITEMS).toBe(256);
+    expect(MAX_ARGV_BYTES).toBe(8_192);
+    expect(MAX_ARGV_JSON_BYTES).toBe(9_216);
+    expect(KERNEL_ENDPOINT_ENV).toBe("IPAB_KERNEL_ENDPOINT");
   });
 });
 
 describe(
-  "TC-01: shutdown negotiation protocol frames, guards, and sanitizers",
+  "@ipab/app-protocol v2 golden frames and round-trips",
   { tags: ["unit"] },
   () => {
-    it("exports authoritative shutdown boundary constants", () => {
-      expect(IPAB_SHUTDOWN_REASON_MAX_CHARS).toBe(1024);
-      expect(IPAB_SHUTDOWN_CODE_MAX_CHARS).toBe(64);
-      expect(IPAB_SHUTDOWN_GRACE_MIN_MS).toBe(500);
-      expect(IPAB_SHUTDOWN_GRACE_MAX_MS).toBe(30_000);
-      expect(IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS).toBe(128);
-      expect(IPAB_SHUTDOWN_CODE_PATTERN).toBeInstanceOf(RegExp);
-    });
+    it("encodes and parses all five wire frames with byte-for-byte golden output", () => {
+      const samplePayload: Payload = { data: "aGVsbG8" };
 
-    it("accepts all valid ShutdownRequestFrame variants and rejects invalid samples", () => {
-      const reasons = [
-        "user_close",
-        "idle_timeout",
-        "daemon_shutdown",
-        "embed_parent_cleanup",
-        "host_cancel",
-        "resource_pressure",
-      ] as const;
-
-      expect(SHUTDOWN_REQUEST_REASONS.size).toBe(reasons.length);
-      expect(SHUTDOWN_REQUEST_REASONS.has("resource_pressure")).toBe(true);
-      expect(SHUTDOWN_REQUEST_REASONS.has("unknown_reason")).toBe(false);
-
-      for (const reason of reasons) {
-        expect(SHUTDOWN_REQUEST_REASONS.has(reason)).toBe(true);
-        expect(isShutdownRequestReason(reason)).toBe(true);
-        const minGraceFrame = {
-          version: 1,
-          kind: "lifecycle.shutdown.request",
-          requestId: "req-1",
-          reason,
-          graceMs: 500,
-          requestedAt: "2026-12-14T00:00:00.000Z",
-        };
-        const maxGraceFrame = {
-          version: 1,
-          kind: "lifecycle.shutdown.request",
-          requestId: "r".repeat(128),
-          reason,
-          graceMs: 30_000,
-          requestedAt: "2026-12-14T00:00:00.000Z",
-        };
-        expect(isShutdownRequestFrame(minGraceFrame)).toBe(true);
-        expect(isShutdownRequestFrame(maxGraceFrame)).toBe(true);
-        expect(isShutdownCancelFrame(minGraceFrame)).toBe(false);
-        expect(isShutdownResponseFrame(minGraceFrame)).toBe(false);
-        expect(isChannelMessageFrame(minGraceFrame)).toBe(false);
-        expect(isChannelCloseFrame(minGraceFrame)).toBe(false);
-      }
-
-      expect(isShutdownRequestReason("force_save")).toBe(false);
-      expect(isShutdownRequestReason(42)).toBe(false);
-
-      const base = {
-        version: 1,
-        kind: "lifecycle.shutdown.request",
-        requestId: "req-1",
-        reason: "user_close",
-        graceMs: 5_000,
-        requestedAt: "2026-12-14T00:00:00.000Z",
-      };
-
-      const invalidRequests: unknown[] = [
-        null,
-        undefined,
-        "frame",
-        [],
-        new Date(),
-        { ...base, version: 2 },
-        { ...base, version: "1" },
-        { ...base, kind: "lifecycle.shutdown.cancel" },
-        { ...base, requestId: "" },
-        { ...base, requestId: "   " },
-        { ...base, requestId: "x".repeat(129) },
-        { ...base, requestId: 123 },
-        { ...base, reason: "force_save" },
-        { ...base, reason: "" },
-        { ...base, graceMs: 499 },
-        { ...base, graceMs: 30_001 },
-        { ...base, graceMs: Number.NaN },
-        { ...base, graceMs: Number.POSITIVE_INFINITY },
-        { ...base, graceMs: 1000.5 },
-        { ...base, graceMs: -1 },
-        { ...base, graceMs: "500" },
-        { ...base, requestedAt: "" },
-        { ...base, requestedAt: "   " },
-        { ...base, requestedAt: 1700000000000 },
-        { version: 1, id: 1, operation: "get", args: {} },
+      const downCases: Array<{ frame: Down; golden: string }> = [
+        {
+          frame: { kind: "request", id: VALID_ID, payload: samplePayload },
+          golden: `{"kind":"request","id":"${VALID_ID}","payload":{"data":"aGVsbG8"}}\n`,
+        },
+        {
+          frame: { kind: "notify", payload: samplePayload },
+          golden: '{"kind":"notify","payload":{"data":"aGVsbG8"}}\n',
+        },
+        {
+          frame: { kind: "stop" },
+          golden: '{"kind":"stop"}\n',
+        },
       ];
 
-      for (const sample of invalidRequests) {
-        expect(isShutdownRequestFrame(sample)).toBe(false);
+      for (const { frame, golden } of downCases) {
+        const encoded = encodeDownFrame(frame);
+        expect(encoded).toEqual(textEncoder.encode(golden));
+        expect(textDecoder.decode(encoded)).toBe(golden);
+        const parsed = parseDownFrame(encoded);
+        expect(parsed).toEqual(frame);
+        expect(isDownFrame(parsed)).toBe(true);
+        expect(isUpFrame(parsed)).toBe(false);
+      }
+
+      const upCases: Array<{ frame: Up; golden: string }> = [
+        {
+          frame: { kind: "response", id: VALID_ID, payload: samplePayload },
+          golden: `{"kind":"response","id":"${VALID_ID}","payload":{"data":"aGVsbG8"}}\n`,
+        },
+        {
+          frame: { kind: "message", payload: samplePayload },
+          golden: '{"kind":"message","payload":{"data":"aGVsbG8"}}\n',
+        },
+      ];
+
+      for (const { frame, golden } of upCases) {
+        const encoded = encodeUpFrame(frame);
+        expect(encoded).toEqual(textEncoder.encode(golden));
+        expect(textDecoder.decode(encoded)).toBe(golden);
+        const parsed = parseUpFrame(encoded);
+        expect(parsed).toEqual(frame);
+        expect(isUpFrame(parsed)).toBe(true);
+        expect(isDownFrame(parsed)).toBe(false);
       }
     });
 
-    it("accepts valid ShutdownCancelFrame and rejects invalid samples", () => {
-      const validFrames = [
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.cancel",
-          requestId: "req-1",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.cancel",
-          requestId: "a".repeat(128),
-        },
-      ];
+    it("handles empty payload, arbitrary non-UTF-8 bytes, and Uint8Array subviews", () => {
+      const empty = encodePayloadBytes(new Uint8Array(0));
+      expect(empty).toEqual({ data: "" });
+      expect(decodePayloadBytes(empty)).toEqual(new Uint8Array(0));
 
-      for (const frame of validFrames) {
-        expect(isShutdownCancelFrame(frame)).toBe(true);
-        expect(isShutdownRequestFrame(frame)).toBe(false);
-        expect(isShutdownResponseFrame(frame)).toBe(false);
-        expect(isChannelMessageFrame(frame)).toBe(false);
-        expect(isChannelCloseFrame(frame)).toBe(false);
-      }
-
-      const invalidCancels: unknown[] = [
-        null,
-        undefined,
-        [],
-        { version: 2, kind: "lifecycle.shutdown.cancel", requestId: "req-1" },
-        { version: 1, kind: "lifecycle.shutdown.request", requestId: "req-1" },
-        { version: 1, kind: "lifecycle.shutdown.cancel", requestId: "" },
-        { version: 1, kind: "lifecycle.shutdown.cancel", requestId: "   " },
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.cancel",
-          requestId: "x".repeat(129),
-        },
-        { version: 1, kind: "lifecycle.shutdown.cancel", requestId: 42 },
-      ];
-
-      for (const sample of invalidCancels) {
-        expect(isShutdownCancelFrame(sample)).toBe(false);
-      }
-    });
-
-    it("accepts valid ShutdownResponseFrame and rejects invalid samples", () => {
-      const validResponses = [
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.response",
-          requestId: "req-1",
-          decision: "accepted",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.response",
-          requestId: "req-1",
-          decision: "accepted",
-          reason: "x".repeat(1024),
-          code: "DRAFT_SUSPENDED.v1-ok",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.response",
-          requestId: "req-1",
-          decision: "rejected",
-          reason: "Unsaved changes cannot be stashed.",
-          code: "A".repeat(64),
-        },
-        {
-          version: 1,
-          kind: "lifecycle.shutdown.response",
-          requestId: "req-1",
-          decision: "unhandled",
-        },
-      ];
-
-      for (const frame of validResponses) {
-        expect(isShutdownResponseFrame(frame)).toBe(true);
-        expect(isShutdownRequestFrame(frame)).toBe(false);
-        expect(isShutdownCancelFrame(frame)).toBe(false);
-        expect(isChannelMessageFrame(frame)).toBe(false);
-        expect(isChannelCloseFrame(frame)).toBe(false);
-      }
-
-      const base = {
-        version: 1,
-        kind: "lifecycle.shutdown.response",
-        requestId: "req-1",
-        decision: "rejected",
-      };
-
-      const invalidResponses: unknown[] = [
-        null,
-        undefined,
-        [],
-        { ...base, version: 2 },
-        { ...base, kind: "lifecycle.shutdown.request" },
-        { ...base, requestId: "" },
-        { ...base, requestId: "x".repeat(129) },
-        { ...base, decision: "unknown" },
-        { ...base, decision: 1 },
-        { ...base, reason: 123 },
-        { ...base, reason: "r".repeat(1025) },
-        { ...base, code: 123 },
-        { ...base, code: "" },
-        { ...base, code: "BAD CODE!" },
-        { ...base, code: "a/b" },
-        { ...base, code: "中文_CODE" },
-        { ...base, code: "c".repeat(65) },
-      ];
-
-      for (const sample of invalidResponses) {
-        expect(isShutdownResponseFrame(sample)).toBe(false);
-      }
-    });
-
-    it("sanitizes shutdown reason and code to strictly match protocol constraints", () => {
-      const longReason = `  ${"a".repeat(1200)}  `;
-      const sanitizedReason = sanitizeShutdownReason(longReason);
-      expect(sanitizedReason).toBe("a".repeat(1024));
-      expect(sanitizedReason?.length).toBe(IPAB_SHUTDOWN_REASON_MAX_CHARS);
-
-      expect(sanitizeShutdownReason("  saved draft  ")).toBe("saved draft");
-      expect(sanitizeShutdownReason("   ")).toBeUndefined();
-      expect(sanitizeShutdownReason("")).toBeUndefined();
-      expect(sanitizeShutdownReason(undefined)).toBeUndefined();
-      expect(sanitizeShutdownReason(42)).toBeUndefined();
-
-      const dirtyCode = `BAD CODE!/中文_${"x".repeat(80)}`;
-      const sanitizedCode = sanitizeShutdownCode(dirtyCode);
-      expect(sanitizedCode).toBe(`BADCODE_${"x".repeat(56)}`);
-      expect(sanitizedCode?.length).toBe(IPAB_SHUTDOWN_CODE_MAX_CHARS);
-      expect(IPAB_SHUTDOWN_CODE_PATTERN.test(sanitizedCode!)).toBe(true);
-
-      expect(sanitizeShutdownCode("DRAFT_SUSPENDED.v1-ok")).toBe(
-        "DRAFT_SUSPENDED.v1-ok",
+      const backing = new Uint8Array([
+        0xaa, 0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28, 0xbb,
+      ]);
+      const subview = backing.subarray(1, 7);
+      const payload = encodePayloadBytes(subview);
+      expect(decodePayloadBytes(payload)).toEqual(
+        new Uint8Array([0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28]),
       );
-      expect(sanitizeShutdownCode("!!! / @@@")).toBeUndefined();
-      expect(sanitizeShutdownCode("")).toBeUndefined();
-      expect(sanitizeShutdownCode(undefined)).toBeUndefined();
-      expect(sanitizeShutdownCode(123)).toBeUndefined();
 
-      expect(
-        isShutdownResponseFrame({
-          version: 1,
-          kind: "lifecycle.shutdown.response",
-          requestId: "req-sanitized",
-          decision: "rejected",
-          reason: sanitizedReason,
-          code: sanitizedCode,
-        }),
-      ).toBe(true);
+      const frameBytes = encodeDownFrame({ kind: "notify", payload });
+      const paddedBuffer = new Uint8Array(frameBytes.byteLength + 6);
+      paddedBuffer.fill(0x21);
+      paddedBuffer.set(frameBytes, 3);
+      const frameSubview = paddedBuffer.subarray(3, 3 + frameBytes.byteLength);
+      const parsed = parseDownFrame(frameSubview);
+      expect(parsed).toEqual({ kind: "notify", payload });
+      if (parsed.kind === "notify") {
+        expect(decodePayloadBytes(parsed.payload)).toEqual(subview);
+      }
+    });
+
+    it("supports sync/async callback types and union narrowing", async () => {
+      const syncHandlers: AppPortHandlers = {
+        onRequest: (_id, payload) => payload,
+        onNotify: () => undefined,
+        onStop: () => undefined,
+      };
+      const asyncHandlers: AppPortHandlers = {
+        onRequest: async (_id, payload) => Promise.resolve(payload),
+        onNotify: async () => Promise.resolve(),
+        onStop: async () => Promise.resolve(),
+      };
+      const sent: UpFrame[] = [];
+      const port: AppPort = {
+        sendResponse: (id, payload) => {
+          sent.push({ kind: "response", id, payload });
+        },
+        sendMessage: async (payload) => {
+          sent.push({ kind: "message", payload });
+          await Promise.resolve();
+        },
+      };
+
+      const raw: unknown = {
+        kind: "request",
+        id: VALID_ID,
+        payload: { data: "" },
+      };
+      expect(isDownFrame(raw)).toBe(true);
+      if (isDownFrame(raw)) {
+        const narrowed: DownFrame = raw;
+        if (narrowed.kind === "request") {
+          const res = await syncHandlers.onRequest(
+            narrowed.id,
+            narrowed.payload,
+          );
+          await port.sendResponse(narrowed.id, res);
+        }
+      }
+      await asyncHandlers.onNotify({ data: "" });
+      await asyncHandlers.onStop();
+      await port.sendMessage({ data: "" });
+      expect(sent).toHaveLength(2);
     });
   },
 );
 
 describe(
-  "TC-01: background retention ABI v1 constants, frames, and guards",
+  "@ipab/app-protocol v2 frame boundary and NDJSON strictness",
   { tags: ["unit"] },
   () => {
-    const validLease = {
-      active: true as const,
-      reason: "Indexing local workspace",
-      owner: "app" as const,
-      grantedAt: "2026-12-17T00:00:00.000Z",
-      updatedAt: "2026-12-17T00:05:00.000Z",
-      expiresAt: "2026-12-17T00:35:00.000Z",
-      ttlMs: 1_800_000,
-    };
+    it("accepts exact 131072-byte lines and rejects 131073-byte lines for both directions", () => {
+      const downBase = '{"kind":"stop"}';
+      const downExact = textEncoder.encode(
+        `${downBase}${" ".repeat(MAX_FRAME_BYTES - downBase.length - 1)}\n`,
+      );
+      expect(downExact.byteLength).toBe(MAX_FRAME_BYTES);
+      expect(parseDownFrame(downExact)).toEqual({ kind: "stop" });
 
-    it("exports ABI v1 background retention constants and owner helpers", () => {
-      expect(IPAB_ABI_VERSION).toBe(1);
-      expect(IPAB_BACKGROUND_RETENTION_CAPABILITY).toBe("background-retention");
-      expect(IPAB_RETENTION_REASON_MAX_CHARS).toBe(256);
-      expect(IPAB_RETENTION_MIN_TTL_MS).toBe(1_000);
-      expect(IPAB_RETENTION_DEFAULT_TTL_MS).toBe(1_800_000);
-      expect(IPAB_RETENTION_MAX_TTL_MS).toBe(86_400_000);
-      expect(IPAB_RETENTION_REQUEST_ID_MAX_CHARS).toBe(128);
-      expect(SESSION_RETENTION_OWNERS.has("app")).toBe(true);
-      expect(SESSION_RETENTION_OWNERS.has("operator")).toBe(true);
-      expect(SESSION_RETENTION_OWNERS.size).toBe(2);
-      expect(isSessionRetentionOwner("app")).toBe(true);
-      expect(isSessionRetentionOwner("operator")).toBe(true);
-      expect(isSessionRetentionOwner("system")).toBe(false);
-      expect(isSessionRetentionOwner(null)).toBe(false);
-      expect(isRetentionSetRequestFrame).toBe(isRetentionSetFrame);
-      expect(isRetentionReleaseRequestFrame).toBe(isRetentionReleaseFrame);
+      const downTooLarge = textEncoder.encode(
+        `${downBase}${" ".repeat(MAX_FRAME_BYTES - downBase.length)}\n`,
+      );
+      expect(downTooLarge.byteLength).toBe(MAX_FRAME_BYTES + 1);
+      expectProtocolError(
+        () => parseDownFrame(downTooLarge),
+        "FRAME_TOO_LARGE",
+      );
+
+      const upBase = '{"kind":"message","payload":{"data":""}}';
+      const upExact = textEncoder.encode(
+        `${upBase}${" ".repeat(MAX_FRAME_BYTES - upBase.length - 1)}\n`,
+      );
+      expect(upExact.byteLength).toBe(MAX_FRAME_BYTES);
+      expect(parseUpFrame(upExact)).toEqual({
+        kind: "message",
+        payload: { data: "" },
+      });
+
+      const upTooLarge = textEncoder.encode(
+        `${upBase}${" ".repeat(MAX_FRAME_BYTES - upBase.length)}\n`,
+      );
+      expect(upTooLarge.byteLength).toBe(MAX_FRAME_BYTES + 1);
+      expectProtocolError(() => parseUpFrame(upTooLarge), "FRAME_TOO_LARGE");
     });
 
-    it("validates retention reason and ttlMs helper boundaries", () => {
-      expect(isValidRetentionReason("Indexing workspace")).toBe(true);
-      expect(isValidRetentionReason("a".repeat(256))).toBe(true);
-      expect(isValidRetentionReason("  valid reason  ")).toBe(true);
-      for (const badReason of [
-        "",
-        "   ",
-        "\t",
-        "line1\nline2",
-        "bad\x00null",
-        "bad\x7fdel",
-        "bad\u0085c1",
-        "r".repeat(257),
-        123,
-        null,
-      ]) {
-        expect(isValidRetentionReason(badReason)).toBe(false);
-      }
-
-      expect(isValidRetentionTtlMs(1_000)).toBe(true);
-      expect(isValidRetentionTtlMs(1_800_000)).toBe(true);
-      expect(isValidRetentionTtlMs(86_400_000)).toBe(true);
-      expect(isValidRetentionTtlMs(604_800_000, 604_800_000)).toBe(true);
-      for (const badTtl of [
-        0,
-        -1,
-        -1_000,
-        999,
-        1_000.5,
-        Number.NaN,
-        Number.POSITIVE_INFINITY,
-        86_400_001,
-        Number.MAX_SAFE_INTEGER + 1,
-        "30000",
-        null,
-      ]) {
-        expect(isValidRetentionTtlMs(badTtl)).toBe(false);
-      }
-      expect(isValidRetentionTtlMs(60_001, 60_000)).toBe(false);
-      expect(isValidRetentionTtlMs(1_000, 999)).toBe(false);
-      expect(isValidRetentionTtlMs(1_000, Number.NaN)).toBe(false);
+    it("prioritizes FRAME_TOO_LARGE when UTF-8 byte length exceeds limit despite fewer characters", () => {
+      const text = `{"kind":"${"界".repeat(44_000)}"}\n`;
+      expect(text.length).toBeLessThan(MAX_FRAME_BYTES);
+      const bytes = textEncoder.encode(text);
+      expect(bytes.byteLength).toBeGreaterThan(MAX_FRAME_BYTES);
+      expectProtocolError(() => parseDownFrame(bytes), "FRAME_TOO_LARGE");
+      expectProtocolError(() => parseUpFrame(bytes), "FRAME_TOO_LARGE");
     });
 
-    it("accepts valid lifecycle.retention.set frames and rejects invalid boundary payloads", () => {
-      const validFrames = [
-        {
-          version: 1,
-          kind: "lifecycle.retention.set",
-          requestId: "ret-1",
-          reason: "Indexing workspace",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.set",
-          requestId: "r".repeat(128),
-          reason: "a".repeat(256),
-          ttlMs: 1_000,
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.set",
-          requestId: "ret-max",
-          reason: "Long batch sync",
-          ttlMs: 86_400_000,
-        },
+    it("rejects empty, missing LF, double LF, CRLF, embedded CR/LF, multi-frame, and whitespace-only lines", () => {
+      const invalidLines: Uint8Array[] = [
+        new Uint8Array(0),
+        textEncoder.encode("\n"),
+        textEncoder.encode("   \t \n"),
+        textEncoder.encode('{"kind":"stop"}'),
+        textEncoder.encode('{"kind":"stop"}\n\n'),
+        textEncoder.encode('{"kind":"stop"}\r\n'),
+        textEncoder.encode('{"kind":\r"stop"}\n'),
+        textEncoder.encode('{"kind":\n"stop"}\n'),
+        textEncoder.encode('{"kind":"stop"}\n{"kind":"stop"}\n'),
       ];
-
-      for (const frame of validFrames) {
-        expect(isRetentionSetFrame(frame)).toBe(true);
-        expect(isRetentionSetRequestFrame(frame)).toBe(true);
-        expect(isRetentionReleaseFrame(frame)).toBe(false);
-        expect(isRetentionResponseFrame(frame)).toBe(false);
-        expect(isShutdownRequestFrame(frame)).toBe(false);
+      for (const line of invalidLines) {
+        expectProtocolError(() => parseDownFrame(line), "INVALID_LINE");
+        expectProtocolError(() => parseUpFrame(line), "INVALID_LINE");
       }
-
-      expect(
-        isRetentionSetFrame(
-          {
-            version: 1,
-            kind: "lifecycle.retention.set",
-            requestId: "ret-custom",
-            reason: "Multi-day sync",
-            ttlMs: 172_800_000,
-          },
-          604_800_000,
-        ),
-      ).toBe(true);
-
-      const base = {
-        version: 1,
-        kind: "lifecycle.retention.set",
-        requestId: "ret-1",
-        reason: "Indexing workspace",
-        ttlMs: 30_000,
-      };
-
-      const invalidFrames: unknown[] = [
-        null,
-        undefined,
-        "frame",
-        [],
-        new Date(),
-        { ...base, version: 2 },
-        { ...base, version: "1" },
-        { ...base, kind: "lifecycle.retention.release" },
-        { ...base, requestId: "" },
-        { ...base, requestId: "   " },
-        { ...base, requestId: "x".repeat(129) },
-        { ...base, requestId: "req\n1" },
-        { ...base, requestId: 42 },
-        { ...base, reason: "" },
-        { ...base, reason: "   " },
-        { ...base, reason: "index\nworkspace" },
-        { ...base, reason: "index\x00workspace" },
-        { ...base, reason: "r".repeat(257) },
-        { ...base, reason: 123 },
-        { ...base, ttlMs: 0 },
-        { ...base, ttlMs: -1_000 },
-        { ...base, ttlMs: 999 },
-        { ...base, ttlMs: 1_500.5 },
-        { ...base, ttlMs: Number.NaN },
-        { ...base, ttlMs: Number.POSITIVE_INFINITY },
-        { ...base, ttlMs: 86_400_001 },
-        { ...base, ttlMs: Number.MAX_SAFE_INTEGER + 1 },
-        { ...base, ttlMs: "30000" },
-        { ...base, ttlMs: null },
-      ];
-
-      for (const sample of invalidFrames) {
-        expect(isRetentionSetFrame(sample)).toBe(false);
-      }
-      expect(isRetentionSetFrame({ ...base, ttlMs: 60_001 }, 60_000)).toBe(
-        false,
+      expectProtocolError(
+        () => parseDownFrame("not-bytes" as unknown as Uint8Array),
+        "INVALID_LINE",
       );
     });
 
-    it("accepts valid lifecycle.retention.release frames and rejects invalid payloads", () => {
-      const validFrames = [
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: "ret-1",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: "a".repeat(128),
-        },
-      ];
+    it("rejects UTF-8 BOM and malformed UTF-8 sequences", () => {
+      const stopBytes = textEncoder.encode('{"kind":"stop"}\n');
+      const withBom = new Uint8Array(3 + stopBytes.byteLength);
+      withBom.set([0xef, 0xbb, 0xbf], 0);
+      withBom.set(stopBytes, 3);
+      expectProtocolError(() => parseDownFrame(withBom), "INVALID_UTF8");
+      expectProtocolError(() => parseUpFrame(withBom), "INVALID_UTF8");
 
-      for (const frame of validFrames) {
-        expect(isRetentionReleaseFrame(frame)).toBe(true);
-        expect(isRetentionReleaseRequestFrame(frame)).toBe(true);
-        expect(isRetentionSetFrame(frame)).toBe(false);
-        expect(isRetentionResponseFrame(frame)).toBe(false);
+      const badUtf8 = new Uint8Array([0x7b, 0xff, 0x7d, 0x0a]);
+      expectProtocolError(() => parseDownFrame(badUtf8), "INVALID_UTF8");
+      expectProtocolError(() => parseUpFrame(badUtf8), "INVALID_UTF8");
+    });
+
+    it("rejects invalid JSON, lone surrogates, and duplicate keys including unicode-escaped duplicates", () => {
+      const badJsonCases = [
+        '{"kind":}\n',
+        "not-json\n",
+        '{"kind":"\\uD800"}\n',
+        '{"kind":"\\uDC00"}\n',
+        '{"kind":"\\uD800a"}\n',
+        '{"\\uD800":"stop"}\n',
+      ];
+      for (const raw of badJsonCases) {
+        const bytes = textEncoder.encode(raw);
+        expectProtocolError(() => parseDownFrame(bytes), "INVALID_JSON", raw);
       }
 
-      const invalidFrames: unknown[] = [
-        null,
-        undefined,
-        [],
-        {
-          version: 2,
-          kind: "lifecycle.retention.release",
-          requestId: "ret-1",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.set",
-          requestId: "ret-1",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: "",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: "   ",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: "req\t1",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: "x".repeat(129),
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.release",
-          requestId: 123,
-        },
-      ];
+      // Valid surrogate pair passes JSON check and fails at INVALID_KIND.
+      expectProtocolError(
+        () => parseDownFrame(textEncoder.encode('{"kind":"\\uD83D\\uDE00"}\n')),
+        "INVALID_KIND",
+      );
 
-      for (const sample of invalidFrames) {
-        expect(isRetentionReleaseFrame(sample)).toBe(false);
+      const dupKeyCases = [
+        '{"kind":"stop","kind":"stop"}\n',
+        '{"kind":"stop","k\\u0069nd":"stop"}\n',
+        '{"kind" \t : "stop", "kind": "stop"}\n',
+        '{"kind":"notify","payload":{"data":"","d\\u0061ta":""}}\n',
+        '[{"a":1,"a":2}]\n',
+      ];
+      for (const raw of dupKeyCases) {
+        const bytes = textEncoder.encode(raw);
+        expectProtocolError(() => parseDownFrame(bytes), "DUPLICATE_KEY");
+      }
+
+      // Escaped quotes, braces, brackets, and colons inside string values do not confuse the scanner.
+      expectProtocolError(
+        () =>
+          parseDownFrame(
+            textEncoder.encode('{"kind":"\\"{}[]\\\\:\\"kind\\":\\"x\\""}\n'),
+          ),
+        "INVALID_KIND",
+      );
+      // Distinct sibling objects inside an array do not trigger DUPLICATE_KEY.
+      expectProtocolError(
+        () => parseDownFrame(textEncoder.encode('[{"a":1},{"a":2}]\n')),
+        "INVALID_SHAPE",
+      );
+    });
+  },
+);
+
+describe(
+  "@ipab/app-protocol v2 shape, kind, id, and guard validation",
+  { tags: ["unit"] },
+  () => {
+    it("validates canonical lowercase UUIDv4 ids", () => {
+      expect(isId(VALID_ID)).toBe(true);
+      expect(isId("00000000-0000-4000-8000-000000000000")).toBe(true);
+      expect(isId("ffffffff-ffff-4fff-bfff-ffffffffffff")).toBe(true);
+
+      const badIds: unknown[] = [
+        "550E8400-E29B-41D4-A716-446655440000", // uppercase
+        "550e8400-e29b-31d4-a716-446655440000", // version 3
+        "550e8400-e29b-51d4-a716-446655440000", // version 5
+        "550e8400-e29b-41d4-c716-446655440000", // variant c
+        "550e8400-e29b-41d4-7716-446655440000", // variant 7
+        "not-a-uuid",
+        "",
+        123,
+        null,
+      ];
+      for (const bad of badIds) {
+        expect(isId(bad)).toBe(false);
+      }
+
+      for (const badStr of badIds.filter(
+        (v): v is string => typeof v === "string",
+      )) {
+        const req = { kind: "request", id: badStr, payload: { data: "" } };
+        const res = { kind: "response", id: badStr, payload: { data: "" } };
+        expect(isDownFrame(req)).toBe(false);
+        expect(isUpFrame(res)).toBe(false);
+        expectProtocolError(
+          () => encodeDownFrame(req as DownFrame),
+          "INVALID_ID",
+          badStr || undefined,
+        );
+        expectProtocolError(
+          () => encodeUpFrame(res as UpFrame),
+          "INVALID_ID",
+          badStr || undefined,
+        );
+        expectProtocolError(
+          () => parseDownFrame(textEncoder.encode(`${JSON.stringify(req)}\n`)),
+          "INVALID_ID",
+        );
+        expectProtocolError(
+          () => parseUpFrame(textEncoder.encode(`${JSON.stringify(res)}\n`)),
+          "INVALID_ID",
+        );
       }
     });
 
-    it("accepts valid lifecycle.retention.response frames and rejects malformed payloads", () => {
-      const operatorLease = {
-        ...validLease,
-        owner: "operator" as const,
-      };
-      expect(isSessionBackgroundRetention(validLease)).toBe(true);
-      expect(isSessionBackgroundRetention(operatorLease)).toBe(true);
-      expect(
-        isSessionBackgroundRetention(
-          { ...validLease, ttlMs: 604_800_000 },
-          604_800_000,
-        ),
-      ).toBe(true);
-
-      const validResponses = [
-        {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-1",
-          ok: true,
-          retention: validLease,
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-2",
-          ok: true,
-          retention: operatorLease,
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-3",
-          ok: true,
-          retention: null,
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-4",
-          ok: true,
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-5",
-          ok: false,
-          code: "RETENTION_OWNED_BY_OPERATOR",
-          error: "Retention lease is currently owned by operator.",
-        },
-        {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-6",
-          ok: false,
-          code: "VALIDATION_ERROR",
-          error: "e".repeat(1024),
-        },
+    it("rejects reverse-direction and unknown kinds across parse, encode, and guards", () => {
+      const downInvalidKinds = [
+        { kind: "response", id: VALID_ID, payload: { data: "" } },
+        { kind: "message", payload: { data: "" } },
+        { kind: "ping" },
       ];
-
-      for (const frame of validResponses) {
-        expect(isRetentionResponseFrame(frame)).toBe(true);
-        expect(isRetentionSetFrame(frame)).toBe(false);
-        expect(isRetentionReleaseFrame(frame)).toBe(false);
-      }
-
-      const base = {
-        version: 1,
-        kind: "lifecycle.retention.response",
-        requestId: "ret-1",
-        ok: true,
-      };
-
-      const invalidLeases: unknown[] = [
-        "lease",
-        123,
-        [],
-        {},
-        { ...validLease, active: false },
-        { ...validLease, active: "true" },
-        { ...validLease, reason: "" },
-        { ...validLease, reason: "bad\nreason" },
-        { ...validLease, reason: "x".repeat(257) },
-        { ...validLease, owner: "daemon" },
-        { ...validLease, grantedAt: "" },
-        { ...validLease, grantedAt: "not-a-timestamp" },
-        { ...validLease, grantedAt: "2026-12-17T00:00:00.000Z\n" },
-        { ...validLease, updatedAt: "invalid" },
-        { ...validLease, expiresAt: 1700000000000 },
-        { ...validLease, ttlMs: 999 },
-        { ...validLease, ttlMs: 86_400_001 },
-        { ...validLease, ttlMs: 1_500.5 },
-        { ...validLease, forgedExtraField: true },
-      ];
-
-      for (const badLease of invalidLeases) {
-        expect(isSessionBackgroundRetention(badLease)).toBe(false);
-        expect(isRetentionResponseFrame({ ...base, retention: badLease })).toBe(
-          false,
+      for (const frame of downInvalidKinds) {
+        expect(isDownFrame(frame)).toBe(false);
+        expectProtocolError(
+          () => encodeDownFrame(frame as unknown as DownFrame),
+          "INVALID_KIND",
+        );
+        expectProtocolError(
+          () =>
+            parseDownFrame(textEncoder.encode(`${JSON.stringify(frame)}\n`)),
+          "INVALID_KIND",
         );
       }
 
-      const invalidResponses: unknown[] = [
+      const upInvalidKinds = [
+        { kind: "request", id: VALID_ID, payload: { data: "" } },
+        { kind: "notify", payload: { data: "" } },
+        { kind: "stop" },
+        { kind: "pong" },
+      ];
+      for (const frame of upInvalidKinds) {
+        expect(isUpFrame(frame)).toBe(false);
+        expectProtocolError(
+          () => encodeUpFrame(frame as unknown as UpFrame),
+          "INVALID_KIND",
+        );
+        expectProtocolError(
+          () => parseUpFrame(textEncoder.encode(`${JSON.stringify(frame)}\n`)),
+          "INVALID_KIND",
+        );
+      }
+    });
+
+    it("rejects type-instead-of-kind, missing/extra fields, contentType, stop with payload, null/array, accessors, and non-plain objects", () => {
+      const badDownShapes: unknown[] = [
         null,
-        undefined,
         [],
-        { ...base, version: 2 },
-        { ...base, kind: "lifecycle.retention.set" },
-        { version: 1, kind: "lifecycle.retention.response", ok: true },
-        { ...base, requestId: "" },
-        { ...base, requestId: "x".repeat(129) },
+        "stop",
+        42,
+        { type: "stop" },
+        { kind: 123 },
+        { kind: "stop", payload: { data: "" } },
+        { kind: "stop", extra: true },
+        { kind: "notify" },
+        { kind: "notify", id: VALID_ID, payload: { data: "" } },
+        { kind: "notify", payload: null },
+        { kind: "notify", payload: [] },
+        { kind: "notify", payload: {} },
+        { kind: "notify", payload: { data: 123 } },
         {
-          version: 1,
-          kind: "lifecycle.retention.response",
-          requestId: "ret-1",
+          kind: "notify",
+          payload: { data: "", contentType: "application/json" },
         },
-        { ...base, ok: "true" },
-        { ...base, ok: 1 },
-        { ...base, ok: null },
-        { ...base, ok: false, error: 123 },
-        { ...base, ok: false, error: "e".repeat(1025) },
-        { ...base, ok: false, code: "" },
-        { ...base, ok: false, code: 123 },
-        { ...base, ok: false, code: "BAD CODE!" },
-        { ...base, ok: false, code: "c".repeat(65) },
+        { kind: "request", id: VALID_ID },
+        { kind: "request", payload: { data: "" } },
+        { kind: "request", id: 123, payload: { data: "" } },
       ];
 
-      for (const sample of invalidResponses) {
-        expect(isRetentionResponseFrame(sample)).toBe(false);
+      for (const bad of badDownShapes) {
+        expect(isDownFrame(bad)).toBe(false);
+        expectProtocolError(
+          () => encodeDownFrame(bad as DownFrame),
+          "INVALID_SHAPE",
+        );
+        if (bad !== undefined) {
+          expectProtocolError(
+            () =>
+              parseDownFrame(textEncoder.encode(`${JSON.stringify(bad)}\n`)),
+            "INVALID_SHAPE",
+          );
+        }
       }
+
+      // Accessor, non-enumerable, symbol key, custom prototype, and toJSON own property
+      const getterFrame = Object.defineProperty({}, "kind", {
+        enumerable: true,
+        get: () => "stop",
+      });
+      expect(isDownFrame(getterFrame)).toBe(false);
+      expectProtocolError(
+        () => encodeDownFrame(getterFrame as DownFrame),
+        "INVALID_SHAPE",
+      );
+
+      const nonEnumFrame = Object.defineProperty({ kind: "stop" }, "hidden", {
+        enumerable: false,
+        value: 1,
+      });
+      expect(isDownFrame(nonEnumFrame)).toBe(false);
+
+      const symFrame = { kind: "stop", [Symbol("extra")]: true };
+      expect(isDownFrame(symFrame)).toBe(false);
+
+      const nonEnumPayloadData = Object.defineProperty({}, "data", {
+        enumerable: false,
+        value: "",
+      });
+      expect(isPayload(nonEnumPayloadData)).toBe(false);
+
+      class CustomFrame {
+        kind = "stop" as const;
+      }
+      expect(isDownFrame(new CustomFrame())).toBe(false);
+
+      const withToJson = {
+        kind: "stop",
+        toJSON: () => ({ hacked: true }),
+      };
+      expect(isDownFrame(withToJson)).toBe(false);
+
+      // Null-prototype plain record is accepted.
+      const nullProtoStop = Object.assign(Object.create(null) as object, {
+        kind: "stop",
+      });
+      expect(isDownFrame(nullProtoStop)).toBe(true);
+      expect(encodeDownFrame(nullProtoStop as DownFrame)).toEqual(
+        textEncoder.encode('{"kind":"stop"}\n'),
+      );
+    });
+  },
+);
+
+describe(
+  "@ipab/app-protocol v2 payload base64url and size limits",
+  { tags: ["unit"] },
+  () => {
+    it("round-trips 0, 1, 2, 3, and 65536 bytes and rejects 65537 bytes everywhere", () => {
+      for (const length of [0, 1, 2, 3, MAX_PAYLOAD_BYTES]) {
+        const input = new Uint8Array(length);
+        for (let i = 0; i < length; i += 1) {
+          input[i] = i & 0xff;
+        }
+        const payload = encodePayloadBytes(input);
+        expect(isPayload(payload)).toBe(true);
+        expect(decodePayloadBytes(payload)).toEqual(input);
+
+        const encodedDown = encodeDownFrame({ kind: "notify", payload });
+        expect(encodedDown.byteLength).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+        expect(parseDownFrame(encodedDown)).toEqual({
+          kind: "notify",
+          payload,
+        });
+
+        const encodedUp = encodeUpFrame({ kind: "message", payload });
+        expect(encodedUp.byteLength).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+        expect(parseUpFrame(encodedUp)).toEqual({ kind: "message", payload });
+      }
+
+      const oversized = new Uint8Array(MAX_PAYLOAD_BYTES + 1);
+      expectProtocolError(
+        () => encodePayloadBytes(oversized),
+        "PAYLOAD_TOO_LARGE",
+      );
+      expectProtocolError(
+        () => encodePayloadBytes("not-bytes" as unknown as Uint8Array),
+        "INVALID_SHAPE",
+      );
+
+      // 65537 zero bytes -> 87383 base64url chars (21845 * 4 + 3, valid canonical base64url)
+      const oversizedData = "A".repeat(87_383);
+      expect(Math.floor((oversizedData.length * 3) / 4)).toBe(
+        MAX_PAYLOAD_BYTES + 1,
+      );
+      const oversizedPayload: Payload = { data: oversizedData };
+      expect(isPayload(oversizedPayload)).toBe(false);
+      expectProtocolError(
+        () => decodePayloadBytes(oversizedPayload),
+        "PAYLOAD_TOO_LARGE",
+      );
+      expectProtocolError(
+        () => encodeDownFrame({ kind: "notify", payload: oversizedPayload }),
+        "PAYLOAD_TOO_LARGE",
+      );
+      expectProtocolError(
+        () => encodeUpFrame({ kind: "message", payload: oversizedPayload }),
+        "PAYLOAD_TOO_LARGE",
+      );
+      expectProtocolError(
+        () =>
+          parseDownFrame(
+            textEncoder.encode(
+              `{"kind":"notify","payload":{"data":"${oversizedData}"}}\n`,
+            ),
+          ),
+        "PAYLOAD_TOO_LARGE",
+      );
+      expectProtocolError(
+        () =>
+          parseUpFrame(
+            textEncoder.encode(
+              `{"kind":"message","payload":{"data":"${oversizedData}"}}\n`,
+            ),
+          ),
+        "PAYLOAD_TOO_LARGE",
+      );
+    });
+
+    it("accepts canonical base64url (-_8) and rejects non-canonical or padded encodings", () => {
+      expect(isPayload({ data: "-_8" })).toBe(true);
+      expect(decodePayloadBytes({ data: "-_8" })).toEqual(
+        new Uint8Array([0xfb, 0xff]),
+      );
+      expect(encodePayloadBytes(new Uint8Array([0xfb, 0xff]))).toEqual({
+        data: "-_8",
+      });
+
+      const invalidBase64Url = [
+        "A",
+        "AA=",
+        "AAA=",
+        "ab+c",
+        "ab/c",
+        "AA ",
+        "AB",
+        "AAB",
+      ];
+      for (const data of invalidBase64Url) {
+        expect(isPayload({ data })).toBe(false);
+        expectProtocolError(
+          () => decodePayloadBytes({ data }),
+          "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
+          () =>
+            parseDownFrame(
+              textEncoder.encode(
+                `{"kind":"notify","payload":{"data":"${data}"}}\n`,
+              ),
+            ),
+          "INVALID_BASE64URL",
+        );
+      }
+    });
+  },
+);
+
+describe(
+  "@ipab/app-protocol v2 environment and argv validation",
+  { tags: ["unit"] },
+  () => {
+    it("reads IPAB_KERNEL_ENDPOINT verbatim for Unix sockets and Windows pipes and rejects invalid values", () => {
+      expect(
+        readKernelEndpoint({ [KERNEL_ENDPOINT_ENV]: "/run/ipab/kernel.sock" }),
+      ).toBe("/run/ipab/kernel.sock");
+      expect(
+        readKernelEndpoint({
+          [KERNEL_ENDPOINT_ENV]: "\\\\.\\pipe\\ipab-kernel-42",
+        }),
+      ).toBe("\\\\.\\pipe\\ipab-kernel-42");
+
+      expectProtocolError(() => readKernelEndpoint({}), "MISSING_ENDPOINT");
+      expectProtocolError(
+        () => readKernelEndpoint({ [KERNEL_ENDPOINT_ENV]: undefined }),
+        "MISSING_ENDPOINT",
+      );
+      expectProtocolError(
+        () => readKernelEndpoint(null as unknown as Record<string, string>),
+        "MISSING_ENDPOINT",
+      );
+
+      const invalidEndpoints: unknown[] = [
+        "",
+        "   \t  ",
+        "/tmp/a\0b.sock",
+        "/tmp/\uD800.sock",
+        123,
+        null,
+      ];
+      for (const bad of invalidEndpoints) {
+        expectProtocolError(
+          () =>
+            readKernelEndpoint({
+              [KERNEL_ENDPOINT_ENV]: bad as string,
+            }),
+          "INVALID_ENDPOINT",
+        );
+      }
+    });
+
+    it("enforces argv item count, UTF-8 byte sum, compact JSON limit, NUL, Unicode, and dense array rules", () => {
+      expect(() => {
+        validateArgv([]);
+      }).not.toThrow();
+      expect(() => {
+        validateArgv(Array<string>(MAX_ARGV_ITEMS).fill(""));
+      }).not.toThrow();
+      expectProtocolError(() => {
+        validateArgv(Array<string>(MAX_ARGV_ITEMS + 1).fill(""));
+      }, "ARGV_TOO_MANY");
+
+      // Exact 8192 UTF-8 bytes (ASCII and multibyte) vs 8193 bytes
+      expect(() => {
+        validateArgv(["a".repeat(MAX_ARGV_BYTES)]);
+      }).not.toThrow();
+      expectProtocolError(() => {
+        validateArgv(["a".repeat(MAX_ARGV_BYTES + 1)]);
+      }, "ARGV_TOO_LARGE");
+
+      // 2730 * 3 + 2 = 8192 bytes; +1 byte -> 8193 bytes
+      expect(() => {
+        validateArgv(["界".repeat(2_730), "ab"]);
+      }).not.toThrow();
+      expectProtocolError(() => {
+        validateArgv(["界".repeat(2_730), "abc"]);
+      }, "ARGV_TOO_LARGE");
+
+      // Compact JSON boundary: 4606 double quotes -> [" + 4606 * 2 + "] = 9216 bytes
+      expect(() => {
+        validateArgv(['"'.repeat(4_606)]);
+      }).not.toThrow();
+      expectProtocolError(() => {
+        validateArgv([`${'"'.repeat(4_606)}a`]);
+      }, "ARGV_JSON_TOO_LARGE");
+
+      // NUL, lone surrogate, sparse array, non-array, non-string
+      expectProtocolError(() => {
+        validateArgv(["ok", "bad\0arg"]);
+      }, "INVALID_ARGV");
+      expectProtocolError(() => {
+        validateArgv(["bad\uD800"]);
+      }, "INVALID_ARGV");
+
+      const sparse = new Array<string>(2);
+      sparse[0] = "present";
+      expectProtocolError(() => {
+        validateArgv(sparse);
+      }, "INVALID_ARGV");
+
+      expectProtocolError(() => {
+        validateArgv("not-an-array" as unknown as string[]);
+      }, "INVALID_ARGV");
+      expectProtocolError(() => {
+        validateArgv([123 as unknown as string]);
+      }, "INVALID_ARGV");
     });
   },
 );

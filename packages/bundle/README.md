@@ -13,12 +13,13 @@ or Schema Bundle directory. Historical Scope/Variable clients and retired Bundle
 subpaths (including the removed `@ipab/bundle/swarm-state` and
 `@ipab/bundle/open` subpaths) are not part of the current public API.
 
-Open App target and draft contracts, including `OpenTargetDescriptor` and
-`OpenPendingDraftDescriptor`, are defined by `@ipab/app-protocol`. Trusted Apps
-consume an exact content Bundle CID over the `ipab.mcp` channel. The retired
-`@ipab/bundle/open` endpoint discovery API and stdout `OpenDescriptor` are not
-supported. See [Standard Open App](../../docs/open-app.md) and the recommended
+`@ipab/app-protocol` defines only the low-level Kernel ABI 1.0.0 child-process
+stdin/stdout wire protocol (`Down`/`Up` NDJSON frames and `Payload`), not Open
+App target or draft contracts. Upper-layer Open App contracts belong in
 [`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk).
+The retired `@ipab/bundle/open` endpoint discovery API and stdout
+`OpenDescriptor` are not supported. See
+[Standard Open App](../../docs/open-app.md).
 
 ## Instance manifest and pure type
 

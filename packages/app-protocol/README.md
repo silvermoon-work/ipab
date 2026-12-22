@@ -1,27 +1,34 @@
 # @ipab/app-protocol
 
-> **0.3.0 仓库边界与退役计划说明**：`@ipab/app-protocol` 描述的是旧版 Daemon ↔
-> App ABI v1 契约，既非当前 L1 Host
-> API（`packages/host-client/src/host-api.ts`），
-> 亦非当前 L0 `ipab-kernel` 子进程传输 ABI（`ipab-kernel@0.3.0`
-> 仅提供透明 NDJSON
-> 通道），且主仓内已无服务端实现与直接调用。本包在 0.3.0 期间暂留于
-> `packages/app-protocol` 原位以保持发布链路与下游兼容，**计划在 0.3.0 发布后
-> 确认下游兼容性并直接退役（不迁往 `silvermoon-work/ipab-sdk`）**——遵循“协议
-> 跟随能力提供方”原则：`ipab-sdk` 只消费契约，不拥有协议定义。
+Zero-dependency TypeScript types, Kernel ABI 1.0.0 §5.1–§5.2 constants, strict
+single-line NDJSON codecs, base64url `Payload` helpers, environment/`argv`
+validators, and minimal callback/port interfaces for the **Kernel ↔ App
+child-process stdin/stdout protocol**.
 
-Authoritative ABI v1 types, constants, `IpabAbiError`, IPC frames and validation
-shared by the IPAB host and App SDK. This package has no runtime dependencies.
-Node.js >=22.20.0 is required.
+Node.js `>=22.20.0` is required. This package has **zero runtime dependencies**
+and performs no process, stream, timer, or network I/O.
 
-The root entry exports the ABI and protocol contracts. `/protocol` exposes IPC
-helpers and the same error constructor. Neither entry reads `globalThis.ipab`,
-adapts legacy contexts, starts a process, or implements App-side stream helpers.
-Those conveniences remain in `@ipab/app-sdk` in `silvermoon-work/ipab-sdk`.
+## Scope & Ownership
 
-## Compatibility
-
-The protocol preserves the ABI v1 wire frames, validation rules, and error
-codes. `@ipab/app-sdk` root and `/protocol` entries re-export these definitions
-instead of copying the error class, so consumers sharing one installed protocol
-version share the same `IpabAbiError` constructor and `instanceof` identity.
+- **What this package provides**:
+  - Wire types aligned with Kernel ABI 1.0.0 (`Id`, `BytesBase64Url`, `Payload`,
+    `Down` / `DownFrame`, `Up` / `UpFrame`).
+  - Normative ABI 1.0.0 §5.1–§5.2 limits (`128 KiB` frame, `64 KiB` decoded
+    payload, `5 s` stop grace window, request/notify timeouts, waiter/queue
+    bounds, `argv` bounds) and `KERNEL_ENDPOINT_ENV` (`IPAB_KERNEL_ENDPOINT`).
+  - Strict single-line UTF-8 NDJSON frame codecs (`parseDownFrame`,
+    `parseUpFrame`, `encodeDownFrame`, `encodeUpFrame`), canonical unpadded
+    base64url byte helpers (`encodePayloadBytes`, `decodePayloadBytes`), type
+    guards (`isId`, `isPayload`, `isDownFrame`, `isUpFrame`), environment and
+    `argv` validators (`readKernelEndpoint`, `validateArgv`), and
+    `AppProtocolError`.
+  - Minimal decoupled handler/port interfaces (`AppPortHandlers`, `AppPort`) for
+    SDK runtimes such as `@ipab/app-sdk`.
+- **What this package intentionally excludes**:
+  - Upper-layer application protocols (MCP tools, Open Target, drafts, UI
+    bridges) belong in higher-layer SDKs (`mcp-apps-sdk`, `open-sdk`).
+  - L1 Host APIs belong in `@ipab/host-client`.
+  - Client → Kernel HTTP/IPC transport belongs in `@ipab/kernel-client`.
+- **Long-term ownership**: Maintained in `packages/app-protocol` for 0.3.0;
+  planned to move into `ipab-kernel` after 0.3.0 alongside
+  `@ipab/kernel-client`.

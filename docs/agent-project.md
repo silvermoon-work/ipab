@@ -74,14 +74,14 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 - **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
   负责承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
-| 分类                    | 目录                      | 包名                   | 角色与 0.3.0 后去向                                                                                                                                                                        |
-| ----------------------- | ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **L1 核心（长期留仓）** | `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选 Gateway 槽                                                                                                              |
-| **L1 核心（长期留仓）** | `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                     |
-| **L1 核心（长期留仓）** | `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，零 `@ipab/kernel` 直接依赖）                                                                                                                              |
-| **0.3.0 暂留待抽离**    | `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                    |
-| **0.3.0 暂留待抽离**    | `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                             |
-| **0.3.0 暂留待退役**    | `packages/app-protocol`   | `@ipab/app-protocol`   | 旧版 Daemon ↔ App ABI v1 兼容契约（零运行期依赖；既非当前 Host API 亦非当前 Kernel 子进程 ABI，主仓内已无服务端实现与直接调用）；0.3.0 后确认下游兼容性后直接退役（**不迁往 `ipab-sdk`**） |
+| 分类                    | 目录                      | 包名                   | 角色与 0.3.0 后去向                                                                                                                                                                                                                   |
+| ----------------------- | ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 核心（长期留仓）** | `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选 Gateway 槽                                                                                                                                                         |
+| **L1 核心（长期留仓）** | `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                                                                |
+| **L1 核心（长期留仓）** | `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，零 `@ipab/kernel` 直接依赖）                                                                                                                                                                         |
+| **0.3.0 暂留待抽离**    | `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                               |
+| **0.3.0 暂留待抽离**    | `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                                                        |
+| **0.3.0 暂留待迁移**    | `packages/app-protocol`   | `@ipab/app-protocol`   | 零运行期依赖的 Kernel ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包（`Down`/`Up` 帧、128 KiB / 64 KiB 限长编解码、`IPAB_KERNEL_ENDPOINT`、`argv` 校验与最小回调契约）；0.3.0 后计划迁入 `ipab-kernel`（**不迁往 `ipab-sdk`**） |
 
 - **非 npm 待抽离资产暂存区（`extract/`）**：原根级 `templates/*`（→
   `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与

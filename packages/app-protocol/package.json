@@ -2,13 +2,13 @@
   "name": "@ipab/app-protocol",
   "version": "0.2.0-rc.0",
   "private": false,
-  "description": "Authoritative IPAB application ABI types, IPC frames, errors and validation.",
+  "description": "Zero-dependency Kernel ABI 1.0.0 child-process stdin/stdout protocol types, constants, codecs and validators.",
   "keywords": [
     "ipab",
     "protocol",
-    "abi",
+    "kernel-abi",
+    "ndjson",
     "ipc",
-    "mcp-apps",
     "ai-agent",
     "artifact"
   ],
@@ -41,12 +41,9 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./protocol": {
-      "types": "./dist/protocol.d.ts",
-      "import": "./dist/protocol.js"
-    },
     "./package.json": "./package.json"
   },
+  "dependencies": {},
   "scripts": {
     "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml",
     "build": "tsc --project tsconfig.build.json",

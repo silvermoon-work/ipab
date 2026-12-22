@@ -8,9 +8,10 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`）**
 - **L1 宿主与访问层核心包（长期留仓）**：`@ipab/host`、`@ipab/host-client`、`@ipab/cli`
 - **0.3.0 暂留待抽离内容包（0.3.0 后计划抽离至
   `silvermoon-work/ipab-bundle`）**：`@ipab/bundle`、`@ipab/bundle-builder`
-- **0.3.0 暂留待退役兼容契约包（0.3.0 后确认下游兼容性后直接退役，不迁往
-  `ipab-sdk`）**：`@ipab/app-protocol`（旧版 Daemon ↔ App ABI v1，既非当前 Host
-  API 亦非当前 Kernel 子进程 ABI，主仓内已无服务端实现与直接调用）
+- **0.3.0 暂留待迁移协议包（0.3.0 后计划迁入 `ipab-kernel` 与
+  `@ipab/kernel-client`
+  成对维护，不迁往 `ipab-sdk`）**：`@ipab/app-protocol`（零运行期依赖的 Kernel
+  ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包）
 
 长期协议与仓库分工遵循**“协议跟随能力提供方”**原则：L0 子进程传输 ABI 归
 `ipab-kernel`，上层宿主与 App 协议（含当前 Host API 及未来 Host 提供的 Open /
@@ -43,7 +44,7 @@ ipab --version
 
 pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true`）：
 
-- `packages/`：5 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）、0.3.0 暂留待抽离内容包（`@ipab/bundle`、`@ipab/bundle-builder`）以及 0.3.0 暂留待退役旧版兼容契约包（`@ipab/app-protocol`）。
+- `packages/`：5 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）、0.3.0 暂留待抽离内容包（`@ipab/bundle`、`@ipab/bundle-builder`）以及 0.3.0 暂留待迁移 L0 子进程协议包（`@ipab/app-protocol`）。
 - `apps/`：1 个可执行应用包（`@ipab/cli`，客户端 CLI 与内置 stdio MCP 控制桥）。
 - `skills/ipab`、`scenarios/`：配套 Agent Skill 规范与 Tier 2 黑盒 Scenario
   Bundles（非代码 workspace）。

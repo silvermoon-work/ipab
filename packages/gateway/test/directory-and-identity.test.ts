@@ -690,18 +690,42 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
       }),
     ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
 
-    // In-process lock contention (live lock released after 20ms) & expired-mtime stale lock recovery
-    const { utimes } = await import("node:fs/promises");
+    // (a) Strictly fail-closed lock: a held lock (even with old mtime > 30s) is NEVER evicted;
+    //     competing writer waits until release, or fails closed with REMOTE_IDENTITY_LOCK_TIMEOUT while leaving lock intact.
+    const { readFile, utimes } = await import("node:fs/promises");
     const liveLockPath = join(syncDir, "match-a", ".instance.lock");
     await writeFile(
       liveLockPath,
       JSON.stringify({
         pid: process.pid,
-        token: "live-other-token",
-        createdAt: Date.now(),
+        token: "paused-owner-token",
+        createdAt: Date.now() - 60_000,
       }),
       "utf8",
     );
+    const past = new Date(Date.now() - 60_000);
+    await utimes(liveLockPath, past, past);
+
+    // Competing writer times out with REMOTE_IDENTITY_LOCK_TIMEOUT and NEVER evicts paused owner's lock
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "match-a",
+        projection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "b".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+        lockTimeoutMs: 40,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_LOCK_TIMEOUT" });
+    expect(await readFile(liveLockPath, "utf8")).toContain(
+      "paused-owner-token",
+    );
+
+    // Once released, competing writer proceeds cleanly
     setTimeout(() => {
       void rm(liveLockPath, { force: true });
     }, 20);
@@ -717,44 +741,10 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
       credentialsDir: syncDir,
     });
 
-    // Expired mtime (> 30s) stale lock recovery in-process
-    await writeFile(
-      liveLockPath,
-      JSON.stringify({
-        pid: process.pid,
-        token: "expired-token",
-        createdAt: Date.now() - 60_000,
-      }),
-      "utf8",
-    );
-    const past = new Date(Date.now() - 60_000);
-    await utimes(liveLockPath, past, past);
-    await writeLocalVerifiedProjection({
-      alias: "match-a",
-      projection: {
-        root: auth.rootKeyId,
-        generation: "2",
-        epoch: "2",
-        rosterDigest: "b".repeat(64),
-        members: { "dev-a": auth.rootPublicJwk.x },
-      },
-      credentialsDir: syncDir,
-    });
-
-    // Stale lockfile recovery (dead PID with token) + real cross-process concurrency test
+    // (b) Real 6-process concurrency race + concurrent localVerifiedProjection & remoteRosterWatermark updates
     const { spawn } = await import("node:child_process");
     const { pathToFileURL } = await import("node:url");
     const { updateRemoteRosterWatermark } = await import("../src/identity.js");
-    const lockPath = join(syncDir, "match-a", ".instance.lock");
-    await writeFile(
-      lockPath,
-      JSON.stringify({
-        pid: 999_999_999,
-        token: "dead-owner-token",
-        createdAt: Date.now(),
-      }),
-      "utf8",
-    );
 
     const identityModuleUrl = pathToFileURL(
       join(process.cwd(), "dist", "identity.js"),

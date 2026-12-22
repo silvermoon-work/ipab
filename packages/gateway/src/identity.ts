@@ -253,18 +253,7 @@ async function writeAtomicPrivateFile(
 }
 
 const ALIAS_LOCK_FILE = ".instance.lock";
-const ALIAS_LOCK_STALE_MS = 30_000;
 const ALIAS_LOCK_TIMEOUT_MS = 5_000;
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | undefined)?.code !== "ESRCH";
-  }
-}
 
 interface AliasLockPayload {
   readonly pid?: unknown;
@@ -272,110 +261,47 @@ interface AliasLockPayload {
   readonly createdAt?: unknown;
 }
 
-function isLockPayloadStale(
-  parsed: AliasLockPayload,
-  mtimeMs: number,
-  nowMs: number,
-): boolean {
-  if (nowMs - mtimeMs >= ALIAS_LOCK_STALE_MS) {
-    return true;
-  }
-  if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
-    return true;
-  }
-  return false;
-}
-
-async function readLockPayload(filePath: string): Promise<{
-  readonly parsed: AliasLockPayload;
-  readonly mtimeMs: number;
-} | null> {
+async function readLockPayload(
+  filePath: string,
+): Promise<AliasLockPayload | null> {
   try {
-    const st = await lstat(filePath);
     const raw = await readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as AliasLockPayload;
-    return { parsed, mtimeMs: st.mtimeMs };
+    return JSON.parse(raw) as AliasLockPayload;
   } catch {
     return null;
   }
 }
 
 /**
- * Ownership-safe stale-lock recovery:
- * 1. Inspects `.instance.lock` to verify it is genuinely stale (dead PID or expired mtime).
- * 2. Atomically renames `.instance.lock` -> `.instance.lock.stale.<rand>` so at most ONE
- *    waiter can claim the dead lock.
- * 3. Re-verifies the renamed file still holds the stale token/dead PID before removing it;
- *    if a live successor had replaced the lock before rename, restores it immediately.
- */
-async function tryCleanStaleLock(lockPath: string): Promise<boolean> {
-  const before = await readLockPayload(lockPath);
-  if (!before) return false;
-  const nowMs = Date.now();
-  if (!isLockPayloadStale(before.parsed, before.mtimeMs, nowMs)) {
-    return false;
-  }
-  const staleToken =
-    typeof before.parsed.token === "string" ? before.parsed.token : null;
-  const claimPath = `${lockPath}.stale.${randomBytes(8).toString("hex")}`;
-  try {
-    await rename(lockPath, claimPath);
-  } catch {
-    // Another waiter already claimed or released the lock.
-    return false;
-  }
-  const claimed = await readLockPayload(claimPath);
-  if (
-    claimed &&
-    !isLockPayloadStale(claimed.parsed, claimed.mtimeMs, Date.now()) &&
-    (staleToken === null || claimed.parsed.token !== staleToken)
-  ) {
-    // A live successor created a new lock right before our rename; restore it safely.
-    await rename(claimPath, lockPath).catch(() => {});
-    return false;
-  }
-  await rm(claimPath, { force: true }).catch(() => {});
-  return true;
-}
-
-/**
  * Ownership-safe release: only removes `.instance.lock` if its persisted `token`
- * still matches this caller's unique ownership token.
+ * still matches this caller's unique ownership token. Never renames or evicts
+ * another holder's lock.
  */
 async function releaseOwnedLock(
   lockPath: string,
   ownerToken: string,
 ): Promise<void> {
   const current = await readLockPayload(lockPath);
-  if (!current || current.parsed.token !== ownerToken) {
+  if (!current || current.token !== ownerToken) {
     return;
   }
-  const relPath = `${lockPath}.rel.${ownerToken}`;
-  try {
-    await rename(lockPath, relPath);
-  } catch {
-    return;
-  }
-  const moved = await readLockPayload(relPath);
-  if (moved && moved.parsed.token !== ownerToken) {
-    await rename(relPath, lockPath).catch(() => {});
-    return;
-  }
-  await rm(relPath, { force: true }).catch(() => {});
+  await rm(lockPath, { force: true }).catch(() => {});
 }
 
 /**
- * Acquire a cross-process ownership-safe exclusive lockfile (`O_CREAT | O_EXCL` via `"wx"`)
+ * Acquire a strictly fail-closed cross-process exclusive lockfile (`O_CREAT | O_EXCL` via `"wx"`)
  * inside `aliasDir` around the full `read -> monotonic check -> temp-write -> atomic rename`
- * critical section.
+ * critical section. Never evicts an existing lock; fails closed with `REMOTE_IDENTITY_LOCK_TIMEOUT`
+ * if the lock remains held past `timeoutMs`.
  */
 async function withAliasLock<T>(
   aliasDir: string,
   fn: () => Promise<T>,
+  timeoutMs = ALIAS_LOCK_TIMEOUT_MS,
 ): Promise<T> {
   const lockPath = join(aliasDir, ALIAS_LOCK_FILE);
   const ownerToken = randomBytes(16).toString("hex");
-  const deadline = Date.now() + ALIAS_LOCK_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   let acquired = false;
   let attempt = 0;
 
@@ -400,9 +326,6 @@ async function withAliasLock<T>(
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code !== "EEXIST") {
         throw err;
-      }
-      if (await tryCleanStaleLock(lockPath)) {
-        continue;
       }
       if (Date.now() >= deadline) {
         throw new RemoteError(
@@ -651,70 +574,72 @@ export async function initGatewayIdentity(
   const aliasDir = join(rootDir, alias);
   await ensurePrivateDir(aliasDir);
 
-  const existing = await readInstanceFile(aliasDir);
-  if (existing !== null) {
-    throw new RemoteError(
-      `Gateway identity "${alias}" already exists; use rotate or import instead.`,
-      "REMOTE_IDENTITY_EXISTS",
+  return withAliasLock(aliasDir, async () => {
+    const existing = await readInstanceFile(aliasDir);
+    if (existing !== null) {
+      throw new RemoteError(
+        `Gateway identity "${alias}" already exists; use rotate or import instead.`,
+        "REMOTE_IDENTITY_EXISTS",
+      );
+    }
+
+    const version = "v1";
+    const candidateDir = join(
+      aliasDir,
+      `.candidate-${randomBytes(6).toString("hex")}`,
     );
-  }
+    await ensurePrivateDir(candidateDir);
 
-  const version = "v1";
-  const candidateDir = join(
-    aliasDir,
-    `.candidate-${randomBytes(6).toString("hex")}`,
-  );
-  await ensurePrivateDir(candidateDir);
+    try {
+      const { keyPem, certDer } = await generateLeafWithOpenSsl3({
+        candidateDir,
+        deviceId: options.deviceId,
+        ...(options.opensslBin !== undefined
+          ? { opensslBin: options.opensslBin }
+          : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+      });
+      const verified = assertKeyMatchesLeafForDevice(
+        keyPem,
+        certDer,
+        options.deviceId,
+      );
+      await writeAtomicPrivateFile(join(candidateDir, "key.pem"), keyPem);
+      await writeAtomicPrivateFile(join(candidateDir, "leaf.der"), certDer);
 
-  try {
-    const { keyPem, certDer } = await generateLeafWithOpenSsl3({
-      candidateDir,
-      deviceId: options.deviceId,
-      ...(options.opensslBin !== undefined
-        ? { opensslBin: options.opensslBin }
-        : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
-    });
-    const verified = assertKeyMatchesLeafForDevice(
-      keyPem,
-      certDer,
-      options.deviceId,
-    );
-    await writeAtomicPrivateFile(join(candidateDir, "key.pem"), keyPem);
-    await writeAtomicPrivateFile(join(candidateDir, "leaf.der"), certDer);
+      const versionDir = join(aliasDir, version);
+      await rename(candidateDir, versionDir);
 
-    const versionDir = join(aliasDir, version);
-    await rename(candidateDir, versionDir);
+      const instance: GatewayIdentityInstanceFile = {
+        v: 1,
+        alias,
+        deviceId: options.deviceId,
+        activeVersion: version,
+        updatedAt: new Date().toISOString(),
+      };
+      await writeAtomicPrivateFile(
+        join(aliasDir, "instance.json"),
+        JSON.stringify(instance, null, 2) + "\n",
+      );
 
-    const instance: GatewayIdentityInstanceFile = {
-      v: 1,
-      alias,
-      deviceId: options.deviceId,
-      activeVersion: version,
-      updatedAt: new Date().toISOString(),
-    };
-    await writeAtomicPrivateFile(
-      join(aliasDir, "instance.json"),
-      JSON.stringify(instance, null, 2) + "\n",
-    );
-
-    return {
-      alias,
-      deviceId: options.deviceId,
-      version,
-      sanDns: verified.sanDns,
-      certSha256: verified.certSha256,
-      validFrom: verified.cert.validFrom,
-      validTo: verified.cert.validTo,
-      hasDirectory: false,
-      expectedRoot: null,
-      directoryKeyFingerprint: null,
-      lastDirectorySerial: null,
-    };
-  } catch (err) {
-    await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
-    throw err;
-  }
+      return {
+        alias,
+        deviceId: options.deviceId,
+        version,
+        sanDns: verified.sanDns,
+        certSha256: verified.certSha256,
+        validFrom: verified.cert.validFrom,
+        validTo: verified.cert.validTo,
+        hasDirectory: false,
+        expectedRoot: null,
+        directoryKeyFingerprint: null,
+        lastDirectorySerial: null,
+      };
+    } catch (err) {
+      await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  });
 }
 
 export interface ImportGatewayIdentityOptions {
@@ -1171,6 +1096,7 @@ export async function writeLocalVerifiedProjection(options: {
   readonly projection: LocalVerifiedProjection;
   readonly credentialsDir?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly lockTimeoutMs?: number;
 }): Promise<void> {
   const validated = validateLocalVerifiedProjection(options.projection);
   const alias = validateIdentityAlias(options.alias);
@@ -1191,43 +1117,47 @@ export async function writeLocalVerifiedProjection(options: {
     }
     throw err;
   }
-  await withAliasLock(aliasDir, async () => {
-    const existing = await readInstanceFile(aliasDir);
-    if (!existing) {
-      throw new RemoteError(
-        `Gateway identity "${alias}" not found.`,
-        "REMOTE_IDENTITY_NOT_FOUND",
+  await withAliasLock(
+    aliasDir,
+    async () => {
+      const existing = await readInstanceFile(aliasDir);
+      if (!existing) {
+        throw new RemoteError(
+          `Gateway identity "${alias}" not found.`,
+          "REMOTE_IDENTITY_NOT_FOUND",
+        );
+      }
+      const rel = compareMonotonicProjection(
+        existing.localVerifiedProjection,
+        validated,
       );
-    }
-    const rel = compareMonotonicProjection(
-      existing.localVerifiedProjection,
-      validated,
-    );
-    if (rel === "rollback") {
-      throw new RemoteError(
-        `Refusing to downgrade persisted local verified projection (observed gen=${validated.generation}/epoch=${validated.epoch} < persisted gen=${existing.localVerifiedProjection!.generation}/epoch=${existing.localVerifiedProjection!.epoch}).`,
-        "REMOTE_ROSTER_ROLLBACK",
+      if (rel === "rollback") {
+        throw new RemoteError(
+          `Refusing to downgrade persisted local verified projection (observed gen=${validated.generation}/epoch=${validated.epoch} < persisted gen=${existing.localVerifiedProjection!.generation}/epoch=${existing.localVerifiedProjection!.epoch}).`,
+          "REMOTE_ROSTER_ROLLBACK",
+        );
+      }
+      if (rel === "divergence") {
+        throw new RemoteError(
+          `Refusing to overwrite diverged local verified projection at generation ${validated.generation}.`,
+          "REMOTE_ROSTER_DIVERGENCE",
+        );
+      }
+      if (rel === "same") {
+        return;
+      }
+      const nextInstance: GatewayIdentityInstanceFile = {
+        ...existing,
+        localVerifiedProjection: validated,
+        updatedAt: new Date().toISOString(),
+      };
+      await writeAtomicPrivateFile(
+        join(aliasDir, "instance.json"),
+        JSON.stringify(nextInstance, null, 2) + "\n",
       );
-    }
-    if (rel === "divergence") {
-      throw new RemoteError(
-        `Refusing to overwrite diverged local verified projection at generation ${validated.generation}.`,
-        "REMOTE_ROSTER_DIVERGENCE",
-      );
-    }
-    if (rel === "same") {
-      return;
-    }
-    const nextInstance: GatewayIdentityInstanceFile = {
-      ...existing,
-      localVerifiedProjection: validated,
-      updatedAt: new Date().toISOString(),
-    };
-    await writeAtomicPrivateFile(
-      join(aliasDir, "instance.json"),
-      JSON.stringify(nextInstance, null, 2) + "\n",
-    );
-  });
+    },
+    options.lockTimeoutMs,
+  );
 }
 
 /**

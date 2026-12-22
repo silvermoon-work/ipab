@@ -1,0 +1,768 @@
+import { spawnFile } from "./spawn-helper.js";
+import { createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseStrictJson, RemoteError } from "@ipab/host-client";
+import {
+  computeCertSha256,
+  computePublicKeySpkiSha256,
+  deriveGatewaySanDns,
+  derToPem,
+  pemToDer,
+  verifyDirectoryEnvelope,
+  verifyLeafCertificate,
+  type VerifiedGatewayDirectory,
+} from "./directory.js";
+
+const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const VERSION_RE = /^v[1-9]\d*$/;
+const OPENSSL_3_RE = /^OpenSSL\s+3\.(\d+)\.(\d+)/;
+
+export interface GatewayIdentityInstanceFile {
+  readonly v: 1;
+  readonly alias: string;
+  readonly deviceId: string;
+  readonly activeVersion: string;
+  readonly expectedRoot?: string;
+  readonly directoryKeyFingerprint?: string;
+  readonly lastDirectorySerial?: string;
+  readonly updatedAt: string;
+}
+
+export interface LoadedGatewayIdentity {
+  readonly alias: string;
+  readonly deviceId: string;
+  readonly version: string;
+  readonly sanDns: string;
+  readonly certSha256: string;
+  readonly certDer: Buffer;
+  readonly certPem: string;
+  readonly keyPem: string;
+  readonly directoryRaw: Buffer | null;
+  readonly directoryPublicKeyPem: string | null;
+  readonly expectedRoot: string | null;
+  readonly directoryKeyFingerprint: string | null;
+  readonly lastDirectorySerial: bigint | null;
+}
+
+export interface GatewayIdentitySummary {
+  readonly alias: string;
+  readonly deviceId: string;
+  readonly version: string;
+  readonly sanDns: string;
+  readonly certSha256: string;
+  readonly validFrom: string;
+  readonly validTo: string;
+  readonly hasDirectory: boolean;
+  readonly expectedRoot: string | null;
+  readonly directoryKeyFingerprint: string | null;
+  readonly lastDirectorySerial: string | null;
+}
+
+export interface OpenSslCheckResult {
+  readonly available: true;
+  readonly versionLine: string;
+  readonly major: 3;
+  readonly minor: number;
+  readonly patch: number;
+}
+
+export function validateIdentityAlias(alias: string): string {
+  if (!ALIAS_RE.test(alias) || alias === "." || alias === "..") {
+    throw new RemoteError(
+      `Invalid gateway identity alias "${alias}"; expected 1-64 characters matching [A-Za-z0-9][A-Za-z0-9._-]*.`,
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  return alias;
+}
+
+export function resolveGatewayCredentialsRoot(
+  env: NodeJS.ProcessEnv = process.env,
+  overrideDir?: string,
+): string {
+  if (overrideDir) {
+    return resolve(overrideDir);
+  }
+  if (env.IPAB_GATEWAY_CREDENTIALS_DIR) {
+    return resolve(env.IPAB_GATEWAY_CREDENTIALS_DIR);
+  }
+  const home = env.HOME || env.USERPROFILE || homedir();
+  return join(resolve(home), ".ipab", "credentials", "gateway");
+}
+
+function buildSanitizedOpenSslEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  if (env.PATH) clean.PATH = env.PATH;
+  if (process.platform === "win32") {
+    if (env.SystemRoot) clean.SystemRoot = env.SystemRoot;
+    if (env.SYSTEMROOT) clean.SYSTEMROOT = env.SYSTEMROOT;
+    if (env.WINDIR) clean.WINDIR = env.WINDIR;
+    if (env.COMSPEC) clean.COMSPEC = env.COMSPEC;
+  }
+  return clean;
+}
+
+/**
+ * Strictly verify that an OpenSSL 3.x CLI binary is available.
+ * Fails closed on missing binary, OpenSSL 1.x/4.x, or LibreSSL.
+ */
+export async function checkOpenSsl3(options?: {
+  readonly opensslBin?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<OpenSslCheckResult> {
+  const bin = options?.opensslBin ?? "openssl";
+  let stdout: string;
+  try {
+    const res = await spawnFile(bin, ["version"], {
+      env: buildSanitizedOpenSslEnv(options?.env),
+      timeoutMs: 5_000,
+      maxOutputBytes: 4_096,
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `exit code ${String(res.exitCode)}: ${res.stderr.trim()}`,
+      );
+    }
+    stdout = res.stdout.trim();
+  } catch (err) {
+    throw new RemoteError(
+      `OpenSSL 3.x is required to generate gateway identity certificates, but "${bin}" could not be executed: ${err instanceof Error ? err.message : String(err)}`,
+      "OPENSSL_3_REQUIRED",
+    );
+  }
+
+  const match = OPENSSL_3_RE.exec(stdout);
+  if (!match) {
+    throw new RemoteError(
+      `OpenSSL 3.x is required for gateway identity generation; detected unsupported version "${stdout}".`,
+      "OPENSSL_3_REQUIRED",
+    );
+  }
+  return {
+    available: true,
+    versionLine: stdout,
+    major: 3,
+    minor: Number(match[1]),
+    patch: Number(match[2]),
+  };
+}
+
+async function assertNotSymlink(targetPath: string): Promise<void> {
+  const st = await lstat(targetPath);
+  if (st.isSymbolicLink()) {
+    throw new RemoteError(
+      `Gateway credential path must not be a symbolic link or reparse point: ${targetPath}`,
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.geteuid === "function" && st.uid !== process.geteuid()) {
+      throw new RemoteError(
+        `Gateway credential path is not owned by the current user: ${targetPath}`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+    const mode = st.mode & 0o777;
+    if (st.isDirectory() && (mode & 0o077) !== 0) {
+      throw new RemoteError(
+        `Gateway credential directory has unsafe permissions (${mode.toString(8).padStart(4, "0")}): ${targetPath}`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+    if (st.isFile() && (mode & 0o077) !== 0) {
+      throw new RemoteError(
+        `Gateway credential file has unsafe permissions (${mode.toString(8).padStart(4, "0")}): ${targetPath}`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+  }
+}
+
+async function ensurePrivateDir(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    await chmod(dirPath, 0o700);
+  }
+  await assertNotSymlink(dirPath);
+}
+
+async function writeAtomicPrivateFile(
+  filePath: string,
+  content: Buffer | string,
+): Promise<void> {
+  const tmpPath = `${filePath}.tmp.${randomBytes(6).toString("hex")}`;
+  const fh = await open(tmpPath, "wx", 0o600);
+  try {
+    await fh.writeFile(content);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  if (process.platform !== "win32") {
+    await chmod(tmpPath, 0o600);
+  }
+  await rename(tmpPath, filePath);
+}
+
+function assertKeyMatchesLeafForDevice(
+  keyPem: string,
+  certDer: Buffer,
+  deviceId: string,
+  nowMs?: number,
+) {
+  const verified = verifyLeafCertificate(certDer, deviceId, nowMs);
+  const privKey = createPrivateKey(keyPem);
+  const derivedPub = createPublicKey(privKey);
+  const derivedSpki = derivedPub.export({ format: "der", type: "spki" });
+  const certSpki = verified.cert.publicKey.export({
+    format: "der",
+    type: "spki",
+  });
+  if (!derivedSpki.equals(certSpki)) {
+    throw new RemoteError(
+      "Private key does not match the leaf certificate public key.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  return verified;
+}
+
+async function readInstanceFile(
+  aliasDir: string,
+): Promise<GatewayIdentityInstanceFile | null> {
+  const instancePath = join(aliasDir, "instance.json");
+  let raw: Buffer;
+  try {
+    await assertNotSymlink(instancePath);
+    raw = await readFile(instancePath);
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      (err as { code?: unknown }).code === "ENOENT"
+    ) {
+      return null;
+    }
+    throw err;
+  }
+  const parsed = parseStrictJson(raw, 64 * 1024);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new RemoteError(
+      "Gateway instance.json is malformed.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.v !== 1 ||
+    typeof obj.alias !== "string" ||
+    typeof obj.deviceId !== "string" ||
+    typeof obj.activeVersion !== "string" ||
+    !VERSION_RE.test(obj.activeVersion)
+  ) {
+    throw new RemoteError(
+      "Gateway instance.json has invalid schema.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  return obj as unknown as GatewayIdentityInstanceFile;
+}
+
+function nextVersionName(current: string | null): string {
+  if (!current) return "v1";
+  const num = Number(current.slice(1));
+  return `v${String(num + 1)}`;
+}
+
+async function generateLeafWithOpenSsl3(options: {
+  readonly candidateDir: string;
+  readonly deviceId: string;
+  readonly opensslBin?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<{ keyPem: string; certDer: Buffer }> {
+  await checkOpenSsl3({
+    ...(options.opensslBin !== undefined
+      ? { opensslBin: options.opensslBin }
+      : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+  });
+  const bin = options.opensslBin ?? "openssl";
+  const keyPath = join(options.candidateDir, "key.pem");
+  const certPemPath = join(options.candidateDir, "leaf.pem");
+  const sanDns = deriveGatewaySanDns(options.deviceId);
+
+  const res = await spawnFile(
+    bin,
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-days",
+      "365",
+      "-subj",
+      `/CN=${sanDns}`,
+      "-addext",
+      "basicConstraints=critical,CA:FALSE",
+      "-addext",
+      "keyUsage=critical,digitalSignature",
+      "-addext",
+      "extendedKeyUsage=serverAuth,clientAuth",
+      "-addext",
+      `subjectAltName=DNS:${sanDns}`,
+      "-keyout",
+      keyPath,
+      "-out",
+      certPemPath,
+    ],
+    {
+      env: buildSanitizedOpenSslEnv(options.env),
+      timeoutMs: 15_000,
+      maxOutputBytes: 16_384,
+    },
+  );
+  if (res.exitCode !== 0) {
+    throw new RemoteError(
+      `OpenSSL 3.x certificate generation failed (exit ${String(res.exitCode)}): ${res.stderr.trim()}`,
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  const keyPem = await readFile(keyPath, "utf8");
+  const certPem = await readFile(certPemPath, "utf8");
+  const certDer = pemToDer(certPem);
+  await rm(certPemPath, { force: true });
+  return { keyPem, certDer };
+}
+
+export interface InitGatewayIdentityOptions {
+  readonly alias: string;
+  readonly deviceId: string;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly opensslBin?: string;
+}
+
+export async function initGatewayIdentity(
+  options: InitGatewayIdentityOptions,
+): Promise<GatewayIdentitySummary> {
+  const alias = validateIdentityAlias(options.alias);
+  if (!options.deviceId.trim()) {
+    throw new RemoteError(
+      "deviceId must be nonempty.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  await ensurePrivateDir(rootDir);
+  const aliasDir = join(rootDir, alias);
+  await ensurePrivateDir(aliasDir);
+
+  const existing = await readInstanceFile(aliasDir);
+  if (existing !== null) {
+    throw new RemoteError(
+      `Gateway identity "${alias}" already exists; use rotate or import instead.`,
+      "REMOTE_IDENTITY_EXISTS",
+    );
+  }
+
+  const version = "v1";
+  const candidateDir = join(
+    aliasDir,
+    `.candidate-${randomBytes(6).toString("hex")}`,
+  );
+  await ensurePrivateDir(candidateDir);
+
+  try {
+    const { keyPem, certDer } = await generateLeafWithOpenSsl3({
+      candidateDir,
+      deviceId: options.deviceId,
+      ...(options.opensslBin !== undefined
+        ? { opensslBin: options.opensslBin }
+        : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    });
+    const verified = assertKeyMatchesLeafForDevice(
+      keyPem,
+      certDer,
+      options.deviceId,
+    );
+    await writeAtomicPrivateFile(join(candidateDir, "key.pem"), keyPem);
+    await writeAtomicPrivateFile(join(candidateDir, "leaf.der"), certDer);
+
+    const versionDir = join(aliasDir, version);
+    await rename(candidateDir, versionDir);
+
+    const instance: GatewayIdentityInstanceFile = {
+      v: 1,
+      alias,
+      deviceId: options.deviceId,
+      activeVersion: version,
+      updatedAt: new Date().toISOString(),
+    };
+    await writeAtomicPrivateFile(
+      join(aliasDir, "instance.json"),
+      JSON.stringify(instance, null, 2) + "\n",
+    );
+
+    return {
+      alias,
+      deviceId: options.deviceId,
+      version,
+      sanDns: verified.sanDns,
+      certSha256: verified.certSha256,
+      validFrom: verified.cert.validFrom,
+      validTo: verified.cert.validTo,
+      hasDirectory: false,
+      expectedRoot: null,
+      directoryKeyFingerprint: null,
+      lastDirectorySerial: null,
+    };
+  } catch (err) {
+    await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export interface ImportGatewayIdentityOptions {
+  readonly alias: string;
+  readonly deviceId: string;
+  readonly keyPem: string;
+  readonly leafDer: Buffer;
+  readonly directoryJson?: Buffer | string;
+  readonly directoryPublicKeyPem?: string;
+  readonly expectedRoot?: string;
+  readonly expectedDirectoryKeyFingerprint?: string;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly nowMs?: number;
+}
+
+export async function importGatewayIdentity(
+  options: ImportGatewayIdentityOptions,
+): Promise<GatewayIdentitySummary> {
+  const alias = validateIdentityAlias(options.alias);
+  if (!options.deviceId.trim()) {
+    throw new RemoteError(
+      "deviceId must be nonempty.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  const verifiedLeaf = assertKeyMatchesLeafForDevice(
+    options.keyPem,
+    options.leafDer,
+    options.deviceId,
+    options.nowMs,
+  );
+
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  await ensurePrivateDir(rootDir);
+  const aliasDir = join(rootDir, alias);
+  await ensurePrivateDir(aliasDir);
+
+  const existing = await readInstanceFile(aliasDir);
+  const minSerial =
+    existing?.lastDirectorySerial !== undefined
+      ? BigInt(existing.lastDirectorySerial)
+      : undefined;
+
+  let verifiedDir: VerifiedGatewayDirectory | null = null;
+  let dirPubPem: string | null = null;
+  let dirFingerprint: string | null = null;
+  const expectedRoot: string | null = options.expectedRoot ?? null;
+
+  if (options.directoryJson !== undefined) {
+    if (!options.directoryPublicKeyPem || !expectedRoot) {
+      throw new RemoteError(
+        "Importing a gateway directory requires directoryPublicKeyPem and expectedRoot.",
+        "REMOTE_DIRECTORY_INVALID",
+      );
+    }
+    const pubKeyObj = createPublicKey(options.directoryPublicKeyPem);
+    const computedFp = computePublicKeySpkiSha256(pubKeyObj);
+    dirFingerprint = (
+      options.expectedDirectoryKeyFingerprint ?? computedFp
+    ).toLowerCase();
+    verifiedDir = verifyDirectoryEnvelope(options.directoryJson, {
+      directorySigningPublicKey: pubKeyObj,
+      expectedDirectoryKeyFingerprint: dirFingerprint,
+      expectedRoot,
+      ...(minSerial !== undefined ? { minSerial } : {}),
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    });
+    dirPubPem = options.directoryPublicKeyPem;
+  }
+
+  const version = nextVersionName(existing?.activeVersion ?? null);
+  const candidateDir = join(
+    aliasDir,
+    `.candidate-${randomBytes(6).toString("hex")}`,
+  );
+  await ensurePrivateDir(candidateDir);
+
+  try {
+    await writeAtomicPrivateFile(join(candidateDir, "key.pem"), options.keyPem);
+    await writeAtomicPrivateFile(
+      join(candidateDir, "leaf.der"),
+      options.leafDer,
+    );
+    if (options.directoryJson !== undefined && dirPubPem !== null) {
+      await writeAtomicPrivateFile(
+        join(candidateDir, "directory.json"),
+        options.directoryJson,
+      );
+      await writeAtomicPrivateFile(
+        join(candidateDir, "directory-key.pub.pem"),
+        dirPubPem,
+      );
+    }
+
+    const versionDir = join(aliasDir, version);
+    await rename(candidateDir, versionDir);
+
+    const instance: GatewayIdentityInstanceFile = {
+      v: 1,
+      alias,
+      deviceId: options.deviceId,
+      activeVersion: version,
+      ...(expectedRoot ? { expectedRoot } : {}),
+      ...(dirFingerprint ? { directoryKeyFingerprint: dirFingerprint } : {}),
+      ...(verifiedDir
+        ? { lastDirectorySerial: verifiedDir.serial.toString() }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    await writeAtomicPrivateFile(
+      join(aliasDir, "instance.json"),
+      JSON.stringify(instance, null, 2) + "\n",
+    );
+
+    return {
+      alias,
+      deviceId: options.deviceId,
+      version,
+      sanDns: verifiedLeaf.sanDns,
+      certSha256: verifiedLeaf.certSha256,
+      validFrom: verifiedLeaf.cert.validFrom,
+      validTo: verifiedLeaf.cert.validTo,
+      hasDirectory: verifiedDir !== null,
+      expectedRoot,
+      directoryKeyFingerprint: dirFingerprint,
+      lastDirectorySerial: verifiedDir ? verifiedDir.serial.toString() : null,
+    };
+  } catch (err) {
+    await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export async function rotateGatewayIdentity(
+  options: InitGatewayIdentityOptions,
+): Promise<GatewayIdentitySummary> {
+  const alias = validateIdentityAlias(options.alias);
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  const aliasDir = join(rootDir, alias);
+  await assertNotSymlink(aliasDir);
+  const existing = await readInstanceFile(aliasDir);
+  if (!existing) {
+    throw new RemoteError(
+      `Gateway identity "${alias}" does not exist.`,
+      "REMOTE_IDENTITY_NOT_FOUND",
+    );
+  }
+  const version = nextVersionName(existing.activeVersion);
+  const candidateDir = join(
+    aliasDir,
+    `.candidate-${randomBytes(6).toString("hex")}`,
+  );
+  await ensurePrivateDir(candidateDir);
+
+  try {
+    const { keyPem, certDer } = await generateLeafWithOpenSsl3({
+      candidateDir,
+      deviceId: options.deviceId,
+      ...(options.opensslBin !== undefined
+        ? { opensslBin: options.opensslBin }
+        : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    });
+    const verified = assertKeyMatchesLeafForDevice(
+      keyPem,
+      certDer,
+      options.deviceId,
+    );
+    await writeAtomicPrivateFile(join(candidateDir, "key.pem"), keyPem);
+    await writeAtomicPrivateFile(join(candidateDir, "leaf.der"), certDer);
+
+    const versionDir = join(aliasDir, version);
+    await rename(candidateDir, versionDir);
+
+    const instance: GatewayIdentityInstanceFile = {
+      v: 1,
+      alias,
+      deviceId: options.deviceId,
+      activeVersion: version,
+      ...(existing.expectedRoot ? { expectedRoot: existing.expectedRoot } : {}),
+      ...(existing.directoryKeyFingerprint
+        ? { directoryKeyFingerprint: existing.directoryKeyFingerprint }
+        : {}),
+      ...(existing.lastDirectorySerial
+        ? { lastDirectorySerial: existing.lastDirectorySerial }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    await writeAtomicPrivateFile(
+      join(aliasDir, "instance.json"),
+      JSON.stringify(instance, null, 2) + "\n",
+    );
+
+    return {
+      alias,
+      deviceId: options.deviceId,
+      version,
+      sanDns: verified.sanDns,
+      certSha256: verified.certSha256,
+      validFrom: verified.cert.validFrom,
+      validTo: verified.cert.validTo,
+      hasDirectory: false,
+      expectedRoot: existing.expectedRoot ?? null,
+      directoryKeyFingerprint: existing.directoryKeyFingerprint ?? null,
+      lastDirectorySerial: existing.lastDirectorySerial ?? null,
+    };
+  } catch (err) {
+    await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export async function loadGatewayIdentity(options: {
+  readonly alias: string;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly nowMs?: number;
+}): Promise<LoadedGatewayIdentity> {
+  const alias = validateIdentityAlias(options.alias);
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  await assertNotSymlink(rootDir);
+  const aliasDir = join(rootDir, alias);
+  await assertNotSymlink(aliasDir);
+  const instance = await readInstanceFile(aliasDir);
+  if (!instance) {
+    throw new RemoteError(
+      `Gateway identity "${alias}" not found.`,
+      "REMOTE_IDENTITY_NOT_FOUND",
+    );
+  }
+  const versionDir = join(aliasDir, instance.activeVersion);
+  await assertNotSymlink(versionDir);
+
+  const keyPath = join(versionDir, "key.pem");
+  const leafPath = join(versionDir, "leaf.der");
+  await assertNotSymlink(keyPath);
+  await assertNotSymlink(leafPath);
+
+  const keyPem = await readFile(keyPath, "utf8");
+  const certDer = await readFile(leafPath);
+  const verified = assertKeyMatchesLeafForDevice(
+    keyPem,
+    certDer,
+    instance.deviceId,
+    options.nowMs,
+  );
+
+  let directoryRaw: Buffer | null = null;
+  let directoryPublicKeyPem: string | null = null;
+  const dirPath = join(versionDir, "directory.json");
+  const dirPubPath = join(versionDir, "directory-key.pub.pem");
+  try {
+    await assertNotSymlink(dirPath);
+    directoryRaw = await readFile(dirPath);
+    await assertNotSymlink(dirPubPath);
+    directoryPublicKeyPem = await readFile(dirPubPath, "utf8");
+  } catch (err) {
+    if (!(
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      (err as { code?: unknown }).code === "ENOENT"
+    )) {
+      throw err;
+    }
+  }
+
+  return {
+    alias,
+    deviceId: instance.deviceId,
+    version: instance.activeVersion,
+    sanDns: verified.sanDns,
+    certSha256: computeCertSha256(certDer),
+    certDer,
+    certPem: derToPem(certDer),
+    keyPem,
+    directoryRaw,
+    directoryPublicKeyPem,
+    expectedRoot: instance.expectedRoot ?? null,
+    directoryKeyFingerprint: instance.directoryKeyFingerprint ?? null,
+    lastDirectorySerial:
+      instance.lastDirectorySerial !== undefined
+        ? BigInt(instance.lastDirectorySerial)
+        : null,
+  };
+}
+
+export async function showGatewayIdentity(options: {
+  readonly alias: string;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly nowMs?: number;
+}): Promise<GatewayIdentitySummary> {
+  const loaded = await loadGatewayIdentity(options);
+  const verified = verifyLeafCertificate(
+    loaded.certDer,
+    loaded.deviceId,
+    options.nowMs,
+  );
+  return {
+    alias: loaded.alias,
+    deviceId: loaded.deviceId,
+    version: loaded.version,
+    sanDns: loaded.sanDns,
+    certSha256: loaded.certSha256,
+    validFrom: verified.cert.validFrom,
+    validTo: verified.cert.validTo,
+    hasDirectory: loaded.directoryRaw !== null,
+    expectedRoot: loaded.expectedRoot,
+    directoryKeyFingerprint: loaded.directoryKeyFingerprint,
+    lastDirectorySerial:
+      loaded.lastDirectorySerial !== null
+        ? loaded.lastDirectorySerial.toString()
+        : null,
+  };
+}

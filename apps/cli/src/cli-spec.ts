@@ -68,6 +68,15 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
     path: "trust",
     summary: "Inspect and evaluate L0 trust authority and app verdicts",
   },
+  gateway: {
+    path: "gateway",
+    summary: "Manage local mTLS Gateway identities",
+    subgroups: ["identity"],
+  },
+  remote: {
+    path: "remote",
+    summary: "Manage and probe remote Gateway workbench aliases",
+  },
 };
 
 export const SUBGROUPS: Readonly<Record<string, GroupSpec>> = {
@@ -75,6 +84,10 @@ export const SUBGROUPS: Readonly<Record<string, GroupSpec>> = {
     path: "session note",
     summary:
       "Read, update, clear, or inspect append-only activity handoff notes",
+  },
+  "gateway identity": {
+    path: "gateway identity",
+    summary: "Initialize, import, rotate, or inspect mTLS Gateway identities",
   },
 };
 
@@ -138,6 +151,14 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
       {
         command: "doctor",
         summary: "Diagnose local IPAB kernel and state directory health",
+      },
+      {
+        command: "gateway",
+        summary: "Manage local mTLS Gateway identities",
+      },
+      {
+        command: "remote",
+        summary: "Manage and probe remote Gateway workbench aliases",
       },
     ],
   },
@@ -1009,6 +1030,116 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [0, 0],
     acceptsJson: false,
     examples: ["ipab mcp", "ipab --remote lab mcp"],
+  },
+
+  // ---- gateway identity ----
+  "gateway identity init": {
+    path: "gateway identity init",
+    usage:
+      "ipab gateway identity init ALIAS --device-id ID [--credentials-dir PATH] [--openssl PATH]",
+    summary:
+      "Generate a new P-256 mTLS Gateway identity (requires OpenSSL 3.x)",
+    booleans: [],
+    values: ["device-id", "credentials-dir", "openssl"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab gateway identity init lab --device-id dev-lab"],
+  },
+  "gateway identity import": {
+    path: "gateway identity import",
+    usage:
+      "ipab gateway identity import ALIAS --device-id ID --cert PATH --key PATH [--directory PATH] [--directory-key PATH] [--root ID] [--directory-key-fingerprint HEX] [--credentials-dir PATH]",
+    summary:
+      "Import an existing P-256 leaf certificate and key as a Gateway identity",
+    booleans: [],
+    values: [
+      "device-id",
+      "cert",
+      "key",
+      "directory",
+      "directory-key",
+      "root",
+      "directory-key-fingerprint",
+      "credentials-dir",
+    ],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: [
+      "ipab gateway identity import lab --device-id dev-lab --cert ./leaf.pem --key ./key.pem",
+    ],
+  },
+  "gateway identity rotate": {
+    path: "gateway identity rotate",
+    usage:
+      "ipab gateway identity rotate ALIAS --device-id ID [--credentials-dir PATH] [--openssl PATH]",
+    summary: "Rotate an existing Gateway identity to a new immutable version",
+    booleans: [],
+    values: ["device-id", "credentials-dir", "openssl"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab gateway identity rotate lab --device-id dev-lab"],
+  },
+  "gateway identity show": {
+    path: "gateway identity show",
+    usage: "ipab gateway identity show ALIAS [--credentials-dir PATH]",
+    summary: "Display metadata and SHA-256 fingerprint for a Gateway identity",
+    booleans: [],
+    values: ["credentials-dir"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab gateway identity show lab --json"],
+  },
+
+  // ---- remote ----
+  "remote add": {
+    path: "remote add",
+    usage: "ipab remote add ALIAS ORIGIN --device-id ID --identity REF",
+    summary: "Register or update a named remote Gateway workbench alias",
+    booleans: [],
+    values: ["device-id", "identity"],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    examples: [
+      "ipab remote add lab https://127.0.0.1:8443 --device-id dev-lab --identity client-1",
+    ],
+  },
+  "remote list": {
+    path: "remote list",
+    usage: "ipab remote list",
+    summary: "List configured remote Gateway workbench aliases",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab remote list --json"],
+  },
+  "remote remove": {
+    path: "remote remove",
+    usage: "ipab remote remove ALIAS",
+    summary: "Remove a configured remote Gateway workbench alias",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab remote remove lab"],
+  },
+  "remote probe": {
+    path: "remote probe",
+    usage: "ipab remote probe ALIAS",
+    summary: "Verify mTLS connectivity and inspect status of a remote Gateway",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab remote probe lab --json"],
   },
 };
 

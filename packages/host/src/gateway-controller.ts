@@ -1,18 +1,28 @@
-import { defaults, diagnoseUserConfig } from "@ipab/host-client";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  defaults,
+  diagnoseUserConfig,
+  type GatewayController as EmbeddedController,
+  type GatewayState,
+  type GatewayStatus,
+  type HostApi,
+  type MembershipSource,
+} from "@ipab/host-client";
+import {
+  createGatewayController,
+  GatewayHttpError,
+  loadGatewayIdentity,
+  verifyDirectoryEnvelope,
+} from "#gateway";
 
-export type GatewayState = "disabled" | "unavailable";
-
-export interface GatewayStatus {
-  readonly enabled: boolean | null;
-  readonly state: GatewayState;
-  readonly reason: string | null;
-  readonly listening: false;
-}
+export type { GatewayState, GatewayStatus };
 
 export interface ValidatedGatewayConfig {
   readonly host: string;
   readonly port: number;
   readonly identityRef: string;
+  readonly directoryPath?: string;
 }
 
 export interface GatewayController {
@@ -113,6 +123,14 @@ export interface GatewayLifecycleOptions {
   readonly stopTimeoutMs?: number;
 }
 
+const ALLOWED_STATES: ReadonlySet<GatewayState> = new Set([
+  "disabled",
+  "starting",
+  "listening",
+  "unavailable",
+  "stopping",
+]);
+
 function sanitizeControllerStatus(raw?: GatewayStatus): GatewayStatus {
   if (!raw) {
     return {
@@ -122,11 +140,155 @@ function sanitizeControllerStatus(raw?: GatewayStatus): GatewayStatus {
       listening: false,
     };
   }
+  const state: GatewayState = ALLOWED_STATES.has(raw.state)
+    ? raw.state
+    : "unavailable";
+  const listening = state === "listening" && raw.listening === true;
   return {
     enabled: raw.enabled,
-    state: raw.state === "disabled" ? "disabled" : "unavailable",
+    state,
     reason: typeof raw.reason === "string" ? raw.reason : null,
-    listening: false,
+    listening,
+    ...(listening && typeof raw.endpoint === "string"
+      ? { endpoint: raw.endpoint }
+      : {}),
+  };
+}
+
+function extractFailureReason(err: unknown): string {
+  if (err instanceof GatewayHttpError && /^[A-Z0-9_]+$/.test(err.code)) {
+    return err.code;
+  }
+  return "GATEWAY_FAILED";
+}
+
+export interface EmbeddedGatewayControllerDeps {
+  readonly stateDir: string;
+  readonly hostApi: HostApi;
+  readonly membership: MembershipSource;
+  readonly deviceId: string;
+  readonly directoryPath?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Resolve and wire the real embedded `@ipab/gateway` mTLS TLS 1.3 controller.
+ * Loads the configured Gateway identity & signed directory envelope, then
+ * binds HTTPS/1.1 strictly on the validated host/port. Any failure throws a
+ * sanitized `GatewayHttpError` which `GatewayLifecycle` degrades to `unavailable`.
+ */
+export function createEmbeddedGatewayController(
+  deps: EmbeddedGatewayControllerDeps,
+): GatewayController {
+  let inner: EmbeddedController | null = null;
+
+  return {
+    async start(config, signal) {
+      if (signal.aborted) {
+        throw new GatewayHttpError(
+          "GATEWAY_ABORTED",
+          "Gateway start aborted.",
+          503,
+        );
+      }
+
+      const identityAlias = config.identityRef.startsWith("ref:")
+        ? config.identityRef.slice(4)
+        : config.identityRef;
+      const identity = await loadGatewayIdentity({
+        alias: identityAlias,
+        ...(deps.env ? { env: deps.env } : {}),
+      });
+      if (identity.deviceId !== deps.deviceId) {
+        throw new GatewayHttpError(
+          "IDENTITY_DEVICE_MISMATCH",
+          "Gateway identity deviceId does not match the local kernel deviceId.",
+          500,
+        );
+      }
+
+      let rawDirectory: Buffer;
+      if (identity.directoryRaw) {
+        rawDirectory = identity.directoryRaw;
+      } else {
+        const directoryFile =
+          config.directoryPath ??
+          deps.directoryPath ??
+          path.join(deps.stateDir, "gateway", "directory.json");
+        try {
+          rawDirectory = await readFile(directoryFile);
+        } catch (err) {
+          throw new GatewayHttpError(
+            "DIRECTORY_MISSING",
+            `Gateway directory file is missing or unreadable: ${err instanceof Error ? err.message : String(err)}`,
+            503,
+          );
+        }
+      }
+
+      if (
+        !identity.directoryPublicKeyPem ||
+        !identity.directoryKeyFingerprint
+      ) {
+        throw new GatewayHttpError(
+          "DIRECTORY_KEY_MISSING",
+          "Gateway identity is missing pinned directory signing public key metadata.",
+          503,
+        );
+      }
+
+      const currentMembership = await deps.membership.readCurrent(signal);
+      const directory = verifyDirectoryEnvelope(rawDirectory, {
+        directorySigningPublicKey: identity.directoryPublicKeyPem,
+        expectedDirectoryKeyFingerprint: identity.directoryKeyFingerprint,
+        expectedRoot: identity.expectedRoot ?? currentMembership.root,
+        ...(identity.lastDirectorySerial !== null
+          ? { minSerial: identity.lastDirectorySerial }
+          : {}),
+      });
+
+      inner = createGatewayController({
+        identity,
+        directory,
+        bindHost: config.host,
+        bindPort: config.port,
+      });
+
+      const status = await inner.start({
+        stateDir: deps.stateDir,
+        signal,
+        hostApi: deps.hostApi,
+        membership: deps.membership,
+        deviceId: deps.deviceId,
+        ...(deps.env ? { env: deps.env } : {}),
+      });
+      if (!status.listening) {
+        throw new GatewayHttpError(
+          status.reason && /^[A-Z0-9_]+$/.test(status.reason)
+            ? status.reason
+            : "GATEWAY_START_FAILED",
+          status.reason ?? "Gateway failed to start.",
+          503,
+        );
+      }
+    },
+    status() {
+      if (!inner) {
+        return {
+          enabled: true,
+          state: "unavailable",
+          reason: "NOT_STARTED",
+          listening: false,
+        };
+      }
+      return inner.getStatus();
+    },
+    async stop() {
+      if (!inner) return;
+      const current = inner;
+      inner = null;
+      await current.stop({ deadlineMs: DEFAULT_GATEWAY_STOP_TIMEOUT_MS });
+    },
   };
 }
 
@@ -307,14 +469,14 @@ export class GatewayLifecycle {
       }
       this.controllerActive = true;
       this.currentStatus = sanitizeControllerStatus(controller.status?.());
-    } catch {
+    } catch (err) {
       if (isStale()) {
         return;
       }
       this.currentStatus = {
         enabled: true,
         state: "unavailable",
-        reason: "GATEWAY_FAILED",
+        reason: extractFailureReason(err),
         listening: false,
       };
     }

@@ -12,6 +12,7 @@ import {
   type WorkbenchMode,
   type WorkbenchTarget,
 } from "@ipab/host-client";
+import { createRemoteWorkbenchConnector, getRemote } from "#gateway-client";
 
 export {
   createL1WorkbenchClient,
@@ -41,6 +42,25 @@ async function defaultCreateLocalHost(
   };
 }
 
+function createDefaultRemoteResolver(
+  env?: NodeJS.ProcessEnv,
+): RemoteWorkbenchResolver {
+  return {
+    async resolve(name: string): Promise<RemoteWorkbenchDescriptor | null> {
+      const entry = await getRemote(name, env ? { env } : undefined);
+      if (!entry) {
+        return null;
+      }
+      return {
+        name: entry.alias,
+        origin: entry.origin,
+        deviceId: entry.deviceId,
+        identityRef: entry.identityRef,
+      };
+    },
+  };
+}
+
 export function withWorkbench<T>(
   target: WorkbenchTarget,
   mode: WorkbenchMode,
@@ -50,5 +70,12 @@ export function withWorkbench<T>(
   return withWorkbenchBase(target, mode, fn, {
     ...options,
     createLocalHost: options.createLocalHost ?? defaultCreateLocalHost,
+    remoteResolver:
+      options.remoteResolver ?? createDefaultRemoteResolver(options.env),
+    remoteConnector:
+      options.remoteConnector ??
+      createRemoteWorkbenchConnector(
+        options.env ? { env: options.env } : undefined,
+      ),
   });
 }

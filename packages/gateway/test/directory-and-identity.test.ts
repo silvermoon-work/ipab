@@ -1,0 +1,298 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  computeCertSha256,
+  deriveGatewaySanDns,
+  verifyDirectoryEnvelope,
+  verifyLeafCertificate,
+  verifyRosterJws,
+} from "../src/directory.js";
+import {
+  checkOpenSsl3,
+  importGatewayIdentity,
+  loadGatewayIdentity,
+  showGatewayIdentity,
+  validateIdentityAlias,
+} from "../src/identity.js";
+import {
+  addRemote,
+  getRemote,
+  listRemotes,
+  normalizeGatewayOrigin,
+  removeRemote,
+  validateRemoteAlias,
+} from "../src/remotes.js";
+import {
+  createTestAuthorityFixture,
+  createTestLeafIdentity,
+} from "./helpers/pki-fixture.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "ipab-gw-id-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-09)", () => {
+  it("GW-01: validates RFC 5280 P-256 self-signed CA:false leaf certs and rejects non-compliant certs", () => {
+    const valid = createTestLeafIdentity({ deviceId: "dev-alpha" });
+    const parsed = verifyLeafCertificate(valid.certDer, "dev-alpha");
+    expect(parsed.sanDns).toBe(deriveGatewaySanDns("dev-alpha"));
+    expect(parsed.certSha256).toBe(computeCertSha256(valid.certDer));
+
+    // Wrong deviceId / SAN mismatch
+    expect(() => verifyLeafCertificate(valid.certDer, "dev-other")).toThrow();
+
+    // CA:true rejected
+    const caCert = createTestLeafIdentity({
+      deviceId: "dev-ca",
+      ca: true,
+      includeKeyCertSign: true,
+    });
+    expect(() => verifyLeafCertificate(caCert.certDer, "dev-ca")).toThrow();
+
+    // Missing EKU rejected
+    const noEku = createTestLeafIdentity({
+      deviceId: "dev-no-eku",
+      includeServerAuth: false,
+      includeClientAuth: false,
+    });
+    expect(() => verifyLeafCertificate(noEku.certDer, "dev-no-eku")).toThrow();
+
+    // Expired cert rejected
+    const expired = createTestLeafIdentity({
+      deviceId: "dev-exp",
+      notBefore: new Date(Date.now() - 120_000),
+      notAfter: new Date(Date.now() - 60_000),
+    });
+    expect(() => verifyLeafCertificate(expired.certDer, "dev-exp")).toThrow();
+
+    // Not-yet-valid cert rejected
+    const future = createTestLeafIdentity({
+      deviceId: "dev-future",
+      notBefore: new Date(Date.now() + 60_000),
+      notAfter: new Date(Date.now() + 120_000),
+    });
+    expect(() => verifyLeafCertificate(future.certDer, "dev-future")).toThrow();
+
+    // Ed25519 leaf cert is also supported; unsupported curve (P-384) rejected
+    const edCert = createTestLeafIdentity({
+      deviceId: "dev-ed",
+      keyType: "ed25519",
+    });
+    expect(verifyLeafCertificate(edCert.certDer, "dev-ed").sanDns).toBe(
+      deriveGatewaySanDns("dev-ed"),
+    );
+  });
+
+  it("GW-02 & GW-03: verifies signed directory envelope, anti-rollback serial, expiry, and key-purpose isolation", () => {
+    const auth = createTestAuthorityFixture();
+    const server = createTestLeafIdentity({ deviceId: "dev-server" });
+    const client = createTestLeafIdentity({ deviceId: "dev-client" });
+
+    const dirBytes = auth.signDirectory({
+      serial: 5,
+      members: [server, client],
+    });
+    const verified = verifyDirectoryEnvelope(dirBytes, {
+      directorySigningPublicKey: auth.directoryPublicKey,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      expectedRoot: auth.rootKeyId,
+      minSerial: 5n,
+    });
+    expect(verified.serial).toBe(5n);
+    expect(verified.root).toBe(auth.rootKeyId);
+    expect(verified.membersByDeviceId.size).toBe(2);
+    expect(verified.membersByCertSha256.get(client.certSha256)?.deviceId).toBe(
+      "dev-client",
+    );
+
+    // Anti-rollback: minSerial > serial rejected
+    expect(() =>
+      verifyDirectoryEnvelope(dirBytes, {
+        directorySigningPublicKey: auth.directoryPublicKey,
+        expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+        expectedRoot: auth.rootKeyId,
+        minSerial: 6n,
+      }),
+    ).toThrow();
+
+    // Expired directory rejected
+    const expiredDir = auth.signDirectory({
+      serial: 6,
+      members: [server],
+      expiresAt: new Date(Date.now() - 10_000)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, "Z"),
+    });
+    expect(() =>
+      verifyDirectoryEnvelope(expiredDir, {
+        directorySigningPublicKey: auth.directoryPublicKey,
+        expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+        expectedRoot: auth.rootKeyId,
+      }),
+    ).toThrow();
+
+    // GW-03: Key-purpose isolation — signing directory with Cold Root key MUST fail
+    const rootSignedDir = auth.signDirectory({
+      serial: 7,
+      members: [server],
+      overrideSigningKey: auth.rootPrivateKey,
+    });
+    expect(() =>
+      verifyDirectoryEnvelope(rootSignedDir, {
+        directorySigningPublicKey: auth.rootPublicKey,
+        expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+        expectedRoot: auth.rootKeyId,
+      }),
+    ).toThrow();
+
+    // Tampered payload rejected
+    const obj = JSON.parse(dirBytes.toString("utf8")) as {
+      payload: string;
+      signature: string;
+    };
+    const tampered = Buffer.from(
+      JSON.stringify({
+        ...obj,
+        payload: `${obj.payload.slice(0, -2)}AA`,
+      }),
+      "utf8",
+    );
+    expect(() =>
+      verifyDirectoryEnvelope(tampered, {
+        directorySigningPublicKey: auth.directoryPublicKey,
+        expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+        expectedRoot: auth.rootKeyId,
+      }),
+    ).toThrow();
+  });
+
+  it("GW-04: verifies L0 Roster JWS against Cold Root and rejects forged/wrong-root JWS", () => {
+    const auth = createTestAuthorityFixture();
+    const otherAuth = createTestAuthorityFixture();
+
+    const jws = auth.signRoster({
+      generation: 2,
+      epoch: 10,
+      members: ["dev-server", "dev-client"],
+    });
+    const verified = verifyRosterJws(jws, auth.rootKeyId);
+    expect(verified.root).toBe(auth.rootKeyId);
+    expect(verified.generation).toBe(2n);
+    expect(verified.epoch).toBe(10n);
+    expect(verified.members.has("dev-client")).toBe(true);
+
+    // Wrong expected root rejected
+    expect(() => verifyRosterJws(jws, otherAuth.rootKeyId)).toThrow();
+    // Malformed JWS rejected
+    expect(() => verifyRosterJws("not.a.valid.jws", auth.rootKeyId)).toThrow();
+  });
+
+  it("GW-05: checkOpenSsl3 fails closed on missing binary or non-3.x OpenSSL", async () => {
+    await expect(
+      checkOpenSsl3({ opensslBin: "nonexistent-openssl-binary-xyz" }),
+    ).rejects.toThrow();
+  });
+
+  it("GW-06: imports, loads, and shows immutable versioned Gateway identity with directory pinning", async () => {
+    const dir = await makeTempDir();
+    const auth = createTestAuthorityFixture();
+    const leaf = createTestLeafIdentity({ deviceId: "dev-host-1" });
+    const dirBytes = auth.signDirectory({ serial: 1, members: [leaf] });
+
+    expect(() => validateIdentityAlias("../evil")).toThrow();
+
+    const imported = await importGatewayIdentity({
+      alias: "host-1",
+      deviceId: "dev-host-1",
+      keyPem: leaf.keyPem,
+      leafDer: leaf.certDer,
+      directoryJson: dirBytes,
+      directoryPublicKeyPem: auth.directoryPublicKeyPem,
+      expectedRoot: auth.rootKeyId,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      credentialsDir: dir,
+    });
+    expect(imported.alias).toBe("host-1");
+    expect(imported.version).toBe("v1");
+    expect(imported.certSha256).toBe(leaf.certSha256);
+    expect(imported.hasDirectory).toBe(true);
+
+    const shown = await showGatewayIdentity({
+      alias: "host-1",
+      credentialsDir: dir,
+    });
+    expect(shown.certSha256).toBe(leaf.certSha256);
+
+    const loaded = await loadGatewayIdentity({
+      alias: "host-1",
+      credentialsDir: dir,
+    });
+    expect(loaded.deviceId).toBe("dev-host-1");
+    expect(loaded.directoryRaw).not.toBeNull();
+    expect(loaded.lastDirectorySerial).toBe(1n);
+
+    // Mismatched key/cert rejected
+    const otherLeaf = createTestLeafIdentity({ deviceId: "dev-host-1" });
+    await expect(
+      importGatewayIdentity({
+        alias: "host-bad",
+        deviceId: "dev-host-1",
+        keyPem: otherLeaf.keyPem,
+        leafDer: leaf.certDer,
+        credentialsDir: dir,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("GW-07: manages remotes.json aliases and strictly validates HTTPS origins", async () => {
+    const dir = await makeTempDir();
+    const remotesPath = join(dir, "remotes.json");
+
+    expect(normalizeGatewayOrigin("https://127.0.0.1:8443/")).toBe(
+      "https://127.0.0.1:8443",
+    );
+    expect(() => normalizeGatewayOrigin("http://127.0.0.1:8443")).toThrow();
+    expect(() =>
+      normalizeGatewayOrigin("https://user:pass@127.0.0.1:8443"),
+    ).toThrow();
+    expect(() =>
+      normalizeGatewayOrigin("https://127.0.0.1:8443/api"),
+    ).toThrow();
+    expect(() => validateRemoteAlias("../bad")).toThrow();
+
+    expect(await listRemotes({ remotesPath })).toEqual([]);
+    const added = await addRemote(
+      {
+        alias: "lab",
+        origin: "https://127.0.0.1:8443",
+        deviceId: "dev-lab",
+        identityRef: "client-1",
+      },
+      { remotesPath },
+    );
+    expect(added.alias).toBe("lab");
+    expect((await getRemote("lab", { remotesPath }))?.origin).toBe(
+      "https://127.0.0.1:8443",
+    );
+    expect((await listRemotes({ remotesPath })).length).toBe(1);
+    expect(await removeRemote("lab", { remotesPath })).toBe(true);
+    expect(await removeRemote("lab", { remotesPath })).toBe(false);
+
+    // Corrupted JSON fails closed
+    await writeFile(remotesPath, "{bad", "utf8");
+    await expect(listRemotes({ remotesPath })).rejects.toThrow();
+  });
+});

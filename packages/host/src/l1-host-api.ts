@@ -104,6 +104,7 @@ export interface L1HostApiDeps {
   readonly serviceManager: L1ServiceManager;
   readonly activityManager: L1ActivityManager;
   readonly handoffNote: L1HandoffNoteService;
+  readonly onTrustMutated?: () => void;
   readonly openEventStream?: (
     endpoint: string,
     filter: EventFilter,
@@ -156,11 +157,22 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
       return fn();
     });
 
+  const assertLocalOnly = (ctx: HostCallContext, operation: string): void => {
+    if (ctx.source !== "local") {
+      throw new HostApiError(
+        "LOCAL_ONLY_OPERATION",
+        `Operation "${operation}" is restricted to local IPC callers.`,
+        403,
+      );
+    }
+  };
+
   return {
     host: {
       status: () => guard(() => deps.getStatus()),
-      shutdown: () =>
+      shutdown: (ctx) =>
         guard(() => {
+          assertLocalOnly(ctx, "host.shutdown");
           deps.requestShutdown();
           return { stopping: true as const };
         }),
@@ -276,13 +288,36 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
           deps.getKernelClient().trust.list(input, { signal: ctx.signal }),
         ),
       install: (input, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().trust.install(input, { signal: ctx.signal }),
-        ),
+        guardWork(async () => {
+          assertLocalOnly(ctx, "trust.install");
+          const result = await deps
+            .getKernelClient()
+            .trust.install(input, { signal: ctx.signal });
+          deps.onTrustMutated?.();
+          return result;
+        }),
       apply: (input, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().trust.apply(input, { signal: ctx.signal }),
-        ),
+        guardWork(async () => {
+          if ("roster" in input && typeof input.roster === "string") {
+            if (ctx.source !== "remote") {
+              throw new HostApiError(
+                "INVALID_INPUT",
+                "Roster updates via trust.apply are only supported from remote Gateway callers.",
+                400,
+              );
+            }
+            await deps
+              .getKernelClient()
+              .trust.install({ roster: input.roster }, { signal: ctx.signal });
+            deps.onTrustMutated?.();
+            return { changed: true };
+          }
+          const result = await deps
+            .getKernelClient()
+            .trust.apply({ decision: input.decision }, { signal: ctx.signal });
+          deps.onTrustMutated?.();
+          return result;
+        }),
     },
 
     content: {

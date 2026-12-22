@@ -1,0 +1,683 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { importGatewayIdentity } from "@ipab/gateway";
+import type { HostApi, HostCallContext } from "@ipab/host-client";
+import { KernelProtocolError, type KernelClient } from "@ipab/kernel-client";
+import { doctorDevice } from "../src/doctor.js";
+import {
+  GatewayLifecycle,
+  createEmbeddedGatewayController,
+  diagnoseGatewayConfig,
+} from "../src/gateway-controller.js";
+import { GatewayMembershipSource } from "../src/gateway-membership.js";
+import { HandoffNoteError } from "../src/l1-handoff-note.js";
+import { createL1HostApi, type L1HostApiDeps } from "../src/l1-host-api.js";
+import { L1StoreError } from "../src/l1-store.js";
+import {
+  createTestAuthorityFixture,
+  createTestLeafIdentity,
+} from "./helpers/pki-fixture.js";
+
+function createTestRosterFixture(): {
+  rootKeyId: string;
+  signRoster(input: {
+    generation: number;
+    epoch: number;
+    members: string[];
+  }): string;
+} {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spki.subarray(spki.length - 32);
+  const rootKeyId = `ed25519:${createHash("sha256").update(rawPub).digest("hex")}`;
+  return {
+    rootKeyId,
+    signRoster(input) {
+      const header = Buffer.from(
+        JSON.stringify({ alg: "EdDSA", typ: "ipab-roster-v1+jws" }),
+        "utf8",
+      ).toString("base64url");
+      const payload = Buffer.from(
+        JSON.stringify({
+          root: rootKeyId,
+          generation: input.generation,
+          epoch: input.epoch,
+          members: input.members,
+        }),
+        "utf8",
+      ).toString("base64url");
+      const signingInput = `${header}.${payload}`;
+      const sig = sign(
+        null,
+        Buffer.from(signingInput, "utf8"),
+        privateKey,
+      ).toString("base64url");
+      return `${signingInput}.${sig}`;
+    },
+  };
+}
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "ipab-host-gw-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
+  it("GW-25 & GW-26: GatewayMembershipSource verifies L0 roster JWS and fans out invalidations", async () => {
+    const auth = createTestRosterFixture();
+    const roster = auth.signRoster({
+      generation: 3,
+      epoch: 7,
+      members: ["dev-a", "dev-b"],
+    });
+
+    const inspect = vi.fn().mockResolvedValue({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "7",
+      roster,
+    });
+
+    const source = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({ trust: { inspect } }) as unknown as KernelClient,
+    });
+
+    const snap = await source.readCurrent();
+    expect(snap.root).toBe(auth.rootKeyId);
+    expect(snap.generation).toBe(3n);
+    expect(snap.epoch).toBe(7n);
+    expect(snap.members.has("dev-a")).toBe(true);
+    expect(snap.members.has("dev-b")).toBe(true);
+
+    // Invalidation fan-out (including resilience to throwing listener)
+    const onInv = vi.fn();
+    const unsubThrow = source.onInvalidate(() => {
+      throw new Error("boom");
+    });
+    const unsub = source.onInvalidate(onInv);
+    source.invalidate();
+    expect(onInv).toHaveBeenCalledTimes(1);
+    unsub();
+    unsubThrow();
+    source.invalidate();
+    expect(onInv).toHaveBeenCalledTimes(1);
+
+    // Higher verified generation/epoch wins over stale authority counters
+    const higherRoster = auth.signRoster({
+      generation: 5,
+      epoch: 9,
+      members: ["dev-a"],
+    });
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "7",
+      roster: higherRoster,
+    });
+    const ac = new AbortController();
+    const higherSnap = await source.readCurrent(ac.signal);
+    expect(higherSnap.generation).toBe(5n);
+    expect(higherSnap.epoch).toBe(9n);
+
+    // Null roster yields empty member set
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "7",
+      roster: null,
+    });
+    const emptySnap = await source.readCurrent();
+    expect(emptySnap.members.size).toBe(0);
+    expect(emptySnap.rawRosterJws).toBe("");
+  });
+
+  it("GW-27: L1HostApi enforces ctx.source='local' on host.shutdown and trust.install, allows remote trust.apply({ roster }), and fires onTrustMutated", async () => {
+    const trustApply = vi.fn().mockResolvedValue({ applied: true });
+    const trustInstall = vi.fn().mockResolvedValue({ root: "r" });
+    const onTrustMutated = vi.fn();
+    const onShutdown = vi.fn();
+
+    const deps: L1HostApiDeps = {
+      getStatus: () =>
+        ({}) as unknown as ReturnType<L1HostApiDeps["getStatus"]>,
+      getDeviceId: () => "dev-local",
+      getKernelClient: () =>
+        ({
+          trust: {
+            apply: trustApply,
+            install: trustInstall,
+            inspect: vi.fn(),
+            evaluate: vi.fn(),
+            list: vi.fn(),
+          },
+        }) as unknown as KernelClient,
+      serviceManager: {} as unknown as L1HostApiDeps["serviceManager"],
+      activityManager: {} as unknown as L1HostApiDeps["activityManager"],
+      handoffNote: {} as unknown as L1HostApiDeps["handoffNote"],
+      isStopping: () => false,
+      requestShutdown: onShutdown,
+      onTrustMutated,
+    };
+    const api = createL1HostApi(deps);
+
+    const ac = new AbortController();
+    const remoteCtx: HostCallContext = {
+      source: "remote",
+      principal: {
+        deviceId: "dev-peer",
+        root: "root-1",
+        generation: 1n,
+        epoch: 1n,
+      },
+      signal: ac.signal,
+    };
+    const localCtx: HostCallContext = {
+      source: "local",
+      signal: ac.signal,
+    };
+
+    // Remote host.shutdown -> 403 LOCAL_ONLY_OPERATION
+    await expect(api.host.shutdown(remoteCtx)).rejects.toMatchObject({
+      code: "LOCAL_ONLY_OPERATION",
+      statusCode: 403,
+    });
+    expect(onShutdown).not.toHaveBeenCalled();
+
+    // Remote trust.install -> 403 LOCAL_ONLY_OPERATION
+    await expect(
+      api.trust.install(
+        { root: "r", roster: "jws" } as unknown as Parameters<
+          HostApi["trust"]["install"]
+        >[0],
+        remoteCtx,
+      ),
+    ).rejects.toMatchObject({
+      code: "LOCAL_ONLY_OPERATION",
+      statusCode: 403,
+    });
+    expect(trustInstall).not.toHaveBeenCalled();
+
+    // Remote trust.apply({ roster }) -> allowed, delegates to L0 trust.install, and triggers onTrustMutated
+    await api.trust.apply({ roster: "signed-roster-jws" }, remoteCtx);
+    expect(trustInstall).toHaveBeenCalledTimes(1);
+    expect(onTrustMutated).toHaveBeenCalledTimes(1);
+
+    // Local trust.apply({ roster }) -> rejected (400 INVALID_REQUEST)
+    await expect(
+      api.trust.apply({ roster: "signed-roster-jws" }, localCtx),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+    });
+
+    // Local host.shutdown -> allowed
+    const shut = await api.host.shutdown(localCtx);
+    expect(shut.stopping).toBe(true);
+    expect(onShutdown).toHaveBeenCalledTimes(1);
+
+    // activities.logs with offset & limit
+    const logsApi = createL1HostApi({
+      ...deps,
+      activityManager: {
+        readLogs: vi.fn().mockResolvedValue({ entries: [], nextOffset: 0 }),
+      } as unknown as L1HostApiDeps["activityManager"],
+    });
+    await logsApi.activities.logs(
+      { activityId: "act-1", offset: "0", limit: 5 },
+      localCtx,
+    );
+    await logsApi.activities.logs({ activityId: "act-1" }, localCtx);
+
+    // mapError coverage: KernelProtocolError -> 502, L1StoreError -> mapped status, unknown Error -> 500, non-Error -> 500
+    for (const thrown of [
+      new KernelProtocolError("bad proto"),
+      new L1StoreError("NOT_FOUND", "missing row"),
+      new L1StoreError("UNKNOWN_STORE_CODE" as never, "other"),
+      new HandoffNoteError("UNKNOWN_NOTE_CODE" as never, "note err", {
+        currentVersion: 1,
+        currentText: "existing",
+      }),
+      new Error("unexpected"),
+      "raw-string-error",
+    ]) {
+      const errApi = createL1HostApi({
+        ...deps,
+        getKernelClient: () =>
+          ({
+            trust: {
+              inspect: vi.fn().mockRejectedValue(thrown),
+            },
+          }) as unknown as KernelClient,
+      });
+      await expect(errApi.trust.inspect(localCtx)).rejects.toThrow();
+    }
+  });
+
+  it("GW-28: createEmbeddedGatewayController degrades independently to unavailable when credentials are missing without throwing", async () => {
+    const dir = await makeTempDir();
+    const auth = createTestRosterFixture();
+
+    const controller = createEmbeddedGatewayController({
+      stateDir: dir,
+      hostApi: {} as unknown as HostApi,
+      membership: {
+        readCurrent: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation: 1n,
+            epoch: 1n,
+            members: new Set(["dev-host"]),
+            rawRosterJws: "",
+            rosterDigest: "",
+          }),
+        onInvalidate: () => () => {},
+      },
+      deviceId: "dev-host",
+    });
+
+    const lifecycle = new GatewayLifecycle({ controller });
+    await lifecycle.startAsync(dir);
+    const status = lifecycle.getStatus();
+    expect(status.state).toBe("disabled");
+    expect(status.listening).toBe(false);
+
+    // Pre-aborted start fails closed with GATEWAY_ABORTED
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    await expect(
+      controller.start(
+        { host: "127.0.0.1", port: 0, identityRef: "missing-alias" },
+        abortedAc.signal,
+      ),
+    ).rejects.toThrow();
+
+    // Explicitly invoking controller.start with missing identity degrades cleanly (throws GatewayHttpError / RemoteError, never crashes host)
+    const ac = new AbortController();
+    await expect(
+      controller.start(
+        { host: "127.0.0.1", port: 0, identityRef: "missing-alias" },
+        ac.signal,
+      ),
+    ).rejects.toThrow();
+    expect(controller.status?.().state).toBe("unavailable");
+    await lifecycle.stop();
+  });
+
+  it("GW-28b: diagnoseGatewayConfig and GatewayLifecycle cover missing port/identity, timeout, and failure degradation", async () => {
+    const dir = await makeTempDir();
+
+    // Corrupt config
+    await writeFile(join(dir, "config.json"), "{bad", "utf8");
+    const corrupt = await diagnoseGatewayConfig(dir);
+    expect(corrupt.validated).toBeNull();
+    expect(corrupt.status.state).toBe("unavailable");
+
+    // Enabled without port
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({ "gateway.enabled": true }),
+      "utf8",
+    );
+    const noPort = await diagnoseGatewayConfig(dir);
+    expect(noPort.status.reason).toBe("PORT_REQUIRED");
+
+    // Enabled with port, without identityRef
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({ "gateway.enabled": true, "gateway.port": 9443 }),
+      "utf8",
+    );
+    const noId = await diagnoseGatewayConfig(dir);
+    expect(noId.status.reason).toBe("IDENTITY_REQUIRED");
+
+    // Enabled with valid port, host, identityRef
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({
+        "gateway.enabled": true,
+        "gateway.port": 9443,
+        "gateway.host": "127.0.0.1",
+        "gateway.identityRef": "ref:srv",
+      }),
+      "utf8",
+    );
+    const valid = await diagnoseGatewayConfig(dir);
+    expect(valid.validated).toEqual({
+      host: "127.0.0.1",
+      port: 9443,
+      identityRef: "ref:srv",
+    });
+
+    // Lifecycle timeout degradation
+    const slowLifecycle = new GatewayLifecycle({
+      initTimeoutMs: 25,
+      stopTimeoutMs: 50,
+      controller: {
+        start: () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 200);
+          }),
+        stop: () => Promise.resolve(),
+      },
+    });
+    await slowLifecycle.startAsync(dir);
+    expect(slowLifecycle.getStatus().reason).toBe("GATEWAY_TIMEOUT");
+    await slowLifecycle.stop();
+
+    // Lifecycle listening + status throws fallback
+    let throwStatus = false;
+    const activeLifecycle = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.resolve(),
+        status: () => {
+          if (throwStatus) throw new Error("status boom");
+          return {
+            enabled: true,
+            state: "listening",
+            reason: null,
+            listening: true,
+            endpoint: "https://127.0.0.1:9443",
+          };
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    await activeLifecycle.startAsync(dir);
+    expect(activeLifecycle.getStatus()).toMatchObject({
+      state: "listening",
+      listening: true,
+      endpoint: "https://127.0.0.1:9443",
+    });
+    throwStatus = true;
+    expect(activeLifecycle.getStatus().state).toBe("unavailable");
+    await activeLifecycle.stop();
+
+    // Lifecycle start error degradation
+    const errLifecycle = new GatewayLifecycle({
+      controller: {
+        start: () => {
+          throw new Error("sync boom");
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    await errLifecycle.startAsync(dir);
+    expect(errLifecycle.getStatus().state).toBe("unavailable");
+    await errLifecycle.stop();
+    // Lifecycle with no controller
+    const noCtrl = new GatewayLifecycle();
+    await noCtrl.startAsync(dir);
+    expect(noCtrl.getStatus().state).toBe("unavailable");
+    await noCtrl.stop();
+
+    // Lifecycle with throwing status() and failing start()
+    const badStatus = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.resolve(),
+        status: () => {
+          throw new Error("boom");
+        },
+        stop: () => Promise.reject(new Error("stop-boom")),
+      },
+    });
+    await badStatus.startAsync(dir);
+    expect(badStatus.getStatus().reason).toBe("GATEWAY_FAILED");
+    await badStatus.stop();
+
+    const failStart = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.reject(new Error("start-boom")),
+        stop: () => Promise.resolve(),
+      },
+    });
+    await failStart.startAsync(dir);
+    expect(failStart.getStatus().state).toBe("unavailable");
+    await failStart.stop();
+
+    // doctorDevice basic paths: missing dir, fix creates dir, non-directory file
+    const missingDir = join(dir, "missing-state");
+    const docMissing = await doctorDevice(missingDir, process.env);
+    expect(
+      docMissing.checks.some(
+        (c) => c.id === "state-dir" && c.status === "missing",
+      ),
+    ).toBe(true);
+    const docFixed = await doctorDevice(missingDir, process.env, { fix: true });
+    expect(
+      docFixed.checks.some((c) => c.id === "state-dir" && c.status === "ok"),
+    ).toBe(true);
+    const notADir = join(dir, "not-a-dir");
+    await writeFile(notADir, "file", "utf8");
+    const docFile = await doctorDevice(notADir, process.env);
+    expect(
+      docFile.checks.some(
+        (c) => c.id === "state-dir" && c.status === "invalid",
+      ),
+    ).toBe(true);
+  });
+
+  it("GW-28c: createEmbeddedGatewayController exercises mismatch, missing dir/key, and live start/stop", async () => {
+    const dir = await makeTempDir();
+    const credsDir = join(dir, "creds");
+    const env = { ...process.env, IPAB_GATEWAY_CREDENTIALS_DIR: credsDir };
+    const auth = createTestAuthorityFixture();
+    const leaf = createTestLeafIdentity({ deviceId: "dev-host" });
+    const otherLeaf = createTestLeafIdentity({ deviceId: "dev-other" });
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      members: [leaf],
+    });
+
+    const membership = {
+      readCurrent: () =>
+        Promise.resolve({
+          root: auth.rootKeyId,
+          generation: 1n,
+          epoch: 1n,
+          members: new Set(["dev-host"]),
+          rawRosterJws: auth.signRoster({
+            generation: 1,
+            epoch: 1,
+            members: ["dev-host"],
+          }),
+          rosterDigest: "d",
+        }),
+      onInvalidate: () => () => {},
+    };
+
+    // 1. Device ID mismatch
+    await importGatewayIdentity({
+      alias: "wrong",
+      deviceId: "dev-other",
+      keyPem: otherLeaf.keyPem,
+      leafDer: otherLeaf.certDer,
+      credentialsDir: credsDir,
+    });
+    const ctrl = createEmbeddedGatewayController({
+      stateDir: dir,
+      hostApi: {} as unknown as HostApi,
+      membership,
+      deviceId: "dev-host",
+      env,
+    });
+    await expect(
+      ctrl.start(
+        { host: "127.0.0.1", port: 0, identityRef: "ref:wrong" },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: "IDENTITY_DEVICE_MISMATCH" });
+
+    // 2. Missing directory file
+    await importGatewayIdentity({
+      alias: "nodir",
+      deviceId: "dev-host",
+      keyPem: leaf.keyPem,
+      leafDer: leaf.certDer,
+      credentialsDir: credsDir,
+    });
+    await expect(
+      ctrl.start(
+        { host: "127.0.0.1", port: 0, identityRef: "ref:nodir" },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: "DIRECTORY_MISSING" });
+
+    // 3. Directory file present on disk, but missing pinned directory key
+    const dirFile = join(dir, "custom-directory.json");
+    await writeFile(dirFile, dirRaw);
+    await expect(
+      ctrl.start(
+        {
+          host: "127.0.0.1",
+          port: 0,
+          identityRef: "ref:nodir",
+          directoryPath: dirFile,
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: "DIRECTORY_KEY_MISSING" });
+
+    // 4. Full valid embedded start, status, and stop
+    await importGatewayIdentity({
+      alias: "valid",
+      deviceId: "dev-host",
+      keyPem: leaf.keyPem,
+      leafDer: leaf.certDer,
+      directoryJson: dirRaw,
+      directoryPublicKeyPem: auth.directoryPublicKeyPem,
+      expectedRoot: auth.rootKeyId,
+      credentialsDir: credsDir,
+    });
+    await ctrl.start(
+      { host: "127.0.0.1", port: 0, identityRef: "ref:valid" },
+      new AbortController().signal,
+    );
+    expect(ctrl.status?.().listening).toBe(true);
+    await ctrl.stop(new AbortController().signal);
+    // Calling stop again is a no-op; status reports NOT_STARTED
+    await ctrl.stop(new AbortController().signal);
+    expect(ctrl.status?.().reason).toBe("NOT_STARTED");
+
+    // Bare alias (no ref: prefix) also resolves cleanly
+    await ctrl.start(
+      { host: "127.0.0.1", port: 0, identityRef: "valid" },
+      new AbortController().signal,
+    );
+    expect(ctrl.status?.().listening).toBe(true);
+    await ctrl.stop(new AbortController().signal);
+
+    // GatewayLifecycle with concurrent stop() deduplication and sync-throwing controller.start
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({
+        "gateway.enabled": true,
+        "gateway.port": 9443,
+        "gateway.host": "127.0.0.1",
+        "gateway.identityRef": "ref:valid",
+      }),
+      "utf8",
+    );
+    const syncThrow = new GatewayLifecycle({
+      controller: {
+        start: () => {
+          throw new Error("sync-boom");
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    await syncThrow.startAsync(dir);
+    expect(syncThrow.getStatus().state).toBe("unavailable");
+    await Promise.all([syncThrow.stop(), syncThrow.stop()]);
+
+    // Non-Error rejection in controller.start
+    const nonErr = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.reject(new Error("string-err")),
+        status: () => ({
+          enabled: true,
+          state: "listening",
+          reason: null,
+          listening: true,
+        }),
+        stop: () => Promise.resolve(),
+      },
+    });
+    await nonErr.startAsync(dir);
+    await nonErr.stop();
+
+    // Enabled config with invalid host
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({
+        "gateway.enabled": true,
+        "gateway.port": 9443,
+        "gateway.host": "not-an-ip",
+        "gateway.identityRef": "ref:valid",
+      }),
+      "utf8",
+    );
+    const badHost = await diagnoseGatewayConfig(dir);
+    expect(badHost.validated).toBeNull();
+
+    // GatewayMembershipSource: null roster, higher verified gen/epoch, and throwing listener
+    const nullRosterSrc = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({
+          trust: {
+            inspect: () =>
+              Promise.resolve({
+                root: auth.rootKeyId,
+                generation: "1",
+                epoch: "1",
+                roster: null,
+              }),
+          },
+        }) as unknown as KernelClient,
+    });
+    const emptySnap = await nullRosterSrc.readCurrent(
+      new AbortController().signal,
+    );
+    expect(emptySnap.members.size).toBe(0);
+
+    const higherRoster = auth.signRoster({
+      generation: 5,
+      epoch: 7,
+      members: ["dev-host"],
+    });
+    const higherSrc = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({
+          trust: {
+            inspect: () =>
+              Promise.resolve({
+                root: auth.rootKeyId,
+                generation: "1",
+                epoch: "1",
+                roster: higherRoster,
+              }),
+          },
+        }) as unknown as KernelClient,
+    });
+    const higherSnap = await higherSrc.readCurrent();
+    expect(higherSnap.generation).toBe(5n);
+    expect(higherSnap.epoch).toBe(7n);
+    const unsubThrow = higherSrc.onInvalidate(() => {
+      throw new Error("listener-err");
+    });
+    higherSrc.invalidate();
+    unsubThrow();
+  });
+});

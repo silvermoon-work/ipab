@@ -205,6 +205,10 @@ export interface TrustApplyRequest {
   decision: SignedJws;
 }
 
+export type HostTrustApplyInput =
+  | { readonly decision: SignedJws; readonly roster?: never }
+  | { readonly roster: SignedJws; readonly decision?: never };
+
 export interface TrustApplyResponse {
   changed: boolean;
 }
@@ -500,11 +504,13 @@ export interface L1WatchdogStatus {
   readonly shutdownFence: boolean;
 }
 
-export type GatewayState = "disabled" | "unavailable";
+export type GatewayState =
+  "disabled" | "starting" | "listening" | "unavailable" | "stopping";
 
 export interface GatewayStatus {
   readonly enabled: boolean | null;
   readonly state: GatewayState;
   readonly reason: string | null;
-  readonly listening: false;
+  readonly listening: boolean;
+  readonly endpoint?: string | null;
 }

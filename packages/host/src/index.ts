@@ -1,5 +1,6 @@
 export * from "./doctor.js";
 export * from "./gateway-controller.js";
+export * from "./gateway-membership.js";
 export * from "./kernel-event-source.js";
 export * from "./kernel-host.js";
 export * from "./l1-activity-manager.js";

@@ -48,6 +48,16 @@
     },
     "./package.json": "./package.json"
   },
+  "imports": {
+    "#gateway-client": {
+      "types": "./dist/internal/gateway/client.d.ts",
+      "default": "./dist/internal/gateway/client.js"
+    },
+    "#gateway-identity": {
+      "types": "./dist/internal/gateway/identity.d.ts",
+      "default": "./dist/internal/gateway/identity.js"
+    }
+  },
   "scripts": {
     "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml",
     "build": "node scripts/build.mjs",
@@ -76,6 +86,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@ipab/gateway": "workspace:*",
     "@ipab/app-sdk": "catalog:",
     "@ipab/mcp-apps-sdk": "catalog:",
     "@ipab/open-sdk": "catalog:",

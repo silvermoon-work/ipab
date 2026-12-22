@@ -1,0 +1,554 @@
+import type https from "node:https";
+import type { Socket } from "node:net";
+import type { TLSSocket } from "node:tls";
+import type {
+  GatewayMembershipSnapshot,
+  MembershipSource,
+  RemotePrincipal,
+} from "@ipab/host-client";
+import type {
+  DirectoryMemberEntry,
+  VerifiedGatewayDirectory,
+} from "./directory.js";
+import { GatewayHttpError } from "./errors.js";
+import {
+  authenticatePeerSocket,
+  buildGatewayServerSecureContext,
+  type GatewayTlsIdentity,
+} from "./tls.js";
+
+export interface GatewayLimits {
+  readonly maxTcpConnections: number;
+  readonly maxConnectionsPerMember: number;
+  readonly maxInFlightRequests: number;
+  readonly maxActiveStreams: number;
+  readonly maxStreamsPerMember: number;
+  readonly maxSsePerMember: number;
+}
+
+export const DEFAULT_GATEWAY_LIMITS: GatewayLimits = {
+  maxTcpConnections: 64,
+  maxConnectionsPerMember: 8,
+  maxInFlightRequests: 32,
+  maxActiveStreams: 16,
+  maxStreamsPerMember: 4,
+  maxSsePerMember: 2,
+};
+
+export interface TrackedRequest {
+  readonly deviceId: string;
+  readonly controller: AbortController;
+  readonly isStream: boolean;
+  readonly isSse: boolean;
+  cancel?: () => void;
+}
+
+export interface GatewayConnectionManagerOptions {
+  readonly identity: GatewayTlsIdentity;
+  readonly directory: VerifiedGatewayDirectory;
+  readonly membership: MembershipSource;
+  readonly limits?: Partial<GatewayLimits>;
+  readonly membershipReadTimeoutMs?: number;
+  readonly fallbackPollIntervalMs?: number;
+  readonly nowFn?: () => number;
+  readonly onAvailabilityChanged?: (
+    available: boolean,
+    reason: string | null,
+  ) => void;
+}
+
+/**
+ * Tracks all TCP/TLS sockets, active requests, and streaming/SSE handles,
+ * and enforces linearizable membership revocation:
+ * - On `onInvalidate()`, synchronously increments `fenceEpoch` and freezes dispatch.
+ * - Serializes `membership.readCurrent()` with 500ms timeout; discards stale snapshots.
+ * - Immediately updates TLS SecureContext and aborts/destroys every socket & stream
+ *   belonging to removed members (or all members on expiry / membership unavailability).
+ * - Never touches local Service/Activity desired state or calls `session.kill`.
+ */
+export class GatewayConnectionManager {
+  readonly limits: GatewayLimits;
+  private readonly identity: GatewayTlsIdentity;
+  private directory: VerifiedGatewayDirectory;
+  private readonly membership: MembershipSource;
+  private readonly membershipReadTimeoutMs: number;
+  private readonly fallbackPollIntervalMs: number;
+  private readonly nowFn: () => number;
+  private readonly onAvailabilityChanged:
+    ((available: boolean, reason: string | null) => void) | undefined;
+
+  private server: https.Server | null = null;
+  private snapshot: GatewayMembershipSnapshot | null = null;
+  private authorizedByDeviceId = new Map<string, DirectoryMemberEntry>();
+  private authorizedByCertSha256 = new Map<string, DirectoryMemberEntry>();
+
+  private fenceEpoch = 0;
+  private frozen = true;
+  private unavailableReason: string | null = "INITIALIZING";
+  private refreshInFlight: Promise<void> | null = null;
+  private refreshNeeded = false;
+  private fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubscribeInvalidate: (() => void) | null = null;
+  private stopped = false;
+
+  private readonly rawSockets = new Set<Socket>();
+  private readonly tlsSocketMember = new Map<TLSSocket, string>();
+  private readonly memberSockets = new Map<string, Set<TLSSocket>>();
+  private readonly activeRequests = new Set<TrackedRequest>();
+  private readonly memberStreamCount = new Map<string, number>();
+  private readonly memberSseCount = new Map<string, number>();
+
+  constructor(options: GatewayConnectionManagerOptions) {
+    this.identity = options.identity;
+    this.directory = options.directory;
+    this.membership = options.membership;
+    this.limits = { ...DEFAULT_GATEWAY_LIMITS, ...options.limits };
+    this.membershipReadTimeoutMs = options.membershipReadTimeoutMs ?? 500;
+    this.fallbackPollIntervalMs = options.fallbackPollIntervalMs ?? 1_000;
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    this.onAvailabilityChanged = options.onAvailabilityChanged;
+  }
+
+  attachServer(server: https.Server): void {
+    this.server = server;
+
+    server.on("connection", (socket: Socket) => {
+      if (
+        this.stopped ||
+        this.rawSockets.size >= this.limits.maxTcpConnections
+      ) {
+        socket.destroy();
+        return;
+      }
+      this.rawSockets.add(socket);
+      socket.once("close", () => {
+        this.rawSockets.delete(socket);
+      });
+    });
+
+    server.on("secureConnection", (tlsSocket: TLSSocket) => {
+      if (this.stopped || this.frozen) {
+        tlsSocket.destroy();
+        return;
+      }
+      const member = authenticatePeerSocket(
+        tlsSocket,
+        this.authorizedByCertSha256,
+      );
+      if (!member) {
+        tlsSocket.destroy();
+        return;
+      }
+      const existing = this.memberSockets.get(member.deviceId);
+      if (existing && existing.size >= this.limits.maxConnectionsPerMember) {
+        tlsSocket.destroy();
+        return;
+      }
+      this.tlsSocketMember.set(tlsSocket, member.deviceId);
+      let set = existing;
+      if (!set) {
+        set = new Set();
+        this.memberSockets.set(member.deviceId, set);
+      }
+      set.add(tlsSocket);
+      tlsSocket.once("close", () => {
+        this.tlsSocketMember.delete(tlsSocket);
+        const s = this.memberSockets.get(member.deviceId);
+        if (s) {
+          s.delete(tlsSocket);
+          if (s.size === 0) {
+            this.memberSockets.delete(member.deviceId);
+          }
+        }
+      });
+    });
+
+    this.unsubscribeInvalidate = this.membership.onInvalidate(() => {
+      this.invalidateNow();
+    });
+  }
+
+  getAuthorizedLeafPems(): string[] {
+    return [...this.authorizedByDeviceId.values()].map((m) => m.certPem);
+  }
+
+  getCurrentSnapshot(): GatewayMembershipSnapshot | null {
+    return this.snapshot;
+  }
+
+  isFrozen(): boolean {
+    return this.frozen;
+  }
+
+  getUnavailableReason(): string | null {
+    return this.unavailableReason;
+  }
+
+  /**
+   * Synchronously advance the revocation fence, freeze new dispatch,
+   * and trigger a serialized membership re-read.
+   */
+  invalidateNow(): void {
+    if (this.stopped) return;
+    this.fenceEpoch += 1;
+    this.frozen = true;
+    this.refreshNeeded = true;
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.runRefreshLoop();
+    }
+  }
+
+  /**
+   * Perform an initial or explicit membership refresh and return once applied.
+   */
+  async refreshNow(): Promise<void> {
+    if (this.stopped) return;
+    this.fenceEpoch += 1;
+    this.frozen = true;
+    this.refreshNeeded = true;
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.runRefreshLoop();
+    }
+    await this.refreshInFlight;
+  }
+
+  private async runRefreshLoop(): Promise<void> {
+    try {
+      while (this.refreshNeeded && !this.stopped) {
+        this.refreshNeeded = false;
+        const capturedFence = this.fenceEpoch;
+        await this.readAndApplySnapshot(capturedFence);
+      }
+    } finally {
+      this.refreshInFlight = null;
+    }
+  }
+
+  private async readAndApplySnapshot(capturedFence: number): Promise<void> {
+    if (this.nowFn() >= this.directory.expiresAtMs) {
+      this.applyFailure("DIRECTORY_EXPIRED");
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error("Membership read timed out"));
+    }, this.membershipReadTimeoutMs);
+    timer.unref();
+
+    let nextSnapshot: GatewayMembershipSnapshot;
+    try {
+      nextSnapshot = await this.membership.readCurrent(controller.signal);
+    } catch {
+      clearTimeout(timer);
+      this.applyFailure("MEMBERSHIP_UNAVAILABLE");
+      this.ensureFallbackPoll();
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // Discard stale snapshot if another invalidation occurred while reading.
+    if (capturedFence !== this.fenceEpoch || this.stopped) {
+      return;
+    }
+
+    if (nextSnapshot.root !== this.directory.root) {
+      this.applyFailure("ROOT_MISMATCH");
+      return;
+    }
+    if (nextSnapshot.generation < this.directory.minGeneration) {
+      this.applyFailure("ROSTER_GENERATION_BELOW_DIRECTORY_MINIMUM");
+      return;
+    }
+
+    const nextByDevice = new Map<string, DirectoryMemberEntry>();
+    const nextByCert = new Map<string, DirectoryMemberEntry>();
+    for (const deviceId of nextSnapshot.members) {
+      const entry = this.directory.membersByDeviceId.get(deviceId);
+      if (entry) {
+        nextByDevice.set(entry.deviceId, entry);
+        nextByCert.set(entry.certSha256, entry);
+      }
+    }
+
+    this.snapshot = nextSnapshot;
+    this.authorizedByDeviceId = nextByDevice;
+    this.authorizedByCertSha256 = nextByCert;
+    this.frozen = false;
+    this.unavailableReason = null;
+    this.clearFallbackPoll();
+
+    if (this.server) {
+      this.server.setSecureContext(
+        buildGatewayServerSecureContext(
+          this.identity,
+          this.getAuthorizedLeafPems(),
+        ),
+      );
+    }
+
+    // Immediately terminate any sockets, active requests, or SSE streams for removed members.
+    this.pruneUnauthorizedMembers(nextByDevice);
+    this.onAvailabilityChanged?.(true, null);
+  }
+
+  private applyFailure(reason: string): void {
+    this.frozen = true;
+    this.unavailableReason = reason;
+    this.authorizedByDeviceId = new Map();
+    this.authorizedByCertSha256 = new Map();
+    if (this.server) {
+      this.server.setSecureContext(
+        buildGatewayServerSecureContext(this.identity, []),
+      );
+    }
+    this.terminateAllRemoteActivity();
+    this.onAvailabilityChanged?.(false, reason);
+  }
+
+  private ensureFallbackPoll(): void {
+    if (this.fallbackPollTimer || this.stopped) return;
+    this.fallbackPollTimer = setInterval(() => {
+      if (!this.stopped && this.frozen) {
+        this.invalidateNow();
+      }
+    }, this.fallbackPollIntervalMs);
+    this.fallbackPollTimer.unref();
+  }
+
+  private clearFallbackPoll(): void {
+    if (this.fallbackPollTimer) {
+      clearInterval(this.fallbackPollTimer);
+      this.fallbackPollTimer = null;
+    }
+  }
+
+  private pruneUnauthorizedMembers(
+    allowed: ReadonlyMap<string, DirectoryMemberEntry>,
+  ): void {
+    for (const tracked of [...this.activeRequests]) {
+      if (!allowed.has(tracked.deviceId)) {
+        tracked.controller.abort(new Error("Member revoked"));
+        tracked.cancel?.();
+      }
+    }
+    for (const [deviceId, sockets] of [...this.memberSockets.entries()]) {
+      if (!allowed.has(deviceId)) {
+        for (const sock of [...sockets]) {
+          sock.destroy();
+        }
+        this.memberSockets.delete(deviceId);
+      }
+    }
+  }
+
+  private terminateAllRemoteActivity(): void {
+    for (const tracked of [...this.activeRequests]) {
+      tracked.controller.abort(new Error("Gateway membership unavailable"));
+      tracked.cancel?.();
+    }
+    for (const sockets of [...this.memberSockets.values()]) {
+      for (const sock of [...sockets]) {
+        sock.destroy();
+      }
+    }
+    this.memberSockets.clear();
+  }
+
+  /**
+   * Resolve and authorize a request on `tlsSocket`, checking fence, directory expiry,
+   * membership, and concurrency/stream quotas.
+   */
+  async beginRequest(
+    tlsSocket: TLSSocket,
+    options: { readonly isStream: boolean; readonly isSse: boolean },
+  ): Promise<{
+    principal: RemotePrincipal;
+    tracked: TrackedRequest;
+    release: () => void;
+  }> {
+    // If a refresh is in-flight right now, wait for it so valid callers don't race a roster refresh.
+    if (this.frozen && this.refreshInFlight) {
+      await this.refreshInFlight;
+    }
+    if (this.stopped) {
+      throw new GatewayHttpError("HOST_STOPPING", "Gateway is stopping.", 503);
+    }
+    if (this.nowFn() >= this.directory.expiresAtMs) {
+      this.applyFailure("DIRECTORY_EXPIRED");
+      throw new GatewayHttpError(
+        "MEMBERSHIP_UNAVAILABLE",
+        "Gateway directory has expired.",
+        503,
+      );
+    }
+    if (this.frozen || !this.snapshot) {
+      throw new GatewayHttpError(
+        "MEMBERSHIP_UNAVAILABLE",
+        "Gateway membership state is currently unavailable.",
+        503,
+      );
+    }
+
+    const member = authenticatePeerSocket(
+      tlsSocket,
+      this.authorizedByCertSha256,
+    );
+    if (!member) {
+      tlsSocket.destroy();
+      throw new GatewayHttpError(
+        "MEMBERSHIP_REVOKED",
+        "Caller is not an active authorized member.",
+        403,
+      );
+    }
+
+    if (this.activeRequests.size >= this.limits.maxInFlightRequests) {
+      throw new GatewayHttpError(
+        "TOO_MANY_REQUESTS",
+        "Gateway in-flight request limit exceeded.",
+        429,
+      );
+    }
+
+    if (options.isStream) {
+      let totalStreams = 0;
+      for (const r of this.activeRequests) {
+        if (r.isStream) totalStreams += 1;
+      }
+      if (totalStreams >= this.limits.maxActiveStreams) {
+        throw new GatewayHttpError(
+          "TOO_MANY_REQUESTS",
+          "Gateway active stream limit exceeded.",
+          429,
+        );
+      }
+      const memberStreams = this.memberStreamCount.get(member.deviceId) ?? 0;
+      if (memberStreams >= this.limits.maxStreamsPerMember) {
+        throw new GatewayHttpError(
+          "TOO_MANY_REQUESTS",
+          "Per-member active stream limit exceeded.",
+          429,
+        );
+      }
+    }
+
+    if (options.isSse) {
+      const memberSse = this.memberSseCount.get(member.deviceId) ?? 0;
+      if (memberSse >= this.limits.maxSsePerMember) {
+        throw new GatewayHttpError(
+          "TOO_MANY_REQUESTS",
+          "Per-member active SSE limit exceeded.",
+          429,
+        );
+      }
+    }
+
+    const tracked: TrackedRequest = {
+      deviceId: member.deviceId,
+      controller: new AbortController(),
+      isStream: options.isStream,
+      isSse: options.isSse,
+    };
+    this.activeRequests.add(tracked);
+    if (options.isStream) {
+      this.memberStreamCount.set(
+        member.deviceId,
+        (this.memberStreamCount.get(member.deviceId) ?? 0) + 1,
+      );
+    }
+    if (options.isSse) {
+      this.memberSseCount.set(
+        member.deviceId,
+        (this.memberSseCount.get(member.deviceId) ?? 0) + 1,
+      );
+    }
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.activeRequests.delete(tracked);
+      if (options.isStream) {
+        const next = (this.memberStreamCount.get(member.deviceId) ?? 1) - 1;
+        if (next <= 0) this.memberStreamCount.delete(member.deviceId);
+        else this.memberStreamCount.set(member.deviceId, next);
+      }
+      if (options.isSse) {
+        const next = (this.memberSseCount.get(member.deviceId) ?? 1) - 1;
+        if (next <= 0) this.memberSseCount.delete(member.deviceId);
+        else this.memberSseCount.set(member.deviceId, next);
+      }
+    };
+
+    const principal: RemotePrincipal = {
+      deviceId: member.deviceId,
+      root: this.snapshot.root,
+      generation: this.snapshot.generation,
+      epoch: this.snapshot.epoch,
+    };
+
+    return { principal, tracked, release };
+  }
+
+  /**
+   * Bounded shutdown within a single absolute deadline:
+   * 1. Stop accepting new connections.
+   * 2. Immediately abort SSE and long-lived streams.
+   * 3. Wait up to min(750ms, remaining) for short in-flight JSON requests.
+   * 4. Destroy all remaining sockets before deadline.
+   */
+  async drainAndClose(deadlineMs = 1_000): Promise<void> {
+    this.stopped = true;
+    this.frozen = true;
+    this.clearFallbackPoll();
+    if (this.unsubscribeInvalidate) {
+      this.unsubscribeInvalidate();
+      this.unsubscribeInvalidate = null;
+    }
+
+    const deadlineAt = Date.now() + Math.max(50, deadlineMs);
+
+    // 1. Stop accepting new connections.
+    const closePromise = this.server
+      ? new Promise<void>((resolve) => {
+          this.server!.close(() => {
+            resolve();
+          });
+        })
+      : Promise.resolve();
+
+    // 2. Immediately abort SSE & long streams.
+    for (const tracked of [...this.activeRequests]) {
+      if (tracked.isSse || tracked.isStream) {
+        tracked.controller.abort(new Error("Gateway shutting down"));
+        tracked.cancel?.();
+      }
+    }
+
+    // 3. Drain short in-flight JSON requests up to min(750ms, remaining - 50ms).
+    const shortDrainEnd = Math.min(deadlineAt - 50, Date.now() + 750);
+    while (this.activeRequests.size > 0 && Date.now() < shortDrainEnd) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // 4. Abort any stragglers and destroy all sockets.
+    for (const tracked of [...this.activeRequests]) {
+      tracked.controller.abort(new Error("Gateway shutdown deadline reached"));
+      tracked.cancel?.();
+    }
+    for (const sock of [...this.rawSockets]) {
+      sock.destroy();
+    }
+    this.rawSockets.clear();
+    this.memberSockets.clear();
+    this.tlsSocketMember.clear();
+
+    const remaining = Math.max(10, deadlineAt - Date.now());
+    await Promise.race([
+      closePromise,
+      new Promise<void>((resolve) => setTimeout(resolve, remaining)),
+    ]);
+  }
+}

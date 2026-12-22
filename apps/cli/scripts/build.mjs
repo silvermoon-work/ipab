@@ -1,9 +1,11 @@
 import { chmodSync, rmSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { embedGatewayDist } from "../../../scripts/lib/embed-gateway.mjs";
 
 const distDir = fileURLToPath(new URL("../dist", import.meta.url));
 rmSync(distDir, { recursive: true, force: true });
+embedGatewayDist(distDir);
 
 const compilation = spawnSync(
   process.execPath,

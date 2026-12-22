@@ -1,0 +1,424 @@
+import type {
+  Change,
+  ContentCommitRequest,
+  ContentInspectRequest,
+  ContentListRequest,
+  ContentProbeRequest,
+  HostTrustApplyInput,
+  OpenActivityInput,
+  Payload,
+  RegisterServiceInput,
+  Target,
+  TrustInstallRequest,
+  TrustListRequest,
+  UpdateServiceInput,
+} from "./host-types.js";
+import { L1IpcError } from "./l1-ipc-wire.js";
+
+export function reqStr(body: Record<string, unknown>, field: string): string {
+  const val = body[field];
+  if (typeof val !== "string" || !val.trim()) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      `Field "${field}" must be a nonempty string.`,
+      400,
+    );
+  }
+  return val;
+}
+
+export function optStr(
+  body: Record<string, unknown>,
+  field: string,
+): string | undefined {
+  const val = body[field];
+  if (val === undefined || val === null) return undefined;
+  if (typeof val !== "string") {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      `Field "${field}" must be a string.`,
+      400,
+    );
+  }
+  return val;
+}
+
+export function optStrArray(
+  body: Record<string, unknown>,
+  field: string,
+): string[] | undefined {
+  const val = body[field];
+  if (val === undefined) return undefined;
+  if (!Array.isArray(val) || !val.every((v) => typeof v === "string")) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      `Field "${field}" must be a string array.`,
+      400,
+    );
+  }
+  return val;
+}
+
+export function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as Partial<T>;
+}
+
+export function parseTargetField(raw: unknown): Target {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "target" must be an object with "root" and "path".',
+      400,
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const root = obj.root;
+  const pathVal = obj.path;
+  if (root !== null && typeof root !== "string") {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "target.root" must be a CID string or null.',
+      400,
+    );
+  }
+  if (typeof pathVal !== "string") {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "target.path" must be a string.',
+      400,
+    );
+  }
+  return { root, path: pathVal };
+}
+
+export function parseContentTargetQuery(rawSearch: string): Target {
+  const query = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  const params = new URLSearchParams(query);
+  const pathVal = params.get("path");
+  if (pathVal === null) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Missing required query parameter "path".',
+      400,
+    );
+  }
+  const rootVal = params.get("root");
+  return {
+    root: rootVal !== null && rootVal.length > 0 ? rootVal : null,
+    path: pathVal,
+  };
+}
+
+export function parseContentInspectBody(
+  body: Record<string, unknown>,
+): ContentInspectRequest {
+  return { target: parseTargetField(body.target) };
+}
+
+export function parseContentListBody(
+  body: Record<string, unknown>,
+): ContentListRequest {
+  const target = parseTargetField(body.target);
+  const after = body.after;
+  if (after !== null && typeof after !== "string") {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "after" must be a string or null.',
+      400,
+    );
+  }
+  const limit = body.limit;
+  if (typeof limit !== "number" || !Number.isInteger(limit)) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "limit" must be an integer.',
+      400,
+    );
+  }
+  return { target, after, limit };
+}
+
+export function parseContentProbeBody(
+  body: Record<string, unknown>,
+): ContentProbeRequest {
+  if (
+    !Array.isArray(body.cids) ||
+    !body.cids.every((c) => typeof c === "string")
+  ) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "cids" must be an array of strings.',
+      400,
+    );
+  }
+  return { cids: body.cids };
+}
+
+export function parseContentCommitBody(
+  body: Record<string, unknown>,
+): ContentCommitRequest {
+  const expectedHead = body.expectedHead;
+  if (expectedHead !== null && typeof expectedHead !== "string") {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "expectedHead" must be a CID string or null.',
+      400,
+    );
+  }
+  if (!Array.isArray(body.changes)) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "changes" must be an array.',
+      400,
+    );
+  }
+  return {
+    expectedHead,
+    changes: body.changes as Change[],
+  };
+}
+
+export function parseRawEventFilter(
+  rawSearch: string,
+  lastEventIdHeader: string | string[] | undefined,
+): {
+  topics: string;
+  sessions: string;
+  lastEventId?: string;
+  rawQuery: string;
+} {
+  const rawQuery = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  let topics = "";
+  let sessions = "";
+  for (const part of rawQuery.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const key = eq === -1 ? part : part.slice(0, eq);
+    const val = eq === -1 ? "" : part.slice(eq + 1);
+    if (key === "topics") topics = val;
+    if (key === "sessions") sessions = val;
+  }
+  const lastEventId = Array.isArray(lastEventIdHeader)
+    ? lastEventIdHeader[0]
+    : lastEventIdHeader;
+  return {
+    topics,
+    sessions,
+    rawQuery,
+    ...(lastEventId !== undefined ? { lastEventId } : {}),
+  };
+}
+
+export function parseServicesRegisterBody(
+  body: Record<string, unknown>,
+): RegisterServiceInput {
+  return {
+    serviceId: reqStr(body, "serviceId"),
+    appCid: reqStr(body, "appCid"),
+    ...compact({
+      argvTemplate: optStrArray(body, "argvTemplate"),
+      restartPolicy: optStr(body, "restartPolicy"),
+      contractVersion: optStr(body, "contractVersion"),
+    }),
+  } as RegisterServiceInput;
+}
+
+export function parseServicesUpdateBody(body: Record<string, unknown>): {
+  serviceId: string;
+  patch: UpdateServiceInput;
+} {
+  return {
+    serviceId: reqStr(body, "serviceId"),
+    patch: compact({
+      appCid: optStr(body, "appCid"),
+      argvTemplate: optStrArray(body, "argvTemplate"),
+      restartPolicy: optStr(body, "restartPolicy"),
+      contractVersion: optStr(body, "contractVersion"),
+    }) as UpdateServiceInput,
+  };
+}
+
+export function parseActivitiesOpenBody(
+  body: Record<string, unknown>,
+): Omit<OpenActivityInput, "signal"> {
+  return {
+    appCid: reqStr(body, "appCid"),
+    stableAppIdentity: optStr(body, "stableAppIdentity"),
+    targetId: typeof body.targetId === "string" ? body.targetId : null,
+    canonicalTargetIdentity:
+      typeof body.canonicalTargetIdentity === "string"
+        ? body.canonicalTargetIdentity
+        : null,
+    argv: optStrArray(body, "argv"),
+    contractVersion: optStr(body, "contractVersion"),
+    singleton: Boolean(body.singleton),
+    forceNew: Boolean(body.forceNew),
+    participantId: optStr(body, "participantId"),
+    leaseTtlMs:
+      typeof body.leaseTtlMs === "number" ? body.leaseTtlMs : undefined,
+  } as Omit<OpenActivityInput, "signal">;
+}
+
+export function parseActivitiesAttachBody(body: Record<string, unknown>): {
+  activityId: string;
+  participantId: string;
+  leaseTtlMs?: number;
+} {
+  return {
+    activityId: reqStr(body, "activityId"),
+    participantId: reqStr(body, "participantId"),
+    ...(typeof body.leaseTtlMs === "number"
+      ? { leaseTtlMs: body.leaseTtlMs }
+      : {}),
+  };
+}
+
+export function parseActivitiesHeartbeatBody(body: Record<string, unknown>): {
+  attachmentId: string;
+  leaseTtlMs?: number;
+} {
+  return {
+    attachmentId: reqStr(body, "attachmentId"),
+    ...(typeof body.leaseTtlMs === "number"
+      ? { leaseTtlMs: body.leaseTtlMs }
+      : {}),
+  };
+}
+
+export function parseActivitiesRequestBody(body: Record<string, unknown>): {
+  activityId: string;
+  payload: Payload;
+  timeoutMilliseconds?: number;
+} {
+  return {
+    activityId: reqStr(body, "activityId"),
+    payload: body.payload as Payload,
+    ...(typeof body.timeoutMilliseconds === "number"
+      ? { timeoutMilliseconds: body.timeoutMilliseconds }
+      : {}),
+  };
+}
+
+export function parseActivitiesNotifyBody(body: Record<string, unknown>): {
+  activityId: string;
+  payload: Payload;
+} {
+  return {
+    activityId: reqStr(body, "activityId"),
+    payload: body.payload as Payload,
+  };
+}
+
+export function parseActivitiesLogsBody(body: Record<string, unknown>): {
+  activityId: string;
+  offset: string | null;
+  limit?: number;
+} {
+  return {
+    activityId: reqStr(body, "activityId"),
+    offset: typeof body.offset === "string" ? body.offset : null,
+    ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
+  };
+}
+
+export function parseNotesSetBody(body: Record<string, unknown>): {
+  activityId: string;
+  expectedVersion: number;
+  text: string | null;
+  operationId: string;
+  author?: string;
+} {
+  const activityId = reqStr(body, "activityId");
+  const operationId = reqStr(body, "operationId");
+  const expectedVersion =
+    typeof body.expectedVersion === "number" ? body.expectedVersion : -1;
+  const text =
+    body.text === null
+      ? null
+      : typeof body.text === "string"
+        ? body.text
+        : (() => {
+            throw new L1IpcError(
+              "INVALID_INPUT",
+              'Field "text" must be a string or null.',
+              400,
+            );
+          })();
+  const author = optStr(body, "author");
+  return {
+    activityId,
+    expectedVersion,
+    text,
+    operationId,
+    ...(author !== undefined ? { author } : {}),
+  };
+}
+
+export function parseTrustEvaluateBody(body: Record<string, unknown>): {
+  appCid: string;
+  deviceId?: string;
+} {
+  const appCid = reqStr(body, "appCid");
+  const deviceId = optStr(body, "deviceId");
+  return { appCid, ...(deviceId !== undefined ? { deviceId } : {}) };
+}
+
+export function parseTrustListBody(
+  body: Record<string, unknown>,
+): TrustListRequest {
+  return body as unknown as TrustListRequest;
+}
+
+export function parseTrustInstallBody(
+  body: Record<string, unknown>,
+): TrustInstallRequest {
+  return body as unknown as TrustInstallRequest;
+}
+
+export function parseTrustApplyBody(
+  body: Record<string, unknown>,
+  allowRoster: boolean,
+): HostTrustApplyInput {
+  const hasDecision = body.decision !== undefined;
+  const hasRoster = body.roster !== undefined;
+  if (hasDecision && hasRoster) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Fields "decision" and "roster" are mutually exclusive.',
+      400,
+    );
+  }
+  if (hasRoster) {
+    if (!allowRoster) {
+      throw new L1IpcError(
+        "INVALID_INPUT",
+        'Field "roster" is not accepted on local trust.apply; use trust.install instead.',
+        400,
+      );
+    }
+    if (typeof body.roster !== "string" || !body.roster.trim()) {
+      throw new L1IpcError(
+        "INVALID_INPUT",
+        'Field "roster" must be a nonempty string.',
+        400,
+      );
+    }
+    return { roster: body.roster };
+  }
+  if (
+    !hasDecision ||
+    typeof body.decision !== "string" ||
+    !body.decision.trim()
+  ) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "decision" must be a nonempty string.',
+      400,
+    );
+  }
+  return { decision: body.decision };
+}

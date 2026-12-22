@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -313,6 +314,7 @@ describe(
         // ensure mode: starts injected createLocalHost with env/endpointDeps/verifyDirectory and stops in finally
         const start = vi.fn().mockResolvedValue(undefined);
         const stop = vi.fn().mockResolvedValue(undefined);
+        const startedEndpoints: string[] = [];
         const startedRes = await withWorkbench(
           { kind: "local", stateDir: dir },
           "ensure",
@@ -321,11 +323,24 @@ describe(
             env: { TEST_ENV: "1" },
             endpointDeps: {
               platform: "linux",
+              canonicalize: () => "/tmp/ipab-wb-state",
               geteuid: () => 1000,
               pathExists: () => false,
             },
             verifyDirectory: false,
             probeTimeoutMs: 500,
+            createLocalClient: (spec) => {
+              if ("endpoint" in spec) {
+                startedEndpoints.push(spec.endpoint);
+                return makeStubClient();
+              }
+              return makeStubClient({
+                hostStatus: () =>
+                  Promise.reject(
+                    Object.assign(new Error("gone"), { code: "ENOENT" }),
+                  ),
+              });
+            },
             createLocalHost: (opts) => {
               expect(opts.env).toEqual({ TEST_ENV: "1" });
               expect(opts.verifyDirectory).toBe(false);
@@ -334,13 +349,27 @@ describe(
           },
         );
         expect(startedRes).toBe("started");
+        expect(startedEndpoints).toEqual(["/tmp/h.sock"]);
         expect(start).toHaveBeenCalledTimes(1);
         expect(stop).toHaveBeenCalledTimes(1);
 
-        // existing mode with default makeLocalClient on existing dir without socket -> HOST_NOT_RUNNING
+        // existing mode with real default client constructor on un-listened real endpoint -> HOST_NOT_RUNNING
+        const winDeadEndpointDeps =
+          process.platform === "win32"
+            ? {
+                deriveKernelEndpointFn: () =>
+                  `\\\\.\\pipe\\ipab-${randomBytes(32).toString("hex")}-${randomBytes(16).toString("hex")}`,
+                canonicalize: () => dir,
+              }
+            : undefined;
         await expect(
-          withWorkbench({ kind: "local", stateDir: dir }, "existing", (c) =>
-            c.hostStatus(),
+          withWorkbench(
+            { kind: "local", stateDir: dir },
+            "existing",
+            (c) => c.hostStatus(),
+            winDeadEndpointDeps
+              ? { endpointDeps: winDeadEndpointDeps }
+              : undefined,
           ),
         ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
 

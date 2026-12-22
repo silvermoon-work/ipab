@@ -147,8 +147,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 
 - 原子 JSON 写入、新锁文件与下载暂存文件在 Windows 上通过独占创建继承已验证父目录
   ACL，避免每次写入启动 PowerShell 重写单文件 ACL。接受继承前必须验证父目录属主与
-  当前账号独占的可继承 FullControl；失败不缓存也不隐式修复，进程生命周期内缓存
-  成功结果并在设备/inode/创建时间变化时重验。POSIX 保留逐文件 mode/owner 保护。
+  当前账号独占的可继承 FullControl；不合规的既有目录直接拒绝且不隐式修复，当前验证器
+  不做进程内成功或失败缓存。POSIX 保留逐文件 mode/owner 保护。
 - 保留以下必要边界（原 `packages/hub-protocol/src/node/protected-files.ts`
   已随 `@ipab/hub-protocol` 退役）：
   - `packages/host/src/l1-endpoint.ts` 与

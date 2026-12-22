@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -480,15 +480,23 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
 
         // L1IpcClient constructed with stateDir + signal passed to requestJson/upload/download
         const ac = new AbortController();
-        const byStateDir = new L1IpcClient({
-          stateDir: path.dirname(endpoint),
-          endpointDeps: {
-            platform: "linux",
-            geteuid: () => 1000,
-            pathExists: () => false,
-          },
-        });
-        expect(byStateDir.endpoint).toContain("-host.sock");
+        const fakeStateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-hc-statedir-"),
+        );
+        try {
+          const byStateDir = new L1IpcClient({
+            stateDir: fakeStateDir,
+            endpointDeps: {
+              platform: "linux",
+              canonicalize: () => "/tmp/ipab-hc-state",
+              geteuid: () => 1000,
+              pathExists: () => false,
+            },
+          });
+          expect(byStateDir.endpoint).toContain("-host.sock");
+        } finally {
+          await rm(fakeStateDir, { recursive: true, force: true });
+        }
         await client.requestJson("POST", "/v1/host/shutdown", undefined, {
           signal: ac.signal,
         });
@@ -518,8 +526,12 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
         expect(rStr.cid).toBe("bafy-up");
 
         // uploadFile to dead socket exercises req error/close without response
+        const deadEndpoint =
+          process.platform === "win32"
+            ? `\\\\.\\pipe\\ipab-hc-dead-${randomUUID()}`
+            : path.join(tmpdir(), `ipab-hc-dead-${randomUUID()}.sock`);
         const deadClient = new L1IpcClient({
-          endpoint: path.join(tmpdir(), `ipab-hc-dead-${randomUUID()}.sock`),
+          endpoint: deadEndpoint,
         });
         await expect(deadClient.uploadFile(Buffer.from("x"))).rejects.toThrow();
         await expect(

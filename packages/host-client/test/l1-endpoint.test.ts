@@ -1,11 +1,21 @@
-import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import {
   canonicalizeStateDir,
   computeSidHash,
   computeStateHash,
+  defaultVerifyWindowsDirectoryAcl,
   deriveL1Endpoint,
   deriveL1UnixEndpoint,
   deriveL1WindowsEndpoint,
@@ -14,6 +24,30 @@ import {
   L1EndpointError,
   resolveKernelStateDir,
 } from "../src/index.js";
+
+const execFileAsync = promisify(execFile);
+
+async function runHiddenPowershell(
+  script: string,
+  envExtra: Record<string, string>,
+): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      windowsHide: true,
+      env: { ...process.env, ...envExtra },
+    },
+  );
+  return stdout.trim();
+}
+
+async function getWindowsSddl(dirPath: string): Promise<string> {
+  return runHiddenPowershell(
+    "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath $env:IPAB_TEST_DIR).Sddl",
+    { IPAB_TEST_DIR: dirPath },
+  );
+}
 
 describe(
   "l1-endpoint derivation and directory security",
@@ -122,9 +156,10 @@ describe(
           }),
         ).toThrow(L1EndpointError);
 
-        // deriveL1Endpoint on unix (both default pathExists and injected pathExists)
+        // deriveL1Endpoint on unix (simulated with fixed POSIX canonical path)
         const linuxInfo = deriveL1Endpoint(dir, {
           platform: "linux",
+          canonicalize: () => "/tmp/ipab-hc-state",
           geteuid: () => 1000,
           pathExists: () => true,
         });
@@ -132,6 +167,7 @@ describe(
 
         const linuxDefaultPath = deriveL1Endpoint(dir, {
           platform: "linux",
+          canonicalize: () => "/tmp/ipab-hc-state",
           geteuid: () => 999_998,
         });
         expect(linuxDefaultPath.endpoint).toMatch(/^\/tmp\/ipab-999998\//);
@@ -140,10 +176,31 @@ describe(
         expect(nativeInfo.stateHash).toBe(
           computeStateHash(nativeInfo.canonicalDir),
         );
+        if (process.platform === "win32") {
+          expect(nativeInfo.endpoint).toMatch(
+            new RegExp(
+              `^\\\\\\\\\\.\\\\pipe\\\\ipab-host-[0-9a-f]{64}-${nativeInfo.stateHash}$`,
+            ),
+          );
+          const sameDirWithTrailingSep = deriveL1Endpoint(`${dir}${path.sep}`);
+          expect(sameDirWithTrailingSep.canonicalDir).toBe(
+            nativeInfo.canonicalDir,
+          );
+          expect(sameDirWithTrailingSep.stateHash).toBe(nativeInfo.stateHash);
+          expect(sameDirWithTrailingSep.endpoint).toBe(nativeInfo.endpoint);
+
+          const nativeWithCanonOverride = deriveL1Endpoint(dir, {
+            canonicalize: (p) => `${p}-override`,
+          });
+          expect(nativeWithCanonOverride.canonicalDir).toBe(`${dir}-override`);
+          expect(nativeWithCanonOverride.stateHash).toBe(nativeInfo.stateHash);
+          expect(nativeWithCanonOverride.endpoint).toBe(nativeInfo.endpoint);
+        }
 
         expect(() =>
           deriveL1Endpoint(dir, {
             platform: "linux",
+            canonicalize: () => "/tmp/ipab-hc-state",
             geteuid: undefined as unknown as () => number,
           }),
         ).toThrow(L1EndpointError);
@@ -159,12 +216,21 @@ describe(
         const created = await ensureSecureDirectory(target);
         expect(created).toBe(target);
 
-        // Re-verifying existing 0700 directory succeeds
+        // Re-verifying existing secure directory succeeds without altering ACL
+        const sddlBefore =
+          process.platform === "win32" ? await getWindowsSddl(target) : null;
         await expect(ensureSecureDirectory(target)).resolves.toBe(target);
+        if (process.platform === "win32") {
+          expect(await getWindowsSddl(target)).toBe(sddlBefore);
+        }
 
-        // Symlink rejected
+        // Symlink / Windows junction rejected
         const linkPath = path.join(base, "link");
-        await symlink(target, linkPath);
+        await symlink(
+          target,
+          linkPath,
+          process.platform === "win32" ? "junction" : "dir",
+        );
         await expect(ensureSecureDirectory(linkPath)).rejects.toMatchObject({
           code: "SYMLINK_REJECTED",
         });
@@ -176,13 +242,12 @@ describe(
           code: "INSECURE_DIRECTORY",
         });
 
-        // UID mismatch rejected (POSIX)
+        // UID mismatch & broad mode rejected (POSIX)
         if (process.platform !== "win32") {
           await expect(
             ensureSecureDirectory(target, { geteuid: () => 999_999 }),
           ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
 
-          // Broad mode rejected
           await chmod(target, 0o755);
           await expect(ensureSecureDirectory(target)).rejects.toMatchObject({
             code: "INSECURE_DIRECTORY",
@@ -190,7 +255,174 @@ describe(
           await chmod(target, 0o700);
         }
 
-        // Windows ACL delegation
+        // Windows real ACL negative cases on isolated fixtures (never mutate existing ACL on rejection)
+        if (process.platform === "win32") {
+          const cases: Array<{ name: string; psMutate: string }> = [
+            {
+              name: "other-principal",
+              psMutate: `
+                $acl = [System.IO.Directory]::GetAccessControl($env:IPAB_TEST_DIR, [System.Security.AccessControl.AccessControlSections]::Access)
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                  (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')),
+                  [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
+                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+                  [System.Security.AccessControl.PropagationFlags]::None,
+                  [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $acl.AddAccessRule($rule)
+                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
+              `,
+            },
+            {
+              name: "partial-rights",
+              psMutate: `
+                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                  $sid,
+                  [System.Security.AccessControl.FileSystemRights]::Modify,
+                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+                  [System.Security.AccessControl.PropagationFlags]::None,
+                  [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $acl.AddAccessRule($rule)
+                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
+              `,
+            },
+            {
+              name: "missing-object-inherit",
+              psMutate: `
+                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                  $sid,
+                  [System.Security.AccessControl.FileSystemRights]::FullControl,
+                  [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
+                  [System.Security.AccessControl.PropagationFlags]::None,
+                  [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $acl.AddAccessRule($rule)
+                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
+              `,
+            },
+            {
+              name: "inherit-only-propagation",
+              psMutate: `
+                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                  $sid,
+                  [System.Security.AccessControl.FileSystemRights]::FullControl,
+                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+                  [System.Security.AccessControl.PropagationFlags]::InheritOnly,
+                  [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $acl.AddAccessRule($rule)
+                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
+              `,
+            },
+            {
+              name: "deny-ace",
+              psMutate: `
+                $acl = [System.IO.Directory]::GetAccessControl($env:IPAB_TEST_DIR, [System.Security.AccessControl.AccessControlSections]::Access)
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                  (New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')),
+                  [System.Security.AccessControl.FileSystemRights]::Write,
+                  [System.Security.AccessControl.InheritanceFlags]::None,
+                  [System.Security.AccessControl.PropagationFlags]::None,
+                  [System.Security.AccessControl.AccessControlType]::Deny
+                )
+                $acl.AddAccessRule($rule)
+                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
+              `,
+            },
+          ];
+
+          for (const c of cases) {
+            const badDir = path.join(base, `bad-${c.name}`);
+            await ensureSecureDirectory(badDir);
+            try {
+              await runHiddenPowershell(
+                `$ErrorActionPreference = 'Stop'\n${c.psMutate}`,
+                { IPAB_TEST_DIR: badDir },
+              );
+              const badSddlBefore = await getWindowsSddl(badDir);
+              await expect(ensureSecureDirectory(badDir)).rejects.toMatchObject(
+                {
+                  code: "ACL_VIOLATION",
+                },
+              );
+              // Rejection must never implicitly repair or alter the existing directory ACL
+              expect(await getWindowsSddl(badDir)).toBe(badSddlBefore);
+            } finally {
+              // Restore current-user FullControl so temp fixture cleanup can remove InheritOnly/restricted dirs
+              await runHiddenPowershell(
+                `$ErrorActionPreference = 'Stop'
+                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                $acl.SetAccessRuleProtection($true, $false)
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                  $sid,
+                  [System.Security.AccessControl.FileSystemRights]::FullControl,
+                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+                  [System.Security.AccessControl.PropagationFlags]::None,
+                  [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $acl.AddAccessRule($rule)
+                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)`,
+                { IPAB_TEST_DIR: badDir },
+              ).catch(() => {});
+            }
+          }
+
+          // Default inherited temp dir (non-exclusive) is also rejected without modification
+          const plainDir = path.join(base, "plain-inherited");
+          await mkdir(plainDir);
+          const plainSddlBefore = await getWindowsSddl(plainDir);
+          await expect(ensureSecureDirectory(plainDir)).rejects.toMatchObject({
+            code: "ACL_VIOLATION",
+          });
+          expect(await getWindowsSddl(plainDir)).toBe(plainSddlBefore);
+
+          // Direct defaultVerifyWindowsDirectoryAcl on file & junction + creating under junction/file
+          await expect(
+            defaultVerifyWindowsDirectoryAcl(filePath),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+          await expect(
+            defaultVerifyWindowsDirectoryAcl(linkPath),
+          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+          await expect(
+            ensureSecureDirectory(path.join(linkPath, "child")),
+          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+          await expect(
+            ensureSecureDirectory(path.join(filePath, "child")),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+          // Simulated POSIX branch coverage on Windows (uid mismatch + symlink + file)
+          await expect(
+            ensureSecureDirectory(path.join(base, "posix-sim"), {
+              platform: "linux",
+              geteuid: () => 999_999,
+            }),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+          await expect(
+            ensureSecureDirectory(linkPath, {
+              platform: "linux",
+              geteuid: () => 0,
+            }),
+          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+          await expect(
+            ensureSecureDirectory(filePath, {
+              platform: "linux",
+              geteuid: () => 0,
+            }),
+          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+        }
+
+        // Windows ACL delegation (injected verifier branch)
         const verifyWindowsAcl = vi.fn().mockResolvedValue(undefined);
         await ensureSecureDirectory(target, {
           platform: "win32",

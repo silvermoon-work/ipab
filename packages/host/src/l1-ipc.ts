@@ -19,6 +19,7 @@ import {
 import { dispatchHostApiRequest } from "./l1-ipc-routes.js";
 import {
   ActiveStreamRegistry,
+  isEarlyClosingSocket,
   readBoundedJsonBody,
   sendHostError,
   sendJson,
@@ -164,6 +165,10 @@ export class L1IpcServer {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    if (isEarlyClosingSocket(req.socket)) {
+      return;
+    }
+
     if (this.stopping) {
       sendJson(res, 503, {
         error: {

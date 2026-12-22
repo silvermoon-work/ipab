@@ -158,12 +158,14 @@ export function canonicalizeStateDir(stateDir: string): string {
   return real.length > 1 ? real.replace(/\/+$/, "") : real;
 }
 
-function defaultDeriveWindowsKernelEndpoint(stateDir: string): string {
+function defaultDeriveWindowsEndpointInfo(stateDir: string): {
+  canonical: string;
+  sid: string;
+} {
   if (!fs.statSync(stateDir).isDirectory()) {
     throw new Error(`State directory path is not a directory: ${stateDir}`);
   }
-  const { canonical, sid } = queryWindowsCanonicalAndSid(stateDir);
-  return `\\\\.\\pipe\\ipab-${computeSidHash(sid)}-${computeStateHash(canonical)}`;
+  return queryWindowsCanonicalAndSid(stateDir);
 }
 
 /**
@@ -239,26 +241,36 @@ export function deriveL1Endpoint(
   const platform = deps.platform ?? process.platform;
 
   if (platform === "win32") {
-    const kernelEndpoint = (
-      deps.deriveKernelEndpointFn ?? defaultDeriveWindowsKernelEndpoint
-    )(stateDir);
-    const match = WIN_KERNEL_PIPE_PATTERN.exec(kernelEndpoint);
-    if (!match) {
-      throw new L1EndpointError(
-        "INVALID_PATH",
-        `Unexpected Windows kernel endpoint format: ${kernelEndpoint}`,
-      );
+    if (deps.deriveKernelEndpointFn) {
+      const kernelEndpoint = deps.deriveKernelEndpointFn(stateDir);
+      const match = WIN_KERNEL_PIPE_PATTERN.exec(kernelEndpoint);
+      if (!match) {
+        throw new L1EndpointError(
+          "INVALID_PATH",
+          `Unexpected Windows kernel endpoint format: ${kernelEndpoint}`,
+        );
+      }
+      const sidHash = match[1]!;
+      const stateHash = match[2]!;
+      const canonicalDir = deps.canonicalize
+        ? deps.canonicalize(stateDir)
+        : stateDir;
+      return {
+        stateDir,
+        canonicalDir,
+        stateHash,
+        endpoint: `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
+      };
     }
-    const sidHash = match[1]!;
-    const stateHash = match[2]!;
-    const canonicalDir = deps.canonicalize
-      ? deps.canonicalize(stateDir)
-      : stateDir;
+
+    const { canonical, sid } = defaultDeriveWindowsEndpointInfo(stateDir);
+    const stateHash = computeStateHash(canonical);
+    const endpoint = deriveL1WindowsEndpoint(canonical, sid);
     return {
       stateDir,
-      canonicalDir,
+      canonicalDir: deps.canonicalize ? deps.canonicalize(stateDir) : canonical,
       stateHash,
-      endpoint: `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
+      endpoint,
     };
   }
 
@@ -289,38 +301,140 @@ export function deriveL1Endpoint(
   };
 }
 
-/**
- * Verify Windows directory ownership and DACL via PowerShell `Get-Acl`.
- * Rejects reparse points/symlinks and ensures the owner matches the current user SID.
- */
-export async function defaultVerifyWindowsDirectoryAcl(
-  dirPath: string,
-): Promise<void> {
-  const psScript = `
-$ErrorActionPreference = 'Stop'
-$dir = $env:IPAB_L1_DIR
+const WIN_VERIFY_ACL_PS_BODY = `
 $item = Get-Item -LiteralPath $dir -Force
 if (-not $item.PSIsContainer) { throw "NOT_DIRECTORY" }
 if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
 $acl = Get-Acl -LiteralPath $dir
 $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+$ownerObj = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+if ($null -eq $ownerObj) { throw "OWNER_MISSING" }
+$ownerSid = $ownerObj.Value
 if ($ownerSid -ne $currentSid) { throw "OWNER_MISMATCH:$ownerSid" }
-$hasCurrentFull = $false
-foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-  if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
-    $sid = $rule.IdentityReference.Value
-    if ($sid -eq $currentSid -and ($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl)) {
-      $hasCurrentFull = $true
-    }
-    if ($sid -eq 'S-1-1-0' -or $sid -eq 'S-1-5-11' -or $sid -eq 'S-1-5-32-545') {
-      if ($rule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl)) {
-        throw "BROAD_WRITE_ACE:$sid"
-      }
-    }
+$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+if ($null -eq $rules -or $rules.Count -eq 0) { throw "EMPTY_DACL" }
+$fullMask = [int][System.Security.AccessControl.FileSystemRights]::FullControl
+$bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$hasValidCurrentFull = $false
+foreach ($rule in $rules) {
+  $sid = $rule.IdentityReference.Value
+  if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
+    throw "DENY_ACE:$sid"
+  }
+  if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+    throw "UNEXPECTED_ACE_TYPE:$sid"
+  }
+  if ($sid -ne $currentSid) {
+    throw "OTHER_PRINCIPAL_ACE:$sid"
+  }
+  $rightsInt = [int]$rule.FileSystemRights
+  $hasFull = (($rightsInt -band $fullMask) -eq $fullMask)
+  $hasInherit = (($rule.InheritanceFlags -band $bothInherit) -eq $bothInherit)
+  $noSpecialProp = ($rule.PropagationFlags -eq [System.Security.AccessControl.PropagationFlags]::None)
+  if ($hasFull -and $hasInherit -and $noSpecialProp) {
+    $hasValidCurrentFull = $true
   }
 }
-if (-not $hasCurrentFull) { throw "MISSING_OWNER_FULL_CONTROL" }
+if (-not $hasValidCurrentFull) { throw "MISSING_OWNER_FULL_CONTROL" }
+`;
+
+function mapWindowsAclError(dirPath: string, err: unknown): L1EndpointError {
+  const stderr =
+    typeof err === "object" &&
+    err !== null &&
+    "stderr" in err &&
+    typeof (err as { stderr?: unknown }).stderr === "string"
+      ? (err as { stderr: string }).stderr
+      : err instanceof Error
+        ? err.message
+        : String(err);
+  if (stderr.includes("SYMLINK_REJECTED")) {
+    return new L1EndpointError(
+      "SYMLINK_REJECTED",
+      `Refusing reparse point / symlink directory: ${dirPath}`,
+    );
+  }
+  if (stderr.includes("NOT_DIRECTORY")) {
+    return new L1EndpointError(
+      "INSECURE_DIRECTORY",
+      `Expected a directory at ${dirPath}.`,
+    );
+  }
+  return new L1EndpointError(
+    "ACL_VIOLATION",
+    `Windows directory ACL check failed for ${dirPath}: ${stderr.trim()}`,
+  );
+}
+
+/**
+ * Verify Windows directory ownership and DACL via PowerShell `Get-Acl`.
+ * Rejects reparse points/symlinks, verifies owner equals the current user SID,
+ * and requires exclusive inheritable FullControl (OI|CI, PropagationFlags=None)
+ * for the current user with no other principals or Deny ACEs.
+ */
+export async function defaultVerifyWindowsDirectoryAcl(
+  dirPath: string,
+): Promise<void> {
+  const psScript = `$ErrorActionPreference = 'Stop'\n$dir = $env:IPAB_L1_DIR\n${WIN_VERIFY_ACL_PS_BODY}`;
+  try {
+    await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      {
+        windowsHide: true,
+        env: { ...process.env, IPAB_L1_DIR: dirPath },
+      },
+    );
+  } catch (err) {
+    throw mapWindowsAclError(dirPath, err);
+  }
+}
+
+async function defaultEnsureWindowsSecureDirectory(
+  dirPath: string,
+): Promise<void> {
+  const psScript = `
+$ErrorActionPreference = 'Stop'
+$dir = $env:IPAB_L1_DIR
+$currentSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$existingTarget = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+if ($null -eq $existingTarget) {
+  $toCreate = New-Object System.Collections.Generic.List[string]
+  $cursor = $dir
+  while ($cursor -and $null -eq (Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue)) {
+    $toCreate.Add($cursor)
+    $parent = Split-Path -Parent $cursor
+    if (-not $parent -or $parent -eq $cursor) { break }
+    $cursor = $parent
+  }
+  $anchorItem = if ($cursor) { Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue } else { $null }
+  if ($null -eq $anchorItem) { throw "MISSING_ROOT_ANCHOR" }
+  if (-not $anchorItem.PSIsContainer) { throw "NOT_DIRECTORY" }
+  if ($anchorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
+  $sec = New-Object System.Security.AccessControl.DirectorySecurity
+  $sec.SetOwner($currentSidObj)
+  $sec.SetAccessRuleProtection($true, $false)
+  $bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $currentSidObj,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    $bothInherit,
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+  )
+  $sec.AddAccessRule($rule)
+  for ($i = $toCreate.Count - 1; $i -ge 0; $i--) {
+    $seg = $toCreate[$i]
+    $segItem = Get-Item -LiteralPath $seg -Force -ErrorAction SilentlyContinue
+    if ($null -ne $segItem) {
+      if (-not $segItem.PSIsContainer) { throw "NOT_DIRECTORY" }
+      if ($segItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
+      continue
+    }
+    [void][System.IO.Directory]::CreateDirectory($seg, $sec)
+  }
+}
+${WIN_VERIFY_ACL_PS_BODY}
 `;
   try {
     await execFileAsync(
@@ -332,32 +446,16 @@ if (-not $hasCurrentFull) { throw "MISSING_OWNER_FULL_CONTROL" }
       },
     );
   } catch (err) {
-    const stderr =
-      typeof err === "object" &&
-      err !== null &&
-      "stderr" in err &&
-      typeof (err as { stderr?: unknown }).stderr === "string"
-        ? (err as { stderr: string }).stderr
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    if (stderr.includes("SYMLINK_REJECTED")) {
-      throw new L1EndpointError(
-        "SYMLINK_REJECTED",
-        `Refusing reparse point / symlink directory: ${dirPath}`,
-      );
-    }
-    throw new L1EndpointError(
-      "ACL_VIOLATION",
-      `Windows directory ACL check failed for ${dirPath}: ${stderr.trim()}`,
-    );
+    throw mapWindowsAclError(dirPath, err);
   }
 }
 
 /**
  * Create (if missing) and verify a private directory for L1 host state or Unix socket.
  * - POSIX: rejects symlinks, verifies owner === euid, verifies mode 0700 (no group/other bits).
- * - Windows: verifies non-reparse directory owned by current user without broad write ACEs.
+ * - Windows: atomically creates missing directories with a controlled current-user exclusive
+ *   inheritable FullControl security descriptor, and verifies non-reparse ownership and DACL
+ *   read-only on existing directories without implicitly repairing them.
  */
 export async function ensureSecureDirectory(
   dirPathInput: string,
@@ -378,6 +476,28 @@ export async function ensureSecureDirectory(
         `Cannot inspect directory ${dirPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  if (platform === "win32" && !deps.verifyWindowsAcl) {
+    if (!existed) {
+      await defaultEnsureWindowsSecureDirectory(dirPath);
+      return dirPath;
+    }
+    const stat = await lstat(dirPath);
+    if (stat.isSymbolicLink()) {
+      throw new L1EndpointError(
+        "SYMLINK_REJECTED",
+        `Refusing symlink directory: ${dirPath}`,
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new L1EndpointError(
+        "INSECURE_DIRECTORY",
+        `Expected a directory at ${dirPath}.`,
+      );
+    }
+    await defaultVerifyWindowsDirectoryAcl(dirPath);
+    return dirPath;
   }
 
   if (!existed) {
@@ -405,9 +525,7 @@ export async function ensureSecureDirectory(
   }
 
   if (platform === "win32") {
-    const verifyWindowsAcl =
-      deps.verifyWindowsAcl ?? defaultVerifyWindowsDirectoryAcl;
-    await verifyWindowsAcl(dirPath);
+    await deps.verifyWindowsAcl!(dirPath);
     return dirPath;
   }
 

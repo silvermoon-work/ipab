@@ -594,194 +594,706 @@ describe(
     });
 
     it("enforces writeJsonAndClose 256 KiB drain cap before 1000ms grace timer for streaming peers (REG-05)", async () => {
+      const readHttpFrame = (
+        sock: net.Socket,
+        maxBytes = 64 * 1024,
+      ): Promise<{
+        statusCode: number;
+        contentLength: number;
+        body: Buffer;
+      }> =>
+        new Promise((resolve, reject) => {
+          let buf = Buffer.alloc(0);
+          let settled = false;
+          let frameComplete = false;
+
+          const fail = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            sock.off("data", onData);
+            sock.off("end", onEnd);
+            sock.off("close", onClose);
+            reject(err);
+          };
+
+          const onData = (chunk: Buffer | string) => {
+            if (settled) return;
+            const part =
+              typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+            if (buf.length + part.length > maxBytes) {
+              fail(
+                new Error(`HTTP response exceeded ${String(maxBytes)} bytes`),
+              );
+              return;
+            }
+            buf = Buffer.concat([buf, part]);
+            const headerEnd = buf.indexOf("\r\n\r\n");
+            if (headerEnd === -1) return;
+            const headerText = buf.subarray(0, headerEnd).toString("latin1");
+            const lines = headerText.split("\r\n");
+            const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(
+              lines[0] ?? "",
+            );
+            if (!statusMatch) {
+              fail(new Error(`Invalid HTTP status line: ${lines[0] ?? ""}`));
+              return;
+            }
+            const clLine = lines
+              .slice(1)
+              .find((l) => l.toLowerCase().startsWith("content-length:"));
+            if (!clLine) {
+              fail(new Error("Missing Content-Length header in HTTP frame"));
+              return;
+            }
+            const contentLength = Number.parseInt(
+              clLine.slice(clLine.indexOf(":") + 1).trim(),
+              10,
+            );
+            if (!Number.isInteger(contentLength) || contentLength < 0) {
+              fail(new Error(`Invalid Content-Length header: ${clLine}`));
+              return;
+            }
+            const bodyStart = headerEnd + 4;
+            if (buf.length - bodyStart < contentLength) return;
+            frameComplete = true;
+            settled = true;
+            sock.off("data", onData);
+            sock.off("end", onEnd);
+            sock.off("close", onClose);
+            resolve({
+              statusCode: Number.parseInt(statusMatch[1]!, 10),
+              contentLength,
+              body: buf.subarray(bodyStart, bodyStart + contentLength),
+            });
+          };
+
+          const onEnd = () => {
+            if (!frameComplete) {
+              fail(new Error("Socket ended before complete HTTP frame"));
+            }
+          };
+
+          const onClose = () => {
+            if (!frameComplete) {
+              fail(new Error("Socket closed before complete HTTP frame"));
+            }
+          };
+
+          sock.on("error", (err) => {
+            if (!frameComplete) {
+              fail(err);
+            }
+            // Expected EPIPE/ECONNRESET only after full error frame was received.
+          });
+          sock.on("data", onData);
+          sock.once("end", onEnd);
+          sock.once("close", onClose);
+        });
+
+      const writeChunkWithBackpressure = async (
+        sock: net.Socket,
+        chunk: Buffer,
+      ): Promise<boolean> => {
+        if (sock.destroyed || !sock.writable) return false;
+        const ok = sock.write(chunk);
+        if (!ok) {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              sock.off("drain", done);
+              sock.off("close", done);
+              sock.off("error", done);
+              resolve();
+            };
+            sock.once("drain", done);
+            sock.once("close", done);
+            sock.once("error", done);
+          });
+        }
+        return sock.writable;
+      };
+
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-drain-cap-"));
       try {
-        const ep = deriveL1Endpoint(
-          await mkdtemp(path.join(dir, "d-")),
-          FAST_WIN_ENDPOINT_DEPS,
-        ).endpoint;
+        for (const mode of ["same-batch", "headers-then-body"] as const) {
+          const ep = deriveL1Endpoint(
+            await mkdtemp(path.join(dir, `${mode}-`)),
+            FAST_WIN_ENDPOINT_DEPS,
+          ).endpoint;
 
-        let serverClosedResolve: (() => void) | null = null;
-        let serverBytesRead = 0;
-        const activeSockets = new Set<net.Socket>();
-        const srv = http.createServer((req, res) => {
-          const sock = req.socket;
-          activeSockets.add(sock);
-          serverBytesRead = 0;
-          sock.once("close", () => {
-            activeSockets.delete(sock);
-            serverBytesRead = sock.bytesRead;
-            serverClosedResolve?.();
-            serverClosedResolve = null;
-          });
-          sendJson(res, 422, {
-            error: {
-              code: "content.invalidGraph",
-              message: "early reject drain cap",
-              detail: null,
-            },
-          });
-        });
-
-        await new Promise<void>((resolve) => {
-          srv.listen(ep, resolve);
-        });
-
-        try {
-          const drainClosed = new Promise<void>((resolve) => {
-            serverClosedResolve = resolve;
-          });
-          const drainSock = net.connect({ path: ep, allowHalfOpen: true });
-          const drainRespChunks: Buffer[] = [];
-          const drainRespEnd = new Promise<void>((resolve) => {
-            drainSock.on("data", (c) => {
-              drainRespChunks.push(
-                typeof c === "string" ? Buffer.from(c, "utf8") : c,
-              );
+          let serverClosedResolve:
+            ((info: { closedAt: number; bytesRead: number }) => void) | null =
+            null;
+          const activeSockets = new Set<net.Socket>();
+          const srv = http.createServer((req, res) => {
+            const sock = req.socket;
+            activeSockets.add(sock);
+            sock.once("close", () => {
+              activeSockets.delete(sock);
+              const closedAt = performance.now();
+              const bytesRead = sock.bytesRead;
+              serverClosedResolve?.({ closedAt, bytesRead });
+              serverClosedResolve = null;
             });
-            drainSock.once("end", resolve);
-          });
-          drainSock.on("error", () => {
-            // Expected EPIPE/ECONNRESET once server destroys socket at drain cap.
+            sendJson(res, 422, {
+              error: {
+                code: "content.invalidGraph",
+                message: `early reject drain cap (${mode})`,
+                detail: null,
+              },
+            });
           });
 
           await new Promise<void>((resolve) => {
-            drainSock.once("connect", resolve);
+            srv.listen(ep, resolve);
           });
-          const t0 = Date.now();
-          drainSock.write(
-            "POST /upload HTTP/1.1\r\n" +
-              "Host: localhost\r\n" +
-              "Content-Type: application/octet-stream\r\n" +
-              "Content-Length: 4194304\r\n\r\n",
-          );
-          // Stream > 1 MiB (96 * 16 KiB = 1.5 MiB) without sleeping so drain cap trips far before 1000ms.
-          const chunk16k = Buffer.alloc(16 * 1024, 0x61);
-          for (let i = 0; i < 96; i++) {
-            if (drainSock.destroyed || !drainSock.writable) break;
-            const ok = drainSock.write(chunk16k);
-            if (!ok) {
-              await new Promise<void>((resolve) => {
-                const done = () => {
-                  drainSock.off("drain", done);
-                  drainSock.off("close", done);
-                  drainSock.off("error", done);
-                  resolve();
-                };
-                drainSock.once("drain", done);
-                drainSock.once("close", done);
-                drainSock.once("error", done);
-              });
+
+          let drainSock: net.Socket | null = null;
+          try {
+            const drainClosed = new Promise<{
+              closedAt: number;
+              bytesRead: number;
+            }>((resolve) => {
+              serverClosedResolve = resolve;
+            });
+            drainSock = net.connect({ path: ep });
+            const framePromise = readHttpFrame(drainSock);
+
+            await new Promise<void>((resolve) => {
+              drainSock!.once("connect", resolve);
+            });
+            let t0 = performance.now();
+            drainSock.write(
+              "POST /upload HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "Content-Length: 4194304\r\n\r\n",
+            );
+
+            if (mode === "headers-then-body") {
+              await framePromise;
+              t0 = performance.now();
             }
-          }
 
-          await drainRespEnd;
-          await drainClosed;
-          const elapsed = Date.now() - t0;
-          drainSock.destroy();
+            // Stream > 1 MiB (96 * 16 KiB = 1.5 MiB) without sleeping so drain cap trips far before 1000ms.
+            const chunk16k = Buffer.alloc(16 * 1024, 0x61);
+            for (let i = 0; i < 96; i++) {
+              const cont = await writeChunkWithBackpressure(
+                drainSock,
+                chunk16k,
+              );
+              if (!cont) break;
+            }
 
-          const drainRespText = Buffer.concat(drainRespChunks).toString("utf8");
-          expect(drainRespText).toContain("422");
-          expect(drainRespText).toContain("content.invalidGraph");
-          // Must close via 256 KiB drain cap well before the 1000ms grace timer.
-          expect(elapsed).toBeLessThan(500);
-          // Bounded by 256 KiB drain cap + reasonable HTTP/socket chunking tolerance.
-          expect(serverBytesRead).toBeGreaterThanOrEqual(256 * 1024);
-          expect(serverBytesRead).toBeLessThanOrEqual(512 * 1024);
-        } finally {
-          for (const s of activeSockets) s.destroy();
-          await new Promise<void>((resolve) => {
-            srv.close(() => {
-              resolve();
+            const frame = await framePromise;
+            const { closedAt, bytesRead } = await drainClosed;
+            const elapsed = closedAt - t0;
+
+            expect(frame.statusCode).toBe(422);
+            expect(frame.body.length).toBe(frame.contentLength);
+            const parsed = JSON.parse(frame.body.toString("utf8")) as {
+              error: { code: string };
+            };
+            expect(parsed.error.code).toBe("content.invalidGraph");
+            // Must close via 256 KiB drain cap well before the 1000ms grace timer.
+            expect(elapsed).toBeLessThan(500);
+            // Bounded by 256 KiB drain cap + reasonable HTTP/socket chunking tolerance.
+            expect(bytesRead).toBeGreaterThanOrEqual(256 * 1024);
+            expect(bytesRead).toBeLessThanOrEqual(512 * 1024);
+          } finally {
+            drainSock?.destroy();
+            for (const s of activeSockets) s.destroy();
+            await new Promise<void>((resolve) => {
+              srv.close(() => {
+                resolve();
+              });
             });
-          });
+          }
         }
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
     });
 
-    it("enforces writeJsonAndClose 1000ms grace timer when peer stops sending without EOF (REG-05)", async () => {
+    it("enforces writeJsonAndClose 1000ms grace timer, early EOF, boundary crossing, pipelining isolation, and real L1IpcClient error delivery (REG-05)", async () => {
+      const readHttpFrame = (
+        sock: net.Socket,
+        maxBytes = 64 * 1024,
+      ): Promise<{
+        statusCode: number;
+        contentLength: number;
+        body: Buffer;
+      }> =>
+        new Promise((resolve, reject) => {
+          let buf = Buffer.alloc(0);
+          let settled = false;
+          let frameComplete = false;
+
+          const fail = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            sock.off("data", onData);
+            sock.off("end", onEnd);
+            sock.off("close", onClose);
+            reject(err);
+          };
+
+          const onData = (chunk: Buffer | string) => {
+            if (settled) return;
+            const part =
+              typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+            if (buf.length + part.length > maxBytes) {
+              fail(
+                new Error(`HTTP response exceeded ${String(maxBytes)} bytes`),
+              );
+              return;
+            }
+            buf = Buffer.concat([buf, part]);
+            const headerEnd = buf.indexOf("\r\n\r\n");
+            if (headerEnd === -1) return;
+            const headerText = buf.subarray(0, headerEnd).toString("latin1");
+            const lines = headerText.split("\r\n");
+            const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(
+              lines[0] ?? "",
+            );
+            if (!statusMatch) {
+              fail(new Error(`Invalid HTTP status line: ${lines[0] ?? ""}`));
+              return;
+            }
+            const clLine = lines
+              .slice(1)
+              .find((l) => l.toLowerCase().startsWith("content-length:"));
+            if (!clLine) {
+              fail(new Error("Missing Content-Length header in HTTP frame"));
+              return;
+            }
+            const contentLength = Number.parseInt(
+              clLine.slice(clLine.indexOf(":") + 1).trim(),
+              10,
+            );
+            if (!Number.isInteger(contentLength) || contentLength < 0) {
+              fail(new Error(`Invalid Content-Length header: ${clLine}`));
+              return;
+            }
+            const bodyStart = headerEnd + 4;
+            if (buf.length - bodyStart < contentLength) return;
+            frameComplete = true;
+            settled = true;
+            sock.off("data", onData);
+            sock.off("end", onEnd);
+            sock.off("close", onClose);
+            resolve({
+              statusCode: Number.parseInt(statusMatch[1]!, 10),
+              contentLength,
+              body: buf.subarray(bodyStart, bodyStart + contentLength),
+            });
+          };
+
+          const onEnd = () => {
+            if (!frameComplete) {
+              fail(new Error("Socket ended before complete HTTP frame"));
+            }
+          };
+
+          const onClose = () => {
+            if (!frameComplete) {
+              fail(new Error("Socket closed before complete HTTP frame"));
+            }
+          };
+
+          sock.on("error", (err) => {
+            if (!frameComplete) {
+              fail(err);
+            }
+          });
+          sock.on("data", onData);
+          sock.once("end", onEnd);
+          sock.once("close", onClose);
+        });
+
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-grace-timer-"));
       try {
-        const ep = deriveL1Endpoint(
-          await mkdtemp(path.join(dir, "g-")),
-          FAST_WIN_ENDPOINT_DEPS,
-        ).endpoint;
-
-        let serverClosedResolve: (() => void) | null = null;
-        let serverBytesRead = 0;
-        const activeSockets = new Set<net.Socket>();
-        const srv = http.createServer((req, res) => {
-          const sock = req.socket;
-          activeSockets.add(sock);
-          serverBytesRead = 0;
-          sock.once("close", () => {
-            activeSockets.delete(sock);
-            serverBytesRead = sock.bytesRead;
-            serverClosedResolve?.();
-            serverClosedResolve = null;
+        // 1) Idle 4 KiB without EOF -> 1000ms grace timer closes boundedly
+        {
+          const ep = deriveL1Endpoint(
+            await mkdtemp(path.join(dir, "idle-")),
+            FAST_WIN_ENDPOINT_DEPS,
+          ).endpoint;
+          let serverClosedResolve:
+            ((info: { closedAt: number; bytesRead: number }) => void) | null =
+            null;
+          const activeSockets = new Set<net.Socket>();
+          const srv = http.createServer((req, res) => {
+            const sock = req.socket;
+            activeSockets.add(sock);
+            sock.once("close", () => {
+              activeSockets.delete(sock);
+              const closedAt = performance.now();
+              const bytesRead = sock.bytesRead;
+              serverClosedResolve?.({ closedAt, bytesRead });
+              serverClosedResolve = null;
+            });
+            sendJson(res, 422, {
+              error: {
+                code: "content.invalidGraph",
+                message: "early reject grace timer",
+                detail: null,
+              },
+            });
           });
-          sendJson(res, 422, {
-            error: {
-              code: "content.invalidGraph",
-              message: "early reject grace timer",
-              detail: null,
+          await new Promise<void>((resolve) => {
+            srv.listen(ep, resolve);
+          });
+          let graceSock: net.Socket | null = null;
+          try {
+            const graceClosed = new Promise<{
+              closedAt: number;
+              bytesRead: number;
+            }>((resolve) => {
+              serverClosedResolve = resolve;
+            });
+            graceSock = net.connect({ path: ep });
+            const framePromise = readHttpFrame(graceSock);
+            await new Promise<void>((resolve) => {
+              graceSock!.once("connect", resolve);
+            });
+            const t0 = performance.now();
+            graceSock.write(
+              "POST /upload HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "Content-Length: 65536\r\n\r\n",
+            );
+            graceSock.write(Buffer.alloc(4 * 1024, 0x62));
+
+            const frame = await framePromise;
+            const { closedAt, bytesRead } = await graceClosed;
+            const elapsed = closedAt - t0;
+
+            expect(frame.statusCode).toBe(422);
+            expect(
+              (
+                JSON.parse(frame.body.toString("utf8")) as {
+                  error: { code: string };
+                }
+              ).error.code,
+            ).toBe("content.invalidGraph");
+            expect(bytesRead).toBeLessThan(256 * 1024);
+            expect(elapsed).toBeGreaterThanOrEqual(800);
+            expect(elapsed).toBeLessThan(5_000);
+          } finally {
+            graceSock?.destroy();
+            for (const s of activeSockets) s.destroy();
+            await new Promise<void>((resolve) => {
+              srv.close(() => {
+                resolve();
+              });
+            });
+          }
+        }
+
+        // 2) Early EOF before cap + cross-chunk 256 KiB boundary
+        for (const scenario of ["early-eof", "cross-chunk"] as const) {
+          const ep = deriveL1Endpoint(
+            await mkdtemp(path.join(dir, `${scenario}-`)),
+            FAST_WIN_ENDPOINT_DEPS,
+          ).endpoint;
+          let serverClosedResolve:
+            ((info: { closedAt: number; bytesRead: number }) => void) | null =
+            null;
+          const activeSockets = new Set<net.Socket>();
+          const srv = http.createServer((req, res) => {
+            const sock = req.socket;
+            activeSockets.add(sock);
+            sock.once("close", () => {
+              activeSockets.delete(sock);
+              const closedAt = performance.now();
+              const bytesRead = sock.bytesRead;
+              serverClosedResolve?.({ closedAt, bytesRead });
+              serverClosedResolve = null;
+            });
+            sendJson(res, 422, {
+              error: {
+                code: "content.invalidGraph",
+                message: `early reject (${scenario})`,
+                detail: null,
+              },
+            });
+          });
+          await new Promise<void>((resolve) => {
+            srv.listen(ep, resolve);
+          });
+          let sock: net.Socket | null = null;
+          try {
+            const closed = new Promise<{ closedAt: number; bytesRead: number }>(
+              (resolve) => {
+                serverClosedResolve = resolve;
+              },
+            );
+            sock = net.connect({ path: ep });
+            const framePromise = readHttpFrame(sock);
+            await new Promise<void>((resolve) => {
+              sock!.once("connect", resolve);
+            });
+            const t0 = performance.now();
+            if (scenario === "early-eof") {
+              sock.write(
+                "POST /upload HTTP/1.1\r\n" +
+                  "Host: localhost\r\n" +
+                  "Content-Type: application/octet-stream\r\n" +
+                  "Content-Length: 4096\r\n\r\n",
+              );
+              sock.end(Buffer.alloc(4 * 1024, 0x63));
+            } else {
+              sock.write(
+                "POST /upload HTTP/1.1\r\n" +
+                  "Host: localhost\r\n" +
+                  "Content-Type: application/octet-stream\r\n" +
+                  "Content-Length: 524288\r\n\r\n",
+              );
+              sock.write(Buffer.alloc(250 * 1024, 0x64));
+              sock.write(Buffer.alloc(10 * 1024, 0x65));
+            }
+            const frame = await framePromise;
+            const { closedAt, bytesRead } = await closed;
+            expect(frame.statusCode).toBe(422);
+            expect(closedAt - t0).toBeLessThan(500);
+            if (scenario === "early-eof") {
+              expect(bytesRead).toBeLessThan(256 * 1024);
+            } else {
+              expect(bytesRead).toBeGreaterThanOrEqual(256 * 1024);
+              expect(bytesRead).toBeLessThanOrEqual(512 * 1024);
+            }
+          } finally {
+            sock?.destroy();
+            for (const s of activeSockets) s.destroy();
+            await new Promise<void>((resolve) => {
+              srv.close(() => {
+                resolve();
+              });
+            });
+          }
+        }
+
+        // 3) Truncated frame must reject in readHttpFrame
+        {
+          const ep = deriveL1Endpoint(
+            await mkdtemp(path.join(dir, "trunc-")),
+            FAST_WIN_ENDPOINT_DEPS,
+          ).endpoint;
+          const truncSrv = net.createServer((s) => {
+            s.once("data", () => {
+              s.write(
+                'HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 100\r\n\r\n{"partial":true',
+              );
+              s.destroy();
+            });
+          });
+          await new Promise<void>((resolve) => {
+            truncSrv.listen(ep, resolve);
+          });
+          let sock: net.Socket | null = null;
+          try {
+            sock = net.connect({ path: ep });
+            const framePromise = readHttpFrame(sock);
+            await new Promise<void>((resolve) => {
+              sock!.once("connect", resolve);
+            });
+            sock.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            await expect(framePromise).rejects.toThrow(
+              /before complete HTTP frame|reset|ECONNRESET/i,
+            );
+          } finally {
+            sock?.destroy();
+            await new Promise<void>((resolve) => {
+              truncSrv.close(() => {
+                resolve();
+              });
+            });
+          }
+        }
+
+        // 4) Pipelined second request on early-closing L1IpcServer socket must not invoke second handler
+        {
+          const ep = deriveL1Endpoint(
+            await mkdtemp(path.join(dir, "pipe-")),
+            FAST_WIN_ENDPOINT_DEPS,
+          ).endpoint;
+          const calls: string[] = [];
+          const mockStatus = {
+            stateDir: dir,
+            stateHash: "0".repeat(32),
+            endpoint: ep,
+            workbenchRunId: "wb-pipe",
+            deviceId: "dev-pipe",
+            kernel: null,
+            watchdog: {
+              state: "healthy" as const,
+              stateDir: dir,
+              endpoint: "mock://kernel",
+              pid: 1,
+              info: null,
+              restartCount: 0,
+              shutdownFence: false,
+            },
+            trustUnavailable: false,
+            shutdownFence: false,
+            gateway: {
+              enabled: false,
+              state: "disabled" as const,
+              reason: null,
+              listening: false as const,
+            },
+          };
+          const baseApi = createL1HostApi({
+            getStatus: () => mockStatus,
+            requestShutdown: vi.fn(),
+            isStopping: () => false,
+            getKernelClient: () => ({}) as unknown as KernelClient,
+            getDeviceId: () => "dev-pipe",
+            serviceManager: {} as never,
+            activityManager: {} as never,
+            handoffNote: {} as never,
+          });
+          const ipcSrv = new L1IpcServer({
+            endpoint: ep,
+            verifyDirectory: false,
+            hostApi: {
+              ...baseApi,
+              content: {
+                ...baseApi.content,
+                putFile: () => {
+                  calls.push("putFile");
+                  return Promise.reject(
+                    new KernelApiError({
+                      code: "content.invalidGraph",
+                      message: "early reject pipelined",
+                      httpStatus: 422,
+                      detail: null,
+                    }),
+                  );
+                },
+              },
+              host: {
+                ...baseApi.host,
+                status: () => {
+                  calls.push("hostStatus");
+                  return Promise.resolve(mockStatus);
+                },
+              },
             },
           });
-        });
-
-        await new Promise<void>((resolve) => {
-          srv.listen(ep, resolve);
-        });
-
-        try {
-          const graceClosed = new Promise<void>((resolve) => {
-            serverClosedResolve = resolve;
-          });
-          const graceSock = net.connect({ path: ep, allowHalfOpen: true });
-          const graceRespChunks: Buffer[] = [];
-          const graceRespEnd = new Promise<void>((resolve) => {
-            graceSock.on("data", (c) => {
-              graceRespChunks.push(
-                typeof c === "string" ? Buffer.from(c, "utf8") : c,
-              );
+          await ipcSrv.start();
+          let sock: net.Socket | null = null;
+          try {
+            sock = net.connect({ path: ep });
+            const framePromise = readHttpFrame(sock);
+            await new Promise<void>((resolve) => {
+              sock!.once("connect", resolve);
             });
-            graceSock.once("end", resolve);
-          });
-          graceSock.on("error", () => {});
-
-          await new Promise<void>((resolve) => {
-            graceSock.once("connect", resolve);
-          });
-          const t0 = Date.now();
-          // Send small payload (< 256 KiB) and keep write side open without EOF.
-          graceSock.write(
-            "POST /upload HTTP/1.1\r\n" +
-              "Host: localhost\r\n" +
-              "Content-Type: application/octet-stream\r\n" +
-              "Content-Length: 65536\r\n\r\n",
-          );
-          graceSock.write(Buffer.alloc(4 * 1024, 0x62));
-
-          await graceRespEnd;
-          await graceClosed;
-          const elapsed = Date.now() - t0;
-          graceSock.destroy();
-
-          const graceRespText = Buffer.concat(graceRespChunks).toString("utf8");
-          expect(graceRespText).toContain("422");
-          expect(graceRespText).toContain("content.invalidGraph");
-          expect(serverBytesRead).toBeLessThan(256 * 1024);
-          expect(elapsed).toBeGreaterThanOrEqual(800);
-          expect(elapsed).toBeLessThan(5_000);
-        } finally {
-          for (const s of activeSockets) s.destroy();
-          await new Promise<void>((resolve) => {
-            srv.close(() => {
-              resolve();
+            // Send first early-rejected request + pipelined second request in the same packet
+            sock.write(
+              "POST /v1/content/file HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "Content-Length: 4\r\n\r\n" +
+                "abcd" +
+                "GET /v1/host/status HTTP/1.1\r\n" +
+                "Host: localhost\r\n\r\n",
+            );
+            const frame = await framePromise;
+            expect(frame.statusCode).toBe(422);
+            expect(
+              (
+                JSON.parse(frame.body.toString("utf8")) as {
+                  error: { code: string };
+                }
+              ).error.code,
+            ).toBe("content.invalidGraph");
+            // Give the event loop a tick to confirm the pipelined GET was never dispatched.
+            await new Promise<void>((resolve) => {
+              sock!.once("close", () => {
+                resolve();
+              });
+              setTimeout(resolve, 100);
             });
+            expect(calls).toEqual(["putFile"]);
+          } finally {
+            sock?.destroy();
+            await ipcSrv.stop();
+          }
+        }
+
+        // 5) Real L1IpcClient receives business error on early-rejected streaming upload
+        {
+          const ep = deriveL1Endpoint(
+            await mkdtemp(path.join(dir, "real-client-")),
+            FAST_WIN_ENDPOINT_DEPS,
+          ).endpoint;
+          const baseApi = createL1HostApi({
+            getStatus: () => ({
+              stateDir: dir,
+              stateHash: "0".repeat(32),
+              endpoint: ep,
+              workbenchRunId: "wb-client",
+              deviceId: "dev-client",
+              kernel: null,
+              watchdog: {
+                state: "healthy",
+                stateDir: dir,
+                endpoint: "mock://kernel",
+                pid: 1,
+                info: null,
+                restartCount: 0,
+                shutdownFence: false,
+              },
+              trustUnavailable: false,
+              shutdownFence: false,
+              gateway: {
+                enabled: false,
+                state: "disabled",
+                reason: null,
+                listening: false,
+              },
+            }),
+            requestShutdown: vi.fn(),
+            isStopping: () => false,
+            getKernelClient: () => ({}) as unknown as KernelClient,
+            getDeviceId: () => "dev-client",
+            serviceManager: {} as never,
+            activityManager: {} as never,
+            handoffNote: {} as never,
           });
+          const ipcSrv = new L1IpcServer({
+            endpoint: ep,
+            verifyDirectory: false,
+            hostApi: {
+              ...baseApi,
+              content: {
+                ...baseApi.content,
+                putFile: () =>
+                  Promise.reject(
+                    new KernelApiError({
+                      code: "content.invalidGraph",
+                      message: "early reject streaming upload",
+                      httpStatus: 422,
+                      detail: null,
+                    }),
+                  ),
+              },
+            },
+          });
+          await ipcSrv.start();
+          try {
+            const client = new L1IpcClient({ endpoint: ep });
+            const bigStream = Readable.from(
+              Array.from({ length: 64 }, () => Buffer.alloc(16 * 1024, 0x7a)),
+            );
+            await expect(client.uploadFile(bigStream)).rejects.toMatchObject({
+              code: "content.invalidGraph",
+            });
+          } finally {
+            await ipcSrv.stop();
+          }
         }
       } finally {
         await rm(dir, { recursive: true, force: true });

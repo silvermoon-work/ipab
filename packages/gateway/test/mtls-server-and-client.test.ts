@@ -1333,6 +1333,9 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       alias: "cli-preflight",
       projection: {
         ...gen1Projection,
+        generation: "2",
+        epoch: "2",
+        rosterDigest: "2".repeat(64),
         members: { "dev-client": gen1Projection.members["dev-client"] },
       },
       credentialsDir: dir,

@@ -1195,4 +1195,152 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       "dev-host",
     ]);
   });
+
+  it("GW-06 multi-instance anti-rollback: stale same-root Host B sharing credentialsDir cannot downgrade gen2->gen1 or restore revoked member C", async () => {
+    const {
+      loadGatewayIdentity,
+      writeLocalVerifiedProjection,
+      syncLocalVerifiedProjectionsForRoot,
+    } = await import("@ipab/gateway");
+    const dir = await makeTempDir();
+    const credsDir = join(dir, "shared-creds");
+    const auth = createTestAuthorityFixture();
+    const leafA = createTestLeafIdentity({ deviceId: "dev-a" });
+    const leafB = createTestLeafIdentity({ deviceId: "dev-b" });
+    const leafC = createTestLeafIdentity({ deviceId: "dev-c" });
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      members: [leafA, leafB, leafC],
+    });
+
+    for (const [alias, leaf] of [
+      ["host-a", leafA],
+      ["host-b", leafB],
+    ] as const) {
+      await importGatewayIdentity({
+        alias,
+        deviceId: leaf.deviceId,
+        keyPem: leaf.keyPem,
+        leafDer: leaf.certDer,
+        directoryJson: dirRaw,
+        directoryPublicKeyPem: auth.directoryPublicKeyPem,
+        expectedRoot: auth.rootKeyId,
+        credentialsDir: credsDir,
+      });
+    }
+
+    const gen1Roster = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-a", "dev-b", "dev-c"],
+    });
+    const gen2Roster = auth.signRoster({
+      generation: 2,
+      epoch: 2,
+      members: ["dev-a", "dev-b"],
+    });
+    const gen2Divergent = auth.signRoster({
+      generation: 2,
+      epoch: 2,
+      members: ["dev-a", "dev-c"],
+    });
+
+    const hostASource = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({
+          trust: {
+            inspect: () =>
+              Promise.resolve({
+                root: auth.rootKeyId,
+                generation: "2",
+                epoch: "2",
+                roster: gen2Roster,
+              }),
+          },
+        }) as unknown as KernelClient,
+      selfDeviceId: "dev-a",
+      watermarkPath: join(dir, "host-a-watermark.json"),
+      syncCredentialsDir: credsDir,
+    });
+
+    const staleHostBSource = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({
+          trust: {
+            inspect: () =>
+              Promise.resolve({
+                root: auth.rootKeyId,
+                generation: "1",
+                epoch: "1",
+                roster: gen1Roster,
+              }),
+          },
+        }) as unknown as KernelClient,
+      selfDeviceId: "dev-b",
+      watermarkPath: join(dir, "host-b-watermark.json"),
+      syncCredentialsDir: credsDir,
+    });
+
+    // 1. Host A reads gen2/epoch2 {A, B} (C removed) -> updates both shared identities
+    await hostASource.readCurrent();
+    for (const alias of ["host-a", "host-b"]) {
+      const id = await loadGatewayIdentity({ alias, credentialsDir: credsDir });
+      expect(id.localVerifiedProjection?.generation).toBe("2");
+      expect(id.localVerifiedProjection?.epoch).toBe("2");
+      expect(id.localVerifiedProjection?.members["dev-c"]).toBeUndefined();
+    }
+
+    // 2. Stale Host B with its own watermark reads gen1/epoch1 {A, B, C} -> MUST NOT downgrade gen2->gen1 or restore C!
+    await staleHostBSource.readCurrent();
+    for (const alias of ["host-a", "host-b"]) {
+      const id = await loadGatewayIdentity({ alias, credentialsDir: credsDir });
+      expect(id.localVerifiedProjection?.generation).toBe("2");
+      expect(id.localVerifiedProjection?.epoch).toBe("2");
+      expect(
+        Object.keys(id.localVerifiedProjection?.members ?? {}).sort(),
+      ).toEqual(["dev-a", "dev-b"]);
+      expect(id.localVerifiedProjection?.members["dev-c"]).toBeUndefined();
+    }
+
+    // 3. Direct writeLocalVerifiedProjection rejects rollback & same-generation divergence
+    const currentProj = (
+      await loadGatewayIdentity({ alias: "host-a", credentialsDir: credsDir })
+    ).localVerifiedProjection!;
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "host-a",
+        projection: {
+          ...currentProj,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "1".repeat(64),
+        },
+        credentialsDir: credsDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_ROLLBACK" });
+
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "host-a",
+        projection: {
+          ...currentProj,
+          rosterDigest: "f".repeat(64),
+        },
+        credentialsDir: credsDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    // 4. syncLocalVerifiedProjectionsForRoot rejects same-generation divergence
+    await expect(
+      syncLocalVerifiedProjectionsForRoot({
+        projection: {
+          ...currentProj,
+          rosterDigest: createHash("sha256")
+            .update(gen2Divergent, "utf8")
+            .digest("hex"),
+        },
+        credentialsDir: credsDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+  });
 });

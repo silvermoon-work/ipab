@@ -518,5 +518,84 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
       credentialsDir: syncDir,
     });
     expect(loadedOther.localVerifiedProjection).toBeNull();
+
+    // Monotonicity: stale sync (gen 1 < gen 2) preserves gen 2 (0 updates); idempotent gen 2 -> 0 updates;
+    // same-gen digest divergence throws REMOTE_ROSTER_DIVERGENCE; direct write rollback throws REMOTE_ROSTER_ROLLBACK.
+    const { writeLocalVerifiedProjection } = await import("../src/identity.js");
+    expect(
+      await syncLocalVerifiedProjectionsForRoot({
+        projection: {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "1".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).toBe(0);
+    expect(
+      await syncLocalVerifiedProjectionsForRoot({
+        projection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "b".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).toBe(0);
+    await expect(
+      syncLocalVerifiedProjectionsForRoot({
+        projection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "c".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    // Direct writeLocalVerifiedProjection: idempotent same-digest, rollback rejected, divergence rejected
+    await writeLocalVerifiedProjection({
+      alias: "match-a",
+      projection: {
+        root: auth.rootKeyId,
+        generation: "2",
+        epoch: "2",
+        rosterDigest: "b".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      },
+      credentialsDir: syncDir,
+    });
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "match-a",
+        projection: {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "1".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_ROLLBACK" });
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "match-a",
+        projection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "d".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
   });
 });

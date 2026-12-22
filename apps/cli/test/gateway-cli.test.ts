@@ -826,6 +826,9 @@ describe(
           alias: "cli-pinned",
           projection: {
             ...localProj,
+            generation: "2",
+            epoch: "2",
+            rosterDigest: "2".repeat(64),
             members: { "dev-cli": localProj.members["dev-cli"] },
           },
           credentialsDir: credsDir,

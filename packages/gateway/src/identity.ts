@@ -945,6 +945,35 @@ export async function writeLocalVerifiedProjection(options: {
       "REMOTE_IDENTITY_NOT_FOUND",
     );
   }
+  const prev = existing.localVerifiedProjection;
+  if (prev && prev.root === validated.root) {
+    const prevGen = BigInt(prev.generation);
+    const prevEpoch = BigInt(prev.epoch);
+    const nextGen = BigInt(validated.generation);
+    const nextEpoch = BigInt(validated.epoch);
+    if (nextGen < prevGen || nextEpoch < prevEpoch) {
+      throw new RemoteError(
+        `Refusing to downgrade persisted local verified projection (observed gen=${nextGen.toString()}/epoch=${nextEpoch.toString()} < persisted gen=${prevGen.toString()}/epoch=${prevEpoch.toString()}).`,
+        "REMOTE_ROSTER_ROLLBACK",
+      );
+    }
+    if (
+      nextGen === prevGen &&
+      (nextEpoch !== prevEpoch || validated.rosterDigest !== prev.rosterDigest)
+    ) {
+      throw new RemoteError(
+        `Refusing to overwrite diverged local verified projection at generation ${nextGen.toString()}.`,
+        "REMOTE_ROSTER_DIVERGENCE",
+      );
+    }
+    if (
+      nextGen === prevGen &&
+      nextEpoch === prevEpoch &&
+      validated.rosterDigest === prev.rosterDigest
+    ) {
+      return;
+    }
+  }
   const nextInstance: GatewayIdentityInstanceFile = {
     ...existing,
     localVerifiedProjection: validated,
@@ -959,7 +988,9 @@ export async function writeLocalVerifiedProjection(options: {
 /**
  * Atomically refresh `localVerifiedProjection` across all local Gateway identities
  * whose pinned `expectedRoot` matches `options.projection.root`.
- * Called by local Host (`L1Host` / `GatewayMembershipSource`) after verifying an L0 roster snapshot.
+ * Monotonic: never downgrades an existing higher `(generation, epoch)` projection
+ * (preserving the highest verified projection across same-root instances sharing a
+ * credentials directory) and rejects same-generation digest divergence.
  */
 export async function syncLocalVerifiedProjectionsForRoot(options: {
   readonly projection: LocalVerifiedProjection;
@@ -981,27 +1012,57 @@ export async function syncLocalVerifiedProjectionsForRoot(options: {
     }
     throw err;
   }
+  const nextGen = BigInt(validated.generation);
+  const nextEpoch = BigInt(validated.epoch);
   let updated = 0;
   for (const name of entries) {
     if (!ALIAS_RE.test(name)) continue;
     const aliasDir = join(rootDir, name);
+    let existing: GatewayIdentityInstanceFile | null;
     try {
       const st = await lstat(aliasDir);
       if (!st.isDirectory() || st.isSymbolicLink()) continue;
-      const existing = await readInstanceFile(aliasDir);
-      if (!existing || existing.expectedRoot !== validated.root) continue;
-      await writeLocalVerifiedProjection({
-        alias: name,
-        projection: validated,
-        ...(options.credentialsDir
-          ? { credentialsDir: options.credentialsDir }
-          : {}),
-        ...(options.env ? { env: options.env } : {}),
-      });
-      updated += 1;
+      existing = await readInstanceFile(aliasDir);
     } catch {
       // Skip malformed/unrelated credential entries without breaking Host L0 refresh.
+      continue;
     }
+    if (!existing || existing.expectedRoot !== validated.root) continue;
+    const prev = existing.localVerifiedProjection;
+    if (prev && prev.root === validated.root) {
+      const prevGen = BigInt(prev.generation);
+      const prevEpoch = BigInt(prev.epoch);
+      if (nextGen < prevGen || nextEpoch < prevEpoch) {
+        // Preserve highest projection across same-root instances; never downgrade.
+        continue;
+      }
+      if (
+        nextGen === prevGen &&
+        (nextEpoch !== prevEpoch ||
+          validated.rosterDigest !== prev.rosterDigest)
+      ) {
+        throw new RemoteError(
+          `Same-generation local projection divergence detected for alias "${name}" at generation ${nextGen.toString()}.`,
+          "REMOTE_ROSTER_DIVERGENCE",
+        );
+      }
+      if (
+        nextGen === prevGen &&
+        nextEpoch === prevEpoch &&
+        validated.rosterDigest === prev.rosterDigest
+      ) {
+        continue;
+      }
+    }
+    await writeLocalVerifiedProjection({
+      alias: name,
+      projection: validated,
+      ...(options.credentialsDir
+        ? { credentialsDir: options.credentialsDir }
+        : {}),
+      ...(options.env ? { env: options.env } : {}),
+    });
+    updated += 1;
   }
   return updated;
 }

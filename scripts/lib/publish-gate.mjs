@@ -721,6 +721,7 @@ function defaultGitRunner(cwd, ...args) {
     timeout: 15_000,
     maxBuffer: 1_048_576,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   }).trim();
 }
 
@@ -740,6 +741,7 @@ function defaultPackageManager(cwd, env, allowPathFallback, ...args) {
       maxBuffer: 1_048_576,
       stdio: ["ignore", "pipe", "pipe"],
       shell: process.platform === "win32",
+      windowsHide: true,
     }).trim();
   }
   const javascript = /\.[cm]?js$/i.test(cli);
@@ -753,6 +755,7 @@ function defaultPackageManager(cwd, env, allowPathFallback, ...args) {
       timeout: 15_000,
       maxBuffer: 1_048_576,
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     },
   ).trim();
 }

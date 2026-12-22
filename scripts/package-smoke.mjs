@@ -144,7 +144,7 @@ for (const name of names) {
     const result = spawnSync(
       process.execPath,
       [join("node_modules", name, entry), "--version"],
-      { encoding: "utf8", shell: false, timeout: 30_000 },
+      { encoding: "utf8", shell: false, timeout: 30_000, windowsHide: true },
     );
     if (result.error) throw result.error;
     assert.equal(result.status, 0, result.stderr);
@@ -166,7 +166,7 @@ for (const name of names) {
           skillCarPath,
           "--json",
         ],
-        { encoding: "utf8", shell: false, timeout: 30_000 },
+        { encoding: "utf8", shell: false, timeout: 30_000, windowsHide: true },
       );
       if (inspectRes.error) throw inspectRes.error;
       assert.equal(inspectRes.status, 0, inspectRes.stderr);
@@ -236,6 +236,7 @@ for (const name of names) {
             shell: false,
             timeout: 30_000,
             env: hubEnv,
+            windowsHide: true,
           },
         );
         if (initRes.error) throw initRes.error;
@@ -265,6 +266,7 @@ for (const name of names) {
             shell: false,
             stdio: ["ignore", "pipe", "pipe"],
             env: hubEnv,
+            windowsHide: true,
           },
         );
         const readyLine = await readFirstLine(child);

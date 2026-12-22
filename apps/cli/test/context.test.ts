@@ -44,11 +44,11 @@ const module = await import(${JSON.stringify(new URL(`../dist/${entry}.js`, impo
 ${entry === "context" ? "const client = module.createContext({send() {}, on() {}, off() {}}); client.close();" : ""}
 console.log('light-entry');
 `;
-    const result = await promisify(execFile)(process.execPath, [
-      "--input-type=module",
-      "-e",
-      source,
-    ]);
+    const result = await promisify(execFile)(
+      process.execPath,
+      ["--input-type=module", "-e", source],
+      { windowsHide: true },
+    );
     expect(result.stdout.trim()).toBe("light-entry");
   },
 );

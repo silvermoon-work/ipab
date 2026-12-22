@@ -50,12 +50,11 @@ registerHooks({resolve(specifier, context, next) {
 const { readContentConfiguration } = await import(${JSON.stringify(new URL("../dist/node.js", import.meta.url).href)});
 console.log(JSON.stringify(await readContentConfiguration({}, process.argv[1])));
 `;
-    const result = await promisify(execFile)(process.execPath, [
-      "--input-type=module",
-      "-e",
-      source,
-      config,
-    ]);
+    const result = await promisify(execFile)(
+      process.execPath,
+      ["--input-type=module", "-e", source, config],
+      { windowsHide: true },
+    );
     assert.equal(
       (JSON.parse(result.stdout) as { dataDir: string }).dataDir,
       directory,
@@ -351,7 +350,10 @@ await store.close();`;
           promisify(execFile)(
             process.execPath,
             ["--input-type=module", "--eval", child, directory, cid.toString()],
-            { cwd: fileURLToPath(new URL("..", import.meta.url)) },
+            {
+              cwd: fileURLToPath(new URL("..", import.meta.url)),
+              windowsHide: true,
+            },
           ),
         ),
       );

@@ -1479,6 +1479,7 @@ function tryLaunchDetachedWindowsDaemon(
     "while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim().Length -gt 0) { $envList.Add((& $dec $line)) } }",
     "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
     "$startup.ShowWindow = [uint16]0",
+    "$startup.CreateFlags = [uint32]8",
     "$startup.EnvironmentVariables = $envList.ToArray()",
     "$res = ([wmiclass]'Win32_Process').Create($cmd, $cwd, $startup)",
     "if ($res.ReturnValue -ne 0 -or -not $res.ProcessId) { exit 1 }",

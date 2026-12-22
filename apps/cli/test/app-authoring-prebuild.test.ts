@@ -485,7 +485,7 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
       const built = await promisify(execFile)(
         native ? runner : process.execPath,
         [...(native ? [] : [runner]), "run", "build"],
-        { cwd: project },
+        { cwd: project, windowsHide: true },
       );
       expect(result(built.stdout)).toMatchObject({
         kind: "content-bundle",

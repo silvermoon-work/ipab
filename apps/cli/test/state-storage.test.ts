@@ -592,13 +592,11 @@ describe(
           });
         }
       `;
-      const writerChild = promisify(execFile)(process.execPath, [
-        "--input-type=module",
-        "-e",
-        writerScript,
-        dir,
-        hubOwner,
-      ]);
+      const writerChild = promisify(execFile)(
+        process.execPath,
+        ["--input-type=module", "-e", writerScript, dir, hubOwner],
+        { windowsHide: true },
+      );
       pendingChildren = writerChild.catch(() => {});
       const cliReads = Promise.all([
         invoke(["config", "get", "--json"]),
@@ -663,13 +661,17 @@ describe(
     `;
         const children = Promise.allSettled(
           [1, 2, 3, 4].map((i) =>
-            promisify(execFile)(process.execPath, [
-              "--input-type=module",
-              "-e",
-              source,
-              dir,
-              i === 4 ? "with-key" : "no-key",
-            ]),
+            promisify(execFile)(
+              process.execPath,
+              [
+                "--input-type=module",
+                "-e",
+                source,
+                dir,
+                i === 4 ? "with-key" : "no-key",
+              ],
+              { windowsHide: true },
+            ),
           ),
         );
         pendingChildren = children;

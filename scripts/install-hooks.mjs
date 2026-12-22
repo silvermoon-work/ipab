@@ -13,6 +13,7 @@ function createGitRunner(cwd) {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     }).trim();
 }
 

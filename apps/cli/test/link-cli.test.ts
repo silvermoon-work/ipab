@@ -42,7 +42,7 @@ describe("link-cli package manager invocation", { tags: ["mock"] }, () => {
           "--config.pm-on-fail=ignore",
           ...args,
         ],
-        { cwd: root, stdio: "inherit", shell: false },
+        { cwd: root, stdio: "inherit", shell: false, windowsHide: true },
       ]),
     );
   });

@@ -662,7 +662,7 @@ describe("process-memory live OS probe (TC-02)", { tags: ["unit"] }, () => {
   it("samples a real child + grandchild Node process tree on the host OS", async () => {
     const script = [
       "const { spawn } = require('node:child_process');",
-      "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' });",
+      "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });",
       "console.log(String(child.pid));",
       "setInterval(() => {}, 60000);",
     ].join(" ");

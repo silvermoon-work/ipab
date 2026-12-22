@@ -55,6 +55,7 @@ function git(cwd, ...args) {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   }).trim();
 }
 
@@ -1138,6 +1139,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
     const helpRes = spawnSync(process.execPath, [GATE_SCRIPT, "--help"], {
       encoding: "utf8",
       shell: false,
+      windowsHide: true,
     });
     assert.equal(helpRes.status, 0, helpRes.stderr);
     assert.match(helpRes.stdout, /release-branch-only npm publish gate/i);

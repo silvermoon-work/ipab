@@ -1329,6 +1329,8 @@ describe(
         const daemonExits: Promise<void>[] = [];
         const spawnChild = spawn;
         vi.spyOn(childProcess, "spawn").mockImplementation((...args) => {
+          const forwardedOptions = Array.isArray(args[1]) ? args[2] : args[1];
+          expect(forwardedOptions).toMatchObject({ windowsHide: true });
           const child = spawnChild(...args);
           if (Array.isArray(args[1]) && args[1].includes(dState)) {
             daemonExits.push(

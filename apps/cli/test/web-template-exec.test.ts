@@ -100,7 +100,7 @@ async function runPnpmScript(
   return execFileAsync(
     native ? runner : process.execPath,
     [...(native ? [] : [runner]), "run", script],
-    { cwd },
+    { cwd, windowsHide: true },
   );
 }
 

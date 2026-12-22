@@ -129,6 +129,7 @@ test(
         encoding: "utf8",
         timeout: 10_000,
         cwd: new URL("..", import.meta.url),
+        windowsHide: true,
       },
     );
     assert.ifError(result.error);

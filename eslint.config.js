@@ -1,6 +1,7 @@
 import eslint from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
+import { windowsHidePlugin } from "./scripts/lib/windows-hide-eslint-rule.mjs";
 
 export default tseslint.config(
   {
@@ -14,6 +15,14 @@ export default tseslint.config(
     ],
   },
   eslint.configs.recommended,
+  {
+    plugins: {
+      ipab: windowsHidePlugin,
+    },
+    rules: {
+      "ipab/require-windows-hide": "error",
+    },
+  },
   ...tseslint.configs.recommendedTypeChecked.map((config) => ({
     ...config,
     files: ["**/*.{ts,tsx}"],

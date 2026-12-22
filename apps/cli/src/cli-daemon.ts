@@ -1005,6 +1005,7 @@ export async function runPreparedApp(
         serialization: "advanced",
         shell: false,
         detached: process.platform !== "win32",
+        windowsHide: true,
       },
     );
     spawned = true;

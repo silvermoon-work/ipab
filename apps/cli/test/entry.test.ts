@@ -19,9 +19,11 @@ describe("executable entry contracts", () => {
       try {
         const command = join(work.root, "ipab");
         await symlink(resolve("dist", "main.js"), command);
-        const { stdout, stderr } = await promisify(execFile)(command, [
-          "--help",
-        ]);
+        const { stdout, stderr } = await promisify(execFile)(
+          command,
+          ["--help"],
+          { windowsHide: true },
+        );
         expect(stdout).toContain("ipab");
         expect(stderr).toMatch(
           /^(?:\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n)?$/,

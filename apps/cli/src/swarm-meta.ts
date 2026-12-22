@@ -1,9 +1,12 @@
 import { encodeSchema, type BundleType } from "@ipab/bundle";
+import { LOCAL_SWARM_URL } from "./config.js";
 import { HostError, object } from "./errors.js";
 import { relativePath } from "./space-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
   SWARM_ROOT_SCHEMA_CID,
+  parseSwarmRootState,
+  type SwarmRootState,
 } from "@ipab/bundle/swarm-state";
 export {
   DEFAULT_SWARM_APP_PATH,
@@ -18,6 +21,31 @@ export {
   type SwarmRootState,
   type ResolvedSwarmRootPaths,
 } from "@ipab/bundle/swarm-state";
+
+export const LEGACY_01X_SWARM_ROOT_SCHEMA_CID =
+  "bafyreielwawavn7vvtydljlsaxgjgcov2vtyzb6hcoagaflv4icpyw5qiq";
+
+export const legacy01xSwarmRootType: BundleType = {
+  contentType: "application/json",
+  schema: {
+    type: "object",
+    required: [
+      "configUrl",
+      "appPath",
+      "bindingPath",
+      "skillPath",
+      "templatePath",
+    ],
+    properties: {
+      configUrl: { type: "string", minLength: 1 },
+      appPath: { type: "string", minLength: 1, maxLength: 196 },
+      bindingPath: { type: "string", minLength: 1, maxLength: 196 },
+      skillPath: { type: "string", minLength: 1, maxLength: 196 },
+      templatePath: { type: "string", minLength: 1, maxLength: 196 },
+    },
+    additionalProperties: false,
+  },
+};
 
 export const legacySwarmMetaType: BundleType = {
   contentType: "application/json",
@@ -55,7 +83,37 @@ export interface SwarmMeta {
   skillPath?: string;
 }
 export function isSwarmRootSchema(cid: string): boolean {
-  return cid === SWARM_ROOT_SCHEMA_CID;
+  return (
+    cid === SWARM_ROOT_SCHEMA_CID || cid === LEGACY_01X_SWARM_ROOT_SCHEMA_CID
+  );
+}
+
+export function parseLocalSwarmRootState(
+  schemaCid: string,
+  value: unknown,
+): SwarmRootState {
+  if (schemaCid === SWARM_ROOT_SCHEMA_CID) {
+    return parseSwarmRootState(value);
+  }
+  if (schemaCid === LEGACY_01X_SWARM_ROOT_SCHEMA_CID) {
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      Object.hasOwn(value, "configUrl")
+    ) {
+      const { configUrl, ...rest } = value as Record<string, unknown>;
+      if (configUrl === LOCAL_SWARM_URL) {
+        return parseSwarmRootState(rest);
+      }
+    }
+    throw new HostError(
+      "Legacy 0.1.x local Swarm root requires the exact local placeholder configUrl.",
+    );
+  }
+  throw new HostError(
+    "Swarm UnixFS root does not match the exact Swarm root schema.",
+  );
 }
 const allowedMetaKeys = new Set([
   "appPath",

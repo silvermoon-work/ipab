@@ -29,6 +29,8 @@ const ports = vi.hoisted(() => ({
   identity: vi.fn(),
   verify: vi.fn(),
   prepare: vi.fn(),
+  diagnose: vi.fn<typeof StateStorage.diagnoseStateStorageForDoctor>(),
+  tighten: vi.fn<typeof StateStorage.tightenStateStoragePermissions>(),
   inspectSkill: vi.fn<typeof BundledSkills.inspectBundledSkills>(),
   installSkill: vi.fn<typeof BundledSkills.installBundledSkills>(),
 }));
@@ -36,16 +38,37 @@ vi.mock("../src/identity.js", async (original) => ({
   ...(await original<typeof Identities>()),
   accountIdentity: ports.identity,
 }));
-vi.mock("../src/state-storage.js", async (original) => ({
-  ...(await original<typeof StateStorage>()),
-  verifyStateStorage: ports.verify,
-  verifyStateStorageForDoctor: (directory: string, env?: NodeJS.ProcessEnv) => {
-    ports.verify(directory, env);
-    return "marked" as const;
-  },
-  prepareStateStorage: ports.prepare,
-  openStateStorage: ports.prepare,
-}));
+vi.mock("../src/state-storage.js", async (original) => {
+  const actual = await original<typeof StateStorage>();
+  return {
+    ...actual,
+    verifyStateStorage: ports.verify,
+    verifyStateStorageForDoctor: (
+      directory: string,
+      env?: NodeJS.ProcessEnv,
+    ) => {
+      ports.verify(directory, env);
+      return "marked" as const;
+    },
+    diagnoseStateStorageForDoctor: (
+      directory: string,
+      env?: NodeJS.ProcessEnv,
+    ) =>
+      ports.diagnose.getMockImplementation()
+        ? ports.diagnose(directory, env)
+        : actual.diagnoseStateStorageForDoctor(directory, env),
+    tightenStateStoragePermissions: (
+      directory: string,
+      plan: readonly StateStorage.PosixPermissionTightenItem[],
+      env?: NodeJS.ProcessEnv,
+    ) =>
+      ports.tighten.getMockImplementation()
+        ? ports.tighten(directory, plan, env)
+        : actual.tightenStateStoragePermissions(directory, plan, env),
+    prepareStateStorage: ports.prepare,
+    openStateStorage: ports.prepare,
+  };
+});
 vi.mock("@ipab/hub-protocol/node/protected-files", async (original) => ({
   ...(await original<typeof Protection>()),
   requireAccountOnlyMany: () => Promise.resolve(),
@@ -1420,5 +1443,164 @@ describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
     expect(
       cleanReport.checks.find((c) => c.id === "console-diagnostics")?.status,
     ).toBe("ok");
+  });
+
+  it("enforces explicit confirmation for POSIX state permission tightening without mixing skill/identity repairs (GA-01X)", async () => {
+    await mkdir(state, { recursive: true });
+    await writeFile(join(state, ".ipab-state-v1"), "");
+    await writeFile(join(state, "state.sqlite"), "");
+    const items: StateStorage.PosixPermissionTightenItem[] = [
+      {
+        name: "console-diagnostics.sqlite",
+        path: join(state, "console-diagnostics.sqlite"),
+        directory: false,
+        currentMode: 0o644,
+        targetMode: 0o600,
+        dev: 1,
+        ino: 11,
+      },
+      {
+        name: "hub-cache",
+        path: join(state, "hub-cache"),
+        directory: true,
+        currentMode: 0o775,
+        targetMode: 0o700,
+        dev: 1,
+        ino: 12,
+      },
+      {
+        name: "hub-swarms.json",
+        path: join(state, "hub-swarms.json"),
+        directory: false,
+        currentMode: 0o664,
+        targetMode: 0o600,
+        dev: 1,
+        ino: 13,
+      },
+    ];
+    let tightened = false;
+    const { HostError } = await import("../src/host-error.js");
+    ports.verify.mockImplementation(() => {
+      if (!tightened) {
+        throw new HostError("unsafe", 1, "UNSAFE_STATE_STORAGE");
+      }
+    });
+    ports.diagnose.mockImplementation(() =>
+      tightened
+        ? { kind: "ok", storageKind: "marked" }
+        : {
+            kind: "posix-permissions",
+            root: state,
+            marked: true,
+            items,
+            message:
+              "State storage has overly permissive POSIX permissions: console-diagnostics.sqlite (0644 -> 0600), hub-cache/ (0775 -> 0700), hub-swarms.json (0664 -> 0600). Tightening permissions does not undo prior exposure.",
+            guidance: "Run ipab doctor --fix to tighten these permissions.",
+          },
+    );
+    // Also mark bundled skill as missing/repairable to prove it is NOT mixed into chmod plan.
+    ports.inspectSkill.mockResolvedValue({
+      status: "missing",
+      repairable: true,
+      message: "Bundled IPAB Skill is missing.",
+      guidance: "Run ipab doctor --fix.",
+    });
+    ports.tighten.mockImplementation((_dir, plan) => {
+      tightened = true;
+      return plan.map((item) => ({ item, status: "completed" as const }));
+    });
+
+    // 1. Read-only doctor reports invalid + repairable with zero mutations.
+    const readOnly = await doctorDevice(
+      state,
+      { HOME: home },
+      { tty: false, confirm },
+    );
+    expect(readOnly.ready).toBe(false);
+    expect(readOnly.checks.find((c) => c.id === "state")).toMatchObject({
+      status: "invalid",
+      repairable: true,
+    });
+    expect(ports.tighten).not.toHaveBeenCalled();
+
+    // 2. Non-TTY --fix without --yes skips all items with zero mutations.
+    const noTty = await doctorDevice(
+      state,
+      { HOME: home },
+      { fix: true, tty: false, confirm },
+    );
+    expect(noTty.ready).toBe(false);
+    expect(noTty.repairs).toHaveLength(3);
+    expect(noTty.repairs.every((r) => r.status === "skipped")).toBe(true);
+    expect(ports.tighten).not.toHaveBeenCalled();
+    expect(ports.installSkill).not.toHaveBeenCalled();
+
+    // 3. TTY refusal skips all items with zero mutations and does not mention skill install.
+    confirm.mockResolvedValueOnce(false);
+    const refused = await doctorDevice(
+      state,
+      { HOME: home },
+      { fix: true, tty: true, confirm },
+    );
+    expect(refused.ready).toBe(false);
+    expect(refused.repairs.every((r) => r.status === "skipped")).toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    const promptText = confirm.mock.calls[0]![0];
+    expect(promptText).toContain("0644 -> 0600");
+    expect(promptText).toContain("0775 -> 0700");
+    expect(promptText).toContain("0664 -> 0600");
+    expect(promptText).toContain("does not undo prior exposure");
+    expect(promptText).not.toContain("Skill");
+    expect(ports.tighten).not.toHaveBeenCalled();
+
+    // 4. Partial failure returns ready:false and per-item failure status.
+    ports.tighten.mockImplementationOnce((_dir, plan) => [
+      { item: plan[0]!, status: "completed" },
+      { item: plan[1]!, status: "failed", error: "identity changed" },
+      { item: plan[2]!, status: "completed" },
+    ]);
+    confirm.mockResolvedValueOnce(true);
+    const partial = await doctorDevice(
+      state,
+      { HOME: home },
+      { fix: true, tty: true, confirm, diagnostic },
+    );
+    expect(partial.ready).toBe(false);
+    expect(partial.repairs.map((r) => r.status)).toEqual([
+      "completed",
+      "failed",
+      "completed",
+    ]);
+
+    // 5. Explicit TTY confirmation tightens all items and does not call installSkill/prepareStateStorage.
+    confirm.mockResolvedValueOnce(true);
+    const fixed = await doctorDevice(
+      state,
+      { HOME: home },
+      { fix: true, tty: true, confirm },
+    );
+    expect(fixed.ready).toBe(true);
+    expect(fixed.checks.find((c) => c.id === "state")?.status).toBe("ok");
+    expect(fixed.repairs.every((r) => r.status === "completed")).toBe(true);
+    expect(ports.prepare).not.toHaveBeenCalled();
+    expect(ports.installSkill).not.toHaveBeenCalled();
+
+    // 6. Second run after tightening has no state permission repairs left.
+    ports.inspectSkill.mockResolvedValue({
+      status: "ok",
+      repairable: false,
+      message: "Bundled IPAB Skill is up to date.",
+      guidance: "",
+    });
+    await mkdir(join(home, ".ipab", "identity"), { recursive: true });
+    confirm.mockClear();
+    const second = await doctorDevice(
+      state,
+      { HOME: home },
+      { fix: true, yes: true, tty: false, confirm },
+    );
+    expect(second.ready).toBe(true);
+    expect(second.repairs).toEqual([]);
+    expect(confirm).not.toHaveBeenCalled();
   });
 });

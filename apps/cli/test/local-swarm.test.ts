@@ -39,14 +39,26 @@ import {
 import { doctorDevice } from "../src/doctor.js";
 import {
   LOCAL_SWARM_HOLD_OWNER,
+  collectLocalSwarmRetentionRoots,
   inspectSwarmStatus,
   localSwarmHoldOwner,
+  readSnapshot,
   searchNames,
   swarmHeader,
   syncSwarmTemplates,
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
+import {
+  LEGACY_01X_SWARM_ROOT_SCHEMA_CID,
+  legacy01xSwarmRootType,
+  legacySwarmMetaType,
+} from "../src/swarm-meta.js";
+import { openBundle } from "@ipab/bundle";
+import { CID } from "multiformats/cid";
+import { stringify as stringifyYaml } from "yaml";
+import { valueCid } from "../src/local-head.js";
+import { applyUnixfsMutations } from "../src/unixfs-tree.js";
 import { removeSwarmFsPath, setSwarmFsPath } from "../src/swarm-fs.js";
 import * as templateSources from "../src/template-source.js";
 import * as skillSources from "../src/skill-source.js";
@@ -1178,6 +1190,196 @@ describe(
         reopenedState.close();
         await reopenedStore.close();
       }
+    }, 30000);
+
+    it("reads, lists, retains, and writes a real 0.1.0 5-field local Swarm root offline while preserving legacy root format and rejecting non-local variants (GA-01X)", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+        throw new Error("Network must not be called for local Swarm");
+      });
+
+      const buildRootBundle = async (
+        type: BundleType,
+        entry: Record<string, unknown>,
+      ): Promise<string> => {
+        const encoded = await encodeBundleCar(
+          memoryTree(
+            new Map([
+              [
+                ".bundle.yaml",
+                new TextEncoder().encode(
+                  stringifyYaml({
+                    title: "IPAB Data",
+                    entry: "entry.json",
+                    type: ".bundle-type.yaml",
+                  }),
+                ),
+              ],
+              [
+                ".bundle-type.yaml",
+                new TextEncoder().encode(stringifyYaml(type)),
+              ],
+              [
+                "entry.json",
+                new TextEncoder().encode(`${JSON.stringify(entry)}\n`),
+              ],
+            ]),
+          ),
+        );
+        try {
+          const iter = await CarBlockIterator.fromIterable(
+            streamChunks(encoded.stream),
+          );
+          for await (const block of iter) {
+            await work.store.put(block.cid, block.bytes);
+          }
+          return encoded.cid.toString();
+        } finally {
+          await encoded.close();
+        }
+      };
+
+      const note = await content(work.store, "legacy-010-note", {
+        title: "Legacy 0.1.0 Note",
+        description: "Created on 0.1.0 local Swarm",
+      });
+      const legacyEmptyRoot = await buildRootBundle(legacy01xSwarmRootType, {
+        configUrl: LOCAL_SWARM_URL,
+        appPath: "custom/apps",
+        bindingPath: "custom/bindings",
+        skillPath: "custom/skills",
+        templatePath: "custom/templates",
+      });
+      const mutated = await applyUnixfsMutations(
+        work.store,
+        CID.parse(legacyEmptyRoot),
+        [
+          {
+            op: "set",
+            path: "notes/from-010",
+            targetCid: CID.parse(note.root),
+          },
+          {
+            op: "set",
+            path: "custom/apps/console",
+            targetCid: CID.parse(note.root),
+          },
+        ],
+      );
+      const legacyHeadCid = mutated.newRootCid.toV1().toString();
+      const legacyValCid = await valueCid({ root: legacyHeadCid });
+      const legacyStateDir = join(work.root, "legacy-010-state");
+      const legacyState = new State(legacyStateDir, env);
+      try {
+        const now = new Date().toISOString();
+        legacyState.initLocalSwarmHead({
+          headCid: legacyHeadCid,
+          valueCid: legacyValCid,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const holdOwner = localSwarmHoldOwner(legacyStateDir);
+        const roots = await collectLocalSwarmRetentionRoots(
+          work.store,
+          legacyHeadCid,
+        );
+        expect(roots).toContain(legacyHeadCid);
+        await work.store.retain(holdOwner, roots);
+        await work.store.confirmRetained(holdOwner, roots);
+        await work.store.gc();
+        await expect(work.store.block.get(note.root)).resolves.toBeInstanceOf(
+          Uint8Array,
+        );
+
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: legacyStateDir,
+          state: legacyState,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        // 1. Read & status work offline and preserve custom paths.
+        const header = await swarmHeader(ctx, LOCAL_SWARM_URL);
+        expect(header.head.root).toBe(legacyHeadCid);
+        expect(header.snapshot.stateBundle?.meta).toMatchObject({
+          appPath: "custom/apps",
+          bindingPath: "custom/bindings",
+          skillPath: "custom/skills",
+          templatePath: "custom/templates",
+        });
+        const status = await inspectSwarmStatus(ctx, LOCAL_SWARM_URL);
+        expect(status.local.names).toBe(2);
+        expect(status.local.apps).toBe(1);
+
+        // 2. Ordinary write succeeds and preserves the 0.1.x 5-field root format.
+        const added = await content(work.store, "written-on-020", {
+          title: "Written on 0.2.0",
+          description: "Ordinary write over 0.1.0 root",
+        });
+        await setSwarmFsPath(
+          ctx,
+          LOCAL_SWARM_URL,
+          "notes/from-020",
+          added.root,
+        );
+        const newHeadCid = legacyState.localSwarmHead()!.headCid;
+        expect(newHeadCid).not.toBe(legacyHeadCid);
+
+        const reopenedRoot = await openBundle(CID.parse(newHeadCid), {
+          shallow: true,
+          resolveCid: (k) => work.store.block.get(k.toString()),
+        });
+        expect(reopenedRoot.schemaKey).toBe(LEGACY_01X_SWARM_ROOT_SCHEMA_CID);
+        const entryRaw = JSON.parse(
+          new TextDecoder().decode(
+            await (async () => {
+              const chunks: Uint8Array[] = [];
+              for await (const c of await reopenedRoot.readFile("entry.json"))
+                chunks.push(c);
+              return Buffer.concat(chunks);
+            })(),
+          ),
+        ) as Record<string, unknown>;
+        expect(entryRaw.configUrl).toBe(LOCAL_SWARM_URL);
+        expect(entryRaw.appPath).toBe("custom/apps");
+
+        // 3. Reject non-local configUrl on 0.1.x schema and reject older root missing skillPath.
+        const nonLocalRoot = await buildRootBundle(legacy01xSwarmRootType, {
+          configUrl:
+            "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
+          appPath: "ipab/apps",
+          bindingPath: "ipab/bindings",
+          skillPath: "ipab/skills",
+          templatePath: "ipab/templates",
+        });
+        await expect(readSnapshot(work.store, nonLocalRoot)).rejects.toThrow(
+          /placeholder configUrl/i,
+        );
+
+        const missingSkillRoot = await buildRootBundle(legacySwarmMetaType, {
+          templatePath: "ipab/templates",
+          registryPath: "ipab/bindings",
+        });
+        await expect(
+          readSnapshot(work.store, missingSkillRoot),
+        ).rejects.toThrow(/exact Swarm root schema/i);
+      } finally {
+        legacyState.close();
+      }
+
+      // 4. Read-only doctor succeeds on the 0.1.0 local Swarm root and finds custom appPath/console.
+      const docReport = await doctorDevice(legacyStateDir, env, {
+        tty: false,
+        confirm: () => Promise.resolve(false),
+        fetch: () => Promise.reject(new Error("offline")),
+      });
+      expect(docReport.checks.find((c) => c.id === "local-swarm")?.status).toBe(
+        "ok",
+      );
+      expect(
+        docReport.checks.find((c) => c.id === "system-console")?.message,
+      ).toContain(note.root);
+      expect(fetchSpy).not.toHaveBeenCalled();
     }, 30000);
 
     it("ARCH-007: DaemonService.getStore() enforces cross-process mutex.sqlite coordination by default", async () => {

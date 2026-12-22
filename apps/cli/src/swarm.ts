@@ -129,6 +129,7 @@ import {
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
+  parseLocalSwarmRootState,
   parseSwarmMeta,
   resolveSwarmRootPaths,
   swarmMetaType,
@@ -1292,7 +1293,7 @@ async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
       await bytes(await bundle.readFile(bundle.manifest.entry), 1024 * 1024),
     ),
   );
-  const value = parseSwarmRootState(raw);
+  const value = parseLocalSwarmRootState(bundle.schemaKey, raw);
   const paths = resolveSwarmRootPaths(value);
   const meta = parseSwarmMeta(paths);
   return {

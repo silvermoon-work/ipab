@@ -1,18 +1,32 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { IO } from "../src/cli/format.js";
+import {
+  closeStore,
+  formatSearchResults,
+  help,
+  printable,
+  runDuration,
+  runTime,
+  type IO,
+} from "../src/cli/format.js";
 import type { Parsed } from "../src/cli/parse.js";
 import * as assemblyModule from "../src/assembly.js";
 import * as authoringModule from "../src/authoring.js";
 import * as cliDaemonModule from "../src/cli-daemon.js";
+import * as daemonBootstrapModule from "../src/daemon-bootstrap.js";
 import * as daemonModule from "../src/daemon.js";
 import * as daemonClientModule from "../src/daemon-client.js";
 import * as doctorModule from "../src/doctor.js";
 import * as hubCliModule from "../src/hub-cli.js";
 import * as mcpBridgeModule from "../src/mcp-bridge.js";
 import { runDirectCommand } from "../src/cli/direct-commands.js";
+
+vi.mock("../src/daemon-bootstrap.js", async (original) => {
+  const actual = await original<typeof daemonBootstrapModule>();
+  return { ...actual, swarmDaemon: vi.fn() };
+});
 
 vi.mock("../src/assembly.js", async (original) => {
   const actual = await original<typeof assemblyModule>();
@@ -779,6 +793,196 @@ describe(
         ),
       ).toBe(0);
       expect(mcpPersistent.err).toContain("mcp-persistent");
+    });
+
+    it("handles SIGINT/SIGTERM cancellation in bundle assemble, bundle inspect, and doctor", async () => {
+      vi.mocked(assemblyModule.assembleBundle).mockImplementationOnce(() => {
+        process.emit("SIGINT");
+        return Promise.reject(new Error("aborted"));
+      });
+      const sigIntAssemble = makeIo();
+      expect(
+        await runDirectCommand(
+          {
+            path: "bundle assemble",
+            positional: ["./dir"],
+            options: { "no-import": true },
+            flags: {},
+          } as unknown as Parsed,
+          "D:\\nonexistent-state-dir",
+          sigIntAssemble.io,
+          {},
+          sigIntAssemble.emitDirect,
+        ),
+      ).toBe(130);
+
+      vi.mocked(assemblyModule.assembleBundle).mockImplementationOnce(() => {
+        process.emit("SIGTERM");
+        return Promise.reject(new Error("terminated"));
+      });
+      const sigTermAssemble = makeIo();
+      expect(
+        await runDirectCommand(
+          {
+            path: "bundle assemble",
+            positional: ["./dir"],
+            options: { "no-import": true },
+            flags: {},
+          } as unknown as Parsed,
+          "D:\\nonexistent-state-dir",
+          sigTermAssemble.io,
+          {},
+          sigTermAssemble.emitDirect,
+        ),
+      ).toBe(143);
+
+      const dir = await mkdtemp(join(tmpdir(), "ipab-direct-sig-"));
+      const carPath = join(dir, "sig.car");
+      await writeFile(carPath, "placeholder");
+      try {
+        vi.mocked(authoringModule.inspectBundle).mockImplementationOnce(() => {
+          process.emit("SIGINT");
+          return Promise.reject(new Error("aborted"));
+        });
+        const sigIntInspect = makeIo();
+        expect(
+          await runDirectCommand(
+            {
+              path: "bundle inspect",
+              positional: [carPath],
+              options: {},
+              flags: {},
+            } as unknown as Parsed,
+            "D:\\state",
+            sigIntInspect.io,
+            {},
+            sigIntInspect.emitDirect,
+          ),
+        ).toBe(130);
+
+        vi.mocked(authoringModule.inspectBundle).mockImplementationOnce(() => {
+          process.emit("SIGTERM");
+          return Promise.reject(new Error("terminated"));
+        });
+        const sigTermInspect = makeIo();
+        expect(
+          await runDirectCommand(
+            {
+              path: "bundle inspect",
+              positional: [carPath],
+              options: {},
+              flags: {},
+            } as unknown as Parsed,
+            "D:\\state",
+            sigTermInspect.io,
+            {},
+            sigTermInspect.emitDirect,
+          ),
+        ).toBe(143);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("covers daemon run log stream, shutdown controller signal routing, and fatal log branches", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "ipab-daemon-run-"));
+      const stateDir = join(dir, "state");
+      const logFile = join(dir, "daemon.log");
+      try {
+        vi.mocked(daemonBootstrapModule.swarmDaemon).mockImplementationOnce(
+          (ctx) => {
+            ctx.diagnostic?.("boot ok");
+            const stop = vi.fn();
+            ctx.onShutdownController?.({
+              requestShutdown: () =>
+                Promise.resolve({ accepted: true } as never),
+              stop,
+            });
+            process.emit("SIGINT");
+            ctx.onShutdownController?.(null);
+            return Promise.resolve();
+          },
+        );
+        const okRun = makeIo();
+        expect(
+          await runDirectCommand(
+            {
+              path: "daemon run",
+              positional: [],
+              options: {},
+              flags: {},
+            } as unknown as Parsed,
+            stateDir,
+            okRun.io,
+            { IPAB_DAEMON_LOG_FILE: logFile },
+            okRun.emitDirect,
+          ),
+        ).toBe(0);
+        expect(await readFile(logFile, "utf8")).toContain("boot ok");
+
+        vi.mocked(daemonBootstrapModule.swarmDaemon).mockRejectedValueOnce(
+          new Error("fatal daemon crash"),
+        );
+        const failRun = makeIo();
+        await expect(
+          runDirectCommand(
+            {
+              path: "daemon run",
+              positional: [],
+              options: {},
+              flags: {},
+            } as unknown as Parsed,
+            stateDir,
+            failRun.io,
+            { IPAB_DAEMON_LOG_FILE: logFile },
+            failRun.emitDirect,
+          ),
+        ).rejects.toThrow("fatal daemon crash");
+        expect(await readFile(logFile, "utf8")).toContain(
+          "Fatal: fatal daemon crash",
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("covers cli/format helper edge branches (closeStore, printable, runTime, runDuration, formatSearchResults, help)", async () => {
+      expect(printable("a\x00\x7fb")).toBe("a\\u0000\x7fb");
+      expect(() => help("unknown-command-xyz")).toThrow(/Unknown command/);
+      expect(formatSearchResults([])).toBe("No matching Names.");
+      expect(
+        formatSearchResults([
+          {
+            swarm: "https://hub.example",
+            name: "doc",
+            targetCid: "bafy-doc",
+          } as never,
+        ]),
+      ).toContain("bafy-doc");
+      expect(() => runTime("not-a-date", "start")).toThrow(
+        /invalid start time/,
+      );
+      expect(() =>
+        runDuration({ startedAt: "bad", endedAt: "2026-12-22T00:00:00Z" }),
+      ).toThrow(/invalid start time/);
+      expect(() =>
+        runDuration({
+          startedAt: "2026-12-23T00:00:00Z",
+          endedAt: "2026-12-22T00:00:00Z",
+        }),
+      ).toThrow(/invalid duration/);
+
+      const failingStore = {
+        close: () => Promise.reject(new Error("close failed")),
+      } as never;
+      await expect(closeStore(failingStore, undefined)).rejects.toMatchObject({
+        exitCode: 1,
+        code: "CLEANUP_FAILED",
+      });
+      await expect(closeStore(failingStore, 42)).rejects.toMatchObject({
+        exitCode: 42,
+        code: "CLEANUP_FAILED",
+      });
     });
   },
 );

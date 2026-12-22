@@ -8,6 +8,30 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-22
+
+### Added
+
+- Add `ipab/require-windows-hide` ESLint guard to enforce `windowsHide: true` on
+  child process spawns across the repository (`BUG-036`, #46).
+- Add compatibility for released `0.1.x` local Swarm roots, marker-gated POSIX
+  permission tightening in `ipab doctor --fix`, and Windows quarantine
+  remediation guidance (`GA-01X`, #54).
+
+### Changed
+
+- Freeze all seven core packages and four template CLI defaults at `0.2.0-rc.2`,
+  retaining the independently published SDK version mapping.
+
+### Fixed
+
+- Eliminate child console window flashing on Windows by enforcing
+  `windowsHide: true` across spawned subprocesses (`BUG-036`, #46).
+- Remove the unsound `checkpointSeq` WAL history bound so multi-generation
+  recycled SQLite WAL files validate reliably (`BUG-037`, #49).
+- Normalize released `0.1.x` five-field Hub root metadata during remote Hub
+  compatibility reads (`BUG-038`, #53).
+
 ## [0.2.0-rc.1] - 2026-12-22
 
 ### Breaking Changes

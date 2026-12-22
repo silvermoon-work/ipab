@@ -1,6 +1,6 @@
 {
   "name": "@ipab/app-protocol",
-  "version": "0.2.0-rc.1",
+  "version": "0.2.0-rc.2",
   "private": false,
   "description": "Authoritative IPAB application ABI types, IPC frames, errors and validation.",
   "keywords": [

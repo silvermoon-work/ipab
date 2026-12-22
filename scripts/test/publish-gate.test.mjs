@@ -1377,7 +1377,7 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
 
       for (const [jobId, expectedOs] of [
         ["native-windows", "windows-latest"],
-        ["native-macos", "macos-latest"],
+        ["native-macos", "macos-15-intel"],
       ]) {
         const job = rvJobs[jobId];
         assert.equal(

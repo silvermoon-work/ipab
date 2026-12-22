@@ -246,12 +246,27 @@ async function createPrivateStateDir(stateDir) {
     "$sec.AddAccessRule($rule)",
     "[void][System.IO.Directory]::CreateDirectory($env:IPAB_SCENARIO_STATE_DIR, $sec)",
   ].join("\n");
-  await execFileAsync(
+  const systemRoot =
+    process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
+  const powershellExe = path.join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
     "powershell.exe",
+  );
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toLowerCase() === "psmodulepath") continue;
+    if (value !== undefined) env[key] = value;
+  }
+  env.IPAB_SCENARIO_STATE_DIR = stateDir;
+  await execFileAsync(
+    powershellExe,
     ["-NoProfile", "-NonInteractive", "-Command", psScript],
     {
       windowsHide: true,
-      env: { ...process.env, IPAB_SCENARIO_STATE_DIR: stateDir },
+      env,
     },
   );
 }

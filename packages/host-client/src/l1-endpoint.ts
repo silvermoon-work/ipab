@@ -125,6 +125,7 @@ function queryWindowsUserSidFast(): string | null {
       ["/user", "/fo", "csv", "/nh"],
       {
         encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       },
     );
@@ -144,6 +145,7 @@ export function resolveWindowsDriveVolumeFast(
   ) =>
     execFileSync(file, args, {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     }),
 ): string | null {
@@ -196,6 +198,7 @@ function queryWindowsCanonicalAndSidViaPowerShell(stateDir: string): {
     ["-NoProfile", "-NonInteractive", "-Command", psScript],
     {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       env: { ...buildWindowsPowerShellEnv(), IPAB_STATE_DIR_INPUT: stateDir },
     },
@@ -315,6 +318,35 @@ export function deriveL1UnixEndpoint(
     );
   }
   return sockPath;
+}
+
+/**
+ * Pure deterministic Windows Named Pipe endpoint derivation for L0 kernel.
+ * Format: `\\.\pipe\ipab-<sidHash>-<stateHash>`, matching `ipab-kernel` ABI §2.1.
+ */
+export function deriveKernelWindowsEndpoint(
+  canonicalDir: string,
+  userSid: string,
+): string {
+  const stateHash = computeStateHash(canonicalDir);
+  const sidHash = computeSidHash(userSid);
+  return `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`;
+}
+
+/**
+ * Derive the deterministic L0 kernel Windows Named Pipe endpoint for an existing `stateDir`
+ * without invoking PowerShell `Add-Type` / `csc.exe` compilation.
+ */
+export function deriveWindowsKernelEndpoint(
+  stateDirInput: string,
+  deps?: WindowsCanonicalAndSidDeps,
+): string {
+  const stateDir = resolveKernelStateDir(stateDirInput);
+  if (!fs.statSync(stateDir).isDirectory()) {
+    throw new Error(`State directory path is not a directory: ${stateDir}`);
+  }
+  const { canonical, sid } = queryWindowsCanonicalAndSid(stateDir, deps);
+  return deriveKernelWindowsEndpoint(canonical, sid);
 }
 
 /**

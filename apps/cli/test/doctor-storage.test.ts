@@ -10,8 +10,15 @@ import {
 import { randomUUID, createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import * as dagPb from "@ipld/dag-pb";
+import * as rawCodec from "multiformats/codecs/raw";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import { State } from "../src/state.js";
 import { doctorDevice } from "../src/doctor.js";
+import { runCli } from "../src/cli.js";
+import { valueCid } from "../src/local-head.js";
+import { localSwarmHoldOwner } from "../src/swarm.js";
 
 vi.mock("../src/bundled-skills.js", () => ({
   inspectBundledSkills: () =>
@@ -550,5 +557,414 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
     expect(journalReport.checks.find((c) => c.id === "state")?.status).toBe(
       "blocked",
     );
+  });
+
+  async function buildMultiGenRecycledWalBytes(
+    fileName: string,
+    initSchema: (db: DatabaseSync) => void,
+    writeTargetOnB: (db: DatabaseSync) => void,
+  ): Promise<{
+    main: Buffer;
+    wal: Buffer;
+    activeFrameOffset: number;
+    firstDelta1FrameOffset: number;
+    secondOlderRunFrameOffset: number;
+  }> {
+    const sourceDir = join(root, `multigen-src-${randomUUID()}`);
+    await mkdir(sourceDir, { recursive: true });
+    const sourceFile = join(sourceDir, fileName);
+    const pragmas = `
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA wal_autocheckpoint=0;
+      PRAGMA journal_size_limit=-1;
+    `;
+    const connA = new DatabaseSync(sourceFile);
+    let connB: DatabaseSync | undefined;
+    try {
+      connA.exec(pragmas);
+      initSchema(connA);
+      connA.exec(`
+        CREATE TABLE scratch_a (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, pad TEXT NOT NULL);
+        CREATE TABLE scratch_b (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, pad TEXT NOT NULL);
+        INSERT INTO scratch_a VALUES (1, 2, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+        INSERT INTO scratch_b VALUES (1, 2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+      `);
+      const initCp = connA.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+      expect(initCp.busy).toBe(0);
+
+      const updateScratchA = connA.prepare(
+        "UPDATE scratch_a SET val = ? WHERE id = 1",
+      );
+      const updateScratchB = connA.prepare(
+        "UPDATE scratch_b SET val = ? WHERE id = 1",
+      );
+
+      // Generation 1: 12 independent autocommit UPDATEs, one dirty page each, then PASSIVE.
+      let nextA = 3;
+      for (let i = 0; i < 12; i++) {
+        updateScratchA.run(nextA);
+        nextA = nextA === 3 ? 2 : 3;
+      }
+      const cp1 = connA.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+      expect(cp1.busy).toBe(0);
+      expect(cp1.log).toBe(cp1.checkpointed);
+      expect(cp1.log).toBe(12);
+
+      // Generation 2: 6 independent autocommit UPDATEs; only update 2 targets scratch_b.
+      for (let i = 1; i <= 6; i++) {
+        if (i === 2) {
+          updateScratchB.run(3);
+        } else {
+          updateScratchA.run(nextA);
+          nextA = nextA === 3 ? 2 : 3;
+        }
+      }
+      const cp2 = connA.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+      expect(cp2.busy).toBe(0);
+      expect(cp2.log).toBe(cp2.checkpointed);
+      expect(cp2.log).toBe(6);
+
+      // With A idle but open, open fresh B, attach to the live shared index, finish the read, then write 1 commit.
+      connB = new DatabaseSync(sourceFile);
+      connB.exec(pragmas);
+      const readRow = connB
+        .prepare("SELECT val FROM scratch_a WHERE id = 1")
+        .get() as { val: number } | undefined;
+      expect(readRow?.val).toBeDefined();
+      writeTargetOnB(connB);
+
+      // Capture generated main/WAL bytes before closing either connection.
+      const main = await readFile(sourceFile);
+      const wal = await readFile(`${sourceFile}-wal`);
+
+      // Independently inspect WAL structure: assert 12 frames, 3 distinct runs, maxDelta > seq, and unoverwritten frame 2 witness.
+      const pageSize = wal.readUInt32BE(8);
+      const frameSize = 24 + pageSize;
+      expect((wal.length - 32) % frameSize).toBe(0);
+      const totalFrames = (wal.length - 32) / frameSize;
+      expect(totalFrames).toBe(12);
+
+      const seq = wal.readUInt32BE(12);
+      const headerSalt1 = wal.readUInt32BE(16);
+      const runs: {
+        salt1: number;
+        salt2: number;
+        delta: number;
+        startFrame: number;
+        endFrame: number;
+        pages: number[];
+      }[] = [];
+      for (let f = 1; f <= totalFrames; f++) {
+        const off = 32 + (f - 1) * frameSize;
+        const pg = wal.readUInt32BE(off);
+        const s1 = wal.readUInt32BE(off + 8);
+        const s2 = wal.readUInt32BE(off + 12);
+        const delta = (headerSalt1 - s1) >>> 0;
+        const last = runs[runs.length - 1];
+        if (last && last.salt1 === s1 && last.salt2 === s2) {
+          last.endFrame = f;
+          last.pages.push(pg);
+        } else {
+          runs.push({
+            salt1: s1,
+            salt2: s2,
+            delta,
+            startFrame: f,
+            endFrame: f,
+            pages: [pg],
+          });
+        }
+      }
+      expect(runs).toHaveLength(3);
+      expect(runs[0]!.delta).toBe(0);
+      expect(runs[0]!.pages).toHaveLength(1);
+      expect(runs[1]!.delta).toBe(1);
+      expect(runs[1]!.pages).toHaveLength(5);
+      expect(runs[2]!.delta).toBe(2);
+      expect(runs[2]!.pages).toHaveLength(6);
+      const maxDelta = Math.max(...runs.map((r) => r.delta));
+      expect(maxDelta).toBeGreaterThan(seq);
+
+      const bPage = runs[0]!.pages[0]!;
+      const frame2Page = runs[1]!.pages[0]!;
+      expect(frame2Page).not.toBe(bPage);
+      expect(runs[1]!.pages.slice(1)).not.toContain(frame2Page);
+
+      return {
+        main,
+        wal,
+        activeFrameOffset: 32,
+        firstDelta1FrameOffset: 32 + (runs[1]!.startFrame - 1) * frameSize,
+        secondOlderRunFrameOffset: 32 + runs[2]!.startFrame * frameSize,
+      };
+    } finally {
+      connB?.close();
+      connA.close();
+      await rm(sourceDir, { recursive: true, force: true });
+    }
+  }
+
+  async function runDoctorJson(testEnv: NodeJS.ProcessEnv): Promise<{
+    exitCode: number;
+    report: Awaited<ReturnType<typeof doctorDevice>>;
+  }> {
+    let stdout = "";
+    const exitCode = await runCli(
+      ["doctor", "--json", "--state-dir", stateDir],
+      {
+        tty: false,
+        out: (text) => {
+          stdout += text;
+        },
+        err: () => {},
+        confirm,
+      },
+      testEnv,
+    );
+    return {
+      exitCode,
+      report: JSON.parse(stdout) as Awaited<ReturnType<typeof doctorDevice>>,
+    };
+  }
+
+  it("handles real multi-generation recycled state WAL with maxDelta > checkpointSeq and rejects all three corruption targets (BUG-037)", async () => {
+    const placeholderCid =
+      "bafkreibg7uyxcdgugewau4t26m4cym3stwxcehdkxnksp4ajtx4ksjizha";
+    const walCid =
+      "bafkreibg7uyxcdgugewau4t26m4cym3stwxcehdkxnksp4ajtx4ksjizhq";
+    expect(placeholderCid.length).toBe(walCid.length);
+
+    state!.close();
+    state = undefined;
+
+    const fixture = await buildMultiGenRecycledWalBytes(
+      "state.sqlite",
+      (db) => {
+        db.exec(`
+          CREATE TABLE identity (id TEXT NOT NULL);
+          CREATE TABLE holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
+        `);
+        db.prepare("INSERT INTO config VALUES (?, ?)").run(
+          "console.cid",
+          JSON.stringify(placeholderCid),
+        );
+      },
+      (db) => {
+        db.prepare("UPDATE config SET value = ? WHERE key = ?").run(
+          JSON.stringify(walCid),
+          "console.cid",
+        );
+      },
+    );
+
+    const dbFile = join(stateDir, "state.sqlite");
+    const walFile = `${dbFile}-wal`;
+    await rm(`${dbFile}-shm`, { force: true });
+    await rm(`${dbFile}-journal`, { force: true });
+    await writeFile(dbFile, fixture.main, { mode: 0o600 });
+    await writeFile(walFile, fixture.wal, { mode: 0o600 });
+
+    const before = await snapshot();
+    const { exitCode, report } = await runDoctorJson(env);
+    expect(exitCode).toBe(0);
+    expect(report.ready).toBe(true);
+    expect(report.checks.find((c) => c.id === "state")?.status).toBe("ok");
+    const consoleMsg =
+      report.checks.find((c) => c.id === "system-console")?.message ?? "";
+    expect(consoleMsg).toContain(walCid);
+    expect(consoleMsg).not.toContain(placeholderCid);
+    expect(await snapshot()).toEqual(before);
+    expect(await readdir(stateDir)).not.toContain("state.sqlite-shm");
+    expect(await readdir(stateDir)).not.toContain("state.sqlite-journal");
+
+    for (const offset of [
+      fixture.activeFrameOffset,
+      fixture.secondOlderRunFrameOffset,
+      fixture.firstDelta1FrameOffset,
+    ]) {
+      const corruptWal = Buffer.from(fixture.wal);
+      corruptWal[offset + 24 + 100]! ^= 0xff;
+      await writeFile(walFile, corruptWal, { mode: 0o600 });
+      const corruptBefore = await snapshot();
+      const bad = await runDoctorJson(env);
+      expect(bad.exitCode).toBe(1);
+      expect(bad.report.ready).toBe(false);
+      expect(bad.report.checks.find((c) => c.id === "state")).toMatchObject({
+        status: "invalid",
+        repairable: false,
+      });
+      expect(
+        bad.report.checks.find((c) => c.id === "system-console")?.status,
+      ).toBe("not-checked");
+      expect(
+        bad.report.checks.find((c) => c.id === "swarm-registry")?.status,
+      ).toBe("not-checked");
+      expect(await snapshot()).toEqual(corruptBefore);
+      expect(await readdir(stateDir)).not.toContain("state.sqlite-shm");
+      expect(await readdir(stateDir)).not.toContain("state.sqlite-journal");
+    }
+  });
+
+  it("handles real multi-generation recycled retention WAL in healthy Local Swarm and rejects main-only or corrupt copies (BUG-037)", async () => {
+    const storeDataDir = join(root, "local-swarm-store");
+    const blocksDir = join(storeDataDir, "blocks");
+    const retentionDir = join(storeDataDir, "retention");
+    await mkdir(blocksDir, { recursive: true });
+    await mkdir(retentionDir, { recursive: true });
+    const storeConfigPath = join(root, "local-swarm-store-config.json");
+    await writeFile(
+      storeConfigPath,
+      JSON.stringify({ backend: "local", dataDir: storeDataDir }),
+    );
+    const lsEnv: NodeJS.ProcessEnv = {
+      ...env,
+      TASK_CONTENT_CONFIG: storeConfigPath,
+    };
+
+    const metaBytes = new TextEncoder().encode("title: Local\n");
+    const metaCid = CID.createV1(rawCodec.code, await sha256.digest(metaBytes));
+    const rootBytes = dagPb.encode({
+      Data: new Uint8Array([0x08, 0x01]),
+      Links: [{ Name: ".bundle.yaml", Tsize: metaBytes.length, Hash: metaCid }],
+    });
+    const rootCid = CID.createV1(dagPb.code, await sha256.digest(rootBytes));
+    const canonicalHead = rootCid.toV1().toString();
+    await writeFile(join(blocksDir, metaCid.toString()), metaBytes);
+    await writeFile(join(blocksDir, canonicalHead), rootBytes);
+
+    const placeholderBytes = new TextEncoder().encode("title: Other\n");
+    const placeholderCid = CID.createV1(
+      dagPb.code,
+      await sha256.digest(
+        dagPb.encode({
+          Data: new Uint8Array([0x08, 0x01]),
+          Links: [
+            {
+              Name: ".bundle.yaml",
+              Tsize: placeholderBytes.length,
+              Hash: CID.createV1(
+                rawCodec.code,
+                await sha256.digest(placeholderBytes),
+              ),
+            },
+          ],
+        }),
+      ),
+    )
+      .toV1()
+      .toString();
+    expect(placeholderCid.length).toBe(canonicalHead.length);
+    expect(placeholderCid).not.toBe(canonicalHead);
+
+    const valCid = await valueCid({ root: canonicalHead });
+    const now = new Date().toISOString();
+    state!.initLocalSwarmHead({
+      headCid: canonicalHead,
+      valueCid: valCid,
+      createdAt: now,
+      updatedAt: now,
+    });
+    state!.close();
+    state = undefined;
+
+    const scopedOwner = localSwarmHoldOwner(stateDir);
+    const fixture = await buildMultiGenRecycledWalBytes(
+      "retention.sqlite",
+      (db) => {
+        db.exec(`
+          CREATE TABLE owners (id TEXT PRIMARY KEY, roots TEXT NOT NULL);
+          CREATE TABLE stages (id TEXT NOT NULL, cid TEXT NOT NULL, PRIMARY KEY(id,cid));
+          CREATE TABLE intents (
+            id TEXT NOT NULL, cid TEXT NOT NULL, count INTEGER NOT NULL CHECK(count>0), PRIMARY KEY(id,cid));
+          CREATE TABLE pins (cid TEXT PRIMARY KEY, phase TEXT NOT NULL);
+          CREATE TABLE direct_owners (id TEXT PRIMARY KEY, roots TEXT NOT NULL);
+          CREATE TABLE direct_intents (
+            id TEXT NOT NULL, cid TEXT NOT NULL, count INTEGER NOT NULL CHECK(count>0), PRIMARY KEY(id,cid));
+          CREATE TABLE direct_pins (cid TEXT PRIMARY KEY, phase TEXT NOT NULL);
+        `);
+        db.prepare("INSERT INTO owners (id, roots) VALUES (?, ?)").run(
+          scopedOwner,
+          JSON.stringify([placeholderCid]),
+        );
+      },
+      (db) => {
+        db.prepare("UPDATE owners SET roots = ? WHERE id = ?").run(
+          JSON.stringify([canonicalHead]),
+          scopedOwner,
+        );
+      },
+    );
+
+    const retFile = join(retentionDir, "retention.sqlite");
+    const retWalFile = `${retFile}-wal`;
+    await writeFile(retFile, fixture.main, { mode: 0o600 });
+    await writeFile(retWalFile, fixture.wal, { mode: 0o600 });
+
+    const before = await snapshot();
+    const okRun = await runDoctorJson(lsEnv);
+    expect(okRun.exitCode).toBe(0);
+    expect(okRun.report.ready).toBe(true);
+    expect(
+      okRun.report.checks.find((c) => c.id === "local-swarm")?.status,
+    ).toBe("ok");
+    expect(await snapshot()).toEqual(before);
+    expect(await readdir(retentionDir)).not.toContain("retention.sqlite-shm");
+    expect(await readdir(retentionDir)).not.toContain(
+      "retention.sqlite-journal",
+    );
+
+    // Main-only negative control must report lost protection.
+    await rm(retWalFile, { force: true });
+    const mainOnlyBefore = await snapshot();
+    const mainOnly = await runDoctorJson(lsEnv);
+    expect(mainOnly.exitCode).toBe(1);
+    expect(mainOnly.report.ready).toBe(false);
+    const mainOnlyCheck = mainOnly.report.checks.find(
+      (c) => c.id === "local-swarm",
+    );
+    expect(mainOnlyCheck?.status).toBe("invalid");
+    expect(mainOnlyCheck?.message).toContain("not protected by its scoped");
+    expect(await snapshot()).toEqual(mainOnlyBefore);
+
+    // Three detached corruption targets on retention.sqlite-wal.
+    for (const offset of [
+      fixture.activeFrameOffset,
+      fixture.secondOlderRunFrameOffset,
+      fixture.firstDelta1FrameOffset,
+    ]) {
+      const corruptWal = Buffer.from(fixture.wal);
+      corruptWal[offset + 24 + 100]! ^= 0xff;
+      await writeFile(retWalFile, corruptWal, { mode: 0o600 });
+      const corruptBefore = await snapshot();
+      const bad = await runDoctorJson(lsEnv);
+      expect(bad.exitCode).toBe(1);
+      expect(bad.report.ready).toBe(false);
+      expect(
+        bad.report.checks.find((c) => c.id === "local-swarm"),
+      ).toMatchObject({
+        status: "invalid",
+        repairable: false,
+      });
+      expect(await snapshot()).toEqual(corruptBefore);
+      expect(await readdir(retentionDir)).not.toContain("retention.sqlite-shm");
+      expect(await readdir(retentionDir)).not.toContain(
+        "retention.sqlite-journal",
+      );
+    }
   });
 });

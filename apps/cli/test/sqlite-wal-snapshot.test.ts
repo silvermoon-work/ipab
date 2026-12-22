@@ -566,6 +566,433 @@ describe("SQLite WAL snapshot validator", { tags: ["unit"] }, () => {
       validateSqliteWalSnapshot(main, manyFrames, { signal: abortingSignal }),
     ).toThrow("aborted mid-walk");
   });
+
+  it("accepts multi-generation recycled WALs whose salt deltas exceed checkpointSeq (BUG-037 exact geometry)", () => {
+    const pageSize = 4096;
+    const main = makeMainDb(pageSize, 2071);
+    const headerSalt1 = 0x3e0c5fe4;
+    const headerSalt2 = 0x2bcd1ab8;
+
+    const currentCommits = new Set([2, 4, 6, 8, 9]);
+    const frames: SyntheticFrameSpec[] = [];
+    for (let f = 1; f <= 9; f++) {
+      frames.push({
+        pageNumber: 2,
+        dbSize: currentCommits.has(f) ? 2071 : 0,
+        fillByte: f & 0xff,
+      });
+    }
+
+    const staleRuns: readonly {
+      readonly start: number;
+      readonly end: number;
+      readonly salt1: number;
+      readonly salt2: number;
+    }[] = [
+      { start: 10, end: 1008, salt1: 0x3e0c5fe3, salt2: 0xaa6f17da },
+      { start: 1009, end: 1012, salt1: 0x3e0c5fda, salt2: 0xbe691451 },
+      { start: 1013, end: 1017, salt1: 0x3e0c5fc3, salt2: 0x75ed5d59 },
+      { start: 1018, end: 1019, salt1: 0x3e0c5b6a, salt2: 0xa36347dc },
+      { start: 1020, end: 1020, salt1: 0x3e0c5b5b, salt2: 0x7e33d563 },
+      { start: 1021, end: 1021, salt1: 0x3e0c5adc, salt2: 0x43cca3e7 },
+      { start: 1022, end: 1022, salt1: 0x3e0c5abc, salt2: 0x26d13f5c },
+      { start: 1023, end: 1026, salt1: 0x3e0c5a7a, salt2: 0x5dee4a83 },
+    ];
+
+    for (let idx = 0; idx < staleRuns.length; idx++) {
+      const run = staleRuns[idx]!;
+      const k = idx + 1;
+      for (let f = run.start; f <= run.end; f++) {
+        frames.push({
+          pageNumber: 2,
+          dbSize: f === run.end ? 2071 : 0,
+          fillByte: (k * 17 + f) & 0xff,
+          salt1: run.salt1,
+          salt2: run.salt2,
+          ...(f === run.start
+            ? { seed: [k, k + 100] as [number, number] }
+            : {}),
+        });
+      }
+    }
+
+    const wal = buildWal({
+      pageSize,
+      checkpointSeq: 4,
+      salt1: headerSalt1,
+      salt2: headerSalt2,
+      frames,
+    });
+    const result = validateSqliteWalSnapshot(main, wal);
+    expect(result.kind).toBe("valid");
+    if (result.kind !== "valid") return;
+    expect(result.committedFrameCount).toBe(9);
+    expect(result.committedDbPages).toBe(2071);
+    expect(result.recycledPriorGenerationFrames).toBe(1017);
+    expect(result.committedWalBytes?.byteLength).toBe(37112);
+    expect(
+      Buffer.from(result.committedWalBytes!).equals(wal.subarray(0, 37112)),
+    ).toBe(true);
+
+    // Small incident-index variant: current 1-2, d=1 through 1001, d=10 at 1002-1003.
+    const variantFrames: SyntheticFrameSpec[] = [
+      { pageNumber: 2, dbSize: 0, fillByte: 1 },
+      { pageNumber: 2, dbSize: 2071, fillByte: 2 },
+    ];
+    for (let f = 3; f <= 1001; f++) {
+      variantFrames.push({
+        pageNumber: 2,
+        dbSize: f === 1001 ? 2071 : 0,
+        fillByte: f & 0xff,
+        salt1: 0x3e0c5fe3,
+        salt2: 0xaa6f17da,
+        ...(f === 3 ? { seed: [1, 101] as [number, number] } : {}),
+      });
+    }
+    for (let f = 1002; f <= 1003; f++) {
+      variantFrames.push({
+        pageNumber: 2,
+        dbSize: f === 1003 ? 2071 : 0,
+        fillByte: f & 0xff,
+        salt1: 0x3e0c5fda,
+        salt2: 0xbe691451,
+        ...(f === 1002 ? { seed: [2, 102] as [number, number] } : {}),
+      });
+    }
+    const variantWal = buildWal({
+      pageSize,
+      checkpointSeq: 4,
+      salt1: headerSalt1,
+      salt2: headerSalt2,
+      frames: variantFrames,
+    });
+    expect(validateSqliteWalSnapshot(main, variantWal)).toMatchObject({
+      kind: "valid",
+      committedFrameCount: 2,
+      committedDbPages: 2071,
+      recycledPriorGenerationFrames: 1001,
+    });
+  });
+
+  it.each([false, true])(
+    "validates unsigned salt1 wrap, skipped generations, and d=1 boundary witnesses across both endiannesses (BUG-037, BE=%s)",
+    (bigEndianChecksum) => {
+      const pageSize = 512;
+      const frameSize = 24 + pageSize;
+      const main = makeMainDb(pageSize, 3);
+      main.fill(0xaa, pageSize, pageSize * 2);
+
+      const headerSalt1 = 1;
+      const headerSalt2 = 0x10000001;
+      const d3Salt1 = 0xfffffffe;
+      const d3Salt2 = 0x20000002;
+      const d17Salt1 = 0xfffffff0;
+      const d17Salt2 = 0x30000003;
+
+      const wal = buildWal({
+        pageSize,
+        bigEndianChecksum,
+        checkpointSeq: 1,
+        salt1: headerSalt1,
+        salt2: headerSalt2,
+        frames: [
+          { pageNumber: 3, dbSize: 3, fillByte: 0x11 },
+          { pageNumber: 3, dbSize: 0, fillByte: 0x12 },
+          {
+            pageNumber: 2,
+            dbSize: 0,
+            fillByte: 0x21,
+            salt1: d3Salt1,
+            salt2: d3Salt2,
+            seed: [1, 101],
+          },
+          {
+            pageNumber: 2,
+            dbSize: 3,
+            fillByte: 0x22,
+            salt1: d3Salt1,
+            salt2: d3Salt2,
+          },
+          {
+            pageNumber: 2,
+            dbSize: 0,
+            fillByte: 0x31,
+            salt1: d17Salt1,
+            salt2: d17Salt2,
+            seed: [2, 102],
+          },
+          {
+            pageNumber: 2,
+            dbSize: 3,
+            fillByte: 0x32,
+            salt1: d17Salt1,
+            salt2: d17Salt2,
+          },
+        ],
+      });
+
+      const res = validateSqliteWalSnapshot(main, wal);
+      expect(res.kind).toBe("valid");
+      if (res.kind !== "valid") return;
+      expect(res.committedFrameCount).toBe(1);
+      expect(res.recycledPriorGenerationFrames).toBe(4);
+      expect(res.committedWalBytes?.byteLength).toBe(568);
+      expect(
+        Buffer.from(res.committedWalBytes!).equals(wal.subarray(0, 568)),
+      ).toBe(true);
+
+      // d=1 then d=17 with page 2 in main matching first d=1 payload and no later page 2 in d=1.
+      const d1Salt1 = 0;
+      const d1Salt2 = 0x20000002;
+      const d1ThenD17 = buildWal({
+        pageSize,
+        bigEndianChecksum,
+        checkpointSeq: 1,
+        salt1: headerSalt1,
+        salt2: headerSalt2,
+        frames: [
+          { pageNumber: 3, dbSize: 3, fillByte: 0x11 },
+          { pageNumber: 3, dbSize: 0, fillByte: 0x12 },
+          {
+            pageNumber: 2,
+            dbSize: 0,
+            fillByte: 0xaa,
+            salt1: d1Salt1,
+            salt2: d1Salt2,
+            seed: [1, 101],
+          },
+          {
+            pageNumber: 3,
+            dbSize: 3,
+            fillByte: 0x44,
+            salt1: d1Salt1,
+            salt2: d1Salt2,
+          },
+          {
+            pageNumber: 2,
+            dbSize: 0,
+            fillByte: 0x51,
+            salt1: d17Salt1,
+            salt2: d17Salt2,
+            seed: [2, 102],
+          },
+          {
+            pageNumber: 2,
+            dbSize: 3,
+            fillByte: 0x52,
+            salt1: d17Salt1,
+            salt2: d17Salt2,
+          },
+        ],
+      });
+      expect(validateSqliteWalSnapshot(main, d1ThenD17)).toMatchObject({
+        kind: "valid",
+        committedFrameCount: 1,
+        recycledPriorGenerationFrames: 4,
+      });
+
+      const corruptBoundary = Buffer.from(d1ThenD17);
+      corruptBoundary[32 + 2 * frameSize + 24 + 100]! ^= 0xff;
+      expect(validateSqliteWalSnapshot(main, corruptBoundary)).toMatchObject({
+        kind: "invalid",
+      });
+
+      // Supersede page 2 later in d=1 -> valid even when first d=1 frame differs from main.
+      const supersededD1 = buildWal({
+        pageSize,
+        bigEndianChecksum,
+        checkpointSeq: 1,
+        salt1: headerSalt1,
+        salt2: headerSalt2,
+        frames: [
+          { pageNumber: 3, dbSize: 3, fillByte: 0x11 },
+          { pageNumber: 3, dbSize: 0, fillByte: 0x12 },
+          {
+            pageNumber: 2,
+            dbSize: 0,
+            fillByte: 0xbb,
+            salt1: d1Salt1,
+            salt2: d1Salt2,
+            seed: [1, 101],
+          },
+          {
+            pageNumber: 2,
+            dbSize: 3,
+            fillByte: 0xaa,
+            salt1: d1Salt1,
+            salt2: d1Salt2,
+          },
+          {
+            pageNumber: 2,
+            dbSize: 0,
+            fillByte: 0x51,
+            salt1: d17Salt1,
+            salt2: d17Salt2,
+            seed: [2, 102],
+          },
+          {
+            pageNumber: 2,
+            dbSize: 3,
+            fillByte: 0x52,
+            salt1: d17Salt1,
+            salt2: d17Salt2,
+          },
+        ],
+      });
+      expect(validateSqliteWalSnapshot(main, supersededD1)).toMatchObject({
+        kind: "valid",
+        committedFrameCount: 1,
+        recycledPriorGenerationFrames: 4,
+      });
+    },
+  );
+
+  it("fails closed on every multi-generation tail mutation and active-frame salt relabeling (BUG-037)", () => {
+    const pageSize = 512;
+    const frameSize = 24 + pageSize;
+    const main = makeMainDb(pageSize, 3);
+    main.fill(0xaa, pageSize, pageSize * 2);
+
+    const headerSalt1 = 1;
+    const headerSalt2 = 0x10000001;
+    const d3Salt1 = 0xfffffffe;
+    const d3Salt2 = 0x20000002;
+    const d17Salt1 = 0xfffffff0;
+    const d17Salt2 = 0x30000003;
+
+    const baseWal = buildWal({
+      pageSize,
+      checkpointSeq: 1,
+      salt1: headerSalt1,
+      salt2: headerSalt2,
+      frames: [
+        { pageNumber: 3, dbSize: 3, fillByte: 0x11 },
+        { pageNumber: 3, dbSize: 0, fillByte: 0x12 },
+        {
+          pageNumber: 2,
+          dbSize: 0,
+          fillByte: 0x21,
+          salt1: d3Salt1,
+          salt2: d3Salt2,
+          seed: [1, 101],
+        },
+        {
+          pageNumber: 2,
+          dbSize: 3,
+          fillByte: 0x22,
+          salt1: d3Salt1,
+          salt2: d3Salt2,
+        },
+        {
+          pageNumber: 2,
+          dbSize: 0,
+          fillByte: 0x31,
+          salt1: d17Salt1,
+          salt2: d17Salt2,
+          seed: [2, 102],
+        },
+        {
+          pageNumber: 2,
+          dbSize: 3,
+          fillByte: 0x32,
+          salt1: d17Salt1,
+          salt2: d17Salt2,
+        },
+      ],
+    });
+
+    const mutate = (fn: (b: Buffer) => void) => {
+      const copy = Buffer.from(baseWal);
+      fn(copy);
+      return validateSqliteWalSnapshot(main, copy);
+    };
+
+    // Flip payload +100 in active (frame 1), second d=3 (frame 4), and second d=17 (frame 6).
+    for (const frameNum of [1, 4, 6]) {
+      const res = mutate((b) => {
+        b[32 + (frameNum - 1) * frameSize + 24 + 100]! ^= 0xff;
+      });
+      expect(res.kind).toBe("invalid");
+      if (res.kind === "invalid") {
+        expect(res.reason).toContain(`frame ${String(frameNum)}`);
+      }
+    }
+
+    // Change salt2 inside a run (frame 4).
+    expect(
+      mutate((b) => {
+        b.writeUInt32BE(0x99999999, 32 + 3 * frameSize + 12);
+      }),
+    ).toMatchObject({ kind: "invalid" });
+
+    // Return to current salts in tail (frame 5).
+    expect(
+      mutate((b) => {
+        b.writeUInt32BE(headerSalt1, 32 + 4 * frameSize + 8);
+        b.writeUInt32BE(headerSalt2, 32 + 4 * frameSize + 12);
+      }),
+    ).toMatchObject({ kind: "invalid" });
+
+    // Reverse run ages (frame 5 d=2 < prevDelta=3).
+    expect(
+      mutate((b) => {
+        b.writeUInt32BE(0xffffffff, 32 + 4 * frameSize + 8);
+      }),
+    ).toMatchObject({ kind: "invalid" });
+
+    // Page 0 in tail (frame 5).
+    expect(
+      mutate((b) => {
+        b.writeUInt32BE(0, 32 + 4 * frameSize);
+      }),
+    ).toMatchObject({ kind: "invalid" });
+
+    // Truncate one byte.
+    expect(
+      validateSqliteWalSnapshot(main, baseWal.subarray(0, baseWal.length - 1)),
+    ).toMatchObject({ kind: "invalid" });
+
+    // Remove current commit via builder -> blocked.
+    const noCurrentCommit = buildWal({
+      pageSize,
+      checkpointSeq: 1,
+      salt1: headerSalt1,
+      salt2: headerSalt2,
+      frames: [
+        { pageNumber: 3, dbSize: 0, fillByte: 0x11 },
+        {
+          pageNumber: 2,
+          dbSize: 3,
+          fillByte: 0x21,
+          salt1: d3Salt1,
+          salt2: d3Salt2,
+          seed: [1, 101],
+        },
+      ],
+    });
+    expect(validateSqliteWalSnapshot(main, noCurrentCommit)).toMatchObject({
+      kind: "blocked",
+    });
+
+    // Continuation guard: replace BOTH salts of the last active commit following an earlier commit
+    // with a plausible d=17 pair without changing its stored checksum -> invalid.
+    const twoActiveCommits = buildWal({
+      pageSize,
+      checkpointSeq: 1,
+      salt1: headerSalt1,
+      salt2: headerSalt2,
+      frames: [
+        { pageNumber: 3, dbSize: 3, fillByte: 0x11 },
+        { pageNumber: 2, dbSize: 3, fillByte: 0x22 },
+      ],
+    });
+    const relabeled = Buffer.from(twoActiveCommits);
+    relabeled.writeUInt32BE(d17Salt1, 32 + frameSize + 8);
+    relabeled.writeUInt32BE(d17Salt2, 32 + frameSize + 12);
+    expect(validateSqliteWalSnapshot(main, relabeled)).toMatchObject({
+      kind: "invalid",
+    });
+  });
 });
 
 describe("withStableSqliteSnapshot capture guards", { tags: ["mock"] }, () => {

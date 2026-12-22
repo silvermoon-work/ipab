@@ -10,6 +10,7 @@ vi.mock("../src/daemon.js", async (original) => {
   return {
     ...actual,
     daemonStatus: vi.fn(),
+    startDaemon: vi.fn(),
     stopDaemon: vi.fn(),
   };
 });
@@ -134,6 +135,302 @@ describe(
         force: true,
       });
       expect(emitted[0]?.human).toContain("Stopped daemon");
+    });
+
+    it("handles daemon start for both started and already_running states", async () => {
+      vi.mocked(daemonModule.startDaemon).mockImplementationOnce(
+        (_dir, _env, onDiagnostic) => {
+          onDiagnostic?.("booting");
+          return Promise.resolve({
+            status: "started",
+            pid: 101,
+            port: 4001,
+            stateDir: "D:\\state",
+          } as never);
+        },
+      );
+      const first = makeIo();
+      const startParsed = {
+        path: "daemon start",
+        positional: [],
+        options: {},
+        flags: { json: false },
+      } as unknown as Parsed;
+      expect(
+        await runDirectCommand(
+          startParsed,
+          "D:\\state",
+          first.io,
+          {},
+          first.emitDirect,
+        ),
+      ).toBe(0);
+      expect(first.err).toContain("booting");
+      expect(first.emitted[0]?.human).toContain("Started daemon (pid 101");
+
+      vi.mocked(daemonModule.startDaemon).mockResolvedValueOnce({
+        status: "already_running",
+        pid: 101,
+        port: 4001,
+        stateDir: "D:\\state",
+      } as never);
+      const second = makeIo();
+      expect(
+        await runDirectCommand(
+          startParsed,
+          "D:\\state",
+          second.io,
+          {},
+          second.emitDirect,
+        ),
+      ).toBe(0);
+      expect(second.emitted[0]?.human).toContain(
+        "Daemon is already running (pid 101",
+      );
+    });
+
+    it("handles daemon stop when not running (human and json) and daemon restart", async () => {
+      vi.mocked(daemonModule.stopDaemon).mockResolvedValueOnce({
+        stopped: false,
+        pid: null,
+        stateDir: "D:\\state",
+      } as never);
+      const jsonRun = makeIo();
+      expect(
+        await runDirectCommand(
+          {
+            path: "daemon stop",
+            positional: [],
+            options: {},
+            flags: { json: true },
+          } as unknown as Parsed,
+          "D:\\state",
+          jsonRun.io,
+          {},
+          jsonRun.emitDirect,
+        ),
+      ).toBe(1);
+      expect(jsonRun.err[0]).toContain("Daemon is not running");
+      expect(JSON.parse(jsonRun.out[0] ?? "{}")).toMatchObject({
+        stopped: false,
+      });
+
+      vi.mocked(daemonModule.stopDaemon).mockResolvedValueOnce({
+        stopped: false,
+        pid: null,
+        stateDir: "D:\\state",
+      } as never);
+      const humanRun = makeIo();
+      expect(
+        await runDirectCommand(
+          {
+            path: "daemon stop",
+            positional: [],
+            options: {},
+            flags: { json: false },
+          } as unknown as Parsed,
+          "D:\\state",
+          humanRun.io,
+          {},
+          humanRun.emitDirect,
+        ),
+      ).toBe(1);
+      expect(humanRun.out).toEqual([]);
+
+      vi.mocked(daemonModule.stopDaemon).mockResolvedValueOnce({
+        stopped: true,
+        pid: 111,
+        stateDir: "D:\\state",
+      } as never);
+      vi.mocked(daemonModule.startDaemon).mockImplementationOnce(
+        (_dir, _env, onDiagnostic) => {
+          onDiagnostic?.("restarting");
+          return Promise.resolve({
+            status: "started",
+            pid: 222,
+            port: 4002,
+            stateDir: "D:\\state",
+          } as never);
+        },
+      );
+      const restartRun = makeIo();
+      expect(
+        await runDirectCommand(
+          {
+            path: "daemon restart",
+            positional: [],
+            options: {},
+            flags: { json: false },
+          } as unknown as Parsed,
+          "D:\\state",
+          restartRun.io,
+          {},
+          restartRun.emitDirect,
+        ),
+      ).toBe(0);
+      expect(restartRun.err).toContain("restarting");
+      expect(restartRun.emitted[0]?.human).toContain(
+        "Restarted daemon (pid 222",
+      );
+    });
+
+    it("handles daemon status when stopped, fallback when direct client fails, and numeric memory formatting", async () => {
+      vi.mocked(daemonModule.daemonStatus).mockResolvedValueOnce({
+        running: false,
+        stateDir: "D:\\state",
+      } as never);
+      const stoppedRun = makeIo();
+      const statusParsed = {
+        path: "daemon status",
+        positional: [],
+        options: {},
+        flags: { json: false },
+      } as unknown as Parsed;
+      expect(
+        await runDirectCommand(
+          statusParsed,
+          "D:\\state",
+          stoppedRun.io,
+          {},
+          stoppedRun.emitDirect,
+        ),
+      ).toBe(1);
+      expect(stoppedRun.emitted[0]?.human).toContain("Daemon is not running");
+
+      vi.mocked(daemonModule.daemonStatus).mockResolvedValueOnce({
+        running: true,
+        pid: 333,
+        port: 4003,
+        stateDir: "D:\\state",
+        startedAt: "2026-12-22T00:00:00Z",
+        uptimeMs: 5_000,
+        activeSessions: 0,
+        totalSessions: 1,
+        swarmsCount: 1,
+      });
+      vi.mocked(daemonClientModule.DaemonClient).mockImplementationOnce(
+        function () {
+          return {
+            daemon: {
+              status: vi.fn(() => Promise.reject(new Error("unreachable"))),
+            },
+          } as never;
+        },
+      );
+      const fallbackRun = makeIo();
+      expect(
+        await runDirectCommand(
+          statusParsed,
+          "D:\\state",
+          fallbackRun.io,
+          {},
+          fallbackRun.emitDirect,
+        ),
+      ).toBe(0);
+      expect(fallbackRun.emitted[0]?.human).toContain("Daemon is running");
+
+      vi.mocked(daemonModule.daemonStatus).mockResolvedValueOnce({
+        running: true,
+        pid: 444,
+        port: 4004,
+        stateDir: "D:\\state",
+        startedAt: "2026-12-22T00:00:00Z",
+        uptimeMs: 20_000,
+        activeSessions: 1,
+        totalSessions: 2,
+        swarmsCount: 1,
+      });
+      vi.mocked(daemonClientModule.DaemonClient).mockImplementationOnce(
+        function () {
+          return {
+            daemon: {
+              status: vi.fn(() =>
+                Promise.resolve({
+                  activeSlots: 1,
+                  maxSessions: 4,
+                  managementSlotInUse: false,
+                  tierCounts: {
+                    foreground: 1,
+                    backgroundRetained: 2,
+                    backgroundReclaimable: 3,
+                  },
+                  memoryPressure: {
+                    state: "normal",
+                    managedSessionsMemoryBytes: 10 * 1024 * 1024,
+                    daemonRssBytes: 20 * 1024 * 1024,
+                    unknownMemorySessions: 0,
+                  },
+                }),
+              ),
+            },
+          } as never;
+        },
+      );
+      const numericRun = makeIo();
+      expect(
+        await runDirectCommand(
+          statusParsed,
+          "D:\\state",
+          numericRun.io,
+          {},
+          numericRun.emitDirect,
+        ),
+      ).toBe(0);
+      const rendered = numericRun.emitted[0]?.human ?? "";
+      expect(rendered).toContain("Slots: 1/4");
+      expect(rendered).not.toContain("management slot");
+      expect(rendered).toContain(
+        "background_retained=2, background_reclaimable=3",
+      );
+      expect(rendered).toContain("managed=10.0 MiB, daemonRss=20.0 MiB)");
+    });
+
+    it("rejects local Swarm for Hub admin commands and falls through for non-local CAR or non-direct commands", async () => {
+      const run = makeIo();
+      await expect(
+        runDirectCommand(
+          {
+            path: "swarm member set",
+            positional: [],
+            options: {},
+            flags: { swarm: "local" },
+          } as unknown as Parsed,
+          "D:\\state",
+          run.io,
+          {},
+          run.emitDirect,
+        ),
+      ).rejects.toThrow(/Local Swarm does not support/);
+
+      expect(
+        await runDirectCommand(
+          {
+            path: "bundle inspect",
+            positional: ["nonexistent-local-file.car"],
+            options: {},
+            flags: {},
+          } as unknown as Parsed,
+          "D:\\state",
+          run.io,
+          {},
+          run.emitDirect,
+        ),
+      ).toBeUndefined();
+
+      expect(
+        await runDirectCommand(
+          {
+            path: "fs ls",
+            positional: [],
+            options: {},
+            flags: {},
+          } as unknown as Parsed,
+          "D:\\state",
+          run.io,
+          {},
+          run.emitDirect,
+        ),
+      ).toBeUndefined();
     });
   },
 );

@@ -8,11 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
-### Changed
+## [0.2.0-rc.1] - 2026-12-22
 
-- Align all seven core package versions and four template CLI dependency
-  defaults on `main` at `0.2.0-rc.0`. npm publication remains exclusive to
-  dedicated `release/*` branches.
+### Breaking Changes
+
 - Remove `fs publish`, `POST /v1/publish`, Artifact wrapper exports, implicit
   Artifact unwrapping, and version-chain traversal/retention in favor of direct
   `fs set` CID binding and CAS (`--expect` / `--replace`). Legacy wrapper
@@ -21,10 +20,25 @@ and this project adheres to
   GC, so back up or explicitly re-bind needed payloads before running
   `ipab store gc`.
 
+### Added
+
+- Add on-demand preview CSP `viewGrant` support for sandboxed static preview
+  mounts (`ipab.static` / `/ui/s/`) so embedded preview views can load granted
+  static resources without weakening default CSP isolation (#41).
+
+### Changed
+
+- Freeze all seven core packages and four template CLI defaults at `0.2.0-rc.1`,
+  retaining the independently published SDK version mapping.
+
 ### Fixed
 
 - Ensure composed `AbortSignal` listeners in `@ipab/ipfs-store` are cleaned up
-  without leaking and allow queued `observeRetention` calls to cancel promptly.
+  without leaking and allow queued `observeRetention` calls to cancel promptly
+  (#21).
+- Land 27 QA-verified fixes across CLI, Daemon, Hub, Bundle, and Store workflows
+  (#25–#40), including `fs set` local block availability checks, Hub sync and
+  CAS conflict handling, session/MCP edge cases, and error reporting.
 
 ## [0.2.0-rc.0] - 2026-12-18
 

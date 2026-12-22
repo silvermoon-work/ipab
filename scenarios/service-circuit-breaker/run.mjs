@@ -158,19 +158,22 @@ async function startHostRun(ctx, extraArgs = []) {
     };
     ctx.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const timer = setTimeout(() => {
-      ctx.signal?.removeEventListener("abort", onAbort);
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore if already exited.
-      }
-      reject(
-        new Error(
-          `Timed out waiting for ipab host run startup JSON.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`,
-        ),
-      );
-    }, 15_000);
+    const timer = setTimeout(
+      () => {
+        ctx.signal?.removeEventListener("abort", onAbort);
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore if already exited.
+        }
+        reject(
+          new Error(
+            `Timed out waiting for ipab host run startup JSON.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`,
+          ),
+        );
+      },
+      process.platform === "win32" ? 30_000 : 15_000,
+    );
     timer.unref();
 
     const onData = (chunk) => {

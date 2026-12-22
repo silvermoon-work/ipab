@@ -126,5 +126,53 @@ describe("Windows PATH tool resolution (ARCH-057)", { tags: ["unit"] }, () => {
         inspect: () => Promise.reject(errno("ENOENT")),
       }),
     ).rejects.toThrow(/Cannot locate npm's npx-cli\.js/);
+
+    // POSIX fast-path
+    await expect(resolveNpxCommand({ platform: "linux" })).resolves.toEqual({
+      command: "npx",
+      prefix: [],
+    });
+
+    // Direct npx-cli.js in npm_execpath
+    const directNpx = "C:\\custom\\npm\\bin\\npx-cli.js";
+    await expect(
+      resolveNpxCommand({
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: { npm_execpath: directNpx },
+        inspect: (target) =>
+          target === directNpx
+            ? Promise.resolve({ isFile: () => true })
+            : Promise.reject(errno("ENOENT")),
+      }),
+    ).resolves.toEqual({
+      command: "C:\\nodejs\\node.exe",
+      prefix: [directNpx],
+    });
+
+    // Directory candidate (isFile() === false) skipped, non-ignorable error rethrows
+    await expect(
+      resolveNpxCommand({
+        platform: "win32",
+        execPath: "C:\\dir-npm\\node.exe",
+        env: { Path: "C:\\a;C:\\A" },
+        inspect: (target) =>
+          target.startsWith("C:\\dir-npm")
+            ? Promise.resolve({ isFile: () => false })
+            : Promise.reject(new Error("fatal-io-error")),
+      }),
+    ).rejects.toThrow(/fatal-io-error/);
+
+    // parsePathDirectories POSIX & empty env & case-insensitive Windows Path
+    expect(
+      parsePathDirectories(
+        { PATH: "/usr/bin::/usr/local/bin:/usr/bin" },
+        "linux",
+      ),
+    ).toEqual(["/usr/bin", "/usr/local/bin"]);
+    expect(parsePathDirectories({}, "linux")).toEqual([]);
+    expect(parsePathDirectories({ Path: "C:\\Bin;c:\\bin;" }, "win32")).toEqual(
+      ["C:\\Bin"],
+    );
   });
 });

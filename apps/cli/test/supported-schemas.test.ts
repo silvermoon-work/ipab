@@ -175,5 +175,47 @@ it(
     expect(decoded).toEqual(noteType);
     const set = await readSupportedSchemas(ReadableStream.from([car!]));
     expect([...set]).toEqual([encoded.cid.toString()]);
+
+    // Empty paths -> undefined
+    expect(
+      await buildSupportedSchemas(memoryTree(new Map()), new Set()),
+    ).toBeUndefined();
+
+    // Multiple distinct schemas sorted deterministically in both directions
+    const schemaA = {
+      contentType: "application/json",
+      schema: { type: "object", properties: { a: { type: "string" } } },
+    };
+    const schemaB = {
+      contentType: "application/json",
+      schema: { type: "object", properties: { b: { type: "number" } } },
+    };
+    const schemaC = {
+      contentType: "application/json",
+      schema: { type: "object", properties: { c: { type: "boolean" } } },
+    };
+    const multiCar = await buildSupportedSchemas(
+      memoryTree(
+        new Map([
+          ["a.json", Buffer.from(JSON.stringify(schemaA))],
+          ["b.json", Buffer.from(JSON.stringify(schemaB))],
+          ["c.json", Buffer.from(JSON.stringify(schemaC))],
+        ]),
+      ),
+      new Set(["c.json", "a.json", "b.json"]),
+    );
+    expect(multiCar).toBeDefined();
+    const multiBlocks = await readSupportedSchemaBlocks(
+      ReadableStream.from([multiCar!]),
+    );
+    expect(multiBlocks.size).toBe(3);
+
+    // Exceeding maxSchemas (2048) rejects immediately
+    const tooMany = new Set(
+      Array.from({ length: 2049 }, (_, idx) => `s${String(idx)}.json`),
+    );
+    await expect(
+      buildSupportedSchemas(memoryTree(new Map()), tooMany),
+    ).rejects.toThrow(/Too many supported Schema source files/);
   },
 );

@@ -5,13 +5,21 @@ import { chmod, lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { UnixEndpointOptions } from "./host-types.js";
 import {
+  buildWindowsPowerShellEnv,
   ensureWindowsSecureDirectory,
   verifyWindowsDirectoryAcl,
 } from "./l1-windows-acl.js";
 
 const WIN_KERNEL_PIPE_PATTERN =
   /^\\\\\.\\pipe\\ipab-([0-9a-f]{64})-([0-9a-f]{32})$/;
+const WIN_VOLUME_GUID_PREFIX = /^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$/;
+const WIN_VOLUME_GUID_PATH = /^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\.*$/;
+const WIN_DRIVE_PATH_PATTERN = /^(?:\\\\\?\\)?([A-Za-z]:\\)(.*)$/;
+const WIN_WHOAMI_CSV_SID_PATTERN = /^"[^"]*","(S-1-[0-9-]+)"$/;
 const POSIX_DIR_MODE = 0o700;
+
+let cachedWindowsUserSid: string | null = null;
+const cachedWindowsDriveVolumes = new Map<string, string>();
 
 export type L1EndpointErrorCode =
   | "INVALID_PATH"
@@ -40,7 +48,7 @@ export interface L1EndpointInfo {
 
 export interface DeriveL1EndpointDeps {
   readonly platform?: NodeJS.Platform;
-  readonly geteuid?: () => number;
+  readonly geteuid?: (() => number) | undefined;
   readonly canonicalize?: (stateDir: string) => string;
   readonly deriveKernelEndpointFn?: (stateDir: string) => string;
   readonly pathExists?: (p: string) => boolean;
@@ -85,12 +93,67 @@ export function computeSidHash(userSid: string): string {
     .digest("hex");
 }
 
-function queryWindowsCanonicalAndSid(stateDir: string): {
+export function parseWhoamiCsvSid(stdout: string): string | null {
+  const firstLine = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  const match = WIN_WHOAMI_CSV_SID_PATTERN.exec(firstLine);
+  return match?.[1] ?? null;
+}
+
+export function formatWindowsVolumeCanonicalPath(
+  realPath: string,
+  resolveDriveVolume: (driveRoot: string) => string | null,
+): string | null {
+  if (WIN_VOLUME_GUID_PATH.test(realPath)) {
+    return realPath.endsWith("\\") && !realPath.endsWith("}\\")
+      ? realPath.replace(/\\+$/, "")
+      : realPath;
+  }
+  const match = WIN_DRIVE_PATH_PATTERN.exec(realPath);
+  if (!match) return null;
+  const driveRoot = match[1]!.toUpperCase();
+  const volumeGuid = resolveDriveVolume(driveRoot);
+  if (!volumeGuid || !WIN_VOLUME_GUID_PREFIX.test(volumeGuid)) return null;
+  const rest = match[2]!.replace(/\\+$/, "");
+  return rest.length > 0 ? `${volumeGuid}${rest}` : volumeGuid;
+}
+
+function queryWindowsUserSidFast(): string | null {
+  if (cachedWindowsUserSid) return cachedWindowsUserSid;
+  try {
+    const stdout = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const sid = parseWhoamiCsvSid(stdout);
+    if (sid) cachedWindowsUserSid = sid;
+    return sid;
+  } catch {
+    return null;
+  }
+}
+
+function resolveWindowsDriveVolumeFast(driveRoot: string): string | null {
+  const cached = cachedWindowsDriveVolumes.get(driveRoot);
+  if (cached) return cached;
+  try {
+    const vol = execFileSync("mountvol.exe", [driveRoot, "/L"], {
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+    if (!WIN_VOLUME_GUID_PREFIX.test(vol)) return null;
+    cachedWindowsDriveVolumes.set(driveRoot, vol);
+    return vol;
+  } catch {
+    return null;
+  }
+}
+
+function queryWindowsCanonicalAndSidViaPowerShell(stateDir: string): {
   canonical: string;
   sid: string;
 } {
-  // Use in-memory Reflection.Emit P/Invoke instead of Add-Type so we avoid
-  // spawning csc.exe and writing temporary DLLs on every call.
+  // Fallback for UNC paths or non-drive-letter mount points where mountvol.exe
+  // cannot map a DOS drive root to a Volume GUID.
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
@@ -124,7 +187,7 @@ function queryWindowsCanonicalAndSid(stateDir: string): {
     {
       encoding: "utf8",
       windowsHide: true,
-      env: { ...process.env, IPAB_STATE_DIR_INPUT: stateDir },
+      env: { ...buildWindowsPowerShellEnv(), IPAB_STATE_DIR_INPUT: stateDir },
     },
   ).trim();
   const [canonical, sid] = stdout.split(/\r?\n/);
@@ -134,6 +197,41 @@ function queryWindowsCanonicalAndSid(stateDir: string): {
     );
   }
   return { canonical, sid };
+}
+
+export interface WindowsCanonicalAndSidDeps {
+  readonly realpathSyncNative?: (path: string) => string;
+  readonly resolveVolume?: (driveLetter: string) => string | null;
+  readonly queryUserSid?: () => string | null;
+  readonly fallback?: (stateDir: string) => {
+    canonical: string;
+    sid: string;
+  };
+}
+
+export function queryWindowsCanonicalAndSid(
+  stateDir: string,
+  deps?: WindowsCanonicalAndSidDeps,
+): {
+  canonical: string;
+  sid: string;
+} {
+  const realpathSyncNative =
+    deps?.realpathSyncNative ?? ((p: string) => fs.realpathSync.native(p));
+  const resolveVolume = deps?.resolveVolume ?? resolveWindowsDriveVolumeFast;
+  const queryUserSid = deps?.queryUserSid ?? queryWindowsUserSidFast;
+  const fallback = deps?.fallback ?? queryWindowsCanonicalAndSidViaPowerShell;
+  try {
+    const real = realpathSyncNative(stateDir);
+    const canonical = formatWindowsVolumeCanonicalPath(real, resolveVolume);
+    const sid = canonical ? queryUserSid() : null;
+    if (canonical && sid) {
+      return { canonical, sid };
+    }
+  } catch {
+    // Fall back to PowerShell Reflection.Emit P/Invoke below.
+  }
+  return fallback(stateDir);
 }
 
 /**

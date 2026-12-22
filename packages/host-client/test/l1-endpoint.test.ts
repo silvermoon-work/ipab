@@ -27,6 +27,12 @@ import {
   resolveKernelStateDir,
 } from "../src/index.js";
 import {
+  formatWindowsVolumeCanonicalPath,
+  parseWhoamiCsvSid,
+  queryWindowsCanonicalAndSid,
+} from "../src/l1-endpoint.js";
+import {
+  buildWindowsPowerShellEnv,
   closeWindowsAclWorker,
   ensureWindowsSecureDirectorySegments,
   mapWindowsAclError,
@@ -186,6 +192,7 @@ class WindowsFixtureWorker {
         {
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
+          env: buildWindowsPowerShellEnv(),
         },
       );
       this.child = child;
@@ -463,6 +470,66 @@ describe(
               geteuid: undefined as unknown as () => number,
             }),
           ).toThrow(L1EndpointError);
+
+          // Cross-platform tests for queryWindowsCanonicalAndSid fast path & fallback
+          const fallbackMock = vi.fn().mockReturnValue({
+            canonical: "\\\\?\\Volume{fb}\\state",
+            sid: "S-1-5-21-999",
+          });
+          expect(
+            queryWindowsCanonicalAndSid("C:\\state", {
+              realpathSyncNative: () => "C:\\state",
+              resolveVolume: () => "\\\\?\\Volume{111}\\",
+              queryUserSid: () => "S-1-5-21-1001",
+              fallback: fallbackMock,
+            }),
+          ).toEqual({
+            canonical: "\\\\?\\Volume{111}\\state",
+            sid: "S-1-5-21-1001",
+          });
+          expect(fallbackMock).not.toHaveBeenCalled();
+
+          // Canonical returns null (e.g. UNC path) -> falls back
+          expect(
+            queryWindowsCanonicalAndSid("\\\\server\\share\\state", {
+              realpathSyncNative: () => "\\\\server\\share\\state",
+              resolveVolume: () => null,
+              queryUserSid: () => "S-1-5-21-1001",
+              fallback: fallbackMock,
+            }),
+          ).toEqual({
+            canonical: "\\\\?\\Volume{fb}\\state",
+            sid: "S-1-5-21-999",
+          });
+          expect(fallbackMock).toHaveBeenCalledTimes(1);
+
+          // SID returns null -> falls back
+          expect(
+            queryWindowsCanonicalAndSid("C:\\state", {
+              realpathSyncNative: () => "C:\\state",
+              resolveVolume: () => "\\\\?\\Volume{111}\\",
+              queryUserSid: () => null,
+              fallback: fallbackMock,
+            }),
+          ).toEqual({
+            canonical: "\\\\?\\Volume{fb}\\state",
+            sid: "S-1-5-21-999",
+          });
+          expect(fallbackMock).toHaveBeenCalledTimes(2);
+
+          // realpathSyncNative throws -> falls back
+          expect(
+            queryWindowsCanonicalAndSid("C:\\state", {
+              realpathSyncNative: () => {
+                throw new Error("boom");
+              },
+              fallback: fallbackMock,
+            }),
+          ).toEqual({
+            canonical: "\\\\?\\Volume{fb}\\state",
+            sid: "S-1-5-21-999",
+          });
+          expect(fallbackMock).toHaveBeenCalledTimes(3);
         } finally {
           await rm(dir, { recursive: true, force: true });
         }
@@ -965,6 +1032,162 @@ describe(
         mapWindowsAclError("C:\\x", { stderr: "OWNER_MISMATCH:S-1" }).code,
       ).toBe("ACL_VIOLATION");
       expect(mapWindowsAclError("C:\\x", "RAW_ERR").code).toBe("ACL_VIOLATION");
+    });
+
+    it("parses Windows whoami CSV SIDs, formats Volume GUID paths, and sanitizes PowerShell env", () => {
+      expect(
+        parseWhoamiCsvSid(
+          '"DESKTOP-1\\alice","S-1-5-21-1000-2000-3000-1001"\r\n',
+        ),
+      ).toBe("S-1-5-21-1000-2000-3000-1001");
+      expect(parseWhoamiCsvSid("")).toBeNull();
+      expect(parseWhoamiCsvSid('"DESKTOP-1\\alice","not-a-sid"')).toBeNull();
+
+      const guid = "\\\\?\\Volume{527d1310-7ac3-450d-8947-432c487cee00}\\";
+      const resolveVol = (root: string) => (root === "D:\\" ? guid : null);
+      expect(
+        formatWindowsVolumeCanonicalPath("d:\\Code\\ipab\\", resolveVol),
+      ).toBe(`${guid}Code\\ipab`);
+      expect(
+        formatWindowsVolumeCanonicalPath("\\\\?\\D:\\Code\\ipab", resolveVol),
+      ).toBe(`${guid}Code\\ipab`);
+      expect(formatWindowsVolumeCanonicalPath("D:\\", resolveVol)).toBe(guid);
+      expect(
+        formatWindowsVolumeCanonicalPath(`${guid}Code\\ipab\\`, resolveVol),
+      ).toBe(`${guid}Code\\ipab`);
+      expect(formatWindowsVolumeCanonicalPath(guid, resolveVol)).toBe(guid);
+      expect(
+        formatWindowsVolumeCanonicalPath("\\\\server\\share\\dir", resolveVol),
+      ).toBeNull();
+      expect(
+        formatWindowsVolumeCanonicalPath("Z:\\missing", resolveVol),
+      ).toBeNull();
+      expect(
+        formatWindowsVolumeCanonicalPath("D:\\bad-vol", () => "invalid-guid"),
+      ).toBeNull();
+
+      const cleaned = buildWindowsPowerShellEnv({
+        PATH: "C:\\Windows",
+        PSModulePath: "C:\\pwsh7\\Modules",
+        psmodulepath: "C:\\other",
+        PSMODULEPATH: "C:\\upper",
+        KEEP_ME: "1",
+      });
+      expect(cleaned).toEqual({ PATH: "C:\\Windows", KEEP_ME: "1" });
+    });
+
+    it("covers cross-platform endpoint derivation and directory error branches", async () => {
+      expect(() => resolveKernelStateDir("   ")).toThrow(/must not be empty/);
+      expect(() => resolveKernelStateDir("bad\0path")).toThrow(/NUL bytes/);
+      expect(() => canonicalizeStateDir("bad\0path")).toThrow(/NUL bytes/);
+
+      const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-branches-"));
+      try {
+        const missingDir = path.join(base, "does-not-exist");
+        expect(() => canonicalizeStateDir(missingDir)).toThrow(
+          /does not exist or is inaccessible/,
+        );
+
+        const filePath = path.join(base, "regular-file");
+        await writeFile(filePath, "hello");
+        expect(() => canonicalizeStateDir(filePath)).toThrow(
+          /is not a directory/,
+        );
+
+        // Other Unix platform fallback + ENDPOINT_TOO_LONG
+        const otherSock = deriveL1UnixEndpoint("/var/lib/ipab", {
+          platform: "freebsd",
+          euid: 1000,
+          runUserExists: false,
+        });
+        expect(otherSock).toMatch(
+          /^\/tmp\/ipab-1000\/[0-9a-f]{32}-host\.sock$/,
+        );
+        expect(() =>
+          deriveL1UnixEndpoint("/var/lib/ipab", {
+            platform: "darwin",
+            euid: "9".repeat(60) as unknown as number,
+            runUserExists: false,
+          }),
+        ).toThrow(L1EndpointError);
+
+        // deriveL1Endpoint cross-platform branches
+        const sidHash = computeSidHash("S-1-5-21-1-2-3-1001");
+        const stateHash = computeStateHash("C:\\state");
+        const winFromKernel = deriveL1Endpoint(base, {
+          platform: "win32",
+          deriveKernelEndpointFn: () =>
+            `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`,
+        });
+        expect(winFromKernel.endpoint).toBe(
+          `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
+        );
+        expect(winFromKernel.canonicalDir).toBe(path.resolve(base));
+
+        const winFromKernelCanon = deriveL1Endpoint(base, {
+          platform: "win32",
+          deriveKernelEndpointFn: () =>
+            `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`,
+          canonicalize: () => "C:\\canon",
+        });
+        expect(winFromKernelCanon.canonicalDir).toBe("C:\\canon");
+
+        expect(() =>
+          deriveL1Endpoint(base, {
+            platform: "win32",
+            deriveKernelEndpointFn: () => "\\\\.\\pipe\\invalid",
+          }),
+        ).toThrow(L1EndpointError);
+
+        expect(() =>
+          deriveL1Endpoint(base, {
+            platform: "linux",
+            canonicalize: () => "/tmp/ipab-state",
+            geteuid: undefined,
+          }),
+        ).toThrow(/geteuid\(\) is unavailable/);
+
+        const darwinInfo = deriveL1Endpoint(base, {
+          platform: "darwin",
+          canonicalize: () => "/tmp/ipab-state",
+          geteuid: () => 501,
+        });
+        expect(darwinInfo.endpoint).toMatch(/^\/private\/tmp\/ipab-501\//);
+
+        // Exercises defaultPathExists ENOENT branch on all platforms
+        const linuxDefaultExists = deriveL1Endpoint(base, {
+          platform: "linux",
+          canonicalize: () => "/tmp/ipab-state",
+          geteuid: () => 999_998,
+        });
+        expect(linuxDefaultExists.endpoint).toMatch(/^\/tmp\/ipab-999998\//);
+
+        // ensureSecureDirectory with injected verifyWindowsAcl for missing dir + file
+        const winCreated = path.join(base, "win-injected", "sub");
+        const verifyMock = vi.fn().mockResolvedValue(undefined);
+        await expect(
+          ensureSecureDirectory(winCreated, {
+            platform: "win32",
+            verifyWindowsAcl: verifyMock,
+          }),
+        ).resolves.toBe(winCreated);
+        expect(verifyMock).toHaveBeenCalledWith(winCreated);
+
+        await expect(
+          ensureSecureDirectory(filePath, {
+            platform: "win32",
+            verifyWindowsAcl: verifyMock,
+          }),
+        ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+        await expect(
+          ensureL1SocketDirectory("/tmp/unused/a-host.sock", {
+            platform: "win32",
+          }),
+        ).resolves.toBeUndefined();
+      } finally {
+        await rm(base, { recursive: true, force: true });
+      }
     });
   },
 );

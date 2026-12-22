@@ -1,2 +1,3 @@
 {"at":"2026-12-03T12:23:38.920Z","eventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","idea":"202612031223baab","language":"zh-CN","type":"created"}
 {"alias":"testlab-pivot-networking","at":"2026-12-03T12:24:00.000Z","type":"setAlias"}
+{"at":"2026-12-22T07:07:44.669Z","reason":"Pivot/Kubo 已退役，保留现行自托管 Hub 韧性回归。","type":"abandon"}

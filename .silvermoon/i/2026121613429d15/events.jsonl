@@ -1,3 +1,4 @@
 {"at":"2026-12-16T13:42:53.794Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"2026121613429d15","language":"zh-CN","type":"created"}
 {"alias":"artifact-open-save-cas","at":"2026-12-16T13:43:31.000Z","type":"setAlias"}
 {"at":"2026-12-16T13:45:11.000Z","object":"requirements","revision":"9d52ab4eacc549ab1a7fc2aa300ebd58a9c023df","type":"submit","upstream":null}
+{"at":"2026-12-22T07:07:44.697Z","reason":"直接 CID 取代旧包装语义；保留直接保存、真实 CAS 冲突及不解包回归。","type":"abandon"}

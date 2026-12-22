@@ -190,9 +190,10 @@ class WindowsFixtureWorker {
       );
       this.child = child;
       this.stdoutBuffer = "";
-      child.stdout.on("data", (chunk: Buffer | string) => {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
         if (this.child !== child) return;
-        this.stdoutBuffer += chunk.toString("utf8");
+        this.stdoutBuffer += chunk;
         for (;;) {
           const nl = this.stdoutBuffer.indexOf("\n");
           if (nl === -1) break;
@@ -788,8 +789,27 @@ describe(
                 // intentionally no response to trigger timeout
               } else if (req.dirPath === "malformed") {
                 c.stdout.write("not-json\n");
+              } else if (req.dirPath === "json-null") {
+                c.stdout.write("null\n");
+              } else if (req.dirPath === "json-array") {
+                c.stdout.write("[]\n");
               } else if (req.dirPath === "bad-shape") {
                 c.stdout.write(`${JSON.stringify({ ok: "yes" })}\n`);
+              } else if (req.dirPath === "split-utf8") {
+                const payload = Buffer.from(
+                  `${JSON.stringify({ ok: false, error: "ACL_ERR:中文路径" })}\n`,
+                  "utf8",
+                );
+                // Split right in the middle of the 3-byte UTF-8 sequence for '中'
+                const splitAt = payload.indexOf(0xe4) + 1;
+                c.stdout.write(payload.subarray(0, splitAt));
+                c.stdout.write(payload.subarray(splitAt));
+              } else if (req.dirPath === "close-then-enoent") {
+                c.stdin.removeAllListeners("finish");
+                setTimeout(() => {
+                  c.stdin.emit("error", new Error("EPIPE"));
+                  c.emit("error", new Error("spawn powershell.exe ENOENT"));
+                }, 10);
               } else if (req.dirPath === "stdin-err") {
                 setTimeout(() => c.stdin.emit("error", new Error("EPIPE")), 5);
               } else if (req.dirPath === "spawn-err") {
@@ -867,8 +887,30 @@ describe(
         worker.send({ op: "verify", dirPath: "malformed" }),
       ).rejects.toThrow(/Malformed response/);
       await expect(
+        worker.send({ op: "verify", dirPath: "json-null" }),
+      ).rejects.toThrow(/Invalid response/);
+      await expect(
+        worker.send({ op: "verify", dirPath: "json-array" }),
+      ).rejects.toThrow(/Invalid response/);
+      await expect(
         worker.send({ op: "verify", dirPath: "bad-shape" }),
       ).rejects.toThrow(/Invalid response/);
+
+      // Split multi-byte UTF-8 across stdout chunks decodes cleanly without corruption
+      await expect(
+        worker.send({ op: "verify", dirPath: "split-utf8" }),
+      ).rejects.toThrow("ACL_ERR:中文路径");
+
+      // Immediate close after spawn followed by async ENOENT/EPIPE never throws unhandled 'error'
+      const pendingCloseAssertion = expect(
+        worker.send({
+          op: "verify",
+          dirPath: "close-then-enoent",
+        }),
+      ).rejects.toThrow(/closed/);
+      await worker.close();
+      await pendingCloseAssertion;
+      await new Promise((r) => setTimeout(r, 25));
 
       // Force-kill fallback when child ignores stdin EOF on close, plus idempotent close
       await expect(

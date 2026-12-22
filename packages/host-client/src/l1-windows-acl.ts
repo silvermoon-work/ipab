@@ -222,10 +222,14 @@ export class WindowsAclWorker {
               resolve();
             }, this.closeGraceMs);
             forceKill.unref();
-            child.once("exit", () => {
+            const onDone = (): void => {
               clearTimeout(forceKill);
+              child.removeListener("exit", onDone);
+              child.removeListener("error", onDone);
               resolve();
-            });
+            };
+            child.once("exit", onDone);
+            child.once("error", onDone);
           })
         : Promise.resolve();
 
@@ -239,10 +243,13 @@ export class WindowsAclWorker {
     this.stdoutBuffer = "";
     this.stderrBuffer = "";
     if (child) {
+      const noop = (): void => {};
       child.stdout.removeAllListeners("data");
       child.stderr.removeAllListeners("data");
       child.stdin.removeAllListeners("error");
+      child.stdin.on("error", noop);
       child.removeAllListeners("error");
+      child.on("error", noop);
       child.removeAllListeners("exit");
     }
     return child;
@@ -254,14 +261,14 @@ export class WindowsAclWorker {
     this.child = child;
     this.stdoutBuffer = "";
     this.stderrBuffer = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
 
-    child.stdout.on("data", (chunk: Buffer | string) => {
+    child.stdout.on("data", (chunk: string) => {
       this.handleStdout(chunk);
     });
-    child.stderr.on("data", (chunk: Buffer | string) => {
-      this.stderrBuffer = (this.stderrBuffer + chunk.toString("utf8")).slice(
-        -MAX_STDERR_CHARS,
-      );
+    child.stderr.on("data", (chunk: string) => {
+      this.stderrBuffer = (this.stderrBuffer + chunk).slice(-MAX_STDERR_CHARS);
     });
     child.stdin.on("error", (err: Error) => {
       this.failWorker(
@@ -308,8 +315,8 @@ export class WindowsAclWorker {
     child.stdin.write(req.payload, "utf8");
   }
 
-  private handleStdout(chunk: Buffer | string): void {
-    this.stdoutBuffer += chunk.toString("utf8");
+  private handleStdout(chunk: string): void {
+    this.stdoutBuffer += chunk;
     for (;;) {
       const nl = this.stdoutBuffer.indexOf("\n");
       if (nl === -1) break;
@@ -324,9 +331,9 @@ export class WindowsAclWorker {
         return;
       }
 
-      let parsed: { ok?: unknown; error?: unknown };
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(rawLine) as { ok?: unknown; error?: unknown };
+        parsed = JSON.parse(rawLine);
       } catch {
         this.failWorker(
           new Error(`Malformed response from Windows ACL worker: ${rawLine}`),
@@ -334,24 +341,30 @@ export class WindowsAclWorker {
         return;
       }
 
-      if (typeof parsed.ok !== "boolean") {
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
+        typeof (parsed as { ok?: unknown }).ok !== "boolean"
+      ) {
         this.failWorker(
           new Error(`Invalid response from Windows ACL worker: ${rawLine}`),
         );
         return;
       }
 
+      const response = parsed as { ok: boolean; error?: unknown };
       clearTimeout(this.requestTimer!);
       this.requestTimer = null;
       const req = this.inFlight;
       this.inFlight = null;
 
-      if (parsed.ok) {
+      if (response.ok) {
         req.resolve();
       } else {
         const msg =
-          typeof parsed.error === "string" && parsed.error.length > 0
-            ? parsed.error
+          typeof response.error === "string" && response.error.length > 0
+            ? response.error
             : "Unknown Windows ACL worker error";
         req.reject(new Error(msg));
       }

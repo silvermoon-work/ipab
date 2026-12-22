@@ -7,6 +7,7 @@ import type { UnixEndpointOptions } from "./host-types.js";
 import {
   buildWindowsPowerShellEnv,
   ensureWindowsSecureDirectory,
+  resolveWindowsSystemExecutable,
   verifyWindowsDirectoryAcl,
 } from "./l1-windows-acl.js";
 
@@ -19,7 +20,6 @@ const WIN_WHOAMI_CSV_SID_PATTERN = /^"[^"]*","(S-1-[0-9-]+)"$/;
 const POSIX_DIR_MODE = 0o700;
 
 let cachedWindowsUserSid: string | null = null;
-const cachedWindowsDriveVolumes = new Map<string, string>();
 
 export type L1EndpointErrorCode =
   | "INVALID_PATH"
@@ -120,10 +120,14 @@ export function formatWindowsVolumeCanonicalPath(
 function queryWindowsUserSidFast(): string | null {
   if (cachedWindowsUserSid) return cachedWindowsUserSid;
   try {
-    const stdout = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
+    const stdout = execFileSync(
+      resolveWindowsSystemExecutable("whoami.exe"),
+      ["/user", "/fo", "csv", "/nh"],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+      },
+    );
     const sid = parseWhoamiCsvSid(stdout);
     if (sid) cachedWindowsUserSid = sid;
     return sid;
@@ -132,17 +136,23 @@ function queryWindowsUserSidFast(): string | null {
   }
 }
 
-function resolveWindowsDriveVolumeFast(driveRoot: string): string | null {
-  const cached = cachedWindowsDriveVolumes.get(driveRoot);
-  if (cached) return cached;
-  try {
-    const vol = execFileSync("mountvol.exe", [driveRoot, "/L"], {
+export function resolveWindowsDriveVolumeFast(
+  driveRoot: string,
+  execMountvol: (file: string, args: readonly string[]) => string = (
+    file,
+    args,
+  ) =>
+    execFileSync(file, args, {
       encoding: "utf8",
       windowsHide: true,
-    }).trim();
-    if (!WIN_VOLUME_GUID_PREFIX.test(vol)) return null;
-    cachedWindowsDriveVolumes.set(driveRoot, vol);
-    return vol;
+    }),
+): string | null {
+  try {
+    const vol = execMountvol(resolveWindowsSystemExecutable("mountvol.exe"), [
+      driveRoot,
+      "/L",
+    ]).trim();
+    return WIN_VOLUME_GUID_PREFIX.test(vol) ? vol : null;
   } catch {
     return null;
   }
@@ -182,7 +192,7 @@ function queryWindowsCanonicalAndSidViaPowerShell(stateDir: string): {
     "} finally { [void]$t::CloseHandle($h) }",
   ].join("\n");
   const stdout = execFileSync(
-    "powershell.exe",
+    resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-Command", psScript],
     {
       encoding: "utf8",

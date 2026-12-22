@@ -158,6 +158,25 @@ function setChildRef(
   }
 }
 
+export function resolveWindowsSystemExecutable(
+  relativeFromSystem32: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let systemRoot: string | undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (
+      key.toLowerCase() === "systemroot" &&
+      typeof value === "string" &&
+      value.trim().length > 0
+    ) {
+      systemRoot = value.trim();
+      break;
+    }
+  }
+  const root = systemRoot ?? "C:\\Windows";
+  return path.win32.join(root, "System32", relativeFromSystem32);
+}
+
 export function buildWindowsPowerShellEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
@@ -173,7 +192,7 @@ export function buildWindowsPowerShellEnv(
 
 function defaultSpawnAclWorker(): ChildProcessWithoutNullStreams {
   return spawn(
-    "powershell.exe",
+    resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
     [
       "-NoProfile",
       "-NonInteractive",

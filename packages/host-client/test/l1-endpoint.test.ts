@@ -30,12 +30,14 @@ import {
   formatWindowsVolumeCanonicalPath,
   parseWhoamiCsvSid,
   queryWindowsCanonicalAndSid,
+  resolveWindowsDriveVolumeFast,
 } from "../src/l1-endpoint.js";
 import {
   buildWindowsPowerShellEnv,
   closeWindowsAclWorker,
   ensureWindowsSecureDirectorySegments,
   mapWindowsAclError,
+  resolveWindowsSystemExecutable,
   WindowsAclWorker,
 } from "../src/l1-windows-acl.js";
 
@@ -180,7 +182,9 @@ class WindowsFixtureWorker {
   send(request: Record<string, string>): Promise<string> {
     if (!this.child) {
       const child = spawn(
-        "powershell.exe",
+        resolveWindowsSystemExecutable(
+          "WindowsPowerShell\\v1.0\\powershell.exe",
+        ),
         [
           "-NoProfile",
           "-NonInteractive",
@@ -1074,6 +1078,87 @@ describe(
         KEEP_ME: "1",
       });
       expect(cleaned).toEqual({ PATH: "C:\\Windows", KEEP_ME: "1" });
+
+      // Trusted Windows system executable resolution under SystemRoot
+      expect(
+        resolveWindowsSystemExecutable("mountvol.exe", {
+          SystemRoot: "D:\\WinOS",
+        }),
+      ).toBe("D:\\WinOS\\System32\\mountvol.exe");
+      expect(
+        resolveWindowsSystemExecutable("whoami.exe", {
+          SYSTEMROOT: "E:\\Windows",
+        }),
+      ).toBe("E:\\Windows\\System32\\whoami.exe");
+      expect(
+        resolveWindowsSystemExecutable(
+          "WindowsPowerShell\\v1.0\\powershell.exe",
+          { SystemRoot: "   " },
+        ),
+      ).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+      expect(resolveWindowsSystemExecutable("mountvol.exe", {})).toBe(
+        "C:\\Windows\\System32\\mountvol.exe",
+      );
+    });
+
+    it("re-resolves Windows drive volume GUIDs when a drive letter is reassigned to a different volume", () => {
+      const volA = "\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\";
+      const volB = "\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\";
+      const sid = "S-1-5-21-1000-2000-3000-1001";
+      let currentVolume = volA;
+      const mountvolCalls: Array<{ file: string; args: readonly string[] }> =
+        [];
+      const fakeExecMountvol = (
+        file: string,
+        args: readonly string[],
+      ): string => {
+        mountvolCalls.push({ file, args });
+        return `    ${currentVolume}\r\n`;
+      };
+
+      const resolveVol = (driveRoot: string) =>
+        resolveWindowsDriveVolumeFast(driveRoot, fakeExecMountvol);
+
+      const first = queryWindowsCanonicalAndSid("E:\\state", {
+        realpathSyncNative: () => "E:\\state",
+        resolveVolume: resolveVol,
+        queryUserSid: () => sid,
+      });
+      expect(first.canonical).toBe(`${volA}state`);
+      const pipeA = deriveL1WindowsEndpoint(first.canonical, first.sid);
+
+      // Simulate drive E: being reassigned to volume B while the client stays alive
+      currentVolume = volB;
+      const second = queryWindowsCanonicalAndSid("E:\\state", {
+        realpathSyncNative: () => "E:\\state",
+        resolveVolume: resolveVol,
+        queryUserSid: () => sid,
+      });
+      expect(second.canonical).toBe(`${volB}state`);
+      const pipeB = deriveL1WindowsEndpoint(second.canonical, second.sid);
+      expect(pipeB).not.toBe(pipeA);
+      expect(pipeB).toBe(deriveL1WindowsEndpoint(`${volB}state`, sid));
+
+      // Both calls invoked mountvol.exe via its trusted absolute System32 path
+      expect(mountvolCalls).toHaveLength(2);
+      expect(mountvolCalls[0]!.file).toBe(
+        resolveWindowsSystemExecutable("mountvol.exe"),
+      );
+      expect(mountvolCalls[0]!.args).toEqual(["E:\\", "/L"]);
+      expect(mountvolCalls[1]!.file).toBe(
+        resolveWindowsSystemExecutable("mountvol.exe"),
+      );
+      expect(mountvolCalls[1]!.args).toEqual(["E:\\", "/L"]);
+
+      // Invalid output and thrown errors return null cleanly
+      expect(resolveWindowsDriveVolumeFast("E:\\", () => "not-a-guid")).toBe(
+        null,
+      );
+      expect(
+        resolveWindowsDriveVolumeFast("E:\\", () => {
+          throw new Error("mountvol failed");
+        }),
+      ).toBe(null);
     });
 
     it("covers cross-platform endpoint derivation and directory error branches", async () => {

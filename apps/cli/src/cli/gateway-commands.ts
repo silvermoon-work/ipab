@@ -106,6 +106,8 @@ export async function runGatewayCommand(
     const directoryPath = optString(parsed.options, "directory");
     const directoryKeyPath = optString(parsed.options, "directory-key");
     const expectedRoot = optString(parsed.options, "root");
+    const rootKeyPath = optString(parsed.options, "root-key");
+    const localProjectionPath = optString(parsed.options, "local-projection");
     const expectedDirFp = optString(
       parsed.options,
       "directory-key-fingerprint",
@@ -123,6 +125,22 @@ export async function runGatewayCommand(
     const directoryPublicKeyPem = directoryKeyPath
       ? await readFile(directoryKeyPath, "utf8")
       : undefined;
+    const rootPublicJwk = rootKeyPath
+      ? (JSON.parse(await readFile(rootKeyPath, "utf8")) as {
+          readonly kty: "OKP";
+          readonly crv: "Ed25519";
+          readonly x: string;
+        })
+      : undefined;
+    const localVerifiedProjection = localProjectionPath
+      ? (JSON.parse(await readFile(localProjectionPath, "utf8")) as {
+          readonly root: string;
+          readonly generation: string;
+          readonly epoch: string;
+          readonly rosterDigest: string;
+          readonly members: Readonly<Record<string, string>>;
+        })
+      : undefined;
 
     const summary = await importGatewayIdentity({
       alias,
@@ -133,6 +151,10 @@ export async function runGatewayCommand(
       ...(directoryJson !== undefined ? { directoryJson } : {}),
       ...(directoryPublicKeyPem !== undefined ? { directoryPublicKeyPem } : {}),
       ...(expectedRoot !== undefined ? { expectedRoot } : {}),
+      ...(rootPublicJwk !== undefined ? { rootPublicJwk } : {}),
+      ...(localVerifiedProjection !== undefined
+        ? { localVerifiedProjection }
+        : {}),
       ...(expectedDirFp !== undefined
         ? { expectedDirectoryKeyFingerprint: expectedDirFp }
         : {}),

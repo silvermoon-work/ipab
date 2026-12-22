@@ -391,11 +391,11 @@ export class L1Host {
         activityManager,
         handoffNote,
         onTrustMutationStart: () => {
-          membershipSource.invalidate();
+          gatewayLifecycleRef?.beginTrustMutationBarrier();
         },
         onTrustMutated: async () => {
           membershipSource.invalidate();
-          await gatewayLifecycleRef?.refreshMembership();
+          await gatewayLifecycleRef?.endTrustMutationBarrier();
         },
       });
       this.hostApi = hostApi;

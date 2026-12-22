@@ -307,4 +307,46 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
     await writeFile(remotesPath, "{bad", "utf8");
     await expect(listRemotes({ remotesPath })).rejects.toThrow();
   });
+
+  it("GW-06: verifyRootJwkMatchesId and verifyRosterJws({ requireSignature: true }) fail closed on malformed/missing cold-root pins", async () => {
+    const { verifyRootJwkMatchesId, verifyRosterJws } =
+      await import("../src/directory.js");
+    const auth = createTestAuthorityFixture();
+
+    expect(() => verifyRootJwkMatchesId(null, auth.rootKeyId)).toThrow(
+      /missing or malformed/i,
+    );
+    expect(() => verifyRootJwkMatchesId([], auth.rootKeyId)).toThrow(
+      /missing or malformed/i,
+    );
+    expect(() =>
+      verifyRootJwkMatchesId(
+        { kty: "RSA", crv: "Ed25519", x: "aa" },
+        auth.rootKeyId,
+      ),
+    ).toThrow(/Ed25519 OKP/i);
+    expect(() =>
+      verifyRootJwkMatchesId(
+        { kty: "OKP", crv: "Ed25519", x: "AAAA" },
+        auth.rootKeyId,
+      ),
+    ).toThrow(/32 bytes/i);
+    expect(() =>
+      verifyRootJwkMatchesId(auth.rootPublicJwk, "wrong-root-id"),
+    ).toThrow(/does not match expected Authority root/i);
+    expect(
+      verifyRootJwkMatchesId(auth.rootPublicJwk, auth.rootKeyId),
+    ).toBeTruthy();
+
+    const roster = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-a"],
+    });
+    expect(() =>
+      verifyRosterJws(roster, auth.rootKeyId, undefined, {
+        requireSignature: true,
+      }),
+    ).toThrow(/Pinned cold-root public key is required/i);
+  });
 });

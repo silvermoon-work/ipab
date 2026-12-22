@@ -917,7 +917,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       ),
     ).rejects.toMatchObject({ code: "DIRECTORY_KEY_MISSING" });
 
-    // 4. Full valid embedded start, status, and stop
+    // 4. Full valid embedded start, status, mutation barrier, and stop
     await importGatewayIdentity({
       alias: "valid",
       deviceId: "dev-host",
@@ -928,15 +928,72 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       expectedRoot: auth.rootKeyId,
       credentialsDir: credsDir,
     });
+    ctrl.beginTrustMutationBarrier?.();
+    await ctrl.endTrustMutationBarrier?.();
     await ctrl.start(
       { host: "127.0.0.1", port: 0, identityRef: "ref:valid" },
       new AbortController().signal,
     );
     expect(ctrl.status?.().listening).toBe(true);
+    ctrl.beginTrustMutationBarrier?.();
+    await ctrl.endTrustMutationBarrier?.();
     await ctrl.stop(new AbortController().signal);
     // Calling stop again is a no-op; status reports NOT_STARTED
     await ctrl.stop(new AbortController().signal);
     expect(ctrl.status?.().reason).toBe("NOT_STARTED");
+
+    // GatewayLifecycle barrier forwarding (both native barrier and refreshMembership fallback)
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({
+        "gateway.enabled": true,
+        "gateway.port": 9443,
+        "gateway.host": "127.0.0.1",
+        "gateway.identityRef": "ref:valid",
+      }),
+      "utf8",
+    );
+    let barrierBegan = 0;
+    let barrierEnded = 0;
+    const barrierLc = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.resolve(),
+        beginTrustMutationBarrier: () => {
+          barrierBegan += 1;
+        },
+        endTrustMutationBarrier: () => {
+          barrierEnded += 1;
+          return Promise.resolve();
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    barrierLc.beginTrustMutationBarrier();
+    await barrierLc.endTrustMutationBarrier();
+    expect(barrierBegan).toBe(0);
+    await barrierLc.startAsync(dir);
+    barrierLc.beginTrustMutationBarrier();
+    await barrierLc.endTrustMutationBarrier();
+    expect(barrierBegan).toBe(1);
+    expect(barrierEnded).toBe(1);
+    await barrierLc.stop();
+
+    let fallbackRefreshed = 0;
+    const fallbackLc = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.resolve(),
+        refreshMembership: () => {
+          fallbackRefreshed += 1;
+          return Promise.resolve();
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    await fallbackLc.startAsync(dir);
+    fallbackLc.beginTrustMutationBarrier();
+    await fallbackLc.endTrustMutationBarrier();
+    expect(fallbackRefreshed).toBe(1);
+    await fallbackLc.stop();
 
     // Bare alias (no ref: prefix) also resolves cleanly
     await ctrl.start(

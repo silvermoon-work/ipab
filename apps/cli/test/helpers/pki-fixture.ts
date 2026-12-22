@@ -226,6 +226,11 @@ export function createTestLeafIdentity(
 
 export interface TestAuthorityFixture {
   readonly rootPublicKey: KeyObject;
+  readonly rootPublicJwk: {
+    readonly kty: "OKP";
+    readonly crv: "Ed25519";
+    readonly x: string;
+  };
   readonly rootPrivateKey: KeyObject;
   readonly rootKeyId: string;
   readonly directoryPublicKey: KeyObject;
@@ -239,6 +244,7 @@ export interface TestAuthorityFixture {
   }): string;
   signDirectory(input: {
     readonly serial: number | bigint;
+    readonly minGeneration?: number | bigint;
     readonly members: readonly TestLeafIdentity[];
     readonly expiresAt?: string;
     readonly issuedAt?: string;
@@ -250,10 +256,22 @@ export interface TestAuthorityFixture {
 export function createTestAuthorityFixture(): TestAuthorityFixture {
   const root = generateKeyPairSync("ed25519");
   const dir = generateKeyPairSync("ed25519");
-  const rootRaw = root.publicKey
-    .export({ type: "spki", format: "der" })
-    .subarray(-32);
-  const rootKeyId = encodeBase64Url(rootRaw);
+  const exportedJwk = root.publicKey.export({ format: "jwk" }) as {
+    kty: string;
+    crv: string;
+    x: string;
+  };
+  const rootPublicJwk = {
+    kty: "OKP" as const,
+    crv: "Ed25519" as const,
+    x: exportedJwk.x,
+  };
+  const rootKeyId = createHash("sha256")
+    .update(
+      JSON.stringify({ crv: "Ed25519", kty: "OKP", x: rootPublicJwk.x }),
+      "utf8",
+    )
+    .digest("base64url");
   const directoryPublicKeyPem = dir.publicKey
     .export({ type: "spki", format: "pem" })
     .toString();
@@ -261,6 +279,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
 
   return {
     rootPublicKey: root.publicKey,
+    rootPublicJwk,
     rootPrivateKey: root.privateKey,
     rootKeyId,
     directoryPublicKey: dir.publicKey,
@@ -284,7 +303,16 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
             root: rootKeyId,
             generation: String(generation),
             epoch: String(epoch),
-            members: [...members],
+            members: members.map((deviceId) => ({
+              deviceId,
+              key: {
+                kty: "OKP",
+                crv: "Ed25519",
+                x: encodeBase64Url(
+                  createHash("sha256").update(`hot:${deviceId}`).digest(),
+                ),
+              },
+            })),
           }),
         ),
       );
@@ -295,6 +323,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
 
     signDirectory({
       serial,
+      minGeneration,
       members,
       expiresAt,
       overrideSigningKey,
@@ -310,7 +339,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
         v: 1,
         root: overrideRoot ?? rootKeyId,
         serial: String(serial),
-        minGeneration: "0",
+        minGeneration: String(minGeneration ?? 0),
         expiresAt: expIso,
         members: members.map((m) => ({
           deviceId: m.deviceId,

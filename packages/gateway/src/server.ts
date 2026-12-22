@@ -246,5 +246,13 @@ export function createGatewayController(
         await handle.connections.refreshNow();
       }
     },
+    beginTrustMutationBarrier(): void {
+      handle?.connections.beginMutationBarrier();
+    },
+    async endTrustMutationBarrier(): Promise<void> {
+      if (handle) {
+        await handle.connections.endMutationBarrierAndRefresh();
+      }
+    },
   };
 }

@@ -57,4 +57,8 @@ export interface GatewayController {
   stop(options?: { readonly deadlineMs?: number }): Promise<void>;
   getStatus(): GatewayStatus;
   refreshMembership?(): Promise<void>;
+  /** Hold a synchronous mutation barrier freezing dispatch & active streams across trust writes. */
+  beginTrustMutationBarrier?(): void;
+  /** Release the mutation barrier and await post-install membership refresh & cleanup. */
+  endTrustMutationBarrier?(): Promise<void>;
 }

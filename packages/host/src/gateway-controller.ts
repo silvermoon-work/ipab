@@ -32,6 +32,8 @@ export interface GatewayController {
   ): Promise<void> | void;
   status?(): GatewayStatus;
   refreshMembership?(): Promise<void>;
+  beginTrustMutationBarrier?(): void;
+  endTrustMutationBarrier?(): Promise<void>;
   stop(signal: AbortSignal): Promise<void> | void;
 }
 
@@ -288,6 +290,18 @@ export function createEmbeddedGatewayController(
       if (!inner?.refreshMembership) return;
       await inner.refreshMembership();
     },
+    beginTrustMutationBarrier() {
+      inner?.beginTrustMutationBarrier?.();
+    },
+    async endTrustMutationBarrier() {
+      if (!inner?.endTrustMutationBarrier) {
+        if (inner?.refreshMembership) {
+          await inner.refreshMembership();
+        }
+        return;
+      }
+      await inner.endTrustMutationBarrier();
+    },
     async stop() {
       if (!inner) return;
       const current = inner;
@@ -379,6 +393,25 @@ export class GatewayLifecycle {
       this.controller?.refreshMembership &&
       !this.stopped
     ) {
+      await this.controller.refreshMembership();
+    }
+  }
+
+  beginTrustMutationBarrier(): void {
+    if (
+      this.controllerActive &&
+      this.controller?.beginTrustMutationBarrier &&
+      !this.stopped
+    ) {
+      this.controller.beginTrustMutationBarrier();
+    }
+  }
+
+  async endTrustMutationBarrier(): Promise<void> {
+    if (!this.controllerActive || this.stopped) return;
+    if (this.controller?.endTrustMutationBarrier) {
+      await this.controller.endTrustMutationBarrier();
+    } else if (this.controller?.refreshMembership) {
       await this.controller.refreshMembership();
     }
   }

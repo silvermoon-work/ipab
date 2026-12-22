@@ -50,6 +50,71 @@ export interface VerifyDirectoryOptions {
   readonly nowMs?: number;
 }
 
+export interface Ed25519PublicJwk {
+  readonly kty: "OKP";
+  readonly crv: "Ed25519";
+  readonly x: string;
+}
+
+/**
+ * Compute IPAB ABI KeyId from an Ed25519 public JWK:
+ * base64url(SHA-256(canonical JSON {"crv":"Ed25519","kty":"OKP","x":"..."})).
+ */
+export function computeRootKeyIdFromJwk(jwk: Ed25519PublicJwk): string {
+  const canonical = JSON.stringify({
+    crv: "Ed25519",
+    kty: "OKP",
+    x: jwk.x,
+  });
+  return createHash("sha256").update(canonical, "utf8").digest("base64url");
+}
+
+/**
+ * Validate an Ed25519 public JWK, verify it is bound to `expectedRoot` (ABI KeyId),
+ * and return its Node `KeyObject`. Fails closed on any mismatch or malformed key.
+ */
+export function verifyRootJwkMatchesId(
+  jwk: unknown,
+  expectedRoot: string,
+): KeyObject {
+  if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) {
+    throw new RemoteError(
+      "Pinned cold-root public JWK is missing or malformed.",
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+  const rec = jwk as Record<string, unknown>;
+  if (rec.kty !== "OKP" || rec.crv !== "Ed25519" || typeof rec.x !== "string") {
+    throw new RemoteError(
+      "Pinned cold-root public JWK must be an Ed25519 OKP public key.",
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+  const rawBytes = decodeBase64Url(rec.x, "rootPublicJwk.x");
+  if (rawBytes.byteLength !== 32) {
+    throw new RemoteError(
+      "Pinned cold-root public JWK x must decode to 32 bytes.",
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+  const typed: Ed25519PublicJwk = { kty: "OKP", crv: "Ed25519", x: rec.x };
+  const computedId = computeRootKeyIdFromJwk(typed);
+  if (computedId !== expectedRoot) {
+    throw new RemoteError(
+      `Pinned cold-root public JWK KeyId "${computedId}" does not match expected Authority root "${expectedRoot}".`,
+      "REMOTE_ROOT_MISMATCH",
+    );
+  }
+  try {
+    return createPublicKey({ key: typed, format: "jwk" });
+  } catch (err) {
+    throw new RemoteError(
+      `Failed to import pinned cold-root public JWK: ${err instanceof Error ? err.message : String(err)}`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+}
+
 export interface VerifiedRosterJws {
   readonly root: string;
   readonly generation: bigint;
@@ -564,6 +629,7 @@ export function verifyRosterJws(
   rawRosterJws: string,
   expectedRoot: string,
   rootPublicKey?: KeyObject | string | Buffer,
+  options?: { readonly requireSignature?: boolean },
 ): VerifiedRosterJws {
   const parts = rawRosterJws.split(".");
   if (parts.length !== 3) {
@@ -632,6 +698,11 @@ export function verifyRosterJws(
         "REMOTE_AUTH_FAILED",
       );
     }
+  } else if (options?.requireSignature) {
+    throw new RemoteError(
+      "Pinned cold-root public key is required to verify remote roster JWS signature.",
+      "REMOTE_AUTH_FAILED",
+    );
   }
 
   const p = payload as Record<string, unknown>;

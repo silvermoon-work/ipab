@@ -1,4 +1,4 @@
-import { createPublicKey, type KeyObject } from "node:crypto";
+import { createPublicKey } from "node:crypto";
 import type { Readable } from "node:stream";
 import {
   HostError,
@@ -17,15 +17,18 @@ import {
 } from "@ipab/host-client";
 import {
   verifyDirectoryEnvelope,
+  verifyRootJwkMatchesId,
   verifyRosterJws,
   type DirectoryMemberEntry,
+  type Ed25519PublicJwk,
   type VerifiedGatewayDirectory,
 } from "./directory.js";
 import {
   loadGatewayIdentity,
-  updateGatewayIdentityProjection,
+  updateRemoteRosterWatermark,
   type LoadedGatewayIdentity,
-  type LocalVerifiedRosterProjection,
+  type LocalVerifiedProjection,
+  type RemoteRosterWatermark,
 } from "./identity.js";
 import { RemoteHostTransport } from "./remote-transport.js";
 import { getRemote, normalizeGatewayOrigin } from "./remotes.js";
@@ -280,7 +283,6 @@ export interface ResolveRemoteOptions {
   readonly remotesPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly nowMs?: number;
-  readonly rootPublicKey?: KeyObject | string;
 }
 
 export interface PreflightRemoteHostOptions {
@@ -288,27 +290,122 @@ export interface PreflightRemoteHostOptions {
   readonly directory: VerifiedGatewayDirectory;
   readonly target: DirectoryMemberEntry;
   readonly selfDeviceId: string;
-  readonly localProjection: LocalVerifiedRosterProjection | null;
-  readonly rootPublicKey?: KeyObject | string;
-  readonly persistProjection?: (
-    projection: LocalVerifiedRosterProjection,
+  /** Locally pinned cold-root Ed25519 public JWK bound to `directory.root`. Required for signature verification. */
+  readonly rootPublicJwk: Ed25519PublicJwk | null;
+  /** Host/L0-verified local membership projection. Required; never bootstrapped or expanded from remote responses. */
+  readonly localVerifiedProjection: LocalVerifiedProjection | null;
+  /** Separate monotonic remote rollback/divergence watermark. */
+  readonly remoteRosterWatermark?: RemoteRosterWatermark | null;
+  readonly persistRemoteWatermark?: (
+    watermark: RemoteRosterWatermark,
   ) => Promise<void>;
+}
+
+function assertMonotonicAgainst(
+  verified: {
+    readonly root: string;
+    readonly generation: bigint;
+    readonly epoch: bigint;
+    readonly rosterDigest: string;
+  },
+  baseline: {
+    readonly root: string;
+    readonly generation: string;
+    readonly epoch: string;
+    readonly rosterDigest: string;
+  },
+  label: string,
+): void {
+  if (baseline.root !== verified.root) {
+    throw new RemoteError(
+      `Remote roster root does not match ${label} root.`,
+      "REMOTE_ROOT_MISMATCH",
+    );
+  }
+  const baseGen = BigInt(baseline.generation);
+  const baseEpoch = BigInt(baseline.epoch);
+  if (verified.generation < baseGen || verified.epoch < baseEpoch) {
+    throw new RemoteError(
+      `Remote roster rollback detected: observed (gen=${verified.generation.toString()}, epoch=${verified.epoch.toString()}) < ${label} (gen=${baseGen.toString()}, epoch=${baseEpoch.toString()}).`,
+      "REMOTE_ROSTER_ROLLBACK",
+    );
+  }
+  if (
+    verified.generation === baseGen &&
+    (verified.epoch !== baseEpoch ||
+      verified.rosterDigest !== baseline.rosterDigest)
+  ) {
+    throw new RemoteError(
+      `Remote roster divergence detected at generation ${verified.generation.toString()} against ${label}.`,
+      "REMOTE_ROSTER_DIVERGENCE",
+    );
+  }
 }
 
 /**
  * Perform mandatory remote host preflight:
+ * 0. Local pin & Host/L0-verified local projection check (fail closed if missing, wrong root,
+ *    or target/self tuple absent from local projection).
  * 1. `GET /v1/host/status`: confirm target deviceId, trust availability, and no shutdown fence.
- * 2. `POST /v1/trust/inspect`: verify signed Roster JWS against pinned Authority root,
- *    directory minGeneration, `(root, deviceId, memberX)` for target and self, and
- *    anti-rollback / anti-divergence against local verified projection.
+ * 2. `POST /v1/trust/inspect`: cryptographically verify signed Roster JWS Ed25519 signature
+ *    against the locally pinned cold-root public JWK (NEVER skipped), verify directory minGeneration,
+ *    `(root, deviceId, memberX)` for target and self, and anti-rollback / anti-divergence against
+ *    both `localVerifiedProjection` and `remoteRosterWatermark`.
+ * 3. Advance ONLY the separate monotonic `remoteRosterWatermark` (never mutating `localVerifiedProjection`).
  */
 export async function preflightRemoteHost(
   options: PreflightRemoteHostOptions,
 ): Promise<{
   readonly status: L1HostStatusResponse;
-  readonly projection: LocalVerifiedRosterProjection;
+  readonly watermark: RemoteRosterWatermark;
 }> {
-  const { client, directory, target, selfDeviceId, localProjection } = options;
+  const {
+    client,
+    directory,
+    target,
+    selfDeviceId,
+    rootPublicJwk,
+    localVerifiedProjection,
+    remoteRosterWatermark,
+  } = options;
+
+  // 0a. Require locally pinned cold-root public JWK bound to directory.root (ABI KeyId).
+  const pinnedRootKey = verifyRootJwkMatchesId(rootPublicJwk, directory.root);
+
+  // 0b. Require Host/L0-verified local projection containing both target and self tuples.
+  if (!localVerifiedProjection) {
+    throw new RemoteError(
+      "Local Host/L0-verified roster projection is required before remote preflight; refusing to bootstrap trust from remote responses.",
+      "REMOTE_PROJECTION_MISSING",
+    );
+  }
+  if (localVerifiedProjection.root !== directory.root) {
+    throw new RemoteError(
+      `Local verified projection root "${localVerifiedProjection.root}" does not match pinned root "${directory.root}".`,
+      "REMOTE_ROOT_MISMATCH",
+    );
+  }
+  const selfDirEntry = directory.membersByDeviceId.get(selfDeviceId);
+  if (!selfDirEntry) {
+    throw new RemoteError(
+      `Local client "${selfDeviceId}" is not present in verified Gateway directory.`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+  if (localVerifiedProjection.members[target.deviceId] !== target.memberX) {
+    throw new RemoteError(
+      `Remote target (${directory.root}, ${target.deviceId}) is not authorized in local verified roster projection.`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+  if (localVerifiedProjection.members[selfDeviceId] !== selfDirEntry.memberX) {
+    throw new RemoteError(
+      `Local client (${directory.root}, ${selfDeviceId}) is not authorized in local verified roster projection.`,
+      "REMOTE_AUTH_FAILED",
+    );
+  }
+
+  // 1. Remote host status check.
   const status = await client.hostStatus();
   if (status.deviceId !== target.deviceId) {
     throw new RemoteError(
@@ -323,6 +420,7 @@ export async function preflightRemoteHost(
     );
   }
 
+  // 2. Remote Authority & mandatory Ed25519 signature verification against locally pinned cold-root JWK.
   const authority = await client.trustInspect();
   if (authority.root !== directory.root) {
     throw new RemoteError(
@@ -340,7 +438,8 @@ export async function preflightRemoteHost(
   const verified = verifyRosterJws(
     authority.roster,
     directory.root,
-    options.rootPublicKey,
+    pinnedRootKey,
+    { requireSignature: true },
   );
   const authorityGen = BigInt(authority.generation);
   const authorityEpoch = BigInt(authority.epoch);
@@ -366,65 +465,50 @@ export async function preflightRemoteHost(
     targetRosterKey !== target.memberX
   ) {
     throw new RemoteError(
-      `Remote target (${directory.root}, ${target.deviceId}) is not authorized with expected memberX in signed roster.`,
+      `Remote target (${directory.root}, ${target.deviceId}) is not authorized with expected memberX in remote signed roster.`,
       "REMOTE_AUTH_FAILED",
     );
   }
 
-  const selfDirEntry = directory.membersByDeviceId.get(selfDeviceId);
   const selfRosterKey = verified.memberKeys.get(selfDeviceId);
   if (
     !verified.members.has(selfDeviceId) ||
-    (selfDirEntry !== undefined && selfRosterKey !== selfDirEntry.memberX)
+    selfRosterKey !== selfDirEntry.memberX
   ) {
     throw new RemoteError(
-      `Local client (${directory.root}, ${selfDeviceId}) is not authorized in remote signed roster.`,
+      `Local client (${directory.root}, ${selfDeviceId}) is not authorized with expected memberX in remote signed roster.`,
       "REMOTE_AUTH_FAILED",
     );
   }
 
-  if (localProjection) {
-    if (localProjection.root !== verified.root) {
-      throw new RemoteError(
-        "Remote roster root does not match local verified projection root.",
-        "REMOTE_ROOT_MISMATCH",
-      );
-    }
-    const localGen = BigInt(localProjection.generation);
-    const localEpoch = BigInt(localProjection.epoch);
-    if (verified.generation < localGen || verified.epoch < localEpoch) {
-      throw new RemoteError(
-        `Remote roster rollback detected: observed (gen=${verified.generation.toString()}, epoch=${verified.epoch.toString()}) < local projection (gen=${localGen.toString()}, epoch=${localEpoch.toString()}).`,
-        "REMOTE_ROSTER_ROLLBACK",
-      );
-    }
-    if (
-      verified.generation === localGen &&
-      (verified.epoch !== localEpoch ||
-        verified.rosterDigest !== localProjection.rosterDigest)
-    ) {
-      throw new RemoteError(
-        `Remote roster divergence detected at generation ${verified.generation.toString()}.`,
-        "REMOTE_ROSTER_DIVERGENCE",
-      );
-    }
+  assertMonotonicAgainst(
+    verified,
+    localVerifiedProjection,
+    "local verified projection",
+  );
+  if (remoteRosterWatermark) {
+    assertMonotonicAgainst(
+      verified,
+      remoteRosterWatermark,
+      "persisted remote watermark",
+    );
   }
 
-  const nextProjection: LocalVerifiedRosterProjection = {
+  const nextWatermark: RemoteRosterWatermark = {
     root: verified.root,
     generation: verified.generation.toString(),
     epoch: verified.epoch.toString(),
     rosterDigest: verified.rosterDigest,
   };
   const shouldPersist =
-    !localProjection ||
-    verified.generation > BigInt(localProjection.generation) ||
-    verified.epoch > BigInt(localProjection.epoch);
-  if (shouldPersist && options.persistProjection) {
-    await options.persistProjection(nextProjection);
+    !remoteRosterWatermark ||
+    verified.generation > BigInt(remoteRosterWatermark.generation) ||
+    verified.epoch > BigInt(remoteRosterWatermark.epoch);
+  if (shouldPersist && options.persistRemoteWatermark) {
+    await options.persistRemoteWatermark(nextWatermark);
   }
 
-  return { status, projection: nextProjection };
+  return { status, watermark: nextWatermark };
 }
 
 function resolveTargetFromIdentity(
@@ -540,7 +624,6 @@ export function createRemoteWorkbenchConnector(options?: {
   readonly remotesPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly nowMs?: number;
-  readonly rootPublicKey?: KeyObject | string;
 }): RemoteWorkbenchConnector {
   return {
     async connect<T>(
@@ -557,9 +640,6 @@ export function createRemoteWorkbenchConnector(options?: {
           ...(options?.remotesPath ? { remotesPath: options.remotesPath } : {}),
           ...(options?.env ? { env: options.env } : {}),
           ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-          ...(options?.rootPublicKey !== undefined
-            ? { rootPublicKey: options.rootPublicKey }
-            : {}),
         });
       try {
         await preflightRemoteHost({
@@ -567,14 +647,13 @@ export function createRemoteWorkbenchConnector(options?: {
           directory,
           target,
           selfDeviceId: identity.deviceId,
-          localProjection: identity.lastRosterProjection,
-          ...(options?.rootPublicKey !== undefined
-            ? { rootPublicKey: options.rootPublicKey }
-            : {}),
-          persistProjection: async (projection) => {
-            await updateGatewayIdentityProjection({
+          rootPublicJwk: identity.rootPublicJwk,
+          localVerifiedProjection: identity.localVerifiedProjection,
+          remoteRosterWatermark: identity.remoteRosterWatermark,
+          persistRemoteWatermark: async (watermark) => {
+            await updateRemoteRosterWatermark({
               alias: identity.alias,
-              projection,
+              watermark,
               ...(options?.credentialsDir
                 ? { credentialsDir: options.credentialsDir }
                 : {}),
@@ -603,14 +682,13 @@ export async function probeRemoteHost(options: ResolveRemoteOptions): Promise<{
       directory,
       target,
       selfDeviceId: identity.deviceId,
-      localProjection: identity.lastRosterProjection,
-      ...(options.rootPublicKey !== undefined
-        ? { rootPublicKey: options.rootPublicKey }
-        : {}),
-      persistProjection: async (projection) => {
-        await updateGatewayIdentityProjection({
+      rootPublicJwk: identity.rootPublicJwk,
+      localVerifiedProjection: identity.localVerifiedProjection,
+      remoteRosterWatermark: identity.remoteRosterWatermark,
+      persistRemoteWatermark: async (watermark) => {
+        await updateRemoteRosterWatermark({
           alias: identity.alias,
-          projection,
+          watermark,
           ...(options.credentialsDir
             ? { credentialsDir: options.credentialsDir }
             : {}),

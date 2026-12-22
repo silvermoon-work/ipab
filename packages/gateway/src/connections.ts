@@ -42,6 +42,7 @@ export interface TrackedRequest {
   readonly controller: AbortController;
   readonly isStream: boolean;
   readonly isSse: boolean;
+  readonly gateStreamStep?: () => Promise<boolean>;
   cancel?: () => void;
 }
 
@@ -96,6 +97,8 @@ export class GatewayConnectionManager {
 
   private fenceEpoch = 0;
   private frozen = true;
+  private mutationBarrierDepth = 0;
+  private barrierWaiters: (() => void)[] = [];
   private unavailableReason: string | null = "INITIALIZING";
   private refreshInFlight: Promise<void> | null = null;
   private refreshNeeded = false;
@@ -212,14 +215,115 @@ export class GatewayConnectionManager {
   }
 
   /**
+   * Hold an explicit mutation barrier across L0 trust writes (e.g. trust.install / remote trust.apply).
+   * Synchronously advances the fence and freezes dispatch & active streams; refuses to thaw on
+   * pre-install snapshots until `endMutationBarrierAndRefresh()` completes.
+   */
+  beginMutationBarrier(): void {
+    if (this.stopped) return;
+    this.mutationBarrierDepth += 1;
+    this.fenceEpoch += 1;
+    this.frozen = true;
+  }
+
+  /**
+   * Release one mutation barrier hold; when the outermost barrier exits, forces a fresh
+   * post-install membership read & revocation cleanup before releasing waiting callers/streams.
+   */
+  async endMutationBarrierAndRefresh(): Promise<void> {
+    if (this.mutationBarrierDepth > 0) {
+      this.mutationBarrierDepth -= 1;
+    }
+    if (this.mutationBarrierDepth > 0) {
+      return;
+    }
+    try {
+      if (!this.stopped) {
+        await this.refreshNow();
+      }
+    } finally {
+      const waiters = this.barrierWaiters;
+      this.barrierWaiters = [];
+      for (const resolve of waiters) {
+        resolve();
+      }
+    }
+  }
+
+  private waitForMutationBarrier(signal?: AbortSignal): Promise<void> {
+    if (this.mutationBarrierDepth === 0 || this.stopped || signal?.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const onDone = () => {
+        signal?.removeEventListener("abort", onDone);
+        resolve();
+      };
+      this.barrierWaiters.push(onDone);
+      signal?.addEventListener("abort", onDone, { once: true });
+    });
+  }
+
+  /**
+   * Gate an active stream step (before write, after drain, or before consuming upload chunk).
+   * Blocks while a mutation barrier or membership refresh is in progress, then returns true
+   * only if the stream is still authorized, unfrozen, not aborted, and within directory expiry.
+   */
+  async gateStreamStep(
+    deviceId: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    while (
+      !this.stopped &&
+      !signal.aborted &&
+      (this.mutationBarrierDepth > 0 || (this.frozen && this.refreshInFlight))
+    ) {
+      if (this.mutationBarrierDepth > 0) {
+        await this.waitForMutationBarrier(signal);
+      } else if (this.refreshInFlight) {
+        await Promise.race([
+          this.refreshInFlight,
+          new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+            } else {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  resolve();
+                },
+                { once: true },
+              );
+            }
+          }),
+        ]);
+      }
+    }
+    if (
+      this.stopped ||
+      signal.aborted ||
+      this.frozen ||
+      this.mutationBarrierDepth > 0 ||
+      this.nowFn() >= this.directory.expiresAtMs ||
+      !this.authorizedByDeviceId.has(deviceId)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * Synchronously advance the revocation fence, freeze new dispatch,
-   * and trigger a serialized membership re-read.
+   * and trigger a serialized membership re-read (deferred if a mutation barrier is held).
    */
   invalidateNow(): void {
     if (this.stopped) return;
     this.fenceEpoch += 1;
     this.frozen = true;
     this.refreshNeeded = true;
+    if (this.mutationBarrierDepth > 0) {
+      return;
+    }
     if (!this.refreshInFlight) {
       this.refreshInFlight = this.runRefreshLoop();
     }
@@ -234,6 +338,9 @@ export class GatewayConnectionManager {
     this.fenceEpoch += 1;
     this.frozen = true;
     this.refreshNeeded = true;
+    if (this.mutationBarrierDepth > 0) {
+      return;
+    }
     if (!this.refreshInFlight) {
       this.refreshInFlight = this.runRefreshLoop();
     }
@@ -242,7 +349,11 @@ export class GatewayConnectionManager {
 
   private async runRefreshLoop(): Promise<void> {
     try {
-      while (this.refreshNeeded && !this.stopped) {
+      while (
+        this.refreshNeeded &&
+        !this.stopped &&
+        this.mutationBarrierDepth === 0
+      ) {
         this.refreshNeeded = false;
         const capturedFence = this.fenceEpoch;
         await this.readAndApplySnapshot(capturedFence);
@@ -253,6 +364,9 @@ export class GatewayConnectionManager {
   }
 
   private async readAndApplySnapshot(capturedFence: number): Promise<void> {
+    if (this.mutationBarrierDepth > 0) {
+      return;
+    }
     if (this.nowFn() >= this.directory.expiresAtMs) {
       this.applyFailure("DIRECTORY_EXPIRED");
       return;
@@ -276,8 +390,12 @@ export class GatewayConnectionManager {
       clearTimeout(timer);
     }
 
-    // Discard stale snapshot if another invalidation occurred while reading.
-    if (capturedFence !== this.fenceEpoch || this.stopped) {
+    // Discard stale snapshot if another invalidation occurred or a mutation barrier started while reading.
+    if (
+      capturedFence !== this.fenceEpoch ||
+      this.stopped ||
+      this.mutationBarrierDepth > 0
+    ) {
       return;
     }
 
@@ -537,9 +655,16 @@ export class GatewayConnectionManager {
     tracked: TrackedRequest;
     release: () => void;
   }> {
-    // If a refresh is in-flight right now, wait for it so valid callers don't race a roster refresh.
-    while (this.frozen && this.refreshInFlight) {
-      await this.refreshInFlight;
+    // Wait out any active mutation barrier or in-flight refresh before checking authorization.
+    while (
+      !this.stopped &&
+      (this.mutationBarrierDepth > 0 || (this.frozen && this.refreshInFlight))
+    ) {
+      if (this.mutationBarrierDepth > 0) {
+        await this.waitForMutationBarrier();
+      } else if (this.refreshInFlight) {
+        await this.refreshInFlight;
+      }
     }
     if (this.stopped) {
       throw new GatewayHttpError("HOST_STOPPING", "Gateway is stopping.", 503);
@@ -614,11 +739,14 @@ export class GatewayConnectionManager {
       }
     }
 
+    const controller = new AbortController();
     const tracked: TrackedRequest = {
       deviceId: member.deviceId,
-      controller: new AbortController(),
+      controller,
       isStream: options.isStream,
       isSse: options.isSse,
+      gateStreamStep: () =>
+        this.gateStreamStep(member.deviceId, controller.signal),
     };
     this.activeRequests.add(tracked);
     if (options.isStream) {
@@ -671,6 +799,12 @@ export class GatewayConnectionManager {
   async drainAndClose(deadlineMs = 1_000): Promise<void> {
     this.stopped = true;
     this.frozen = true;
+    this.mutationBarrierDepth = 0;
+    const waiters = this.barrierWaiters;
+    this.barrierWaiters = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
     this.clearFallbackPoll();
     if (this.unsubscribeInvalidate) {
       this.unsubscribeInvalidate();

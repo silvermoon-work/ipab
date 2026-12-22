@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +25,8 @@ import {
 import {
   importGatewayIdentity,
   loadGatewayIdentity,
-  updateGatewayIdentityProjection,
+  updateRemoteRosterWatermark,
+  writeLocalVerifiedProjection,
 } from "../src/identity.js";
 import { startGatewayServer, type GatewayServerHandle } from "../src/server.js";
 import {
@@ -1130,6 +1132,24 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       expectedRoot: auth.rootKeyId,
     });
 
+    const gen1Roster = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-server", "dev-client"],
+    });
+    const gen1Projection = {
+      root: auth.rootKeyId,
+      generation: "1",
+      epoch: "1",
+      rosterDigest: createHash("sha256")
+        .update(gen1Roster, "utf8")
+        .digest("hex"),
+      members: {
+        "dev-server": verifiedDir.membersByDeviceId.get("dev-server")!.memberX,
+        "dev-client": verifiedDir.membersByDeviceId.get("dev-client")!.memberX,
+      },
+    };
+
     await importGatewayIdentity({
       alias: "cli-preflight",
       deviceId: "dev-client",
@@ -1138,6 +1158,8 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       directoryJson: dirRaw,
       directoryPublicKeyPem: auth.directoryPublicKeyPem,
       expectedRoot: auth.rootKeyId,
+      rootPublicJwk: auth.rootPublicJwk,
+      localVerifiedProjection: gen1Projection,
       expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
       credentialsDir: dir,
     });
@@ -1192,7 +1214,6 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
 
     const connector = createRemoteWorkbenchConnector({
       credentialsDir: dir,
-      rootPublicKey: auth.rootPublicKey,
     });
     const descriptor = {
       name: "srv",
@@ -1201,13 +1222,19 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       identityRef: "cli-preflight",
     };
 
-    // 1. Valid gen=2 preflight succeeds and persists local projection
+    // 1. Valid gen=2 preflight succeeds, advances remoteRosterWatermark, and NEVER mutates localVerifiedProjection
     let callbackRan = 0;
     await connector.connect(descriptor, "existing", () => {
       callbackRan += 1;
       return Promise.resolve("ok");
     });
     expect(callbackRan).toBe(1);
+    const afterOk = await loadGatewayIdentity({
+      alias: "cli-preflight",
+      credentialsDir: dir,
+    });
+    expect(afterOk.remoteRosterWatermark?.generation).toBe("2");
+    expect(afterOk.localVerifiedProjection).toEqual(gen1Projection);
 
     // 2. Rollback to gen=1 fails preflight BEFORE callback runs
     servedRosterGen = 1;
@@ -1278,11 +1305,12 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
     servedMemberKeys = undefined;
 
-    // 7. updateGatewayIdentityProjection rejects unknown alias, and root mismatch in local projection rejects preflight
+    // 7. updateRemoteRosterWatermark / writeLocalVerifiedProjection reject unknown alias,
+    //    and missing rootPublicJwk / missing localVerifiedProjection / locally removed member fail closed
     await expect(
-      updateGatewayIdentityProjection({
+      updateRemoteRosterWatermark({
         alias: "nonexistent-alias",
-        projection: {
+        watermark: {
           root: "other-root",
           generation: "2",
           epoch: "1",
@@ -1292,13 +1320,34 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       }),
     ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_NOT_FOUND" });
 
-    await updateGatewayIdentityProjection({
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "nonexistent-alias",
+        projection: gen1Projection,
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_NOT_FOUND" });
+
+    // Local projection removing target fails closed even though remote roster still has target
+    await writeLocalVerifiedProjection({
       alias: "cli-preflight",
       projection: {
+        ...gen1Projection,
+        members: { "dev-client": gen1Projection.members["dev-client"] },
+      },
+      credentialsDir: dir,
+    });
+    await expect(
+      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+    expect(callbackRan).toBe(1);
+
+    // Local projection with wrong root fails closed
+    await writeLocalVerifiedProjection({
+      alias: "cli-preflight",
+      projection: {
+        ...gen1Projection,
         root: "other-root",
-        generation: "2",
-        epoch: "1",
-        rosterDigest: "d",
       },
       credentialsDir: dir,
     });
@@ -1307,8 +1356,8 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
     expect(callbackRan).toBe(1);
 
-    // 5. Additional preflight fail-closed branches: trustUnavailable, root mismatch,
-    //    null roster, authority/roster gen mismatch, target/self missing, same-gen divergence
+    // 8. Additional preflight fail-closed branches: missing rootPublicJwk, missing localVerifiedProjection,
+    //    trustUnavailable, root mismatch, null roster, authority/roster gen mismatch, target/self missing, same-gen divergence
     const { preflightRemoteHost } = await import("../src/client.js");
     const validRosterGen2 = auth.signRoster({
       generation: 2,
@@ -1335,9 +1384,24 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       directory: verifiedDir,
       target: verifiedDir.membersByDeviceId.get("dev-server")!,
       selfDeviceId: "dev-client",
-      localProjection: null,
-      rootPublicKey: auth.rootPublicKey,
+      rootPublicJwk: auth.rootPublicJwk,
+      localVerifiedProjection: gen1Projection,
+      remoteRosterWatermark: null,
     };
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        rootPublicJwk: null,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        localVerifiedProjection: null,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_PROJECTION_MISSING" });
 
     await expect(
       preflightRemoteHost({
@@ -1433,11 +1497,9 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     await expect(
       preflightRemoteHost({
         ...basePreflightOpts,
-        localProjection: {
+        localVerifiedProjection: {
+          ...gen1Projection,
           root: "other-root",
-          generation: "2",
-          epoch: "1",
-          rosterDigest: "abc",
         },
       }),
     ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
@@ -1445,7 +1507,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     await expect(
       preflightRemoteHost({
         ...basePreflightOpts,
-        localProjection: {
+        remoteRosterWatermark: {
           root: auth.rootKeyId,
           generation: "2",
           epoch: "1",
@@ -1453,6 +1515,166 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
         },
       }),
     ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        selfDeviceId: "dev-unknown-self",
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        localVerifiedProjection: {
+          ...gen1Projection,
+          members: { "dev-server": gen1Projection.members["dev-server"] },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+
+    await expect(
+      preflightRemoteHost({
+        ...basePreflightOpts,
+        remoteRosterWatermark: {
+          root: "other-root",
+          generation: "1",
+          epoch: "1",
+          rosterDigest: gen1Projection.rosterDigest,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
+  });
+
+  it("GW-11: mutation barrier holds fence across delayed install through finally cleanup and gates both dispatch and active streams", async () => {
+    const auth = createTestAuthorityFixture();
+    const srvLeaf = createTestLeafIdentity({ deviceId: "dev-server" });
+    const cliLeaf = createTestLeafIdentity({ deviceId: "dev-client" });
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      minGeneration: 1,
+      members: [srvLeaf, cliLeaf],
+    });
+    const verifiedDir = verifyDirectoryEnvelope(dirRaw, {
+      directorySigningPublicKey: auth.directoryPublicKeyPem,
+      expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+      expectedRoot: auth.rootKeyId,
+    });
+    const memberKeys = new Map([
+      ["dev-server", verifiedDir.membersByDeviceId.get("dev-server")!.memberX],
+      ["dev-client", verifiedDir.membersByDeviceId.get("dev-client")!.memberX],
+    ]);
+
+    let members = new Set(["dev-server", "dev-client"]);
+    let generation = 1n;
+    let epoch = 1n;
+    const mgr = new GatewayConnectionManager({
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      directory: verifiedDir,
+      membership: {
+        readCurrent: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation,
+            epoch,
+            members: new Set(members),
+            memberKeys,
+            rawRosterJws: "",
+            rosterDigest: `g-${generation.toString()}-${[...members].join(",")}`,
+          }),
+        onInvalidate: () => () => {},
+      },
+    });
+    await mgr.refreshNow();
+    expect(mgr.isFrozen()).toBe(false);
+
+    const cliSock = {
+      authorized: true,
+      getProtocol: () => "TLSv1.3",
+      getPeerCertificate: () => ({ raw: cliLeaf.certDer }),
+      destroy: () => {},
+    } as unknown as tls.TLSSocket;
+
+    const activeStream = await mgr.beginRequest(cliSock, {
+      isStream: true,
+      isSse: false,
+    });
+
+    // Begin mutation barrier BEFORE delayed install starts.
+    mgr.beginMutationBarrier();
+    expect(mgr.isFrozen()).toBe(true);
+
+    // Concurrent invalidateNow() and refreshNow() MUST NOT thaw on pre-install snapshot while barrier is held!
+    mgr.invalidateNow();
+    await mgr.refreshNow();
+    expect(mgr.isFrozen()).toBe(true);
+
+    // Concurrent dispatch AND active pumpGatewayStream chunk write must BOTH stay gated until barrier ends.
+    const events: string[] = [];
+    const gatedDispatch = mgr
+      .beginRequest(cliSock, { isStream: false, isSse: false })
+      .then(
+        () => {
+          events.push("dispatch-allowed");
+        },
+        () => {
+          events.push("dispatch-rejected");
+        },
+      );
+
+    const { pumpGatewayStream } = await import("../src/http-stream.js");
+    const written: Buffer[] = [];
+    const mockRes = {
+      destroyed: false,
+      writableEnded: false,
+      once: () => mockRes,
+      off: () => mockRes,
+      write: (chunk: Uint8Array) => {
+        written.push(Buffer.from(chunk));
+        events.push("stream-wrote");
+        return true;
+      },
+      end: () => {
+        mockRes.writableEnded = true;
+      },
+      destroy: () => {
+        mockRes.destroyed = true;
+      },
+    };
+    let sourceCancelled = false;
+    const pumpPromise = pumpGatewayStream(
+      {
+        bytes: (async function* () {
+          await Promise.resolve();
+          await Promise.resolve();
+          yield Buffer.from("post-barrier-secret");
+        })(),
+        cancel: () => {
+          sourceCancelled = true;
+        },
+      },
+      mockRes as never,
+      activeStream.tracked.controller.signal,
+      activeStream.tracked.gateStreamStep,
+    );
+
+    // Wait 40ms while delayed install is still pending: neither dispatch nor stream write may proceed!
+    await new Promise((r) => setTimeout(r, 40));
+    expect(events).toEqual([]);
+    expect(written).toHaveLength(0);
+
+    // Simulate L0 install completing with dev-client revoked, then end barrier in finally.
+    members = new Set(["dev-server"]);
+    generation = 2n;
+    epoch = 2n;
+    await mgr.endMutationBarrierAndRefresh();
+
+    await Promise.all([gatedDispatch, pumpPromise]);
+    expect(events).toEqual(["dispatch-rejected"]);
+    expect(written).toHaveLength(0);
+    expect(sourceCancelled).toBe(true);
+    activeStream.release();
+    await mgr.drainAndClose(100);
   });
 
   it("GW-10: periodic fallback poll detects missed invalidation event and terminates active peer within <= 2s", async () => {
@@ -1516,7 +1738,6 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       directory: verifiedDir,
       bindHost: "127.0.0.1",
       bindPort: 0,
-      fallbackPollIntervalMs: 250,
     });
     activeServers.push(server);
 

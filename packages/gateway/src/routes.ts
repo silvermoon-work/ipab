@@ -391,7 +391,7 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
       headers["Content-Range"] = fileRead.contentRange;
     }
     res.writeHead(fileRead.status, headers);
-    await pumpGatewayStream(fileRead, res, ctx.signal);
+    await pumpGatewayStream(fileRead, res, ctx.signal, tracked.gateStreamStep);
   },
   "POST /v1/content/car": async (req, res, _rawSearch, hostApi, ctx) => {
     assertGatewayMediaType(req, "car");
@@ -415,7 +415,7 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
       "IPAB-Node-Cid": carRead.nodeCid,
       "Cache-Control": "no-store",
     });
-    await pumpGatewayStream(carRead, res, ctx.signal);
+    await pumpGatewayStream(carRead, res, ctx.signal, tracked.gateStreamStep);
   },
 
   // ── Independent SSE Event Plane ──
@@ -437,7 +437,7 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
       Connection: "keep-alive",
     });
     res.flushHeaders();
-    await pumpGatewayStream(stream, res, ctx.signal);
+    await pumpGatewayStream(stream, res, ctx.signal, tracked.gateStreamStep);
   },
 };
 

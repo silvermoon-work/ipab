@@ -20,6 +20,8 @@ import {
   pemToDer,
   verifyDirectoryEnvelope,
   verifyLeafCertificate,
+  verifyRootJwkMatchesId,
+  type Ed25519PublicJwk,
   type VerifiedGatewayDirectory,
 } from "./directory.js";
 
@@ -27,7 +29,23 @@ const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VERSION_RE = /^v[1-9]\d*$/;
 const OPENSSL_3_RE = /^OpenSSL\s+3\.(\d+)\.(\d+)/;
 
-export interface LocalVerifiedRosterProjection {
+/**
+ * Host/L0-verified local membership projection (never bootstrapped or expanded from remote responses).
+ */
+export interface LocalVerifiedProjection {
+  readonly root: string;
+  readonly generation: string;
+  readonly epoch: string;
+  readonly rosterDigest: string;
+  /** Locally verified map of deviceId -> Ed25519 JWK.x from local Host/L0. */
+  readonly members: Readonly<Record<string, string>>;
+}
+
+/**
+ * Monotonic remote rollback/divergence watermark, kept strictly separate from
+ * `LocalVerifiedProjection`.
+ */
+export interface RemoteRosterWatermark {
   readonly root: string;
   readonly generation: string;
   readonly epoch: string;
@@ -40,9 +58,11 @@ export interface GatewayIdentityInstanceFile {
   readonly deviceId: string;
   readonly activeVersion: string;
   readonly expectedRoot?: string;
+  readonly rootPublicJwk?: Ed25519PublicJwk;
   readonly directoryKeyFingerprint?: string;
   readonly lastDirectorySerial?: string;
-  readonly lastRosterProjection?: LocalVerifiedRosterProjection;
+  readonly localVerifiedProjection?: LocalVerifiedProjection;
+  readonly remoteRosterWatermark?: RemoteRosterWatermark;
   readonly updatedAt: string;
 }
 
@@ -58,9 +78,11 @@ export interface LoadedGatewayIdentity {
   readonly directoryRaw: Buffer | null;
   readonly directoryPublicKeyPem: string | null;
   readonly expectedRoot: string | null;
+  readonly rootPublicJwk: Ed25519PublicJwk | null;
   readonly directoryKeyFingerprint: string | null;
   readonly lastDirectorySerial: bigint | null;
-  readonly lastRosterProjection: LocalVerifiedRosterProjection | null;
+  readonly localVerifiedProjection: LocalVerifiedProjection | null;
+  readonly remoteRosterWatermark: RemoteRosterWatermark | null;
 }
 
 export interface GatewayIdentitySummary {
@@ -459,6 +481,8 @@ export interface ImportGatewayIdentityOptions {
   readonly directoryJson?: Buffer | string;
   readonly directoryPublicKeyPem?: string;
   readonly expectedRoot?: string;
+  readonly rootPublicJwk?: Ed25519PublicJwk;
+  readonly localVerifiedProjection?: LocalVerifiedProjection;
   readonly expectedDirectoryKeyFingerprint?: string;
   readonly credentialsDir?: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -499,7 +523,29 @@ export async function importGatewayIdentity(
   let verifiedDir: VerifiedGatewayDirectory | null = null;
   let dirPubPem: string | null = null;
   let dirFingerprint: string | null = null;
-  const expectedRoot: string | null = options.expectedRoot ?? null;
+  const expectedRoot: string | null =
+    options.expectedRoot ?? existing?.expectedRoot ?? null;
+  const rootPublicJwk: Ed25519PublicJwk | null =
+    options.rootPublicJwk ?? existing?.rootPublicJwk ?? null;
+
+  if (rootPublicJwk !== null && expectedRoot !== null) {
+    verifyRootJwkMatchesId(rootPublicJwk, expectedRoot);
+  }
+
+  const localVerifiedProjection: LocalVerifiedProjection | null =
+    options.localVerifiedProjection ??
+    existing?.localVerifiedProjection ??
+    null;
+  if (
+    localVerifiedProjection !== null &&
+    expectedRoot !== null &&
+    localVerifiedProjection.root !== expectedRoot
+  ) {
+    throw new RemoteError(
+      `Local verified projection root "${localVerifiedProjection.root}" does not match expected root "${expectedRoot}".`,
+      "REMOTE_ROOT_MISMATCH",
+    );
+  }
 
   if (options.directoryJson !== undefined) {
     if (!options.directoryPublicKeyPem || !expectedRoot) {
@@ -556,9 +602,14 @@ export async function importGatewayIdentity(
       deviceId: options.deviceId,
       activeVersion: version,
       ...(expectedRoot ? { expectedRoot } : {}),
+      ...(rootPublicJwk ? { rootPublicJwk } : {}),
       ...(dirFingerprint ? { directoryKeyFingerprint: dirFingerprint } : {}),
       ...(verifiedDir
         ? { lastDirectorySerial: verifiedDir.serial.toString() }
+        : {}),
+      ...(localVerifiedProjection ? { localVerifiedProjection } : {}),
+      ...(existing?.remoteRosterWatermark
+        ? { remoteRosterWatermark: existing.remoteRosterWatermark }
         : {}),
       updatedAt: new Date().toISOString(),
     };
@@ -636,11 +687,20 @@ export async function rotateGatewayIdentity(
       deviceId: options.deviceId,
       activeVersion: version,
       ...(existing.expectedRoot ? { expectedRoot: existing.expectedRoot } : {}),
+      ...(existing.rootPublicJwk
+        ? { rootPublicJwk: existing.rootPublicJwk }
+        : {}),
       ...(existing.directoryKeyFingerprint
         ? { directoryKeyFingerprint: existing.directoryKeyFingerprint }
         : {}),
       ...(existing.lastDirectorySerial
         ? { lastDirectorySerial: existing.lastDirectorySerial }
+        : {}),
+      ...(existing.localVerifiedProjection
+        ? { localVerifiedProjection: existing.localVerifiedProjection }
+        : {}),
+      ...(existing.remoteRosterWatermark
+        ? { remoteRosterWatermark: existing.remoteRosterWatermark }
         : {}),
       updatedAt: new Date().toISOString(),
     };
@@ -738,18 +798,23 @@ export async function loadGatewayIdentity(options: {
     directoryRaw,
     directoryPublicKeyPem,
     expectedRoot: instance.expectedRoot ?? null,
+    rootPublicJwk: instance.rootPublicJwk ?? null,
     directoryKeyFingerprint: instance.directoryKeyFingerprint ?? null,
     lastDirectorySerial:
       instance.lastDirectorySerial !== undefined
         ? BigInt(instance.lastDirectorySerial)
         : null,
-    lastRosterProjection: instance.lastRosterProjection ?? null,
+    localVerifiedProjection: instance.localVerifiedProjection ?? null,
+    remoteRosterWatermark: instance.remoteRosterWatermark ?? null,
   };
 }
 
-export async function updateGatewayIdentityProjection(options: {
+/**
+ * Persist a Host/L0-verified local membership projection (never called with remote-only data).
+ */
+export async function writeLocalVerifiedProjection(options: {
   readonly alias: string;
-  readonly projection: LocalVerifiedRosterProjection;
+  readonly projection: LocalVerifiedProjection;
   readonly credentialsDir?: string;
   readonly env?: NodeJS.ProcessEnv;
 }): Promise<void> {
@@ -780,7 +845,82 @@ export async function updateGatewayIdentityProjection(options: {
   }
   const nextInstance: GatewayIdentityInstanceFile = {
     ...existing,
-    lastRosterProjection: options.projection,
+    localVerifiedProjection: options.projection,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeAtomicPrivateFile(
+    join(aliasDir, "instance.json"),
+    JSON.stringify(nextInstance, null, 2) + "\n",
+  );
+}
+
+/**
+ * Advance the separate monotonic remote rollback/divergence watermark.
+ * Never creates or expands `localVerifiedProjection`.
+ */
+export async function updateRemoteRosterWatermark(options: {
+  readonly alias: string;
+  readonly watermark: RemoteRosterWatermark;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+  const alias = validateIdentityAlias(options.alias);
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  await assertNotSymlink(rootDir);
+  const aliasDir = join(rootDir, alias);
+  try {
+    await assertNotSymlink(aliasDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      throw new RemoteError(
+        `Gateway identity "${alias}" not found.`,
+        "REMOTE_IDENTITY_NOT_FOUND",
+      );
+    }
+    throw err;
+  }
+  const existing = await readInstanceFile(aliasDir);
+  if (!existing) {
+    throw new RemoteError(
+      `Gateway identity "${alias}" not found.`,
+      "REMOTE_IDENTITY_NOT_FOUND",
+    );
+  }
+  const prev = existing.remoteRosterWatermark;
+  if (prev) {
+    if (prev.root !== options.watermark.root) {
+      throw new RemoteError(
+        "Remote watermark root does not match existing persisted watermark.",
+        "REMOTE_ROOT_MISMATCH",
+      );
+    }
+    const prevGen = BigInt(prev.generation);
+    const prevEpoch = BigInt(prev.epoch);
+    const nextGen = BigInt(options.watermark.generation);
+    const nextEpoch = BigInt(options.watermark.epoch);
+    if (nextGen < prevGen || nextEpoch < prevEpoch) {
+      throw new RemoteError(
+        "Refusing to regress persisted remote roster watermark.",
+        "REMOTE_ROSTER_ROLLBACK",
+      );
+    }
+    if (
+      nextGen === prevGen &&
+      (nextEpoch !== prevEpoch ||
+        options.watermark.rosterDigest !== prev.rosterDigest)
+    ) {
+      throw new RemoteError(
+        "Refusing to overwrite diverged remote roster watermark at same generation.",
+        "REMOTE_ROSTER_DIVERGENCE",
+      );
+    }
+  }
+  const nextInstance: GatewayIdentityInstanceFile = {
+    ...existing,
+    remoteRosterWatermark: options.watermark,
     updatedAt: new Date().toISOString(),
   };
   await writeAtomicPrivateFile(

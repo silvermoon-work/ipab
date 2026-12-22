@@ -521,5 +521,330 @@ describe(
       );
       expect(missing.exitCode).not.toBe(0);
     });
+
+    it("GW-06 production CLI/MCP paths (withWorkbench & remote test) enforce locally pinned cold-root signature and Host/L0 local projection without test key injection", async () => {
+      const { createHash } = await import("node:crypto");
+      const {
+        startGatewayServer,
+        verifyDirectoryEnvelope,
+        loadGatewayIdentity,
+        writeLocalVerifiedProjection,
+      } = await import("@ipab/gateway");
+      const { withWorkbench } = await import("../src/workbench-client.js");
+
+      const dir = await makeTempDir();
+      const credsDir = join(dir, "creds");
+      const remotesPath = join(dir, "remotes.json");
+      const env = {
+        IPAB_GATEWAY_CREDENTIALS_DIR: credsDir,
+        IPAB_REMOTES_PATH: remotesPath,
+      };
+
+      const auth = createTestAuthorityFixture();
+      const rogue = createTestAuthorityFixture();
+      const srvLeaf = createTestLeafIdentity({ deviceId: "dev-srv" });
+      const cliLeaf = createTestLeafIdentity({ deviceId: "dev-cli" });
+      const dirRaw = auth.signDirectory({
+        serial: 1,
+        minGeneration: 1,
+        members: [srvLeaf, cliLeaf],
+      });
+      const verifiedDir = verifyDirectoryEnvelope(dirRaw, {
+        directorySigningPublicKey: auth.directoryPublicKeyPem,
+        expectedDirectoryKeyFingerprint: auth.directoryKeyFingerprint,
+        expectedRoot: auth.rootKeyId,
+      });
+
+      const validGen1Roster = auth.signRoster({
+        generation: 1,
+        epoch: 1,
+        members: ["dev-srv", "dev-cli"],
+      });
+      const validGen2Roster = auth.signRoster({
+        generation: 2,
+        epoch: 1,
+        members: ["dev-srv", "dev-cli"],
+      });
+      const badSigGen2Roster = (() => {
+        const parts = validGen2Roster.split(".");
+        const rogueSig = rogue
+          .signRoster({
+            generation: 2,
+            epoch: 1,
+            members: ["dev-srv", "dev-cli"],
+          })
+          .split(".")[2]!;
+        return `${parts[0]!}.${parts[1]!}.${rogueSig}`;
+      })();
+
+      let serveBadSig = false;
+      const memberKeys = new Map([
+        ["dev-srv", verifiedDir.membersByDeviceId.get("dev-srv")!.memberX],
+        ["dev-cli", verifiedDir.membersByDeviceId.get("dev-cli")!.memberX],
+      ]);
+      const srv = await startGatewayServer({
+        hostApi: {
+          host: {
+            status: () =>
+              Promise.resolve({
+                deviceId: "dev-srv",
+                trustUnavailable: false,
+                shutdownFence: false,
+                stateDir: "",
+                endpoint: "",
+                stateHash: "h",
+                workbenchRunId: "r",
+                kernel: null,
+                watchdog: {
+                  state: "running",
+                  stateDir: "",
+                  endpoint: null,
+                  pid: null,
+                  info: null,
+                  restartCount: 0,
+                  shutdownFence: false,
+                },
+                gateway: {
+                  enabled: true,
+                  state: "listening",
+                  listening: true,
+                  endpoint: null,
+                  reason: null,
+                },
+              }),
+          },
+          trust: {
+            inspect: () =>
+              Promise.resolve({
+                root: auth.rootKeyId,
+                generation: "2",
+                epoch: "1",
+                roster: serveBadSig ? badSigGen2Roster : validGen2Roster,
+              }),
+          },
+        } as never,
+        membership: {
+          readCurrent: () =>
+            Promise.resolve({
+              root: auth.rootKeyId,
+              generation: 2n,
+              epoch: 1n,
+              members: new Set(["dev-srv", "dev-cli"]),
+              memberKeys,
+              rawRosterJws: validGen2Roster,
+              rosterDigest: createHash("sha256")
+                .update(validGen2Roster, "utf8")
+                .digest("hex"),
+            }),
+          onInvalidate: () => () => {},
+        },
+        identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+        directory: verifiedDir,
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+      });
+
+      try {
+        const certFile = join(dir, "cli.der");
+        const keyFile = join(dir, "cli.key");
+        const dirFile = join(dir, "dir.json");
+        const dirKeyFile = join(dir, "dir.pub.pem");
+        const rootKeyFile = join(dir, "root.jwk.json");
+        const projFile = join(dir, "local-proj.json");
+        await writeFile(certFile, cliLeaf.certDer);
+        await writeFile(keyFile, cliLeaf.keyPem, "utf8");
+        await writeFile(dirFile, dirRaw);
+        await writeFile(dirKeyFile, auth.directoryPublicKeyPem, "utf8");
+        await writeFile(
+          rootKeyFile,
+          JSON.stringify(auth.rootPublicJwk),
+          "utf8",
+        );
+        const localProj = {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: createHash("sha256")
+            .update(validGen1Roster, "utf8")
+            .digest("hex"),
+          members: {
+            "dev-srv": verifiedDir.membersByDeviceId.get("dev-srv")!.memberX,
+            "dev-cli": verifiedDir.membersByDeviceId.get("dev-cli")!.memberX,
+          },
+        };
+        await writeFile(projFile, JSON.stringify(localProj), "utf8");
+
+        // 1. Import WITHOUT --root-key or --local-projection -> production remote test & withWorkbench fail closed
+        const impNoPin = await runCaptured(
+          [
+            "gateway",
+            "identity",
+            "import",
+            "cli-nopin",
+            "--device-id",
+            "dev-cli",
+            "--cert",
+            certFile,
+            "--key",
+            keyFile,
+            "--directory",
+            dirFile,
+            "--directory-key",
+            dirKeyFile,
+            "--root",
+            auth.rootKeyId,
+            "--directory-key-fingerprint",
+            auth.directoryKeyFingerprint,
+          ],
+          env,
+        );
+        expect(impNoPin.exitCode).toBe(0);
+        const addNoPin = await runCaptured(
+          [
+            "remote",
+            "add",
+            "nopin",
+            srv.origin,
+            "--device-id",
+            "dev-srv",
+            "--identity-ref",
+            "cli-nopin",
+          ],
+          env,
+        );
+        expect(addNoPin.exitCode).toBe(0);
+        const testNoPin = await runCaptured(["remote", "test", "nopin"], env);
+        expect(testNoPin.exitCode).not.toBe(0);
+
+        let cbCalls = 0;
+        await expect(
+          withWorkbench(
+            { kind: "remote", name: "nopin" },
+            "existing",
+            () => {
+              cbCalls += 1;
+              return Promise.resolve("never");
+            },
+            { env },
+          ),
+        ).rejects.toThrow();
+        expect(cbCalls).toBe(0);
+
+        // 2. Import WITH --root-key and --local-projection via production CLI
+        const impPinned = await runCaptured(
+          [
+            "gateway",
+            "identity",
+            "import",
+            "cli-pinned",
+            "--device-id",
+            "dev-cli",
+            "--cert",
+            certFile,
+            "--key",
+            keyFile,
+            "--directory",
+            dirFile,
+            "--directory-key",
+            dirKeyFile,
+            "--root",
+            auth.rootKeyId,
+            "--root-key",
+            rootKeyFile,
+            "--local-projection",
+            projFile,
+            "--directory-key-fingerprint",
+            auth.directoryKeyFingerprint,
+          ],
+          env,
+        );
+        expect(impPinned.exitCode).toBe(0);
+        const addPinned = await runCaptured(
+          [
+            "remote",
+            "add",
+            "pinned",
+            srv.origin,
+            "--device-id",
+            "dev-srv",
+            "--identity-ref",
+            "cli-pinned",
+          ],
+          env,
+        );
+        expect(addPinned.exitCode).toBe(0);
+
+        // 3. Bad signature on remote roster fails closed BEFORE callback or watermark write
+        serveBadSig = true;
+        const testBadSig = await runCaptured(["remote", "test", "pinned"], env);
+        expect(testBadSig.exitCode).not.toBe(0);
+        await expect(
+          withWorkbench(
+            { kind: "remote", name: "pinned" },
+            "existing",
+            () => {
+              cbCalls += 1;
+              return Promise.resolve("never");
+            },
+            { env },
+          ),
+        ).rejects.toThrow();
+        expect(cbCalls).toBe(0);
+        const idAfterBadSig = await loadGatewayIdentity({
+          alias: "cli-pinned",
+          credentialsDir: credsDir,
+        });
+        expect(idAfterBadSig.remoteRosterWatermark).toBeNull();
+        serveBadSig = false;
+
+        // 4. Valid signed remote roster succeeds via production remote test & withWorkbench
+        const testOk = await runCaptured(
+          ["remote", "test", "pinned", "--json"],
+          env,
+        );
+        expect(testOk.exitCode).toBe(0);
+        const wbRes = await withWorkbench(
+          { kind: "remote", name: "pinned" },
+          "existing",
+          (client) => {
+            cbCalls += 1;
+            return client.hostStatus();
+          },
+          { env },
+        );
+        expect(wbRes.deviceId).toBe("dev-srv");
+        expect(cbCalls).toBe(1);
+        const idAfterOk = await loadGatewayIdentity({
+          alias: "cli-pinned",
+          credentialsDir: credsDir,
+        });
+        expect(idAfterOk.remoteRosterWatermark?.generation).toBe("2");
+        expect(idAfterOk.localVerifiedProjection).toEqual(localProj);
+
+        // 5. Locally removed member fails closed even though remote roster still has it
+        await writeLocalVerifiedProjection({
+          alias: "cli-pinned",
+          projection: {
+            ...localProj,
+            members: { "dev-cli": localProj.members["dev-cli"] },
+          },
+          credentialsDir: credsDir,
+        });
+        await expect(
+          withWorkbench(
+            { kind: "remote", name: "pinned" },
+            "existing",
+            () => {
+              cbCalls += 1;
+              return Promise.resolve("never");
+            },
+            { env },
+          ),
+        ).rejects.toThrow();
+        expect(cbCalls).toBe(1);
+      } finally {
+        await srv.close(200);
+      }
+    });
   },
 );

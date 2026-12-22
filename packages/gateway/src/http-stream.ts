@@ -265,6 +265,7 @@ export async function pumpGatewayStream(
   source: OpenBytes,
   res: ServerResponse,
   signal: AbortSignal,
+  gate?: () => Promise<boolean>,
 ): Promise<void> {
   const onAbort = () => {
     source.cancel();
@@ -276,7 +277,8 @@ export async function pumpGatewayStream(
     onAbort();
     return;
   }
-  const isAborted = (): boolean => signal.aborted;
+  const isClosed = (): boolean =>
+    signal.aborted || res.destroyed || res.writableEnded;
   signal.addEventListener("abort", onAbort, { once: true });
   const onClose = () => {
     source.cancel();
@@ -284,7 +286,15 @@ export async function pumpGatewayStream(
   res.once("close", onClose);
   try {
     for await (const chunk of source.bytes) {
-      if (isAborted() || res.destroyed || res.writableEnded) {
+      if (isClosed()) {
+        source.cancel();
+        break;
+      }
+      if (gate && !(await gate())) {
+        onAbort();
+        break;
+      }
+      if (isClosed()) {
         source.cancel();
         break;
       }
@@ -300,9 +310,13 @@ export async function pumpGatewayStream(
           res.once("close", done);
           res.once("error", done);
         });
+        if (gate && !(await gate())) {
+          onAbort();
+          break;
+        }
       }
     }
-    if (!isAborted() && !res.destroyed && !res.writableEnded) {
+    if (!isClosed()) {
       res.end();
     }
   } finally {

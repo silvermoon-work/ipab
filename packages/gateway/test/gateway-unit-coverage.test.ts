@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -44,7 +44,9 @@ import {
   resolveGatewayCredentialsRoot,
   rotateGatewayIdentity,
   showGatewayIdentity,
+  updateRemoteRosterWatermark,
   validateIdentityAlias,
+  writeLocalVerifiedProjection,
 } from "../src/identity.js";
 import {
   computeCertSha256,
@@ -52,6 +54,7 @@ import {
   parseU64,
   verifyDirectoryEnvelope,
   verifyLeafCertificate,
+  verifyRootJwkMatchesId,
   verifyRosterJws,
 } from "../src/directory.js";
 import { GatewayHttpError, sendGatewayError } from "../src/errors.js";
@@ -532,6 +535,18 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     expect(st2.endpoint).toBe(st1.endpoint);
 
     // 2. Import client identity & add remote alias
+    const cliLocalProj = {
+      root: auth.rootKeyId,
+      generation: "1",
+      epoch: "1",
+      rosterDigest: createHash("sha256")
+        .update(signedRoster1, "utf8")
+        .digest("hex"),
+      members: {
+        "dev-srv": verifiedDir.membersByDeviceId.get("dev-srv")!.memberX,
+        "dev-cli": verifiedDir.membersByDeviceId.get("dev-cli")!.memberX,
+      },
+    };
     await importGatewayIdentity({
       alias: "cli",
       deviceId: "dev-cli",
@@ -540,6 +555,8 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       directoryJson: dirRaw,
       directoryPublicKeyPem: auth.directoryPublicKeyPem,
       expectedRoot: auth.rootKeyId,
+      rootPublicJwk: auth.rootPublicJwk,
+      localVerifiedProjection: cliLocalProj,
       credentialsDir: dir,
     });
     await addRemote(
@@ -2220,6 +2237,19 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       directoryJson: dirRaw,
       directoryPublicKeyPem: auth.directoryPublicKeyPem,
       expectedRoot: auth.rootKeyId,
+      rootPublicJwk: auth.rootPublicJwk,
+      localVerifiedProjection: {
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: createHash("sha256")
+          .update(finalRoster1, "utf8")
+          .digest("hex"),
+        members: {
+          "dev-1": verifiedDir.membersByDeviceId.get("dev-1")!.memberX,
+          "dev-2": verifiedDir.membersByDeviceId.get("dev-2")!.memberX,
+        },
+      },
       credentialsDir: dir,
     });
     await addRemote(
@@ -2380,6 +2410,8 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       directory: verifiedDir,
     });
     expect(defCtrl.getStatus().state).toBe("starting");
+    defCtrl.beginTrustMutationBarrier?.();
+    await defCtrl.endTrustMutationBarrier?.();
     await defCtrl.stop();
     const defSt = await defCtrl.start({
       stateDir: dir,
@@ -2391,6 +2423,10 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       deviceId: "dev-1",
     });
     expect(defSt.listening).toBe(true);
+    defCtrl.beginTrustMutationBarrier?.();
+    defCtrl.beginTrustMutationBarrier?.();
+    await defCtrl.endTrustMutationBarrier?.();
+    await defCtrl.endTrustMutationBarrier?.();
     await defCtrl.stop();
 
     const v6Handle = await startGatewayServer({
@@ -2530,6 +2566,258 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     const parsedDevices = verifyRosterJws(devicesJws, auth.rootKeyId);
     expect(parsedDevices.members.has("dev-1")).toBe(true);
     expect(parsedDevices.members.size).toBe(1);
+
+    // directory.ts verifyRootJwkMatchesId & verifyRosterJws requireSignature fail-closed branches
+    expect(() => verifyRootJwkMatchesId(null, auth.rootKeyId)).toThrow(
+      RemoteError,
+    );
+    expect(() => verifyRootJwkMatchesId([], auth.rootKeyId)).toThrow(
+      RemoteError,
+    );
+    expect(() =>
+      verifyRootJwkMatchesId(
+        { kty: "RSA", crv: "Ed25519", x: auth.rootPublicJwk.x },
+        auth.rootKeyId,
+      ),
+    ).toThrow(RemoteError);
+    expect(() =>
+      verifyRootJwkMatchesId(
+        { kty: "OKP", crv: "P-256", x: auth.rootPublicJwk.x },
+        auth.rootKeyId,
+      ),
+    ).toThrow(RemoteError);
+    expect(() =>
+      verifyRootJwkMatchesId(
+        { kty: "OKP", crv: "Ed25519", x: "AAAA" },
+        auth.rootKeyId,
+      ),
+    ).toThrow(RemoteError);
+    expect(() =>
+      verifyRosterJws(devicesJws, auth.rootKeyId, undefined, {
+        requireSignature: true,
+      }),
+    ).toThrow(RemoteError);
+
+    // identity.ts updateRemoteRosterWatermark & writeLocalVerifiedProjection error/monotonic branches
+    const emptyAliasDir = join(dir, "empty-alias");
+    await mkdir(emptyAliasDir, { recursive: true });
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "empty-alias",
+        projection: {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "abc",
+          members: {},
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_NOT_FOUND" });
+    await expect(
+      updateRemoteRosterWatermark({
+        alias: "no-such-wm",
+        watermark: {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "abc",
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_NOT_FOUND" });
+    await expect(
+      updateRemoteRosterWatermark({
+        alias: "empty-alias",
+        watermark: {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "abc",
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_IDENTITY_NOT_FOUND" });
+
+    // Advance watermark on cli-env then test mismatch, rollback, and divergence
+    await updateRemoteRosterWatermark({
+      alias: "cli-env",
+      watermark: {
+        root: auth.rootKeyId,
+        generation: "3",
+        epoch: "2",
+        rosterDigest: "digest-3",
+      },
+      credentialsDir: dir,
+    });
+    await expect(
+      updateRemoteRosterWatermark({
+        alias: "cli-env",
+        watermark: {
+          root: "other-root",
+          generation: "4",
+          epoch: "2",
+          rosterDigest: "digest-4",
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
+    await expect(
+      updateRemoteRosterWatermark({
+        alias: "cli-env",
+        watermark: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "digest-2",
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_ROLLBACK" });
+    await expect(
+      updateRemoteRosterWatermark({
+        alias: "cli-env",
+        watermark: {
+          root: auth.rootKeyId,
+          generation: "3",
+          epoch: "2",
+          rosterDigest: "diverged-3",
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+    // Idempotent same watermark succeeds
+    await updateRemoteRosterWatermark({
+      alias: "cli-env",
+      watermark: {
+        root: auth.rootKeyId,
+        generation: "3",
+        epoch: "2",
+        rosterDigest: "digest-3",
+      },
+      credentialsDir: dir,
+    });
+
+    // importGatewayIdentity: mismatched localVerifiedProjection root fails closed, and re-import preserves existing fields
+    await expect(
+      importGatewayIdentity({
+        alias: "cli-env",
+        deviceId: "dev-2",
+        keyPem: leaf2.keyPem,
+        leafDer: leaf2.certDer,
+        expectedRoot: auth.rootKeyId,
+        localVerifiedProjection: {
+          root: "wrong-root",
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "d",
+          members: {},
+        },
+        credentialsDir: dir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
+
+    await importGatewayIdentity({
+      alias: "cli-env",
+      deviceId: "dev-2",
+      keyPem: leaf2.keyPem,
+      leafDer: leaf2.certDer,
+      credentialsDir: dir,
+    });
+    const reloaded = await loadGatewayIdentity({
+      alias: "cli-env",
+      credentialsDir: dir,
+    });
+    expect(reloaded.rootPublicJwk?.x).toBe(auth.rootPublicJwk.x);
+    expect(reloaded.localVerifiedProjection?.root).toBe(auth.rootKeyId);
+    expect(reloaded.remoteRosterWatermark?.generation).toBe("3");
+
+    // http-stream.ts: pumpGatewayStream post-drain gate failure aborts cleanly
+    let drainGateCalls = 0;
+    let drainCancelled = false;
+    const drainEmitter = new EventEmitter();
+    const drainRes = Object.assign(drainEmitter, {
+      destroyed: false,
+      writableEnded: false,
+      write: () => {
+        setTimeout(() => {
+          drainEmitter.emit("drain");
+        }, 5);
+        return false;
+      },
+      end: () => {
+        drainRes.writableEnded = true;
+      },
+      destroy: () => {
+        drainRes.destroyed = true;
+      },
+    });
+    await pumpGatewayStream(
+      {
+        bytes: (async function* () {
+          await Promise.resolve();
+          yield Buffer.from("chunk-1");
+          yield Buffer.from("chunk-2");
+        })(),
+        cancel: () => {
+          drainCancelled = true;
+        },
+      },
+      drainRes as unknown as ServerResponse,
+      new AbortController().signal,
+      () => {
+        drainGateCalls += 1;
+        // Allow pre-write gate, deny post-drain gate
+        return Promise.resolve(drainGateCalls === 1);
+      },
+    );
+    expect(drainGateCalls).toBe(2);
+    expect(drainCancelled).toBe(true);
+    expect(drainRes.destroyed).toBe(true);
+
+    // connections.ts: gateStreamStep aborts while waiting on mutation barrier and while waiting on refreshInFlight
+    let releaseSlow!: () => void;
+    let slowEnabled = false;
+    const mgrGate = new GatewayConnectionManager({
+      directory: verifiedDir,
+      identity: { keyPem: leaf1.keyPem, certPem: leaf1.certPem },
+      membership: {
+        async readCurrent() {
+          if (slowEnabled) {
+            await new Promise<void>((r) => {
+              releaseSlow = r;
+            });
+          }
+          return {
+            root: auth.rootKeyId,
+            generation: 1n,
+            epoch: 1n,
+            members: new Set(["dev-1", "dev-2"]),
+            memberKeys: finalMemberKeys,
+            rosterDigest: "g1",
+            rawRosterJws: "",
+          };
+        },
+        onInvalidate: () => () => {},
+      },
+    });
+    await mgrGate.refreshNow();
+    mgrGate.beginMutationBarrier();
+    const acBarrier = new AbortController();
+    const barrierGateP = mgrGate.gateStreamStep("dev-2", acBarrier.signal);
+    acBarrier.abort();
+    expect(await barrierGateP).toBe(false);
+    await mgrGate.endMutationBarrierAndRefresh();
+
+    slowEnabled = true;
+    const slowRefreshP = mgrGate.refreshNow();
+    const acRefresh = new AbortController();
+    const refreshGateP = mgrGate.gateStreamStep("dev-2", acRefresh.signal);
+    acRefresh.abort();
+    expect(await refreshGateP).toBe(false);
+    releaseSlow();
+    await slowRefreshP;
+    await mgrGate.drainAndClose(100);
 
     // remotes.ts malformed JSON & invalid schema + sorted listRemotes
     const badRemotes1 = join(dir, "bad-remotes-1.json");

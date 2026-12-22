@@ -1062,7 +1062,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "gateway identity import": {
     path: "gateway identity import",
     usage:
-      "ipab gateway identity import ALIAS --device-id ID --cert PATH --key PATH [--directory PATH] [--directory-key PATH] [--root ID] [--directory-key-fingerprint HEX] [--credentials-dir PATH]",
+      "ipab gateway identity import ALIAS --device-id ID --cert PATH --key PATH [--directory PATH] [--directory-key PATH] [--root ID] [--root-key PATH] [--local-projection PATH] [--directory-key-fingerprint HEX] [--credentials-dir PATH]",
     summary:
       "Import an existing P-256 leaf certificate and key as a Gateway identity",
     booleans: [],
@@ -1073,6 +1073,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "directory",
       "directory-key",
       "root",
+      "root-key",
+      "local-projection",
       "directory-key-fingerprint",
       "credentials-dir",
     ],

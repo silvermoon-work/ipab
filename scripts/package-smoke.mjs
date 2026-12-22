@@ -658,6 +658,7 @@ for (const name of names) {
           signal: new AbortController().signal,
         };
         let hostDeviceId = "";
+        let installedRosterJws = "";
         const bootHost = new L1Host({
           stateDir: gwStateDir,
           trustRoot: rootJwkPath,
@@ -694,10 +695,8 @@ for (const name of names) {
             rootEd.privateKey,
           ).toString("base64url");
           const api = bootHost.getHostApi();
-          await api.trust.install(
-            { roster: `${hdrB64}.${payB64}.${sigB64}` },
-            localCtx,
-          );
+          installedRosterJws = `${hdrB64}.${payB64}.${sigB64}`;
+          await api.trust.install({ roster: installedRosterJws }, localCtx);
           const putReceipt = await api.content.putFile(
             [Buffer.from("hello-from-packaged-gateway\n", "utf8")],
             localCtx,
@@ -777,6 +776,24 @@ for (const name of names) {
         await writeFile(clientCertFile, clientLeaf.certDer);
         await writeFile(clientKeyFile, clientLeaf.keyPem);
 
+        const localProjFile = join(cliSmokeDir, "local-projection.json");
+        await writeFile(
+          localProjFile,
+          JSON.stringify({
+            root: rootEd.keyId,
+            generation: "1",
+            epoch: "1",
+            rosterDigest: createHash("sha256")
+              .update(installedRosterJws, "utf8")
+              .digest("hex"),
+            members: {
+              [hostDeviceId]: hostHot.publicJwk.x,
+              [clientDeviceId]: clientHot.publicJwk.x,
+            },
+          }),
+          "utf8",
+        );
+
         for (const [alias, devId, certF, keyF] of [
           ["host-a", hostDeviceId, hostCertFile, hostKeyFile],
           ["client-b", clientDeviceId, clientCertFile, clientKeyFile],
@@ -801,6 +818,10 @@ for (const name of names) {
               dirKeyFile,
               "--root",
               rootEd.keyId,
+              "--root-key",
+              rootJwkPath,
+              "--local-projection",
+              localProjFile,
               "--directory-key-fingerprint",
               dirKeyFp,
               "--json",

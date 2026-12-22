@@ -139,6 +139,32 @@ describe("kernel-host unit helpers", { tags: ["unit"] }, () => {
 
         const clientA = createKernelClient(dirA);
         expect(clientA.endpoint).toBe(endpointA);
+
+        const winSpy = vi.fn(
+          () =>
+            "\\\\.\\pipe\\ipab-0123456789abcdef-0123456789abcdef0123456789abcdef",
+        );
+        const posixSpy = vi.fn(() => "/tmp/ipab-1000/abc.sock");
+        expect(
+          deriveKernelEndpoint(dirA, {
+            platform: "win32",
+            deriveWindows: winSpy,
+            derivePosix: posixSpy,
+          }),
+        ).toBe(
+          "\\\\.\\pipe\\ipab-0123456789abcdef-0123456789abcdef0123456789abcdef",
+        );
+        expect(winSpy).toHaveBeenCalledWith(path.resolve(dirA));
+        expect(posixSpy).not.toHaveBeenCalled();
+
+        expect(
+          deriveKernelEndpoint(dirB, {
+            platform: "linux",
+            deriveWindows: winSpy,
+            derivePosix: posixSpy,
+          }),
+        ).toBe("/tmp/ipab-1000/abc.sock");
+        expect(posixSpy).toHaveBeenCalledWith(path.resolve(dirB));
       } finally {
         await rm(root, { recursive: true, force: true });
       }

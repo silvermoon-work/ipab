@@ -7,7 +7,10 @@ import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveKernelStateDir } from "@ipab/host-client";
+import {
+  deriveWindowsKernelEndpoint,
+  resolveKernelStateDir,
+} from "@ipab/host-client";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   KernelClient,
@@ -139,12 +142,24 @@ export function buildKernelArgs(options: KernelProcessArgsOptions): string[] {
   return args;
 }
 
-export function deriveKernelEndpoint(stateDir: string): string {
-  return deriveEndpoint(resolveKernelStateDir(stateDir));
+export function deriveKernelEndpoint(
+  stateDir: string,
+  options?: {
+    platform?: NodeJS.Platform;
+    deriveWindows?: (dir: string) => string;
+    derivePosix?: (dir: string) => string;
+  },
+): string {
+  const resolved = resolveKernelStateDir(stateDir);
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32") {
+    return (options?.deriveWindows ?? deriveWindowsKernelEndpoint)(resolved);
+  }
+  return (options?.derivePosix ?? deriveEndpoint)(resolved);
 }
 
 export function createKernelClient(stateDir: string): KernelClient {
-  return new KernelClient({ stateDir: resolveKernelStateDir(stateDir) });
+  return new KernelClient({ endpoint: deriveKernelEndpoint(stateDir) });
 }
 
 export async function isKernelResponsive(

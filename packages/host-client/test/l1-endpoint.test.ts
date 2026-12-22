@@ -18,9 +18,11 @@ import {
   computeSidHash,
   computeStateHash,
   defaultVerifyWindowsDirectoryAcl,
+  deriveKernelWindowsEndpoint,
   deriveL1Endpoint,
   deriveL1UnixEndpoint,
   deriveL1WindowsEndpoint,
+  deriveWindowsKernelEndpoint,
   ensureL1SocketDirectory,
   ensureSecureDirectory,
   L1EndpointError,
@@ -534,6 +536,33 @@ describe(
             sid: "S-1-5-21-999",
           });
           expect(fallbackMock).toHaveBeenCalledTimes(3);
+
+          // deriveKernelWindowsEndpoint & deriveWindowsKernelEndpoint
+          const kernelPipe = deriveKernelWindowsEndpoint(
+            "\\\\?\\Volume{abc}\\state",
+            "S-1-5-21-1",
+          );
+          const l1Pipe = deriveL1WindowsEndpoint(
+            "\\\\?\\Volume{abc}\\state",
+            "S-1-5-21-1",
+          );
+          expect(kernelPipe).toMatch(
+            /^\\\\\.\\pipe\\ipab-[0-9a-f]{64}-[0-9a-f]{32}$/,
+          );
+          expect(kernelPipe).not.toBe(l1Pipe);
+          expect(
+            deriveWindowsKernelEndpoint(dir, {
+              realpathSyncNative: () => "C:\\state",
+              resolveVolume: () => "\\\\?\\Volume{abc}\\",
+              queryUserSid: () => "S-1-5-21-1",
+              fallback: fallbackMock,
+            }),
+          ).toBe(kernelPipe);
+          const notADir = path.join(dir, "file.txt");
+          await writeFile(notADir, "x", "utf8");
+          expect(() => deriveWindowsKernelEndpoint(notADir)).toThrow(
+            "not a directory",
+          );
         } finally {
           await rm(dir, { recursive: true, force: true });
         }

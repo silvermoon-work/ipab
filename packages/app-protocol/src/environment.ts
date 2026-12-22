@@ -10,12 +10,25 @@ import { hasLoneSurrogate } from "./strict-json.js";
 
 const textEncoder = new TextEncoder();
 
+/**
+ * Reads `IPAB_KERNEL_ENDPOINT` verbatim from an explicit environment record for
+ * `new KernelClient({ endpoint })`.
+ *
+ * Per Kernel ABI 1.0.0 §5.1, the Kernel clears the child environment and
+ * injects `IPAB_KERNEL_ENDPOINT`; callers cannot override injected environment
+ * variables. This helper never reads `process.env` or guesses platform paths.
+ */
 export function readKernelEndpoint(env: AppEnv): KernelEndpoint {
   const input: unknown = env;
   if (typeof input !== "object" || input === null) {
     throw new AppProtocolError("MISSING_ENDPOINT");
   }
-  const raw: unknown = (input as Record<string, unknown>)[KERNEL_ENDPOINT_ENV];
+  let raw: unknown;
+  try {
+    raw = (input as Record<string, unknown>)[KERNEL_ENDPOINT_ENV];
+  } catch {
+    throw new AppProtocolError("INVALID_ENDPOINT");
+  }
   if (raw === undefined) {
     throw new AppProtocolError("MISSING_ENDPOINT");
   }
@@ -30,21 +43,47 @@ export function readKernelEndpoint(env: AppEnv): KernelEndpoint {
   return raw;
 }
 
+/**
+ * Validates child-process `argv` against Kernel ABI 1.0.0 §5.1 bounds
+ * (`<= 256` items, `<= 8192` UTF-8 bytes total, no NUL, valid Unicode,
+ * `<= 9216` bytes compact JSON).
+ *
+ * Security contract (§5.1): `argv` is visible to same-instance clients and MUST
+ * NOT carry secrets. Callers cannot override Kernel-injected environment
+ * variables.
+ */
 export function validateArgv(argv: readonly string[]): void {
   const input: unknown = argv;
-  if (!Array.isArray(input)) {
+  let length: number;
+  try {
+    if (!Array.isArray(input)) {
+      throw new AppProtocolError("INVALID_ARGV");
+    }
+    length = input.length;
+  } catch (error) {
+    if (error instanceof AppProtocolError) {
+      throw error;
+    }
     throw new AppProtocolError("INVALID_ARGV");
   }
-  if (input.length > MAX_ARGV_ITEMS) {
+  if (length > MAX_ARGV_ITEMS) {
     throw new AppProtocolError("ARGV_TOO_MANY");
   }
 
   const items: string[] = [];
-  for (let i = 0; i < input.length; i += 1) {
-    if (!Object.prototype.hasOwnProperty.call(input, i)) {
+  for (let i = 0; i < length; i += 1) {
+    let item: unknown;
+    try {
+      if (!Object.prototype.hasOwnProperty.call(input, i)) {
+        throw new AppProtocolError("INVALID_ARGV");
+      }
+      item = input[i];
+    } catch (error) {
+      if (error instanceof AppProtocolError) {
+        throw error;
+      }
       throw new AppProtocolError("INVALID_ARGV");
     }
-    const item: unknown = input[i];
     if (
       typeof item !== "string" ||
       item.includes("\0") ||

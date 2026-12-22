@@ -32,3 +32,15 @@ and performs no process, stream, timer, or network I/O.
 - **Long-term ownership**: Maintained in `packages/app-protocol` for 0.3.0;
   planned to move into `ipab-kernel` after 0.3.0 alongside
   `@ipab/kernel-client`.
+
+## Environment & `argv` Contract (ABI 1.0.0 §5.1)
+
+- **Kernel-injected environment**: The Kernel clears the child environment and
+  injects `IPAB_KERNEL_ENDPOINT` (`KERNEL_ENDPOINT_ENV`). Callers cannot
+  override Kernel-injected environment variables. `readKernelEndpoint(env)`
+  reads only the explicit `env` argument verbatim for
+  `new KernelClient({ endpoint })` without falling back to `process.env`.
+- **`argv` bounds & visibility**: `validateArgv(argv)` enforces a dense string
+  array with `<= 256` items, `<= 8_192` UTF-8 bytes total, no NUL bytes, valid
+  Unicode, and `<= 9_216` bytes compact JSON. `argv` is **visible to
+  same-instance clients** and **must not carry secrets**.

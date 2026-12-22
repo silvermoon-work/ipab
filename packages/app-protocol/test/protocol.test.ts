@@ -466,25 +466,117 @@ describe(
         }
       }
 
+      const badUpShapes: unknown[] = [
+        null,
+        [],
+        "message",
+        42,
+        { type: "message", payload: { data: "" } },
+        { type: "response", id: VALID_ID, payload: { data: "" } },
+        { kind: 123 },
+        { kind: "message" },
+        { kind: "message", id: VALID_ID, payload: { data: "" } },
+        { kind: "message", payload: null },
+        { kind: "message", payload: [] },
+        { kind: "message", payload: {} },
+        { kind: "message", payload: { data: 123 } },
+        {
+          kind: "message",
+          payload: { data: "", contentType: "application/json" },
+        },
+        { kind: "response", id: VALID_ID },
+        { kind: "response", payload: { data: "" } },
+        { kind: "response", id: 123, payload: { data: "" } },
+        {
+          kind: "response",
+          id: VALID_ID,
+          payload: { data: "", contentType: "application/json" },
+        },
+        { kind: "response", id: VALID_ID, payload: { data: "" }, extra: true },
+      ];
+
+      for (const bad of badUpShapes) {
+        expect(isUpFrame(bad)).toBe(false);
+        expectProtocolError(
+          () => encodeUpFrame(bad as UpFrame),
+          "INVALID_SHAPE",
+        );
+        expectProtocolError(
+          () => parseUpFrame(textEncoder.encode(`${JSON.stringify(bad)}\n`)),
+          "INVALID_SHAPE",
+        );
+      }
+
       // Accessor, non-enumerable, symbol key, custom prototype, and toJSON own property
-      const getterFrame = Object.defineProperty({}, "kind", {
+      const getterDownFrame = Object.defineProperty({}, "kind", {
         enumerable: true,
         get: () => "stop",
       });
-      expect(isDownFrame(getterFrame)).toBe(false);
+      expect(isDownFrame(getterDownFrame)).toBe(false);
       expectProtocolError(
-        () => encodeDownFrame(getterFrame as DownFrame),
+        () => encodeDownFrame(getterDownFrame as DownFrame),
         "INVALID_SHAPE",
       );
 
-      const nonEnumFrame = Object.defineProperty({ kind: "stop" }, "hidden", {
-        enumerable: false,
-        value: 1,
-      });
-      expect(isDownFrame(nonEnumFrame)).toBe(false);
+      const getterUpFrame = Object.defineProperty(
+        { payload: { data: "" } },
+        "kind",
+        {
+          enumerable: true,
+          get: () => "message",
+        },
+      );
+      expect(isUpFrame(getterUpFrame)).toBe(false);
+      expectProtocolError(
+        () => encodeUpFrame(getterUpFrame as UpFrame),
+        "INVALID_SHAPE",
+      );
 
-      const symFrame = { kind: "stop", [Symbol("extra")]: true };
-      expect(isDownFrame(symFrame)).toBe(false);
+      const nonEnumDownFrame = Object.defineProperty(
+        { kind: "stop" },
+        "hidden",
+        {
+          enumerable: false,
+          value: 1,
+        },
+      );
+      expect(isDownFrame(nonEnumDownFrame)).toBe(false);
+      expectProtocolError(
+        () => encodeDownFrame(nonEnumDownFrame as DownFrame),
+        "INVALID_SHAPE",
+      );
+
+      const nonEnumUpFrame = Object.defineProperty(
+        { kind: "message", payload: { data: "" } },
+        "hidden",
+        {
+          enumerable: false,
+          value: 1,
+        },
+      );
+      expect(isUpFrame(nonEnumUpFrame)).toBe(false);
+      expectProtocolError(
+        () => encodeUpFrame(nonEnumUpFrame as UpFrame),
+        "INVALID_SHAPE",
+      );
+
+      const symDownFrame = { kind: "stop", [Symbol("extra")]: true };
+      expect(isDownFrame(symDownFrame)).toBe(false);
+      expectProtocolError(
+        () => encodeDownFrame(symDownFrame as DownFrame),
+        "INVALID_SHAPE",
+      );
+
+      const symUpFrame = {
+        kind: "message",
+        payload: { data: "" },
+        [Symbol("extra")]: true,
+      };
+      expect(isUpFrame(symUpFrame)).toBe(false);
+      expectProtocolError(
+        () => encodeUpFrame(symUpFrame as UpFrame),
+        "INVALID_SHAPE",
+      );
 
       const nonEnumPayloadData = Object.defineProperty({}, "data", {
         enumerable: false,
@@ -492,24 +584,59 @@ describe(
       });
       expect(isPayload(nonEnumPayloadData)).toBe(false);
 
-      class CustomFrame {
+      class CustomDownFrame {
         kind = "stop" as const;
       }
-      expect(isDownFrame(new CustomFrame())).toBe(false);
+      expect(isDownFrame(new CustomDownFrame())).toBe(false);
+      expectProtocolError(
+        () => encodeDownFrame(new CustomDownFrame()),
+        "INVALID_SHAPE",
+      );
 
-      const withToJson = {
-        kind: "stop",
+      class CustomUpFrame {
+        kind = "message" as const;
+        payload = { data: "" };
+      }
+      expect(isUpFrame(new CustomUpFrame())).toBe(false);
+      expectProtocolError(
+        () => encodeUpFrame(new CustomUpFrame()),
+        "INVALID_SHAPE",
+      );
+
+      const downWithToJson = {
+        kind: "stop" as const,
         toJSON: () => ({ hacked: true }),
       };
-      expect(isDownFrame(withToJson)).toBe(false);
+      expect(isDownFrame(downWithToJson)).toBe(false);
+      expectProtocolError(
+        () => encodeDownFrame(downWithToJson),
+        "INVALID_SHAPE",
+      );
 
-      // Null-prototype plain record is accepted.
+      const upWithToJson = {
+        kind: "message" as const,
+        payload: { data: "" },
+        toJSON: () => ({ hacked: true }),
+      };
+      expect(isUpFrame(upWithToJson)).toBe(false);
+      expectProtocolError(() => encodeUpFrame(upWithToJson), "INVALID_SHAPE");
+
+      // Null-prototype plain records are accepted in both directions.
       const nullProtoStop = Object.assign(Object.create(null) as object, {
         kind: "stop",
       });
       expect(isDownFrame(nullProtoStop)).toBe(true);
       expect(encodeDownFrame(nullProtoStop as DownFrame)).toEqual(
         textEncoder.encode('{"kind":"stop"}\n'),
+      );
+
+      const nullProtoMessage = Object.assign(Object.create(null) as object, {
+        kind: "message",
+        payload: Object.assign(Object.create(null) as object, { data: "" }),
+      });
+      expect(isUpFrame(nullProtoMessage)).toBe(true);
+      expect(encodeUpFrame(nullProtoMessage as UpFrame)).toEqual(
+        textEncoder.encode('{"kind":"message","payload":{"data":""}}\n'),
       );
     });
   },
@@ -610,20 +737,69 @@ describe(
         "AAB",
       ];
       for (const data of invalidBase64Url) {
+        const downNotify = { kind: "notify", payload: { data } } as const;
+        const downRequest = {
+          kind: "request",
+          id: VALID_ID,
+          payload: { data },
+        } as const;
+        const upMessage = { kind: "message", payload: { data } } as const;
+        const upResponse = {
+          kind: "response",
+          id: VALID_ID,
+          payload: { data },
+        } as const;
+
         expect(isPayload({ data })).toBe(false);
+        expect(isDownFrame(downNotify)).toBe(false);
+        expect(isDownFrame(downRequest)).toBe(false);
+        expect(isUpFrame(upMessage)).toBe(false);
+        expect(isUpFrame(upResponse)).toBe(false);
+
         expectProtocolError(
           () => decodePayloadBytes({ data }),
           "INVALID_BASE64URL",
           data,
         );
         expectProtocolError(
+          () => encodeDownFrame(downNotify),
+          "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
+          () => encodeDownFrame(downRequest),
+          "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
+          () => encodeUpFrame(upMessage),
+          "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
+          () => encodeUpFrame(upResponse),
+          "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
           () =>
             parseDownFrame(
-              textEncoder.encode(
-                `{"kind":"notify","payload":{"data":"${data}"}}\n`,
-              ),
+              textEncoder.encode(`${JSON.stringify(downNotify)}\n`),
             ),
           "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
+          () =>
+            parseUpFrame(textEncoder.encode(`${JSON.stringify(upMessage)}\n`)),
+          "INVALID_BASE64URL",
+          data,
+        );
+        expectProtocolError(
+          () =>
+            parseUpFrame(textEncoder.encode(`${JSON.stringify(upResponse)}\n`)),
+          "INVALID_BASE64URL",
+          data,
         );
       }
     });
@@ -671,6 +847,20 @@ describe(
           "INVALID_ENDPOINT",
         );
       }
+
+      // Throwing getter on IPAB_KERNEL_ENDPOINT must normalize to INVALID_ENDPOINT without leaking marker.
+      const endpointMarker = "SECRET_ENDPOINT_MARKER_9812";
+      const throwingEnv = Object.defineProperty({}, KERNEL_ENDPOINT_ENV, {
+        enumerable: true,
+        get: () => {
+          throw new Error(endpointMarker);
+        },
+      }) as Record<string, string | undefined>;
+      expectProtocolError(
+        () => readKernelEndpoint(throwingEnv),
+        "INVALID_ENDPOINT",
+        endpointMarker,
+      );
     });
 
     it("enforces argv item count, UTF-8 byte sum, compact JSON limit, NUL, Unicode, and dense array rules", () => {
@@ -728,6 +918,41 @@ describe(
       expectProtocolError(() => {
         validateArgv([123 as unknown as string]);
       }, "INVALID_ARGV");
+
+      // Throwing getter on dense array index must normalize to INVALID_ARGV without leaking marker.
+      const argvMarker = "SECRET_ARGV_MARKER_4421";
+      const throwingArgv: string[] = ["ok"];
+      Object.defineProperty(throwingArgv, 0, {
+        enumerable: true,
+        get: () => {
+          throw new Error(argvMarker);
+        },
+      });
+      expectProtocolError(
+        () => {
+          validateArgv(throwingArgv);
+        },
+        "INVALID_ARGV",
+        argvMarker,
+      );
+
+      // Throwing Proxy on array length/isArray must also normalize to INVALID_ARGV without leaking marker.
+      const proxyMarker = "SECRET_PROXY_MARKER_7731";
+      const throwingProxy = new Proxy([] as string[], {
+        get: (_target, prop) => {
+          if (prop === "length") {
+            throw new Error(proxyMarker);
+          }
+          return undefined;
+        },
+      });
+      expectProtocolError(
+        () => {
+          validateArgv(throwingProxy);
+        },
+        "INVALID_ARGV",
+        proxyMarker,
+      );
     });
   },
 );

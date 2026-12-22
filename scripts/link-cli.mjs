@@ -20,7 +20,7 @@ for (const args of [
       "--config.pm-on-fail=ignore",
       ...args,
     ],
-    { cwd: root, stdio: "inherit", shell: false },
+    { cwd: root, stdio: "inherit", shell: false, windowsHide: true },
   );
   if (result.error) throw result.error;
   if (result.status !== 0) {

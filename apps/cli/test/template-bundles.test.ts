@@ -131,6 +131,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         {
           cwd: project,
           timeout: 30_000,
+          windowsHide: true,
         },
       ).catch((error: unknown) => {
         if (error instanceof Error && "stdout" in error) {
@@ -172,7 +173,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         "local-template",
         "demo",
       ],
-      { cwd: work.root },
+      { cwd: work.root, windowsHide: true },
     );
     expect(await readFile(join(work.root, "demo", "hello.txt"), "utf8")).toBe(
       "offline",

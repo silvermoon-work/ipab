@@ -415,10 +415,10 @@ const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
     const maxBuffer = options.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER;
     const child = nodeSpawn(file, [...args], {
       shell: false,
-      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       ...(systemRoot ? { cwd: systemRoot } : {}),
       ...(spawnEnv ? { env: spawnEnv } : {}),
+      windowsHide: true,
     });
 
     let settled = false;

@@ -234,6 +234,8 @@ await writeFile(join(output, "web", "icon.svg"), "<svg/>");
     const streamFailure = new Error("Hook stdout failed.");
     let owned: ReturnType<typeof processes.spawn> | undefined;
     vi.mocked(processes.spawn).mockImplementation((...args) => {
+      const forwardedOptions = Array.isArray(args[1]) ? args[2] : args[1];
+      expect(forwardedOptions).toMatchObject({ windowsHide: true });
       const child = original.spawn(...args);
       owned = child;
       return child;
@@ -256,6 +258,8 @@ await writeFile(join(output, "web", "icon.svg"), "<svg/>");
       await vi.importActual<typeof processes>("node:child_process");
     const failure = new Error("Compiler stdout failed.");
     vi.mocked(processes.spawn).mockImplementation((...args) => {
+      const forwardedOptions = Array.isArray(args[1]) ? args[2] : args[1];
+      expect(forwardedOptions).toMatchObject({ windowsHide: true });
       const child = original.spawn(...args);
       child.stdout!.once("data", () => {
         child.stdout!.emit("error", failure);
@@ -276,6 +280,8 @@ await writeFile(join(output, "web", "icon.svg"), "<svg/>");
     const failure = new Error("Stop compiler.");
     let owned: ReturnType<typeof processes.spawn> | undefined;
     vi.mocked(processes.spawn).mockImplementation((...args) => {
+      const forwardedOptions = Array.isArray(args[1]) ? args[2] : args[1];
+      expect(forwardedOptions).toMatchObject({ windowsHide: true });
       const child = original.spawn(...args);
       owned = child;
       child.stdout!.once("data", () => {

@@ -812,7 +812,7 @@ describe(
             "--wait",
             "--json",
           ],
-          { env, stdio: ["ignore", "pipe", "pipe"] },
+          { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
         );
         await wait1Attached;
         expect(waitChild1.exitCode).toBeNull();

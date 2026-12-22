@@ -170,7 +170,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
           "default-app",
           "--json",
         ],
-        { cwd: work.root },
+        { cwd: work.root, windowsHide: true },
       );
       expect(result(defaultInit.stdout).directory).toBe(
         join(work.root, "default-app"),
@@ -375,7 +375,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const run = await promisify(execFile)(
       process.execPath,
       ["--eval", source],
-      { cwd: work.root },
+      { cwd: work.root, windowsHide: true },
     );
     expect(run.stdout.trim()).toBe("Bundled dependency hello");
     expect(
@@ -455,6 +455,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         {
           cwd: project,
           env: { ...process.env, IPAB_STORE_GATEWAY: "http://127.0.0.1:1" },
+          windowsHide: true,
         },
       );
       expect(result(defaultBuild.stdout)).toMatchObject({

@@ -433,6 +433,7 @@ async function subprocess(
     stdio: ["pipe", "pipe", "pipe"],
     shell: false,
     detached: process.platform !== "win32",
+    windowsHide: true,
   });
   let failure: Error | undefined;
   let stopping: Promise<void> | undefined;
@@ -450,6 +451,7 @@ async function subprocess(
               "taskkill.exe",
             ),
             ["/PID", String(pid), "/T", "/F"],
+            { windowsHide: true },
           );
         } catch (error) {
           if (child.exitCode === null && child.signalCode === null) throw error;

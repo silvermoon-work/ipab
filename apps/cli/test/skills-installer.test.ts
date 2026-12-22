@@ -200,6 +200,7 @@ describe("Official Skills installer boundary", { tags: ["mock"] }, () => {
         expect(mocks.terminate).toHaveBeenCalledWith(
           expect.stringContaining("taskkill.exe"),
           ["/PID", "424242", "/T", "/F"],
+          { windowsHide: true },
         );
         expect(kill).not.toHaveBeenCalled();
       } else {
@@ -525,6 +526,7 @@ describe(
             env,
             timeout: 90_000,
             maxBuffer: 2 * 1024 * 1024,
+            windowsHide: true,
           },
         );
         const result = JSON.parse(stdout) as {

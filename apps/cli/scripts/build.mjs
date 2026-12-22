@@ -9,7 +9,7 @@ const compilation = spawnSync(
     "--project",
     "tsconfig.build.json",
   ],
-  { stdio: "inherit", shell: false },
+  { stdio: "inherit", shell: false, windowsHide: true },
 );
 if (compilation.error) throw compilation.error;
 process.exitCode = compilation.status ?? 1;

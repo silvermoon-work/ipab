@@ -150,6 +150,7 @@ export async function execute(
         ],
         serialization: "advanced",
         shell: false,
+        windowsHide: true,
       },
     );
     if (logs) {

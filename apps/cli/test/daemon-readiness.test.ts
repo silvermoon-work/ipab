@@ -541,5 +541,88 @@ describe(
       );
       expect(killSpawn).toHaveBeenCalledWith(SYNTHETIC_PID, spawnChild);
     });
+
+    it("BUG-036: WMI PID suppresses spawn fallback, while undefined selects one hidden detached unref'd fallback with no inherited handles", async () => {
+      // 1. When WMI returns a PID, fallback spawnChild must NEVER be invoked even if readiness times out.
+      let wmiNow = 0;
+      const fallbackSpy = vi.fn();
+      const killWmi = vi.fn(() =>
+        Promise.resolve({ killed: true, method: "taskkill" as const }),
+      );
+      await expect(
+        ensureDaemon(stateDir, {}, undefined, {
+          platform: "win32",
+          now: () => wmiNow,
+          sleep: (ms) => {
+            wmiNow += ms;
+            return Promise.resolve();
+          },
+          probe: () =>
+            Promise.resolve<DaemonProbeOutcome>({
+              endpoint: null,
+              category: "endpoint_missing",
+            }),
+          launchWindowsDetached: () => SYNTHETIC_PID,
+          spawnChild: fallbackSpy as unknown as typeof spawn,
+          isAlive: () => true,
+          killProcessTree: killWmi,
+        }),
+      ).rejects.toThrow(
+        /Timed out waiting for daemon readiness.*branch=windows-wmi/,
+      );
+      expect(fallbackSpy).not.toHaveBeenCalled();
+      expect(killWmi).toHaveBeenCalledWith(SYNTHETIC_PID);
+
+      // 2. When WMI returns undefined, ensureDaemon falls back to exactly one hidden detached unref'd spawn with stdio:"ignore".
+      let fbNow = 0;
+      const fbChild = makeFakeChild(SYNTHETIC_PID);
+      const killFb = vi.fn(() =>
+        Promise.resolve({ killed: true, method: "taskkill" as const }),
+      );
+      const spawnCalls: Array<{
+        cmd: string;
+        args: readonly string[];
+        opts: Record<string, unknown>;
+      }> = [];
+      await expect(
+        ensureDaemon(stateDir, { CUSTOM_VAR: "ok" }, undefined, {
+          platform: "win32",
+          now: () => fbNow,
+          sleep: (ms) => {
+            fbNow += ms;
+            return Promise.resolve();
+          },
+          probe: () =>
+            Promise.resolve<DaemonProbeOutcome>({
+              endpoint: null,
+              category: "health_unreachable",
+            }),
+          launchWindowsDetached: () => undefined,
+          spawnChild: ((
+            cmd: string,
+            args: readonly string[],
+            opts: Record<string, unknown>,
+          ) => {
+            spawnCalls.push({ cmd, args, opts });
+            return fbChild as unknown as ChildProcess;
+          }) as unknown as typeof spawn,
+          isAlive: () => true,
+          killProcessTree: killFb,
+        }),
+      ).rejects.toThrow(/Timed out waiting for daemon readiness.*branch=spawn/);
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawnCalls[0]?.opts).toMatchObject({
+        detached: true,
+        windowsHide: true,
+        shell: false,
+        stdio: "ignore",
+      });
+      expect(
+        (spawnCalls[0]?.opts.env as Record<string, string | undefined>)
+          .IPAB_DAEMON_LOG_FILE,
+      ).toContain("daemon.log");
+      expect(fbChild.unref).toHaveBeenCalledOnce();
+      expect(killFb).toHaveBeenCalledWith(SYNTHETIC_PID, fbChild);
+    });
   },
 );

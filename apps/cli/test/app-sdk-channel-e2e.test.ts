@@ -75,6 +75,7 @@ const sdkUrl = ${JSON.stringify(new URL(`file:///${APP_SDK_ENTRY.replace(/\\/g, 
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         serialization: "advanced",
         shell: false,
+        windowsHide: true,
       });
       const negFatal = vi.fn();
       const negServer = new ContextServer({
@@ -213,6 +214,7 @@ const expectedAppCid = ${JSON.stringify(appCid)};
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         serialization: "advanced",
         shell: false,
+        windowsHide: true,
       });
       const fatal = vi.fn();
       const server = new ContextServer({
@@ -284,6 +286,7 @@ setTimeout(() => {}, 30000);
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         serialization: "advanced",
         shell: false,
+        windowsHide: true,
       });
       const server = new ContextServer({
         child,

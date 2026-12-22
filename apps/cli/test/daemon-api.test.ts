@@ -113,7 +113,12 @@ function runBindingBinary(args: string[], env: NodeJS.ProcessEnv) {
       const child = spawn(
         process.execPath,
         [resolve("dist/main.js"), ...args],
-        { env, stdio: ["pipe", "pipe", "pipe"], shell: false },
+        {
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          shell: false,
+          windowsHide: true,
+        },
       );
       const stdout: Buffer[] = [],
         stderr: Buffer[] = [];

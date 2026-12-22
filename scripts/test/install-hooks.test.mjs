@@ -35,7 +35,11 @@ async function withTempDir(fn) {
 }
 
 function initGitRepo(cwd) {
-  execFileSync("git", ["init", "--quiet"], { cwd, stdio: "ignore" });
+  execFileSync("git", ["init", "--quiet"], {
+    cwd,
+    stdio: "ignore",
+    windowsHide: true,
+  });
 }
 
 describe("scripts/install-hooks.mjs and scripts/prepare.mjs", () => {
@@ -65,6 +69,7 @@ describe("scripts/install-hooks.mjs and scripts/prepare.mjs", () => {
       execFileSync("git", ["config", "core.hooksPath", ".custom-hooks"], {
         cwd: repoDir,
         stdio: "ignore",
+        windowsHide: true,
       });
 
       const logger = createCaptureLogger();
@@ -138,7 +143,7 @@ describe("scripts/install-hooks.mjs and scripts/prepare.mjs", () => {
     const helpRes = spawnSync(
       process.execPath,
       [join(REPO_ROOT, "scripts", "install-hooks.mjs"), "--help"],
-      { encoding: "utf8", shell: false },
+      { encoding: "utf8", shell: false, windowsHide: true },
     );
     assert.equal(helpRes.status, 0, helpRes.stderr);
     assert.match(helpRes.stdout, /Usage: pnpm install-hooks/);
@@ -150,6 +155,7 @@ describe("scripts/install-hooks.mjs and scripts/prepare.mjs", () => {
         encoding: "utf8",
         shell: false,
         env: { ...process.env, CI: "1" },
+        windowsHide: true,
       },
     );
     assert.equal(ciRes.status, 0, ciRes.stderr);

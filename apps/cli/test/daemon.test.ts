@@ -548,12 +548,88 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
   );
   it("retries a stale endpoint when its process is no longer responsive", async () => {
     close = await serveDaemon(stateDir);
-    const directory = join(stateDir, "swarm-daemon");
+    const directory = await privateDirectory(stateDir, "swarm-daemon");
     const endpoint = await readPrivate(directory, "endpoint.json");
     await close();
     close = undefined;
     await writePrivate(directory, "endpoint.json", endpoint);
     expect(await daemonResponsive(stateDir)).toBe(false);
+  });
+
+  it("BUG-036: WMI Windows launcher sets ShowWindow=0 and CreateFlags=DETACHED_PROCESS, hides PowerShell worker with null profile env, and suppresses fallback", async () => {
+    const fakeSysRoot = join(stateDir, "fake-windows");
+    const psDir = join(fakeSysRoot, "System32", "WindowsPowerShell", "v1.0");
+    await mkdir(psDir, { recursive: true });
+    await writeFile(join(psDir, "powershell.exe"), "");
+
+    mocks.spawnSync.mockReturnValueOnce({
+      pid: 0,
+      output: [],
+      stdout: `${String(SYNTHETIC_CHILD_PID)}\n`,
+      stderr: "",
+      status: 0,
+      signal: null,
+    });
+
+    const wmiEndpoint = {
+      pid: SYNTHETIC_CHILD_PID,
+      port: 44123,
+      url: "http://127.0.0.1:44123/",
+      stateDir,
+      token: "b".repeat(64),
+    };
+    await ensureDaemon(
+      stateDir,
+      {
+        SystemRoot: fakeSysRoot,
+        PSModulePath: "C:\\ShouldBeStripped",
+        USERPROFILE: "C:\\ShouldBeRedirected",
+      },
+      undefined,
+      {
+        platform: "win32",
+        probe: () =>
+          Promise.resolve(
+            mocks.spawnSync.mock.calls.length > 0
+              ? { endpoint: wmiEndpoint }
+              : { endpoint: null, category: "endpoint_missing" },
+          ),
+        isAlive: () => true,
+      },
+    );
+
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.spawnSync).toHaveBeenCalledOnce();
+    const psArgs = mocks.spawnSync.mock.calls[0]?.[1] as string[];
+    const psOpts = mocks.spawnSync.mock.calls[0]?.[2] as Record<
+      string,
+      unknown
+    >;
+    expect(psOpts).toMatchObject({
+      cwd: fakeSysRoot,
+      windowsHide: true,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const psEnv = psOpts.env as Record<string, string | undefined>;
+    expect(psEnv.HOME).toBe("\\\\.\\NUL");
+    expect(psEnv.USERPROFILE).toBe("\\\\.\\NUL");
+    expect(psEnv.APPDATA).toBe("\\\\.\\NUL");
+    expect(psEnv.LOCALAPPDATA).toBe("\\\\.\\NUL");
+    expect(
+      Object.keys(psEnv).some((k) => k.toLowerCase() === "psmodulepath"),
+    ).toBe(false);
+
+    const encIdx = psArgs.indexOf("-EncodedCommand");
+    expect(encIdx).toBeGreaterThan(-1);
+    const decodedScript = Buffer.from(psArgs[encIdx + 1]!, "base64").toString(
+      "utf16le",
+    );
+    expect(decodedScript).toContain("$startup.ShowWindow = [uint16]0");
+    expect(decodedScript).toContain("$startup.CreateFlags = [uint32]8");
+    expect(decodedScript).not.toContain("Start-Process");
+    expect(decodedScript).not.toContain("CREATE_NEW_CONSOLE");
+    expect(decodedScript).not.toContain("CREATE_NO_WINDOW");
   });
   it("validates loopback URLs, port ranges, EADDRINUSE, HEAD requests, and 403 paths on serveDaemon", async () => {
     const { openLoopbackUrl } = await import("../src/daemon.js");

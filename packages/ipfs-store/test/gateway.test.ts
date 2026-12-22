@@ -225,7 +225,7 @@ test(
         }
       `,
       ],
-      { encoding: "utf8", timeout: 10_000 },
+      { encoding: "utf8", timeout: 10_000, windowsHide: true },
     );
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);

@@ -214,6 +214,7 @@ async function packageManager(pkg: Record<string, unknown>): Promise<{
           const { stdout } = await promisify(execFile)(
             native ? entry : process.execPath,
             native ? versionArgs : [entry, ...versionArgs],
+            { windowsHide: true },
           );
           if (stdout.trim() !== expected)
             throw new HostError(
@@ -288,6 +289,7 @@ export async function runPrebuild(
                 "taskkill.exe",
               ),
               ["/PID", String(pid), "/T", "/F"],
+              { windowsHide: true },
             );
           } catch (error) {
             if (child.exitCode === null && child.signalCode === null)

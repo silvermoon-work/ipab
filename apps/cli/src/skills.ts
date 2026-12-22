@@ -367,6 +367,7 @@ export const officialSkillsPort: SkillsPort = {
                   "taskkill.exe",
                 ),
                 ["/PID", String(pid), "/T", "/F"],
+                { windowsHide: true },
               );
             } catch (cause) {
               if (child.exitCode === null && child.signalCode === null)

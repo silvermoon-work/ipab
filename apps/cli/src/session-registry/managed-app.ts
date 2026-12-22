@@ -112,7 +112,7 @@ export function startInProcessManagedApp(
   const spawnFn =
     options.spawnChild ??
     ((command: string, args: readonly string[], spawnOptions: SpawnOptions) =>
-      spawn(command, [...args], spawnOptions));
+      spawn(command, [...args], { ...spawnOptions, windowsHide: true }));
 
   const appArgv = [...prepared.argv];
 

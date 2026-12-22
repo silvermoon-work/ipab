@@ -266,34 +266,115 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function tryCleanStaleLock(lockPath: string): Promise<boolean> {
-  try {
-    const st = await lstat(lockPath);
-    if (Date.now() - st.mtimeMs >= ALIAS_LOCK_STALE_MS) {
-      await rm(lockPath, { force: true });
-      return true;
-    }
-    const raw = await readFile(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as { pid?: unknown };
-    if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
-      await rm(lockPath, { force: true });
-      return true;
-    }
-  } catch {
-    // Lock disappeared or is mid-creation; let retry loop re-attempt acquisition.
+interface AliasLockPayload {
+  readonly pid?: unknown;
+  readonly token?: unknown;
+  readonly createdAt?: unknown;
+}
+
+function isLockPayloadStale(
+  parsed: AliasLockPayload,
+  mtimeMs: number,
+  nowMs: number,
+): boolean {
+  if (nowMs - mtimeMs >= ALIAS_LOCK_STALE_MS) {
+    return true;
+  }
+  if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+    return true;
   }
   return false;
 }
 
+async function readLockPayload(filePath: string): Promise<{
+  readonly parsed: AliasLockPayload;
+  readonly mtimeMs: number;
+} | null> {
+  try {
+    const st = await lstat(filePath);
+    const raw = await readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as AliasLockPayload;
+    return { parsed, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Acquire a cross-process exclusive lockfile (`O_CREAT | O_EXCL` via `"wx"`) inside `aliasDir`
- * around the full `read -> monotonic check -> temp-write -> atomic rename` critical section.
+ * Ownership-safe stale-lock recovery:
+ * 1. Inspects `.instance.lock` to verify it is genuinely stale (dead PID or expired mtime).
+ * 2. Atomically renames `.instance.lock` -> `.instance.lock.stale.<rand>` so at most ONE
+ *    waiter can claim the dead lock.
+ * 3. Re-verifies the renamed file still holds the stale token/dead PID before removing it;
+ *    if a live successor had replaced the lock before rename, restores it immediately.
+ */
+async function tryCleanStaleLock(lockPath: string): Promise<boolean> {
+  const before = await readLockPayload(lockPath);
+  if (!before) return false;
+  const nowMs = Date.now();
+  if (!isLockPayloadStale(before.parsed, before.mtimeMs, nowMs)) {
+    return false;
+  }
+  const staleToken =
+    typeof before.parsed.token === "string" ? before.parsed.token : null;
+  const claimPath = `${lockPath}.stale.${randomBytes(8).toString("hex")}`;
+  try {
+    await rename(lockPath, claimPath);
+  } catch {
+    // Another waiter already claimed or released the lock.
+    return false;
+  }
+  const claimed = await readLockPayload(claimPath);
+  if (
+    claimed &&
+    !isLockPayloadStale(claimed.parsed, claimed.mtimeMs, Date.now()) &&
+    (staleToken === null || claimed.parsed.token !== staleToken)
+  ) {
+    // A live successor created a new lock right before our rename; restore it safely.
+    await rename(claimPath, lockPath).catch(() => {});
+    return false;
+  }
+  await rm(claimPath, { force: true }).catch(() => {});
+  return true;
+}
+
+/**
+ * Ownership-safe release: only removes `.instance.lock` if its persisted `token`
+ * still matches this caller's unique ownership token.
+ */
+async function releaseOwnedLock(
+  lockPath: string,
+  ownerToken: string,
+): Promise<void> {
+  const current = await readLockPayload(lockPath);
+  if (!current || current.parsed.token !== ownerToken) {
+    return;
+  }
+  const relPath = `${lockPath}.rel.${ownerToken}`;
+  try {
+    await rename(lockPath, relPath);
+  } catch {
+    return;
+  }
+  const moved = await readLockPayload(relPath);
+  if (moved && moved.parsed.token !== ownerToken) {
+    await rename(relPath, lockPath).catch(() => {});
+    return;
+  }
+  await rm(relPath, { force: true }).catch(() => {});
+}
+
+/**
+ * Acquire a cross-process ownership-safe exclusive lockfile (`O_CREAT | O_EXCL` via `"wx"`)
+ * inside `aliasDir` around the full `read -> monotonic check -> temp-write -> atomic rename`
+ * critical section.
  */
 async function withAliasLock<T>(
   aliasDir: string,
   fn: () => Promise<T>,
 ): Promise<T> {
   const lockPath = join(aliasDir, ALIAS_LOCK_FILE);
+  const ownerToken = randomBytes(16).toString("hex");
   const deadline = Date.now() + ALIAS_LOCK_TIMEOUT_MS;
   let acquired = false;
   let attempt = 0;
@@ -303,7 +384,11 @@ async function withAliasLock<T>(
       const fh = await open(lockPath, "wx", 0o600);
       try {
         await fh.writeFile(
-          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+          JSON.stringify({
+            pid: process.pid,
+            token: ownerToken,
+            createdAt: Date.now(),
+          }),
           "utf8",
         );
         await fh.sync();
@@ -334,11 +419,28 @@ async function withAliasLock<T>(
   try {
     return await fn();
   } finally {
-    await rm(lockPath, { force: true }).catch(() => {});
+    await releaseOwnedLock(lockPath, ownerToken).catch(() => {});
   }
 }
 
 type MonotonicRelation = "advance" | "same" | "rollback" | "divergence";
+
+function membersEqual(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) {
+    return false;
+  }
+  for (const k of aKeys) {
+    if (b[k] !== a[k]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function compareMonotonicProjection(
   prev: LocalVerifiedProjection | undefined,
@@ -356,14 +458,17 @@ function compareMonotonicProjection(
   }
   if (
     nextGen === prevGen &&
-    (nextEpoch !== prevEpoch || next.rosterDigest !== prev.rosterDigest)
+    (nextEpoch !== prevEpoch ||
+      next.rosterDigest !== prev.rosterDigest ||
+      !membersEqual(prev.members, next.members))
   ) {
     return "divergence";
   }
   if (
     nextGen === prevGen &&
     nextEpoch === prevEpoch &&
-    next.rosterDigest === prev.rosterDigest
+    next.rosterDigest === prev.rosterDigest &&
+    membersEqual(prev.members, next.members)
   ) {
     return "same";
   }

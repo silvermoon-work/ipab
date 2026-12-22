@@ -637,30 +637,211 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
       }),
     ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
 
-    // Stale lockfile recovery (dead PID) + concurrent writers on localVerifiedProjection & remoteRosterWatermark
+    // Equal (generation, epoch, rosterDigest) with altered members MUST reject with REMOTE_ROSTER_DIVERGENCE
+    // (never silently treated as idempotent or allowed to restore a revoked member).
+    const alteredMembersProj = {
+      root: auth.rootKeyId,
+      generation: "2",
+      epoch: "2",
+      rosterDigest: "b".repeat(64),
+      members: {
+        "dev-a": auth.rootPublicJwk.x,
+        "dev-revoked": otherAuth.rootPublicJwk.x,
+      },
+    };
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "match-a",
+        projection: alteredMembersProj,
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+    await expect(
+      syncLocalVerifiedProjectionsForRoot({
+        projection: alteredMembersProj,
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+    await expect(
+      importGatewayIdentity({
+        alias: "match-a",
+        deviceId: "dev-a",
+        keyPem: leafA.keyPem,
+        leafDer: leafA.certDer,
+        expectedRoot: auth.rootKeyId,
+        rootPublicJwk: auth.rootPublicJwk,
+        localVerifiedProjection: alteredMembersProj,
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    // Same member count (1) but altered memberX value also rejects REMOTE_ROSTER_DIVERGENCE
+    await expect(
+      writeLocalVerifiedProjection({
+        alias: "match-a",
+        projection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "b".repeat(64),
+          members: { "dev-a": otherAuth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    // In-process lock contention (live lock released after 20ms) & expired-mtime stale lock recovery
+    const { utimes } = await import("node:fs/promises");
+    const liveLockPath = join(syncDir, "match-a", ".instance.lock");
+    await writeFile(
+      liveLockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: "live-other-token",
+        createdAt: Date.now(),
+      }),
+      "utf8",
+    );
+    setTimeout(() => {
+      void rm(liveLockPath, { force: true });
+    }, 20);
+    await writeLocalVerifiedProjection({
+      alias: "match-a",
+      projection: {
+        root: auth.rootKeyId,
+        generation: "2",
+        epoch: "2",
+        rosterDigest: "b".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      },
+      credentialsDir: syncDir,
+    });
+
+    // Expired mtime (> 30s) stale lock recovery in-process
+    await writeFile(
+      liveLockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: "expired-token",
+        createdAt: Date.now() - 60_000,
+      }),
+      "utf8",
+    );
+    const past = new Date(Date.now() - 60_000);
+    await utimes(liveLockPath, past, past);
+    await writeLocalVerifiedProjection({
+      alias: "match-a",
+      projection: {
+        root: auth.rootKeyId,
+        generation: "2",
+        epoch: "2",
+        rosterDigest: "b".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      },
+      credentialsDir: syncDir,
+    });
+
+    // Stale lockfile recovery (dead PID with token) + real cross-process concurrency test
+    const { spawn } = await import("node:child_process");
+    const { pathToFileURL } = await import("node:url");
     const { updateRemoteRosterWatermark } = await import("../src/identity.js");
     const lockPath = join(syncDir, "match-a", ".instance.lock");
     await writeFile(
       lockPath,
-      JSON.stringify({ pid: 999_999_999, createdAt: Date.now() }),
+      JSON.stringify({
+        pid: 999_999_999,
+        token: "dead-owner-token",
+        createdAt: Date.now(),
+      }),
       "utf8",
     );
 
-    const generations = [3, 6, 4, 2, 5, 6, 3, 5];
-    await Promise.allSettled([
-      ...generations.map((g) =>
-        syncLocalVerifiedProjectionsForRoot({
+    const identityModuleUrl = pathToFileURL(
+      join(process.cwd(), "dist", "identity.js"),
+    ).href;
+    const workerScript = `
+      import { writeLocalVerifiedProjection } from ${JSON.stringify(identityModuleUrl)};
+      const [alias, credsDir, root, gen, digest, memberX] = process.argv.slice(1);
+      try {
+        await writeLocalVerifiedProjection({
+          alias,
+          credentialsDir: credsDir,
           projection: {
-            root: auth.rootKeyId,
-            generation: String(g),
-            epoch: String(g),
-            rosterDigest: String(g).repeat(64),
-            members: { "dev-a": auth.rootPublicJwk.x },
+            root,
+            generation: gen,
+            epoch: gen,
+            rosterDigest: digest,
+            members: { "dev-a": memberX },
           },
-          credentialsDir: syncDir,
-        }),
-      ),
-      ...generations.map((g) =>
+        });
+        process.stdout.write(JSON.stringify({ ok: true, gen }));
+      } catch (err) {
+        process.stdout.write(JSON.stringify({ ok: false, gen, code: err?.code ?? "UNKNOWN" }));
+      }
+    `;
+
+    const runWorker = (gen: string, digest: string) =>
+      new Promise<{ ok: boolean; gen: string; code?: string }>(
+        (resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              "--input-type=module",
+              "-e",
+              workerScript,
+              "match-a",
+              syncDir,
+              auth.rootKeyId,
+              gen,
+              digest,
+              auth.rootPublicJwk.x,
+            ],
+            { stdio: ["ignore", "pipe", "pipe"], shell: false },
+          );
+          let out = "";
+          let errOut = "";
+          child.stdout.on("data", (d: Buffer) => {
+            out += d.toString("utf8");
+          });
+          child.stderr.on("data", (d: Buffer) => {
+            errOut += d.toString("utf8");
+          });
+          child.on("error", reject);
+          child.on("close", (code) => {
+            if (code !== 0) {
+              reject(new Error(`Worker exited ${String(code)}: ${errOut}`));
+              return;
+            }
+            resolve(
+              JSON.parse(out) as { ok: boolean; gen: string; code?: string },
+            );
+          });
+        },
+      );
+
+    // Spawn 6 real OS child processes concurrently racing gen 1, 3, 4, 5, 5(divergent), 6
+    const procResults = await Promise.all([
+      runWorker("1", "1".repeat(64)),
+      runWorker("3", "3".repeat(64)),
+      runWorker("4", "4".repeat(64)),
+      runWorker("5", "5".repeat(64)),
+      runWorker("5", "f".repeat(64)),
+      runWorker("6", "6".repeat(64)),
+    ]);
+    for (const r of procResults) {
+      if (!r.ok) {
+        expect([
+          "REMOTE_ROSTER_ROLLBACK",
+          "REMOTE_ROSTER_DIVERGENCE",
+        ]).toContain(r.code);
+      }
+    }
+    // At least gen 6 must have succeeded
+    expect(procResults.some((r) => r.gen === "6" && r.ok)).toBe(true);
+
+    // Also race updateRemoteRosterWatermark across interleaved generations
+    const wmResults = await Promise.allSettled(
+      [3, 6, 4, 2, 5, 6].map((g) =>
         updateRemoteRosterWatermark({
           alias: "match-a",
           watermark: {
@@ -672,7 +853,14 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
           credentialsDir: syncDir,
         }),
       ),
-    ]);
+    );
+    for (const r of wmResults) {
+      if (r.status === "rejected") {
+        expect((r.reason as { code?: string } | undefined)?.code).toBe(
+          "REMOTE_ROSTER_ROLLBACK",
+        );
+      }
+    }
 
     const finalLoaded = await loadGatewayIdentity({
       alias: "match-a",

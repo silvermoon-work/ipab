@@ -476,7 +476,6 @@ export function createTempRootTracker({ removeRootFn } = {}) {
           timedOut = true;
           resolve("timeout");
         }, timeoutMs);
-        timer.unref();
       }
       if (signal) {
         onAbort = () => {

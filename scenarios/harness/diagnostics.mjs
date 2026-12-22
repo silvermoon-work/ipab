@@ -52,7 +52,6 @@ export async function runWithTimeout(
       controller.abort(timeoutErr);
       reject(timeoutErr);
     }, timeoutMs);
-    timer.unref();
   });
 
   try {
@@ -62,7 +61,6 @@ export async function runWithTimeout(
       let settleTimer = null;
       const settleWindow = new Promise((resolve) => {
         settleTimer = setTimeout(resolve, Math.max(0, settleGraceMs));
-        settleTimer.unref();
       });
       try {
         await Promise.race([

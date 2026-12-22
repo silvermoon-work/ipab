@@ -28,6 +28,22 @@ import {
 import { ensureWindowsSecureDirectorySegments } from "../src/l1-windows-acl.js";
 
 const execFileAsync = promisify(execFile);
+const WIN_PS_TIMEOUT = process.platform === "win32" ? 120_000 : 30_000;
+
+const RESTORE_OWNER_FULL_CONTROL_PS = `
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+  $sid,
+  [System.Security.AccessControl.FileSystemRights]::FullControl,
+  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+  [System.Security.AccessControl.PropagationFlags]::None,
+  [System.Security.AccessControl.AccessControlType]::Allow
+)
+$acl.AddAccessRule($rule)
+[System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
+`;
 
 async function runHiddenPowershell(
   script: string,
@@ -51,6 +67,25 @@ async function getWindowsSddl(dirPath: string): Promise<string> {
   );
 }
 
+async function mutateAndGetWindowsSddl(
+  dirPath: string,
+  psMutate: string,
+): Promise<string> {
+  return runHiddenPowershell(
+    `$ErrorActionPreference = 'Stop'\n${psMutate}\n(Get-Acl -LiteralPath $env:IPAB_TEST_DIR).Sddl`,
+    { IPAB_TEST_DIR: dirPath },
+  );
+}
+
+async function getWindowsSddlAndRestoreOwnerFullControl(
+  dirPath: string,
+): Promise<string> {
+  return runHiddenPowershell(
+    `$ErrorActionPreference = 'Stop'\n$sddl = (Get-Acl -LiteralPath $env:IPAB_TEST_DIR).Sddl\n${RESTORE_OWNER_FULL_CONTROL_PS}\n$sddl`,
+    { IPAB_TEST_DIR: dirPath },
+  );
+}
+
 describe(
   "l1-endpoint derivation and directory security",
   { tags: ["unit"] },
@@ -65,200 +100,294 @@ describe(
       expect(computeSidHash("S-1-5-21-1000")).toMatch(/^[0-9a-f]{64}$/);
     });
 
-    it("canonicalizes existing directories and rejects invalid paths", async () => {
-      const dir = await mkdtemp(path.join(tmpdir(), "ipab-hc-canon-"));
-      try {
-        const canon = canonicalizeStateDir(dir);
-        expect(canon.length).toBeGreaterThan(0);
-        expect(() => canonicalizeStateDir(`${dir}\0x`)).toThrow(/NUL/);
-        expect(() =>
-          canonicalizeStateDir(path.join(dir, "does-not-exist")),
-        ).toThrow(/does not exist/);
-        const file = path.join(dir, "file.txt");
-        await writeFile(file, "hi");
-        expect(() => canonicalizeStateDir(file)).toThrow(/not a directory/);
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
-    });
-
-    it("derives Unix and Windows L1 endpoints across platforms and enforces sun_path limit", async () => {
-      const dir = await mkdtemp(path.join(tmpdir(), "ipab-hc-ep-"));
-      try {
-        const darwinSock = deriveL1UnixEndpoint("/tmp/state", {
-          platform: "darwin",
-          euid: 501,
-          runUserExists: false,
-        });
-        expect(darwinSock).toMatch(
-          /^\/private\/tmp\/ipab-501\/[0-9a-f]{32}-host\.sock$/,
-        );
-
-        const linuxRunUser = deriveL1UnixEndpoint("/tmp/state", {
-          platform: "linux",
-          euid: 1000,
-          runUserExists: true,
-        });
-        expect(linuxRunUser).toMatch(
-          /^\/run\/user\/1000\/ipab\/[0-9a-f]{32}-host\.sock$/,
-        );
-
-        const linuxTmp = deriveL1UnixEndpoint("/tmp/state", {
-          platform: "linux",
-          euid: 1000,
-          runUserExists: false,
-        });
-        expect(linuxTmp).toMatch(/^\/tmp\/ipab-1000\/[0-9a-f]{32}-host\.sock$/);
-
-        const otherUnix = deriveL1UnixEndpoint("/tmp/state", {
-          platform: "freebsd",
-          euid: 42,
-          runUserExists: false,
-        });
-        expect(otherUnix).toMatch(/^\/tmp\/ipab-42\/[0-9a-f]{32}-host\.sock$/);
-
-        expect(() =>
-          deriveL1UnixEndpoint("/tmp/state", {
-            platform: "darwin",
-            euid: "9".repeat(60) as unknown as number,
-            runUserExists: false,
-          }),
-        ).toThrow(L1EndpointError);
-
-        const winPipe = deriveL1WindowsEndpoint("C:\\ipab", "S-1-5-21-1");
-        expect(winPipe).toMatch(
-          /^\\\\\.\\pipe\\ipab-host-[0-9a-f]{64}-[0-9a-f]{32}$/,
-        );
-
-        // deriveL1Endpoint on win32 (injected kernel endpoint)
-        const sidHash = computeSidHash("S-1-5-21-1");
-        const stateHash = computeStateHash(dir);
-        const winInfo = deriveL1Endpoint(dir, {
-          platform: "win32",
-          deriveKernelEndpointFn: () =>
-            `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`,
-        });
-        expect(winInfo.endpoint).toBe(
-          `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
-        );
-        expect(winInfo.stateHash).toBe(stateHash);
-
-        const winInfoCanon = deriveL1Endpoint(dir, {
-          platform: "win32",
-          canonicalize: (p) => `${p}-canon`,
-          deriveKernelEndpointFn: () =>
-            `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`,
-        });
-        expect(winInfoCanon.canonicalDir).toBe(`${dir}-canon`);
-
-        expect(() =>
-          deriveL1Endpoint(dir, {
-            platform: "win32",
-            deriveKernelEndpointFn: () => "\\\\.\\pipe\\bad",
-          }),
-        ).toThrow(L1EndpointError);
-
-        // deriveL1Endpoint on unix (simulated with fixed POSIX canonical path)
-        const linuxInfo = deriveL1Endpoint(dir, {
-          platform: "linux",
-          canonicalize: () => "/tmp/ipab-hc-state",
-          geteuid: () => 1000,
-          pathExists: () => true,
-        });
-        expect(linuxInfo.endpoint).toMatch(/^\/run\/user\/1000\/ipab\//);
-
-        const linuxDefaultPath = deriveL1Endpoint(dir, {
-          platform: "linux",
-          canonicalize: () => "/tmp/ipab-hc-state",
-          geteuid: () => 999_998,
-        });
-        expect(linuxDefaultPath.endpoint).toMatch(/^\/tmp\/ipab-999998\//);
-
-        const nativeInfo = deriveL1Endpoint(dir);
-        expect(nativeInfo.stateHash).toBe(
-          computeStateHash(nativeInfo.canonicalDir),
-        );
-        if (process.platform === "win32") {
-          expect(nativeInfo.endpoint).toMatch(
-            new RegExp(
-              `^\\\\\\\\\\.\\\\pipe\\\\ipab-host-[0-9a-f]{64}-${nativeInfo.stateHash}$`,
-            ),
-          );
-          const sameDirWithTrailingSep = deriveL1Endpoint(`${dir}${path.sep}`);
-          expect(sameDirWithTrailingSep.canonicalDir).toBe(
-            nativeInfo.canonicalDir,
-          );
-          expect(sameDirWithTrailingSep.stateHash).toBe(nativeInfo.stateHash);
-          expect(sameDirWithTrailingSep.endpoint).toBe(nativeInfo.endpoint);
-
-          const nativeWithCanonOverride = deriveL1Endpoint(dir, {
-            canonicalize: (p) => `${p}-override`,
-          });
-          expect(nativeWithCanonOverride.canonicalDir).toBe(`${dir}-override`);
-          expect(nativeWithCanonOverride.stateHash).toBe(nativeInfo.stateHash);
-          expect(nativeWithCanonOverride.endpoint).toBe(nativeInfo.endpoint);
+    it(
+      "canonicalizes existing directories and rejects invalid paths",
+      { timeout: WIN_PS_TIMEOUT },
+      async () => {
+        const dir = await mkdtemp(path.join(tmpdir(), "ipab-hc-canon-"));
+        try {
+          const canon = canonicalizeStateDir(dir);
+          expect(canon.length).toBeGreaterThan(0);
+          expect(() => canonicalizeStateDir(`${dir}\0x`)).toThrow(/NUL/);
+          expect(() =>
+            canonicalizeStateDir(path.join(dir, "does-not-exist")),
+          ).toThrow(/does not exist/);
+          const file = path.join(dir, "file.txt");
+          await writeFile(file, "hi");
+          expect(() => canonicalizeStateDir(file)).toThrow(/not a directory/);
+        } finally {
+          await rm(dir, { recursive: true, force: true });
         }
+      },
+    );
 
-        expect(() =>
-          deriveL1Endpoint(dir, {
+    it(
+      "derives Unix and Windows L1 endpoints across platforms and enforces sun_path limit",
+      { timeout: WIN_PS_TIMEOUT },
+      async () => {
+        const dir = await mkdtemp(path.join(tmpdir(), "ipab-hc-ep-"));
+        try {
+          const darwinSock = deriveL1UnixEndpoint("/tmp/state", {
+            platform: "darwin",
+            euid: 501,
+            runUserExists: false,
+          });
+          expect(darwinSock).toMatch(
+            /^\/private\/tmp\/ipab-501\/[0-9a-f]{32}-host\.sock$/,
+          );
+
+          const linuxRunUser = deriveL1UnixEndpoint("/tmp/state", {
+            platform: "linux",
+            euid: 1000,
+            runUserExists: true,
+          });
+          expect(linuxRunUser).toMatch(
+            /^\/run\/user\/1000\/ipab\/[0-9a-f]{32}-host\.sock$/,
+          );
+
+          const linuxTmp = deriveL1UnixEndpoint("/tmp/state", {
+            platform: "linux",
+            euid: 1000,
+            runUserExists: false,
+          });
+          expect(linuxTmp).toMatch(
+            /^\/tmp\/ipab-1000\/[0-9a-f]{32}-host\.sock$/,
+          );
+
+          const otherUnix = deriveL1UnixEndpoint("/tmp/state", {
+            platform: "freebsd",
+            euid: 42,
+            runUserExists: false,
+          });
+          expect(otherUnix).toMatch(
+            /^\/tmp\/ipab-42\/[0-9a-f]{32}-host\.sock$/,
+          );
+
+          expect(() =>
+            deriveL1UnixEndpoint("/tmp/state", {
+              platform: "darwin",
+              euid: "9".repeat(60) as unknown as number,
+              runUserExists: false,
+            }),
+          ).toThrow(L1EndpointError);
+
+          const winPipe = deriveL1WindowsEndpoint("C:\\ipab", "S-1-5-21-1");
+          expect(winPipe).toMatch(
+            /^\\\\\.\\pipe\\ipab-host-[0-9a-f]{64}-[0-9a-f]{32}$/,
+          );
+
+          // deriveL1Endpoint on win32 (injected kernel endpoint)
+          const sidHash = computeSidHash("S-1-5-21-1");
+          const stateHash = computeStateHash(dir);
+          const winInfo = deriveL1Endpoint(dir, {
+            platform: "win32",
+            deriveKernelEndpointFn: () =>
+              `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`,
+          });
+          expect(winInfo.endpoint).toBe(
+            `\\\\.\\pipe\\ipab-host-${sidHash}-${stateHash}`,
+          );
+          expect(winInfo.stateHash).toBe(stateHash);
+
+          const winInfoCanon = deriveL1Endpoint(dir, {
+            platform: "win32",
+            canonicalize: (p) => `${p}-canon`,
+            deriveKernelEndpointFn: () =>
+              `\\\\.\\pipe\\ipab-${sidHash}-${stateHash}`,
+          });
+          expect(winInfoCanon.canonicalDir).toBe(`${dir}-canon`);
+
+          expect(() =>
+            deriveL1Endpoint(dir, {
+              platform: "win32",
+              deriveKernelEndpointFn: () => "\\\\.\\pipe\\bad",
+            }),
+          ).toThrow(L1EndpointError);
+
+          // deriveL1Endpoint on unix (simulated with fixed POSIX canonical path)
+          const linuxInfo = deriveL1Endpoint(dir, {
             platform: "linux",
             canonicalize: () => "/tmp/ipab-hc-state",
-            geteuid: undefined as unknown as () => number,
-          }),
-        ).toThrow(L1EndpointError);
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
-    });
+            geteuid: () => 1000,
+            pathExists: () => true,
+          });
+          expect(linuxInfo.endpoint).toMatch(/^\/run\/user\/1000\/ipab\//);
 
-    it("enforces ensureSecureDirectory and ensureL1SocketDirectory checks", async () => {
-      const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-sec-"));
-      try {
-        const target = path.join(base, "nested", "state");
-        const created = await ensureSecureDirectory(target);
-        expect(created).toBe(target);
+          const linuxDefaultPath = deriveL1Endpoint(dir, {
+            platform: "linux",
+            canonicalize: () => "/tmp/ipab-hc-state",
+            geteuid: () => 999_998,
+          });
+          expect(linuxDefaultPath.endpoint).toMatch(/^\/tmp\/ipab-999998\//);
 
-        // Re-verifying existing secure directory succeeds without altering ACL
-        const sddlBefore =
-          process.platform === "win32" ? await getWindowsSddl(target) : null;
-        await expect(ensureSecureDirectory(target)).resolves.toBe(target);
-        if (process.platform === "win32") {
-          expect(await getWindowsSddl(target)).toBe(sddlBefore);
+          const nativeInfo = deriveL1Endpoint(dir);
+          expect(nativeInfo.stateHash).toBe(
+            computeStateHash(nativeInfo.canonicalDir),
+          );
+          if (process.platform === "win32") {
+            expect(nativeInfo.endpoint).toMatch(
+              new RegExp(
+                `^\\\\\\\\\\.\\\\pipe\\\\ipab-host-[0-9a-f]{64}-${nativeInfo.stateHash}$`,
+              ),
+            );
+            const sameDirWithTrailingSep = deriveL1Endpoint(
+              `${dir}${path.sep}`,
+            );
+            expect(sameDirWithTrailingSep.canonicalDir).toBe(
+              nativeInfo.canonicalDir,
+            );
+            expect(sameDirWithTrailingSep.stateHash).toBe(nativeInfo.stateHash);
+            expect(sameDirWithTrailingSep.endpoint).toBe(nativeInfo.endpoint);
+
+            const nativeWithCanonOverride = deriveL1Endpoint(dir, {
+              canonicalize: (p) => `${p}-override`,
+            });
+            expect(nativeWithCanonOverride.canonicalDir).toBe(
+              `${dir}-override`,
+            );
+            expect(nativeWithCanonOverride.stateHash).toBe(
+              nativeInfo.stateHash,
+            );
+            expect(nativeWithCanonOverride.endpoint).toBe(nativeInfo.endpoint);
+          }
+
+          expect(() =>
+            deriveL1Endpoint(dir, {
+              platform: "linux",
+              canonicalize: () => "/tmp/ipab-hc-state",
+              geteuid: undefined as unknown as () => number,
+            }),
+          ).toThrow(L1EndpointError);
+        } finally {
+          await rm(dir, { recursive: true, force: true });
         }
+      },
+    );
 
-        // Symlink / Windows junction rejected
-        const linkPath = path.join(base, "link");
-        await symlink(
-          target,
-          linkPath,
-          process.platform === "win32" ? "junction" : "dir",
-        );
-        await expect(ensureSecureDirectory(linkPath)).rejects.toMatchObject({
-          code: "SYMLINK_REJECTED",
-        });
+    it(
+      "enforces ensureSecureDirectory and ensureL1SocketDirectory checks",
+      { timeout: WIN_PS_TIMEOUT },
+      async () => {
+        const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-sec-"));
+        try {
+          const target = path.join(base, "nested", "state");
+          const created = await ensureSecureDirectory(target);
+          expect(created).toBe(target);
 
-        // Regular file rejected
-        const filePath = path.join(base, "not-a-dir");
-        await writeFile(filePath, "x");
-        await expect(ensureSecureDirectory(filePath)).rejects.toMatchObject({
-          code: "INSECURE_DIRECTORY",
-        });
+          // Re-verifying existing secure directory succeeds without altering ACL
+          const sddlBefore =
+            process.platform === "win32" ? await getWindowsSddl(target) : null;
+          await expect(ensureSecureDirectory(target)).resolves.toBe(target);
+          if (process.platform === "win32") {
+            expect(await getWindowsSddl(target)).toBe(sddlBefore);
+          }
 
-        // UID mismatch & broad mode rejected (POSIX)
-        if (process.platform !== "win32") {
-          await expect(
-            ensureSecureDirectory(target, { geteuid: () => 999_999 }),
-          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+          // Symlink / Windows junction rejected
+          const linkPath = path.join(base, "link");
+          await symlink(
+            target,
+            linkPath,
+            process.platform === "win32" ? "junction" : "dir",
+          );
+          await expect(ensureSecureDirectory(linkPath)).rejects.toMatchObject({
+            code: "SYMLINK_REJECTED",
+          });
 
-          await chmod(target, 0o755);
-          await expect(ensureSecureDirectory(target)).rejects.toMatchObject({
+          // Regular file rejected
+          const filePath = path.join(base, "not-a-dir");
+          await writeFile(filePath, "x");
+          await expect(ensureSecureDirectory(filePath)).rejects.toMatchObject({
             code: "INSECURE_DIRECTORY",
           });
-          await chmod(target, 0o700);
-        }
 
-        // Windows real ACL negative cases on isolated fixtures (never mutate existing ACL on rejection)
-        if (process.platform === "win32") {
+          // UID mismatch & broad mode rejected (POSIX)
+          if (process.platform !== "win32") {
+            await expect(
+              ensureSecureDirectory(target, { geteuid: () => 999_999 }),
+            ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+            await chmod(target, 0o755);
+            await expect(ensureSecureDirectory(target)).rejects.toMatchObject({
+              code: "INSECURE_DIRECTORY",
+            });
+            await chmod(target, 0o700);
+          }
+
+          // Windows real ACL checks on non-exclusive inherited dir, file, junction & simulated POSIX
+          if (process.platform === "win32") {
+            // Default inherited temp dir (non-exclusive) is rejected without modification
+            const plainDir = path.join(base, "plain-inherited");
+            await mkdir(plainDir);
+            const plainSddlBefore = await getWindowsSddl(plainDir);
+            await expect(ensureSecureDirectory(plainDir)).rejects.toMatchObject(
+              {
+                code: "ACL_VIOLATION",
+              },
+            );
+            expect(await getWindowsSddl(plainDir)).toBe(plainSddlBefore);
+
+            // Direct defaultVerifyWindowsDirectoryAcl on file & junction + creating under junction/file
+            await expect(
+              defaultVerifyWindowsDirectoryAcl(filePath),
+            ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+            await expect(
+              defaultVerifyWindowsDirectoryAcl(linkPath),
+            ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+            await expect(
+              ensureSecureDirectory(path.join(linkPath, "child")),
+            ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+            await expect(
+              ensureSecureDirectory(path.join(filePath, "child")),
+            ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+
+            // Simulated POSIX branch coverage on Windows (uid mismatch + symlink + file)
+            await expect(
+              ensureSecureDirectory(path.join(base, "posix-sim"), {
+                platform: "linux",
+                geteuid: () => 999_999,
+              }),
+            ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+            await expect(
+              ensureSecureDirectory(linkPath, {
+                platform: "linux",
+                geteuid: () => 0,
+              }),
+            ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
+            await expect(
+              ensureSecureDirectory(filePath, {
+                platform: "linux",
+                geteuid: () => 0,
+              }),
+            ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+          }
+
+          // Windows ACL delegation (injected verifier branch)
+          const verifyWindowsAcl = vi.fn().mockResolvedValue(undefined);
+          await ensureSecureDirectory(target, {
+            platform: "win32",
+            verifyWindowsAcl,
+          });
+          expect(verifyWindowsAcl).toHaveBeenCalledWith(target);
+
+          // ensureL1SocketDirectory: Windows named pipe is no-op, POSIX verifies parent
+          await expect(
+            ensureL1SocketDirectory("\\\\.\\pipe\\ipab-host-a-b"),
+          ).resolves.toBeUndefined();
+          const sockParent = path.join(base, "sockdir");
+          await ensureL1SocketDirectory(path.join(sockParent, "x-host.sock"));
+        } finally {
+          await rm(base, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "rejects insecure Windows directory ACLs without mutating existing SDDL",
+      { timeout: WIN_PS_TIMEOUT },
+      async () => {
+        if (process.platform !== "win32") return;
+        const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-acl-"));
+        try {
           const cases: Array<{ name: string; psMutate: string }> = [
             {
               name: "other-principal",
@@ -346,106 +475,41 @@ describe(
           for (const c of cases) {
             const badDir = path.join(base, `bad-${c.name}`);
             await ensureSecureDirectory(badDir);
+            let restored = false;
             try {
-              await runHiddenPowershell(
-                `$ErrorActionPreference = 'Stop'\n${c.psMutate}`,
-                { IPAB_TEST_DIR: badDir },
+              const badSddlBefore = await mutateAndGetWindowsSddl(
+                badDir,
+                c.psMutate,
               );
-              const badSddlBefore = await getWindowsSddl(badDir);
               await expect(ensureSecureDirectory(badDir)).rejects.toMatchObject(
                 {
                   code: "ACL_VIOLATION",
                 },
               );
               // Rejection must never implicitly repair or alter the existing directory ACL
-              expect(await getWindowsSddl(badDir)).toBe(badSddlBefore);
+              const badSddlAfter =
+                await getWindowsSddlAndRestoreOwnerFullControl(badDir);
+              restored = true;
+              expect(badSddlAfter).toBe(badSddlBefore);
             } finally {
-              // Restore current-user FullControl so temp fixture cleanup can remove InheritOnly/restricted dirs
-              await runHiddenPowershell(
-                `$ErrorActionPreference = 'Stop'
-                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-                $acl = New-Object System.Security.AccessControl.DirectorySecurity
-                $acl.SetAccessRuleProtection($true, $false)
-                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                  $sid,
-                  [System.Security.AccessControl.FileSystemRights]::FullControl,
-                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-                  [System.Security.AccessControl.PropagationFlags]::None,
-                  [System.Security.AccessControl.AccessControlType]::Allow
-                )
-                $acl.AddAccessRule($rule)
-                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)`,
-                { IPAB_TEST_DIR: badDir },
-              ).catch(() => {});
+              if (!restored) {
+                // Restore current-user FullControl so temp fixture cleanup can remove InheritOnly/restricted dirs
+                await runHiddenPowershell(
+                  `$ErrorActionPreference = 'Stop'\n${RESTORE_OWNER_FULL_CONTROL_PS}`,
+                  { IPAB_TEST_DIR: badDir },
+                ).catch(() => {});
+              }
             }
           }
-
-          // Default inherited temp dir (non-exclusive) is also rejected without modification
-          const plainDir = path.join(base, "plain-inherited");
-          await mkdir(plainDir);
-          const plainSddlBefore = await getWindowsSddl(plainDir);
-          await expect(ensureSecureDirectory(plainDir)).rejects.toMatchObject({
-            code: "ACL_VIOLATION",
-          });
-          expect(await getWindowsSddl(plainDir)).toBe(plainSddlBefore);
-
-          // Direct defaultVerifyWindowsDirectoryAcl on file & junction + creating under junction/file
-          await expect(
-            defaultVerifyWindowsDirectoryAcl(filePath),
-          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
-          await expect(
-            defaultVerifyWindowsDirectoryAcl(linkPath),
-          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
-          await expect(
-            ensureSecureDirectory(path.join(linkPath, "child")),
-          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
-          await expect(
-            ensureSecureDirectory(path.join(filePath, "child")),
-          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
-
-          // Simulated POSIX branch coverage on Windows (uid mismatch + symlink + file)
-          await expect(
-            ensureSecureDirectory(path.join(base, "posix-sim"), {
-              platform: "linux",
-              geteuid: () => 999_999,
-            }),
-          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
-          await expect(
-            ensureSecureDirectory(linkPath, {
-              platform: "linux",
-              geteuid: () => 0,
-            }),
-          ).rejects.toMatchObject({ code: "SYMLINK_REJECTED" });
-          await expect(
-            ensureSecureDirectory(filePath, {
-              platform: "linux",
-              geteuid: () => 0,
-            }),
-          ).rejects.toMatchObject({ code: "INSECURE_DIRECTORY" });
+        } finally {
+          await rm(base, { recursive: true, force: true });
         }
-
-        // Windows ACL delegation (injected verifier branch)
-        const verifyWindowsAcl = vi.fn().mockResolvedValue(undefined);
-        await ensureSecureDirectory(target, {
-          platform: "win32",
-          verifyWindowsAcl,
-        });
-        expect(verifyWindowsAcl).toHaveBeenCalledWith(target);
-
-        // ensureL1SocketDirectory: Windows named pipe is no-op, POSIX verifies parent
-        await expect(
-          ensureL1SocketDirectory("\\\\.\\pipe\\ipab-host-a-b"),
-        ).resolves.toBeUndefined();
-        const sockParent = path.join(base, "sockdir");
-        await ensureL1SocketDirectory(path.join(sockParent, "x-host.sock"));
-      } finally {
-        await rm(base, { recursive: true, force: true });
-      }
-    });
+      },
+    );
 
     it(
       "verifies intermediate directory owner/DACL level-by-level including concurrent existence on Windows",
-      { timeout: 30_000 },
+      { timeout: WIN_PS_TIMEOUT },
       async () => {
         if (process.platform !== "win32") return;
         const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-mid-"));

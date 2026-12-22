@@ -89,29 +89,34 @@ function queryWindowsCanonicalAndSid(stateDir: string): {
   canonical: string;
   sid: string;
 } {
+  // Use in-memory Reflection.Emit P/Invoke instead of Add-Type so we avoid
+  // spawning csc.exe and writing temporary DLLs on every call.
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
-    'Add-Type -TypeDefinition @"',
-    "using System; using System.Runtime.InteropServices; using System.Text;",
-    "public static class IpabWin32 {",
-    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
-    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);',
-    '  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr hObject);',
-    "}",
-    '"@',
-    "$h = [IpabWin32]::CreateFileW($env:IPAB_STATE_DIR_INPUT, 0x120089, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)",
+    "$ab = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'IpabWin32Asm'), [Reflection.Emit.AssemblyBuilderAccess]::Run)",
+    "$mb = $ab.DefineDynamicModule('IpabWin32Mod')",
+    "$tb = $mb.DefineType('IpabWin32', 'Public, Abstract, Sealed')",
+    "$ma = [Reflection.MethodAttributes]'Public, Static, PinvokeImpl'",
+    "$cc = [Runtime.InteropServices.CallingConvention]::Winapi",
+    "$cs = [Runtime.InteropServices.CharSet]::Unicode",
+    "$ps = [Reflection.MethodImplAttributes]::PreserveSig",
+    "$tb.DefinePInvokeMethod('CreateFileW', 'kernel32.dll', $ma, 'Standard', [IntPtr], @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr]), $cc, $cs).SetImplementationFlags($ps)",
+    "$tb.DefinePInvokeMethod('GetFinalPathNameByHandleW', 'kernel32.dll', $ma, 'Standard', [uint32], @([IntPtr], [Text.StringBuilder], [uint32], [uint32]), $cc, $cs).SetImplementationFlags($ps)",
+    "$tb.DefinePInvokeMethod('CloseHandle', 'kernel32.dll', $ma, 'Standard', [bool], @([IntPtr]), $cc, $cs).SetImplementationFlags($ps)",
+    "$t = $tb.CreateType()",
+    "$h = $t::CreateFileW($env:IPAB_STATE_DIR_INPUT, [uint32]0x120089, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02000000, [IntPtr]::Zero)",
     "if ($h -eq [IntPtr](-1)) { throw 'Failed to open Windows state directory handle' }",
     "try {",
-    "  $need = [IpabWin32]::GetFinalPathNameByHandleW($h, $null, 0, 1)",
+    "  $need = $t::GetFinalPathNameByHandleW($h, $null, [uint32]0, [uint32]1)",
     "  if ($need -eq 0) { throw 'GetFinalPathNameByHandleW failed' }",
     "  $sb = New-Object System.Text.StringBuilder ([int]$need)",
-    "  $written = [IpabWin32]::GetFinalPathNameByHandleW($h, $sb, $need, 1)",
+    "  $written = $t::GetFinalPathNameByHandleW($h, $sb, $need, [uint32]1)",
     "  $canon = $sb.ToString(0, [int]$written)",
     "  if ($canon.EndsWith('\\') -and -not $canon.EndsWith('}\\')) { $canon = $canon.TrimEnd('\\') }",
     "  $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
     '  [Console]::WriteLine($canon + "`n" + $sid)',
-    "} finally { [void][IpabWin32]::CloseHandle($h) }",
+    "} finally { [void]$t::CloseHandle($h) }",
   ].join("\n");
   const stdout = execFileSync(
     "powershell.exe",

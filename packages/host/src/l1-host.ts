@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   isL1TransportUnavailableError,
   resolveKernelStateDir,
@@ -16,6 +17,7 @@ import {
 import {
   acquireWorkbenchLock,
   deriveL1Endpoint,
+  ensureSecureDirectory,
   type DeriveL1EndpointDeps,
   type L1EndpointInfo,
   type WorkbenchLockHandle,
@@ -194,6 +196,14 @@ export class L1Host {
     this.lock = lock;
 
     try {
+      if (verifyDirectory) {
+        // Pre-create and harden `<stateDir>/runtime` before spawning ipab-kernel.
+        // On elevated Windows accounts (e.g. GitHub Actions windows-latest),
+        // TokenOwner defaults to BUILTIN\Administrators, so a directory created
+        // by ipab-kernel itself fails its subsequent owner == TokenUser check.
+        await ensureSecureDirectory(path.join(this.stateDir, "runtime"));
+      }
+
       const store = new L1Store(getL1StorePath(this.stateDir));
       this.store = store;
 

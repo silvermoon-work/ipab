@@ -501,6 +501,59 @@ describe(
             },
           ),
         ).rejects.toThrow(/startup boom/);
+
+        // remote mode: non-Error thrown by remoteConnector wraps String(err)
+        await expect(
+          withWorkbench(
+            { kind: "remote", name: "test-remote" },
+            "existing",
+            () => Promise.resolve("never"),
+            {
+              remoteResolver: {
+                resolve: (name: string) => ({
+                  name,
+                  endpoint: "http://127.0.0.1:9999",
+                }),
+              },
+              remoteConnector: {
+                connect: () =>
+                  // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+                  Promise.reject("non-error-remote-failure"),
+              },
+            },
+          ),
+        ).rejects.toThrow(/non-error-remote-failure/);
+
+        // existing mode without createLocalClient on missing stateDir throws HOST_NOT_RUNNING
+        const missingDir = path.join(dir, "does-not-exist-state");
+        await expect(
+          withWorkbench(
+            { kind: "local", stateDir: missingDir },
+            "existing",
+            () => Promise.resolve("never"),
+            {
+              env: {},
+              verifyDirectory: false,
+            },
+          ),
+        ).rejects.toThrow(/not running|HOST_NOT_RUNNING/i);
+
+        // ensure mode with explicit env, verifyDirectory: false, and custom endpointDeps
+        const okClient = makeStubClient({
+          hostStatus: () => Promise.resolve({ running: true } as never),
+        });
+        const ensured = await withWorkbench(
+          { kind: "local", stateDir: dir },
+          "ensure",
+          () => Promise.resolve("ok-with-opts"),
+          {
+            env: { IPAB_STATE_DIR: dir },
+            verifyDirectory: false,
+            endpointDeps: {},
+            createLocalClient: () => okClient,
+          },
+        );
+        expect(ensured).toBe("ok-with-opts");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

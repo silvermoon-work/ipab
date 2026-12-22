@@ -19,10 +19,10 @@ $outWriter.AutoFlush = $true
 
 function Assert-IpabSecureDirectory {
   param([string]$targetPath)
-  $item = Get-Item -LiteralPath $targetPath -Force
-  if (-not $item.PSIsContainer) { throw "NOT_DIRECTORY" }
-  if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
-  $acl = Get-Acl -LiteralPath $targetPath
+  $attrs = [System.IO.File]::GetAttributes($targetPath)
+  if (($attrs -band [System.IO.FileAttributes]::Directory) -eq 0) { throw "NOT_DIRECTORY" }
+  if ($attrs -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
+  $acl = [System.IO.Directory]::GetAccessControl($targetPath)
   $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $ownerObj = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
   if ($null -eq $ownerObj) { throw "OWNER_MISSING" }
@@ -61,10 +61,10 @@ function Ensure-IpabSecureDirectory {
     [object[]]$segments,
     [string]$targetPath
   )
-  $anchorItem = Get-Item -LiteralPath $anchorDir -Force -ErrorAction SilentlyContinue
-  if ($null -eq $anchorItem) { throw "MISSING_ROOT_ANCHOR" }
-  if (-not $anchorItem.PSIsContainer) { throw "NOT_DIRECTORY" }
-  if ($anchorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
+  if (-not ([System.IO.Directory]::Exists($anchorDir) -or [System.IO.File]::Exists($anchorDir))) { throw "MISSING_ROOT_ANCHOR" }
+  $anchorAttrs = [System.IO.File]::GetAttributes($anchorDir)
+  if (($anchorAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) { throw "NOT_DIRECTORY" }
+  if ($anchorAttrs -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
   $currentSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
   $sec = New-Object System.Security.AccessControl.DirectorySecurity
   $sec.SetOwner($currentSidObj)
@@ -81,8 +81,7 @@ function Ensure-IpabSecureDirectory {
   if ($null -ne $segments) {
     foreach ($seg in $segments) {
       if ([string]::IsNullOrEmpty([string]$seg)) { continue }
-      $segItem = Get-Item -LiteralPath $seg -Force -ErrorAction SilentlyContinue
-      if ($null -eq $segItem) {
+      if (-not ([System.IO.Directory]::Exists($seg) -or [System.IO.File]::Exists($seg))) {
         [void][System.IO.Directory]::CreateDirectory($seg, $sec)
       }
       Assert-IpabSecureDirectory $seg
@@ -159,9 +158,41 @@ function setChildRef(
   }
 }
 
+export function resolveWindowsSystemExecutable(
+  relativeFromSystem32: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let systemRoot: string | undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (
+      key.toLowerCase() === "systemroot" &&
+      typeof value === "string" &&
+      value.trim().length > 0
+    ) {
+      systemRoot = value.trim();
+      break;
+    }
+  }
+  const root = systemRoot ?? "C:\\Windows";
+  return path.win32.join(root, "System32", relativeFromSystem32);
+}
+
+export function buildWindowsPowerShellEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    // Strip PSModulePath so PowerShell 7 (pwsh) parent shells do not break
+    // Windows PowerShell 5.1 module resolution.
+    if (key.toLowerCase() === "psmodulepath") continue;
+    env[key] = value;
+  }
+  return env;
+}
+
 function defaultSpawnAclWorker(): ChildProcessWithoutNullStreams {
   return spawn(
-    "powershell.exe",
+    resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
     [
       "-NoProfile",
       "-NonInteractive",
@@ -173,6 +204,7 @@ function defaultSpawnAclWorker(): ChildProcessWithoutNullStreams {
     {
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
+      env: buildWindowsPowerShellEnv(),
     },
   );
 }

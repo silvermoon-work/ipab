@@ -546,4 +546,190 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
       },
     );
   });
+
+  it("handles malformed error envelopes, oversized error bodies, early upload rejection, and non-null root downloads", async () => {
+    await withMockIpcServer(
+      (req, res) => {
+        const url = req.url ?? "";
+        if (url === "/v1/err/non-json") {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("not-json");
+          return;
+        }
+        if (url === "/v1/err/array-json") {
+          res.writeHead(503, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end("[]");
+          return;
+        }
+        if (url === "/v1/err/custom") {
+          res.writeHead(422, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "CUSTOM_ERR",
+                message: "custom failure",
+                details: { field: "name" },
+              },
+            }),
+          );
+          return;
+        }
+        if (url === "/v1/err/huge") {
+          res.writeHead(500, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end("x".repeat(32 * 1024));
+          return;
+        }
+        if (url === "/v1/err/truncated") {
+          res.writeHead(200, {
+            "Content-Type": MEDIA_TYPE_JSON,
+            "Content-Length": "100",
+          });
+          res.write('{"partial":');
+          res.socket?.destroy();
+          return;
+        }
+        if (url === "/v1/ok/no-ct") {
+          res.writeHead(200);
+          res.end('{"ok":true}');
+          return;
+        }
+        if (url === "/v1/content/file" && req.method === "POST") {
+          // Immediately reject before reading the stream body
+          res.writeHead(413, { "Content-Type": MEDIA_TYPE_JSON });
+          res.end(
+            JSON.stringify({
+              error: { code: "TOO_BIG", message: "early reject" },
+            }),
+          );
+          return;
+        }
+        if (url === "/v1/content/car" && req.method === "POST") {
+          req.resume();
+          req.on("end", () => {
+            res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+            res.end(JSON.stringify({ cid: "bafycar", size: 5 }));
+          });
+          return;
+        }
+        if (url.startsWith("/v1/events?")) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(": ok\n\n");
+          return;
+        }
+        if (url.startsWith("/v1/content/file?") && req.method === "GET") {
+          res.writeHead(200, {
+            "Content-Type": MEDIA_TYPE_OCTET_STREAM,
+            "Content-Length": "2",
+            "Accept-Ranges": "bytes",
+            "IPAB-Root-CID": "bafyr",
+            "IPAB-Node-CID": "bafyn",
+            ETag: '"bafyn"',
+          });
+          res.end("ok");
+          return;
+        }
+        if (url.startsWith("/v1/content/car?") && req.method === "GET") {
+          if (url.includes("badct")) {
+            res.writeHead(200, {
+              "IPAB-Root-CID": "bafyr",
+              "IPAB-Node-CID": "bafyn",
+            });
+            res.end("ok");
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "application/vnd.ipld.car; version=1",
+            "IPAB-Root-CID": "bafyr",
+            "IPAB-Node-CID": "bafyn",
+          });
+          res.end("ok");
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async (endpoint) => {
+        const client = new L1IpcClient({ endpoint });
+
+        await expect(
+          client.requestJson("GET", "/v1/err/non-json"),
+        ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+
+        await expect(
+          client.requestJson("GET", "/v1/err/array-json"),
+        ).rejects.toMatchObject({ code: "IPC_ERROR", statusCode: 503 });
+
+        await expect(
+          client.requestJson("GET", "/v1/err/custom"),
+        ).rejects.toMatchObject({
+          code: "CUSTOM_ERR",
+          statusCode: 422,
+          details: { field: "name" },
+        });
+
+        await expect(
+          client.requestJson("GET", "/v1/err/huge"),
+        ).rejects.toMatchObject({
+          code: "RESPONSE_TOO_LARGE",
+          statusCode: 502,
+        });
+
+        await expect(
+          client.requestJson("GET", "/v1/err/truncated"),
+        ).rejects.toThrow();
+
+        // Early server rejection while Readable stream is still open
+        const slowStream = new PassThrough();
+        slowStream.write("chunk1");
+        await expect(client.uploadFile(slowStream)).rejects.toMatchObject({
+          code: "TOO_BIG",
+          statusCode: 413,
+        });
+        slowStream.destroy();
+
+        // Non-null root on downloadFile and downloadCar
+        const dlFile = await client.downloadFile({
+          target: { root: "bafyroot1", path: "/a" },
+        });
+        for await (const _ of dlFile.stream) void _;
+        const ac = new AbortController();
+        const dlCar = await client.downloadCar({
+          target: { root: "bafyroot1", path: "/a" },
+          signal: ac.signal,
+        });
+        for await (const _ of dlCar.stream) void _;
+
+        // Missing Content-Type on CAR response -> BAD_GATEWAY
+        await expect(
+          client.downloadCar({
+            target: { root: "bafyroot1", path: "/badct" },
+          }),
+        ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
+
+        // Missing Content-Type on JSON response -> mediaTypeBase(undefined)
+        expect(await client.requestJson("GET", "/v1/ok/no-ct")).toEqual({
+          ok: true,
+        });
+
+        // Upload CAR via Readable yielding empty chunk + string chunk
+        const strStream = Readable.from(["", "hello"]);
+        const carReceipt = await client.uploadCar(strStream);
+        expect(carReceipt).toMatchObject({ cid: "bafycar" });
+
+        // Upload CAR via Readable that emits an error
+        const errStream = new PassThrough();
+        queueMicrotask(() => errStream.destroy(new Error("source-boom")));
+        await expect(client.uploadCar(errStream)).rejects.toThrow(
+          /source-boom/,
+        );
+
+        // openEvents with mixed array topics + string sessions
+        const ev = await client.openEvents({
+          topics: ["host"],
+          sessions: "all",
+        });
+        for await (const _ of ev.bytes) void _;
+      },
+    );
+  });
 });

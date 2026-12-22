@@ -10,6 +10,7 @@ import {
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
+  buildBundle,
   deriveProtectedPreviewPaths,
   outputAvailable,
   readCar,
@@ -474,6 +475,11 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       });
       expect(() => processIO.requestInput?.()).toThrow(/Pipe input/);
       await expect(processIO.readSecret?.()).rejects.toThrow(/Pipe secret/);
+      const abortedConfirm = new AbortController();
+      abortedConfirm.abort(new Error("confirm-aborted"));
+      await expect(
+        processIO.confirm("proceed?", abortedConfirm.signal),
+      ).rejects.toThrow();
       Object.defineProperty(process.stdin, "isTTY", {
         value: false,
         configurable: true,
@@ -505,6 +511,33 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
         app: "my-app",
         appLocalFallbackPath: path.resolve("my-app"),
       });
+      expect(await prepareCliAppReference("missing-app")).toEqual({
+        app: "missing-app",
+      });
+      await expect(
+        prepareCliAppReference(BUILTIN_NODE_APP_SCHEMA_URI),
+      ).rejects.toThrow(HostError);
+      expect(await prepareCliAppReference("ipab://s/app")).toEqual({
+        app: "ipab://s/app",
+      });
+      await expect(
+        prepareCliAppReference("./missing-local-app", {
+          verifyExplicitPathExists: true,
+        }),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(prepareCliAppReference("BAD_APP!")).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+      });
+
+      expect(await resolveLocalPathIfPresent(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
+        BUILTIN_NODE_APP_SCHEMA_URI,
+      );
+      expect(await resolveLocalPathIfPresent(SAMPLE_UNIXFS_CID)).toBe(
+        SAMPLE_UNIXFS_CID,
+      );
+      expect(await resolveLocalPathIfPresent("bundle.car")).toBe(
+        path.resolve("bundle.car"),
+      );
       expect(await resolveLocalPathIfPresent("my-swarm:entry")).toBe(
         "my-swarm:entry",
       );
@@ -516,11 +549,41 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       expect(resolveLocalBindingTarget("ipab://my-swarm/entry")).toBe(
         "ipab://my-swarm/entry",
       );
+      expect(resolveLocalBindingTarget(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
+        BUILTIN_NODE_APP_SCHEMA_URI,
+      );
+      expect(resolveLocalBindingTarget(SAMPLE_UNIXFS_CID)).toBe(
+        SAMPLE_UNIXFS_CID,
+      );
+      expect(resolveLocalBindingTarget("plain-rel")).toBe(
+        path.resolve("plain-rel"),
+      );
       expect(await resolveOpenOrExecTarget("ipab://my-swarm/entry")).toBe(
         "ipab://my-swarm/entry",
       );
+      expect(await resolveOpenOrExecTarget(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
+        BUILTIN_NODE_APP_SCHEMA_URI,
+      );
+      expect(await resolveOpenOrExecTarget(SAMPLE_UNIXFS_CID)).toBe(
+        SAMPLE_UNIXFS_CID,
+      );
       expect(await resolveOpenOrExecTarget(".")).toBe(process.cwd());
       expect(await resolveOpenOrExecTarget(bareDir)).toBe(bareDir);
+      await expect(
+        resolveOpenOrExecTarget("./does-not-exist-target"),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(
+        resolveOpenOrExecTarget("/missing-swarm-target"),
+      ).rejects.toThrow(/--swarm/);
+      expect(
+        await resolveOpenOrExecTarget("/missing-swarm-target", "my-swarm"),
+      ).toBe("missing-swarm-target");
+      expect(await resolveOpenOrExecTarget("custom:target")).toBe(
+        "custom:target",
+      );
+      await expect(
+        resolveOpenOrExecTarget("missing-plain-target"),
+      ).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       process.chdir(prevCwd);
       await rm(lpDir, { recursive: true, force: true });
@@ -543,6 +606,92 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
         scaffoldFiles(abortDir, new Map([["sub/a.txt", "hello"]]), {
           signal: ac.signal,
         }),
+      ).rejects.toThrow("stop-scaffold");
+
+      // buildBundle & deriveProtectedPreviewPaths edge cases
+      const soloType = path.join(dir, "solo.bundle-type.yaml");
+      await writeFile(
+        soloType,
+        "contentType: application/json\nschema:\n  type: object\n",
+        "utf8",
+      );
+      await expect(buildBundle(soloType)).rejects.toThrow(
+        /Content build requires a folder/,
+      );
+      const schemaOut = path.join(dir, "out-schema.car");
+      const schemaBuild = await buildBundle(soloType, {
+        schemaOnly: true,
+        output: schemaOut,
+      });
+      expect(schemaBuild.kind).toBe("bundle-schema");
+      await expect(
+        buildBundle(soloType, { schemaOnly: true, output: schemaOut }),
+      ).rejects.toThrow(/Output already exists/);
+      await expect(
+        buildBundle(soloType, { schemaOnly: true, output: nonEmpty }),
+      ).rejects.toThrow(/not a regular artifact file/);
+
+      const bundleDir = path.join(dir, "bundle-with-preview");
+      await mkdir(bundleDir);
+      await writeFile(
+        path.join(bundleDir, ".bundle.yaml"),
+        "title: Demo\nentry: data.json\ntype: .bundle-type.yaml\npreview: preview.yaml\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(bundleDir, ".bundle-type.yaml"),
+        "contentType: application/json\nschema:\n  type: object\n",
+        "utf8",
+      );
+      await writeFile(path.join(bundleDir, "data.json"), "{}", "utf8");
+      await writeFile(
+        path.join(bundleDir, "preview.yaml"),
+        "thumbnail: thumb.png\nsnapshots:\n  - thumb.png\n  - shot.png\n",
+        "utf8",
+      );
+      await writeFile(path.join(bundleDir, "thumb.png"), "png", "utf8");
+      await writeFile(path.join(bundleDir, "shot.png"), "png", "utf8");
+      await expect(
+        buildBundle(bundleDir, {
+          output: path.join(bundleDir, ".bundle.yaml"),
+        }),
+      ).rejects.toThrow(/Output cannot overwrite/);
+      await expect(
+        buildBundle(bundleDir, {
+          output: path.join(bundleDir, "preview.yaml"),
+        }),
+      ).rejects.toThrow(/Output cannot overwrite/);
+
+      const tree = await filesystemTree(bundleDir);
+      expect(
+        await deriveProtectedPreviewPaths(tree, {
+          title: "Demo",
+          description: "",
+          entry: "data.json",
+          type: ".bundle-type.yaml",
+        }),
+      ).toEqual([]);
+      expect(
+        await deriveProtectedPreviewPaths(tree, {
+          title: "Demo",
+          description: "",
+          entry: "data.json",
+          type: ".bundle-type.yaml",
+          preview: "missing-preview.yaml",
+        }),
+      ).toEqual(["missing-preview.yaml"]);
+      await expect(
+        deriveProtectedPreviewPaths(
+          tree,
+          {
+            title: "Demo",
+            description: "",
+            entry: "data.json",
+            type: ".bundle-type.yaml",
+            preview: "preview.yaml",
+          },
+          { signal: ac.signal },
+        ),
       ).rejects.toThrow("stop-scaffold");
     } finally {
       await rm(dir, { recursive: true, force: true });

@@ -270,11 +270,16 @@ export async function run(ctx) {
     })}\n`;
     const gotInitResponse = new Promise((resolve, reject) => {
       let buf = "";
-      const timer = setTimeout(() => {
-        reject(
-          new Error("Timed out waiting for initialize response from ipab mcp"),
-        );
-      }, 5_000);
+      const timer = setTimeout(
+        () => {
+          reject(
+            new Error(
+              "Timed out waiting for initialize response from ipab mcp",
+            ),
+          );
+        },
+        process.platform === "win32" ? 15_000 : 5_000,
+      );
       eofChild.stdout.on("data", (chunk) => {
         buf += chunk.toString("utf8");
         if (buf.includes("\n")) {

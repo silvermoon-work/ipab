@@ -1,7 +1,10 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const HARNESS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(HARNESS_DIR, "../..");
@@ -227,6 +230,32 @@ export function parseJsonStdout(result, label = "ipab command") {
   }
 }
 
+async function createPrivateStateDir(stateDir) {
+  if (process.platform !== "win32") {
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    return;
+  }
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User",
+    "$sec = New-Object System.Security.AccessControl.DirectorySecurity",
+    "$sec.SetOwner($sid)",
+    "$sec.SetAccessRuleProtection($true, $false)",
+    "$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit",
+    "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)",
+    "$sec.AddAccessRule($rule)",
+    "[void][System.IO.Directory]::CreateDirectory($env:IPAB_SCENARIO_STATE_DIR, $sec)",
+  ].join("\n");
+  await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", psScript],
+    {
+      windowsHide: true,
+      env: { ...process.env, IPAB_SCENARIO_STATE_DIR: stateDir },
+    },
+  );
+}
+
 /**
  * Create an isolated temporary root for one scenario run and copy immutable
  * fixtures into a writable workDir.
@@ -266,7 +295,7 @@ export async function createScenarioEnvironment({
   const storeConfigPath = path.join(rootDir, "store.json");
 
   await mkdir(homeDir, { recursive: true });
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await createPrivateStateDir(stateDir);
   await mkdir(workDir, { recursive: true });
   await mkdir(blocksDir, { recursive: true });
 

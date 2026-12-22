@@ -252,6 +252,124 @@ async function writeAtomicPrivateFile(
   await rename(tmpPath, filePath);
 }
 
+const ALIAS_LOCK_FILE = ".instance.lock";
+const ALIAS_LOCK_STALE_MS = 30_000;
+const ALIAS_LOCK_TIMEOUT_MS = 5_000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code !== "ESRCH";
+  }
+}
+
+async function tryCleanStaleLock(lockPath: string): Promise<boolean> {
+  try {
+    const st = await lstat(lockPath);
+    if (Date.now() - st.mtimeMs >= ALIAS_LOCK_STALE_MS) {
+      await rm(lockPath, { force: true });
+      return true;
+    }
+    const raw = await readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+      await rm(lockPath, { force: true });
+      return true;
+    }
+  } catch {
+    // Lock disappeared or is mid-creation; let retry loop re-attempt acquisition.
+  }
+  return false;
+}
+
+/**
+ * Acquire a cross-process exclusive lockfile (`O_CREAT | O_EXCL` via `"wx"`) inside `aliasDir`
+ * around the full `read -> monotonic check -> temp-write -> atomic rename` critical section.
+ */
+async function withAliasLock<T>(
+  aliasDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockPath = join(aliasDir, ALIAS_LOCK_FILE);
+  const deadline = Date.now() + ALIAS_LOCK_TIMEOUT_MS;
+  let acquired = false;
+  let attempt = 0;
+
+  while (!acquired) {
+    try {
+      const fh = await open(lockPath, "wx", 0o600);
+      try {
+        await fh.writeFile(
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+          "utf8",
+        );
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      if (await tryCleanStaleLock(lockPath)) {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new RemoteError(
+          `Timed out acquiring Gateway credential lock for "${aliasDir}".`,
+          "REMOTE_IDENTITY_LOCK_TIMEOUT",
+        );
+      }
+      attempt += 1;
+      const delayMs = Math.min(25, 5 * attempt);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await rm(lockPath, { force: true }).catch(() => {});
+  }
+}
+
+type MonotonicRelation = "advance" | "same" | "rollback" | "divergence";
+
+function compareMonotonicProjection(
+  prev: LocalVerifiedProjection | undefined,
+  next: LocalVerifiedProjection,
+): MonotonicRelation {
+  if (!prev || prev.root !== next.root) {
+    return "advance";
+  }
+  const prevGen = BigInt(prev.generation);
+  const prevEpoch = BigInt(prev.epoch);
+  const nextGen = BigInt(next.generation);
+  const nextEpoch = BigInt(next.epoch);
+  if (nextGen < prevGen || nextEpoch < prevEpoch) {
+    return "rollback";
+  }
+  if (
+    nextGen === prevGen &&
+    (nextEpoch !== prevEpoch || next.rosterDigest !== prev.rosterDigest)
+  ) {
+    return "divergence";
+  }
+  if (
+    nextGen === prevGen &&
+    nextEpoch === prevEpoch &&
+    next.rosterDigest === prev.rosterDigest
+  ) {
+    return "same";
+  }
+  return "advance";
+}
+
 function assertKeyMatchesLeafForDevice(
   keyPem: string,
   certDer: Buffer,
@@ -535,132 +653,158 @@ export async function importGatewayIdentity(
   const aliasDir = join(rootDir, alias);
   await ensurePrivateDir(aliasDir);
 
-  const existing = await readInstanceFile(aliasDir);
-  const minSerial =
-    existing?.lastDirectorySerial !== undefined
-      ? BigInt(existing.lastDirectorySerial)
-      : undefined;
+  return withAliasLock(aliasDir, async () => {
+    const existing = await readInstanceFile(aliasDir);
+    const minSerial =
+      existing?.lastDirectorySerial !== undefined
+        ? BigInt(existing.lastDirectorySerial)
+        : undefined;
 
-  let verifiedDir: VerifiedGatewayDirectory | null = null;
-  let dirPubPem: string | null = null;
-  let dirFingerprint: string | null = null;
-  const expectedRoot: string | null =
-    options.expectedRoot ?? existing?.expectedRoot ?? null;
-  const rawRootJwk = options.rootPublicJwk ?? existing?.rootPublicJwk ?? null;
-  const rootPublicJwk: Ed25519PublicJwk | null =
-    rawRootJwk !== null ? sanitizeEd25519PublicJwk(rawRootJwk) : null;
+    let verifiedDir: VerifiedGatewayDirectory | null = null;
+    let dirPubPem: string | null = null;
+    let dirFingerprint: string | null = null;
+    const expectedRoot: string | null =
+      options.expectedRoot ?? existing?.expectedRoot ?? null;
+    const rawRootJwk = options.rootPublicJwk ?? existing?.rootPublicJwk ?? null;
+    const rootPublicJwk: Ed25519PublicJwk | null =
+      rawRootJwk !== null ? sanitizeEd25519PublicJwk(rawRootJwk) : null;
 
-  if (rootPublicJwk !== null && expectedRoot !== null) {
-    verifyRootJwkMatchesId(rootPublicJwk, expectedRoot);
-  }
+    if (rootPublicJwk !== null && expectedRoot !== null) {
+      verifyRootJwkMatchesId(rootPublicJwk, expectedRoot);
+    }
 
-  const rawLocalProj =
-    options.localVerifiedProjection ??
-    existing?.localVerifiedProjection ??
-    null;
-  const localVerifiedProjection: LocalVerifiedProjection | null =
-    rawLocalProj !== null
-      ? validateLocalVerifiedProjection(rawLocalProj)
-      : null;
-  if (
-    localVerifiedProjection !== null &&
-    expectedRoot !== null &&
-    localVerifiedProjection.root !== expectedRoot
-  ) {
-    throw new RemoteError(
-      `Local verified projection root "${localVerifiedProjection.root}" does not match expected root "${expectedRoot}".`,
-      "REMOTE_ROOT_MISMATCH",
-    );
-  }
-
-  if (options.directoryJson !== undefined) {
-    if (!options.directoryPublicKeyPem || !expectedRoot) {
+    const rawLocalProj =
+      options.localVerifiedProjection ??
+      existing?.localVerifiedProjection ??
+      null;
+    const localVerifiedProjection: LocalVerifiedProjection | null =
+      rawLocalProj !== null
+        ? validateLocalVerifiedProjection(rawLocalProj)
+        : null;
+    if (
+      localVerifiedProjection !== null &&
+      expectedRoot !== null &&
+      localVerifiedProjection.root !== expectedRoot
+    ) {
       throw new RemoteError(
-        "Importing a gateway directory requires directoryPublicKeyPem and expectedRoot.",
-        "REMOTE_DIRECTORY_INVALID",
+        `Local verified projection root "${localVerifiedProjection.root}" does not match expected root "${expectedRoot}".`,
+        "REMOTE_ROOT_MISMATCH",
       );
     }
-    const pubKeyObj = createPublicKey(options.directoryPublicKeyPem);
-    const computedFp = computePublicKeySpkiSha256(pubKeyObj);
-    dirFingerprint = (
-      options.expectedDirectoryKeyFingerprint ?? computedFp
-    ).toLowerCase();
-    verifiedDir = verifyDirectoryEnvelope(options.directoryJson, {
-      directorySigningPublicKey: pubKeyObj,
-      expectedDirectoryKeyFingerprint: dirFingerprint,
-      expectedRoot,
-      ...(minSerial !== undefined ? { minSerial } : {}),
-      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-    });
-    dirPubPem = options.directoryPublicKeyPem;
-  }
-
-  const version = nextVersionName(existing?.activeVersion ?? null);
-  const candidateDir = join(
-    aliasDir,
-    `.candidate-${randomBytes(6).toString("hex")}`,
-  );
-  await ensurePrivateDir(candidateDir);
-
-  try {
-    await writeAtomicPrivateFile(join(candidateDir, "key.pem"), options.keyPem);
-    await writeAtomicPrivateFile(
-      join(candidateDir, "leaf.der"),
-      options.leafDer,
-    );
-    if (options.directoryJson !== undefined && dirPubPem !== null) {
-      await writeAtomicPrivateFile(
-        join(candidateDir, "directory.json"),
-        options.directoryJson,
+    if (
+      options.localVerifiedProjection !== undefined &&
+      localVerifiedProjection !== null
+    ) {
+      const rel = compareMonotonicProjection(
+        existing?.localVerifiedProjection,
+        localVerifiedProjection,
       );
-      await writeAtomicPrivateFile(
-        join(candidateDir, "directory-key.pub.pem"),
-        dirPubPem,
-      );
+      if (rel === "rollback") {
+        throw new RemoteError(
+          `Refusing stale identity re-import: provided projection (gen=${localVerifiedProjection.generation}/epoch=${localVerifiedProjection.epoch}) is older than persisted projection (gen=${existing!.localVerifiedProjection!.generation}/epoch=${existing!.localVerifiedProjection!.epoch}).`,
+          "REMOTE_ROSTER_ROLLBACK",
+        );
+      }
+      if (rel === "divergence") {
+        throw new RemoteError(
+          `Refusing diverged identity re-import at generation ${localVerifiedProjection.generation}.`,
+          "REMOTE_ROSTER_DIVERGENCE",
+        );
+      }
     }
 
-    const versionDir = join(aliasDir, version);
-    await rename(candidateDir, versionDir);
+    if (options.directoryJson !== undefined) {
+      if (!options.directoryPublicKeyPem || !expectedRoot) {
+        throw new RemoteError(
+          "Importing a gateway directory requires directoryPublicKeyPem and expectedRoot.",
+          "REMOTE_DIRECTORY_INVALID",
+        );
+      }
+      const pubKeyObj = createPublicKey(options.directoryPublicKeyPem);
+      const computedFp = computePublicKeySpkiSha256(pubKeyObj);
+      dirFingerprint = (
+        options.expectedDirectoryKeyFingerprint ?? computedFp
+      ).toLowerCase();
+      verifiedDir = verifyDirectoryEnvelope(options.directoryJson, {
+        directorySigningPublicKey: pubKeyObj,
+        expectedDirectoryKeyFingerprint: dirFingerprint,
+        expectedRoot,
+        ...(minSerial !== undefined ? { minSerial } : {}),
+        ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      });
+      dirPubPem = options.directoryPublicKeyPem;
+    }
 
-    const instance: GatewayIdentityInstanceFile = {
-      v: 1,
-      alias,
-      deviceId: options.deviceId,
-      activeVersion: version,
-      ...(expectedRoot ? { expectedRoot } : {}),
-      ...(rootPublicJwk ? { rootPublicJwk } : {}),
-      ...(dirFingerprint ? { directoryKeyFingerprint: dirFingerprint } : {}),
-      ...(verifiedDir
-        ? { lastDirectorySerial: verifiedDir.serial.toString() }
-        : {}),
-      ...(localVerifiedProjection ? { localVerifiedProjection } : {}),
-      ...(existing?.remoteRosterWatermark
-        ? { remoteRosterWatermark: existing.remoteRosterWatermark }
-        : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    await writeAtomicPrivateFile(
-      join(aliasDir, "instance.json"),
-      JSON.stringify(instance, null, 2) + "\n",
+    const version = nextVersionName(existing?.activeVersion ?? null);
+    const candidateDir = join(
+      aliasDir,
+      `.candidate-${randomBytes(6).toString("hex")}`,
     );
+    await ensurePrivateDir(candidateDir);
 
-    return {
-      alias,
-      deviceId: options.deviceId,
-      version,
-      sanDns: verifiedLeaf.sanDns,
-      certSha256: verifiedLeaf.certSha256,
-      validFrom: verifiedLeaf.cert.validFrom,
-      validTo: verifiedLeaf.cert.validTo,
-      hasDirectory: verifiedDir !== null,
-      expectedRoot,
-      directoryKeyFingerprint: dirFingerprint,
-      lastDirectorySerial: verifiedDir ? verifiedDir.serial.toString() : null,
-    };
-  } catch (err) {
-    await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
-    throw err;
-  }
+    try {
+      await writeAtomicPrivateFile(
+        join(candidateDir, "key.pem"),
+        options.keyPem,
+      );
+      await writeAtomicPrivateFile(
+        join(candidateDir, "leaf.der"),
+        options.leafDer,
+      );
+      if (options.directoryJson !== undefined && dirPubPem !== null) {
+        await writeAtomicPrivateFile(
+          join(candidateDir, "directory.json"),
+          options.directoryJson,
+        );
+        await writeAtomicPrivateFile(
+          join(candidateDir, "directory-key.pub.pem"),
+          dirPubPem,
+        );
+      }
+
+      const versionDir = join(aliasDir, version);
+      await rename(candidateDir, versionDir);
+
+      const instance: GatewayIdentityInstanceFile = {
+        v: 1,
+        alias,
+        deviceId: options.deviceId,
+        activeVersion: version,
+        ...(expectedRoot ? { expectedRoot } : {}),
+        ...(rootPublicJwk ? { rootPublicJwk } : {}),
+        ...(dirFingerprint ? { directoryKeyFingerprint: dirFingerprint } : {}),
+        ...(verifiedDir
+          ? { lastDirectorySerial: verifiedDir.serial.toString() }
+          : {}),
+        ...(localVerifiedProjection ? { localVerifiedProjection } : {}),
+        ...(existing?.remoteRosterWatermark
+          ? { remoteRosterWatermark: existing.remoteRosterWatermark }
+          : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      await writeAtomicPrivateFile(
+        join(aliasDir, "instance.json"),
+        JSON.stringify(instance, null, 2) + "\n",
+      );
+
+      return {
+        alias,
+        deviceId: options.deviceId,
+        version,
+        sanDns: verifiedLeaf.sanDns,
+        certSha256: verifiedLeaf.certSha256,
+        validFrom: verifiedLeaf.cert.validFrom,
+        validTo: verifiedLeaf.cert.validTo,
+        hasDirectory: verifiedDir !== null,
+        expectedRoot,
+        directoryKeyFingerprint: dirFingerprint,
+        lastDirectorySerial: verifiedDir ? verifiedDir.serial.toString() : null,
+      };
+    } catch (err) {
+      await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  });
 }
 
 export async function rotateGatewayIdentity(
@@ -673,85 +817,89 @@ export async function rotateGatewayIdentity(
   );
   const aliasDir = join(rootDir, alias);
   await assertNotSymlink(aliasDir);
-  const existing = await readInstanceFile(aliasDir);
-  if (!existing) {
-    throw new RemoteError(
-      `Gateway identity "${alias}" does not exist.`,
-      "REMOTE_IDENTITY_NOT_FOUND",
+  return withAliasLock(aliasDir, async () => {
+    const existing = await readInstanceFile(aliasDir);
+    if (!existing) {
+      throw new RemoteError(
+        `Gateway identity "${alias}" does not exist.`,
+        "REMOTE_IDENTITY_NOT_FOUND",
+      );
+    }
+    const version = nextVersionName(existing.activeVersion);
+    const candidateDir = join(
+      aliasDir,
+      `.candidate-${randomBytes(6).toString("hex")}`,
     );
-  }
-  const version = nextVersionName(existing.activeVersion);
-  const candidateDir = join(
-    aliasDir,
-    `.candidate-${randomBytes(6).toString("hex")}`,
-  );
-  await ensurePrivateDir(candidateDir);
+    await ensurePrivateDir(candidateDir);
 
-  try {
-    const { keyPem, certDer } = await generateLeafWithOpenSsl3({
-      candidateDir,
-      deviceId: options.deviceId,
-      ...(options.opensslBin !== undefined
-        ? { opensslBin: options.opensslBin }
-        : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
-    });
-    const verified = assertKeyMatchesLeafForDevice(
-      keyPem,
-      certDer,
-      options.deviceId,
-    );
-    await writeAtomicPrivateFile(join(candidateDir, "key.pem"), keyPem);
-    await writeAtomicPrivateFile(join(candidateDir, "leaf.der"), certDer);
+    try {
+      const { keyPem, certDer } = await generateLeafWithOpenSsl3({
+        candidateDir,
+        deviceId: options.deviceId,
+        ...(options.opensslBin !== undefined
+          ? { opensslBin: options.opensslBin }
+          : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+      });
+      const verified = assertKeyMatchesLeafForDevice(
+        keyPem,
+        certDer,
+        options.deviceId,
+      );
+      await writeAtomicPrivateFile(join(candidateDir, "key.pem"), keyPem);
+      await writeAtomicPrivateFile(join(candidateDir, "leaf.der"), certDer);
 
-    const versionDir = join(aliasDir, version);
-    await rename(candidateDir, versionDir);
+      const versionDir = join(aliasDir, version);
+      await rename(candidateDir, versionDir);
 
-    const instance: GatewayIdentityInstanceFile = {
-      v: 1,
-      alias,
-      deviceId: options.deviceId,
-      activeVersion: version,
-      ...(existing.expectedRoot ? { expectedRoot: existing.expectedRoot } : {}),
-      ...(existing.rootPublicJwk
-        ? { rootPublicJwk: existing.rootPublicJwk }
-        : {}),
-      ...(existing.directoryKeyFingerprint
-        ? { directoryKeyFingerprint: existing.directoryKeyFingerprint }
-        : {}),
-      ...(existing.lastDirectorySerial
-        ? { lastDirectorySerial: existing.lastDirectorySerial }
-        : {}),
-      ...(existing.localVerifiedProjection
-        ? { localVerifiedProjection: existing.localVerifiedProjection }
-        : {}),
-      ...(existing.remoteRosterWatermark
-        ? { remoteRosterWatermark: existing.remoteRosterWatermark }
-        : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    await writeAtomicPrivateFile(
-      join(aliasDir, "instance.json"),
-      JSON.stringify(instance, null, 2) + "\n",
-    );
+      const instance: GatewayIdentityInstanceFile = {
+        v: 1,
+        alias,
+        deviceId: options.deviceId,
+        activeVersion: version,
+        ...(existing.expectedRoot
+          ? { expectedRoot: existing.expectedRoot }
+          : {}),
+        ...(existing.rootPublicJwk
+          ? { rootPublicJwk: existing.rootPublicJwk }
+          : {}),
+        ...(existing.directoryKeyFingerprint
+          ? { directoryKeyFingerprint: existing.directoryKeyFingerprint }
+          : {}),
+        ...(existing.lastDirectorySerial
+          ? { lastDirectorySerial: existing.lastDirectorySerial }
+          : {}),
+        ...(existing.localVerifiedProjection
+          ? { localVerifiedProjection: existing.localVerifiedProjection }
+          : {}),
+        ...(existing.remoteRosterWatermark
+          ? { remoteRosterWatermark: existing.remoteRosterWatermark }
+          : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      await writeAtomicPrivateFile(
+        join(aliasDir, "instance.json"),
+        JSON.stringify(instance, null, 2) + "\n",
+      );
 
-    return {
-      alias,
-      deviceId: options.deviceId,
-      version,
-      sanDns: verified.sanDns,
-      certSha256: verified.certSha256,
-      validFrom: verified.cert.validFrom,
-      validTo: verified.cert.validTo,
-      hasDirectory: false,
-      expectedRoot: existing.expectedRoot ?? null,
-      directoryKeyFingerprint: existing.directoryKeyFingerprint ?? null,
-      lastDirectorySerial: existing.lastDirectorySerial ?? null,
-    };
-  } catch (err) {
-    await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
-    throw err;
-  }
+      return {
+        alias,
+        deviceId: options.deviceId,
+        version,
+        sanDns: verified.sanDns,
+        certSha256: verified.certSha256,
+        validFrom: verified.cert.validFrom,
+        validTo: verified.cert.validTo,
+        hasDirectory: false,
+        expectedRoot: existing.expectedRoot ?? null,
+        directoryKeyFingerprint: existing.directoryKeyFingerprint ?? null,
+        lastDirectorySerial: existing.lastDirectorySerial ?? null,
+      };
+    } catch (err) {
+      await rm(candidateDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  });
 }
 
 export async function loadGatewayIdentity(options: {
@@ -938,59 +1086,51 @@ export async function writeLocalVerifiedProjection(options: {
     }
     throw err;
   }
-  const existing = await readInstanceFile(aliasDir);
-  if (!existing) {
-    throw new RemoteError(
-      `Gateway identity "${alias}" not found.`,
-      "REMOTE_IDENTITY_NOT_FOUND",
-    );
-  }
-  const prev = existing.localVerifiedProjection;
-  if (prev && prev.root === validated.root) {
-    const prevGen = BigInt(prev.generation);
-    const prevEpoch = BigInt(prev.epoch);
-    const nextGen = BigInt(validated.generation);
-    const nextEpoch = BigInt(validated.epoch);
-    if (nextGen < prevGen || nextEpoch < prevEpoch) {
+  await withAliasLock(aliasDir, async () => {
+    const existing = await readInstanceFile(aliasDir);
+    if (!existing) {
       throw new RemoteError(
-        `Refusing to downgrade persisted local verified projection (observed gen=${nextGen.toString()}/epoch=${nextEpoch.toString()} < persisted gen=${prevGen.toString()}/epoch=${prevEpoch.toString()}).`,
+        `Gateway identity "${alias}" not found.`,
+        "REMOTE_IDENTITY_NOT_FOUND",
+      );
+    }
+    const rel = compareMonotonicProjection(
+      existing.localVerifiedProjection,
+      validated,
+    );
+    if (rel === "rollback") {
+      throw new RemoteError(
+        `Refusing to downgrade persisted local verified projection (observed gen=${validated.generation}/epoch=${validated.epoch} < persisted gen=${existing.localVerifiedProjection!.generation}/epoch=${existing.localVerifiedProjection!.epoch}).`,
         "REMOTE_ROSTER_ROLLBACK",
       );
     }
-    if (
-      nextGen === prevGen &&
-      (nextEpoch !== prevEpoch || validated.rosterDigest !== prev.rosterDigest)
-    ) {
+    if (rel === "divergence") {
       throw new RemoteError(
-        `Refusing to overwrite diverged local verified projection at generation ${nextGen.toString()}.`,
+        `Refusing to overwrite diverged local verified projection at generation ${validated.generation}.`,
         "REMOTE_ROSTER_DIVERGENCE",
       );
     }
-    if (
-      nextGen === prevGen &&
-      nextEpoch === prevEpoch &&
-      validated.rosterDigest === prev.rosterDigest
-    ) {
+    if (rel === "same") {
       return;
     }
-  }
-  const nextInstance: GatewayIdentityInstanceFile = {
-    ...existing,
-    localVerifiedProjection: validated,
-    updatedAt: new Date().toISOString(),
-  };
-  await writeAtomicPrivateFile(
-    join(aliasDir, "instance.json"),
-    JSON.stringify(nextInstance, null, 2) + "\n",
-  );
+    const nextInstance: GatewayIdentityInstanceFile = {
+      ...existing,
+      localVerifiedProjection: validated,
+      updatedAt: new Date().toISOString(),
+    };
+    await writeAtomicPrivateFile(
+      join(aliasDir, "instance.json"),
+      JSON.stringify(nextInstance, null, 2) + "\n",
+    );
+  });
 }
 
 /**
  * Atomically refresh `localVerifiedProjection` across all local Gateway identities
  * whose pinned `expectedRoot` matches `options.projection.root`.
- * Monotonic: never downgrades an existing higher `(generation, epoch)` projection
- * (preserving the highest verified projection across same-root instances sharing a
- * credentials directory) and rejects same-generation digest divergence.
+ * Serialized per-alias with `withAliasLock`: never downgrades an existing higher
+ * `(generation, epoch)` projection across same-root instances sharing a credentials
+ * directory, and rejects same-generation digest divergence.
  */
 export async function syncLocalVerifiedProjectionsForRoot(options: {
   readonly projection: LocalVerifiedProjection;
@@ -1012,64 +1152,60 @@ export async function syncLocalVerifiedProjectionsForRoot(options: {
     }
     throw err;
   }
-  const nextGen = BigInt(validated.generation);
-  const nextEpoch = BigInt(validated.epoch);
   let updated = 0;
   for (const name of entries) {
     if (!ALIAS_RE.test(name)) continue;
     const aliasDir = join(rootDir, name);
-    let existing: GatewayIdentityInstanceFile | null;
     try {
       const st = await lstat(aliasDir);
       if (!st.isDirectory() || st.isSymbolicLink()) continue;
-      existing = await readInstanceFile(aliasDir);
     } catch {
-      // Skip malformed/unrelated credential entries without breaking Host L0 refresh.
       continue;
     }
-    if (!existing || existing.expectedRoot !== validated.root) continue;
-    const prev = existing.localVerifiedProjection;
-    if (prev && prev.root === validated.root) {
-      const prevGen = BigInt(prev.generation);
-      const prevEpoch = BigInt(prev.epoch);
-      if (nextGen < prevGen || nextEpoch < prevEpoch) {
-        // Preserve highest projection across same-root instances; never downgrade.
-        continue;
+    const didWrite = await withAliasLock(aliasDir, async () => {
+      let existing: GatewayIdentityInstanceFile | null;
+      try {
+        existing = await readInstanceFile(aliasDir);
+      } catch {
+        // Skip malformed/unrelated credential entries without breaking Host L0 refresh.
+        return false;
       }
-      if (
-        nextGen === prevGen &&
-        (nextEpoch !== prevEpoch ||
-          validated.rosterDigest !== prev.rosterDigest)
-      ) {
+      if (!existing || existing.expectedRoot !== validated.root) return false;
+      const rel = compareMonotonicProjection(
+        existing.localVerifiedProjection,
+        validated,
+      );
+      if (rel === "rollback" || rel === "same") {
+        // Preserve highest projection across same-root instances; never downgrade.
+        return false;
+      }
+      if (rel === "divergence") {
         throw new RemoteError(
-          `Same-generation local projection divergence detected for alias "${name}" at generation ${nextGen.toString()}.`,
+          `Same-generation local projection divergence detected for alias "${name}" at generation ${validated.generation}.`,
           "REMOTE_ROSTER_DIVERGENCE",
         );
       }
-      if (
-        nextGen === prevGen &&
-        nextEpoch === prevEpoch &&
-        validated.rosterDigest === prev.rosterDigest
-      ) {
-        continue;
-      }
-    }
-    await writeLocalVerifiedProjection({
-      alias: name,
-      projection: validated,
-      ...(options.credentialsDir
-        ? { credentialsDir: options.credentialsDir }
-        : {}),
-      ...(options.env ? { env: options.env } : {}),
+      const nextInstance: GatewayIdentityInstanceFile = {
+        ...existing,
+        localVerifiedProjection: validated,
+        updatedAt: new Date().toISOString(),
+      };
+      await writeAtomicPrivateFile(
+        join(aliasDir, "instance.json"),
+        JSON.stringify(nextInstance, null, 2) + "\n",
+      );
+      return true;
     });
-    updated += 1;
+    if (didWrite) {
+      updated += 1;
+    }
   }
   return updated;
 }
 
 /**
  * Advance the separate monotonic remote rollback/divergence watermark.
- * Never creates or expands `localVerifiedProjection`.
+ * Serialized with `withAliasLock`. Never creates or expands `localVerifiedProjection`.
  */
 export async function updateRemoteRosterWatermark(options: {
   readonly alias: string;
@@ -1095,51 +1231,60 @@ export async function updateRemoteRosterWatermark(options: {
     }
     throw err;
   }
-  const existing = await readInstanceFile(aliasDir);
-  if (!existing) {
-    throw new RemoteError(
-      `Gateway identity "${alias}" not found.`,
-      "REMOTE_IDENTITY_NOT_FOUND",
+  await withAliasLock(aliasDir, async () => {
+    const existing = await readInstanceFile(aliasDir);
+    if (!existing) {
+      throw new RemoteError(
+        `Gateway identity "${alias}" not found.`,
+        "REMOTE_IDENTITY_NOT_FOUND",
+      );
+    }
+    const prev = existing.remoteRosterWatermark;
+    if (prev) {
+      if (prev.root !== options.watermark.root) {
+        throw new RemoteError(
+          "Remote watermark root does not match existing persisted watermark.",
+          "REMOTE_ROOT_MISMATCH",
+        );
+      }
+      const prevGen = BigInt(prev.generation);
+      const prevEpoch = BigInt(prev.epoch);
+      const nextGen = BigInt(options.watermark.generation);
+      const nextEpoch = BigInt(options.watermark.epoch);
+      if (nextGen < prevGen || nextEpoch < prevEpoch) {
+        throw new RemoteError(
+          "Refusing to regress persisted remote roster watermark.",
+          "REMOTE_ROSTER_ROLLBACK",
+        );
+      }
+      if (
+        nextGen === prevGen &&
+        (nextEpoch !== prevEpoch ||
+          options.watermark.rosterDigest !== prev.rosterDigest)
+      ) {
+        throw new RemoteError(
+          "Refusing to overwrite diverged remote roster watermark at same generation.",
+          "REMOTE_ROSTER_DIVERGENCE",
+        );
+      }
+      if (
+        nextGen === prevGen &&
+        nextEpoch === prevEpoch &&
+        options.watermark.rosterDigest === prev.rosterDigest
+      ) {
+        return;
+      }
+    }
+    const nextInstance: GatewayIdentityInstanceFile = {
+      ...existing,
+      remoteRosterWatermark: options.watermark,
+      updatedAt: new Date().toISOString(),
+    };
+    await writeAtomicPrivateFile(
+      join(aliasDir, "instance.json"),
+      JSON.stringify(nextInstance, null, 2) + "\n",
     );
-  }
-  const prev = existing.remoteRosterWatermark;
-  if (prev) {
-    if (prev.root !== options.watermark.root) {
-      throw new RemoteError(
-        "Remote watermark root does not match existing persisted watermark.",
-        "REMOTE_ROOT_MISMATCH",
-      );
-    }
-    const prevGen = BigInt(prev.generation);
-    const prevEpoch = BigInt(prev.epoch);
-    const nextGen = BigInt(options.watermark.generation);
-    const nextEpoch = BigInt(options.watermark.epoch);
-    if (nextGen < prevGen || nextEpoch < prevEpoch) {
-      throw new RemoteError(
-        "Refusing to regress persisted remote roster watermark.",
-        "REMOTE_ROSTER_ROLLBACK",
-      );
-    }
-    if (
-      nextGen === prevGen &&
-      (nextEpoch !== prevEpoch ||
-        options.watermark.rosterDigest !== prev.rosterDigest)
-    ) {
-      throw new RemoteError(
-        "Refusing to overwrite diverged remote roster watermark at same generation.",
-        "REMOTE_ROSTER_DIVERGENCE",
-      );
-    }
-  }
-  const nextInstance: GatewayIdentityInstanceFile = {
-    ...existing,
-    remoteRosterWatermark: options.watermark,
-    updatedAt: new Date().toISOString(),
-  };
-  await writeAtomicPrivateFile(
-    join(aliasDir, "instance.json"),
-    JSON.stringify(nextInstance, null, 2) + "\n",
-  );
+  });
 }
 
 export async function showGatewayIdentity(options: {

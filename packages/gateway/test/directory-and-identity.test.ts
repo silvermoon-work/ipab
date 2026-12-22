@@ -597,5 +597,90 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
         credentialsDir: syncDir,
       }),
     ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    // Stale re-import via importGatewayIdentity must fail closed on rollback & divergence, preserving gen 2
+    await expect(
+      importGatewayIdentity({
+        alias: "match-a",
+        deviceId: "dev-a",
+        keyPem: leafA.keyPem,
+        leafDer: leafA.certDer,
+        expectedRoot: auth.rootKeyId,
+        rootPublicJwk: auth.rootPublicJwk,
+        localVerifiedProjection: {
+          root: auth.rootKeyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: "1".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_ROLLBACK" });
+
+    await expect(
+      importGatewayIdentity({
+        alias: "match-a",
+        deviceId: "dev-a",
+        keyPem: leafA.keyPem,
+        leafDer: leafA.certDer,
+        expectedRoot: auth.rootKeyId,
+        rootPublicJwk: auth.rootPublicJwk,
+        localVerifiedProjection: {
+          root: auth.rootKeyId,
+          generation: "2",
+          epoch: "2",
+          rosterDigest: "e".repeat(64),
+          members: { "dev-a": auth.rootPublicJwk.x },
+        },
+        credentialsDir: syncDir,
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_ROSTER_DIVERGENCE" });
+
+    // Stale lockfile recovery (dead PID) + concurrent writers on localVerifiedProjection & remoteRosterWatermark
+    const { updateRemoteRosterWatermark } = await import("../src/identity.js");
+    const lockPath = join(syncDir, "match-a", ".instance.lock");
+    await writeFile(
+      lockPath,
+      JSON.stringify({ pid: 999_999_999, createdAt: Date.now() }),
+      "utf8",
+    );
+
+    const generations = [3, 6, 4, 2, 5, 6, 3, 5];
+    await Promise.allSettled([
+      ...generations.map((g) =>
+        syncLocalVerifiedProjectionsForRoot({
+          projection: {
+            root: auth.rootKeyId,
+            generation: String(g),
+            epoch: String(g),
+            rosterDigest: String(g).repeat(64),
+            members: { "dev-a": auth.rootPublicJwk.x },
+          },
+          credentialsDir: syncDir,
+        }),
+      ),
+      ...generations.map((g) =>
+        updateRemoteRosterWatermark({
+          alias: "match-a",
+          watermark: {
+            root: auth.rootKeyId,
+            generation: String(g),
+            epoch: String(g),
+            rosterDigest: String(g).repeat(64),
+          },
+          credentialsDir: syncDir,
+        }),
+      ),
+    ]);
+
+    const finalLoaded = await loadGatewayIdentity({
+      alias: "match-a",
+      credentialsDir: syncDir,
+    });
+    expect(finalLoaded.localVerifiedProjection?.generation).toBe("6");
+    expect(finalLoaded.localVerifiedProjection?.epoch).toBe("6");
+    expect(finalLoaded.remoteRosterWatermark?.generation).toBe("6");
+    expect(finalLoaded.remoteRosterWatermark?.epoch).toBe("6");
   });
 });

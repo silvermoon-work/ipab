@@ -364,7 +364,11 @@ export class L1HttpClient {
       const settler = createClientSettler(resolve, reject);
 
       const stopSource = () => {
-        if (!isBytes && !source.destroyed) {
+        if (
+          !isBytes &&
+          typeof (source as { destroy?: unknown }).destroy === "function" &&
+          !source.destroyed
+        ) {
           source.destroy();
         }
       };

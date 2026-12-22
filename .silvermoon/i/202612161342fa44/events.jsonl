@@ -1,3 +1,4 @@
 {"at":"2026-12-16T13:42:52.314Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612161342fa44","language":"zh-CN","type":"created"}
 {"alias":"dynamic-embed-allowlist","at":"2026-12-16T13:43:30.000Z","type":"setAlias"}
 {"at":"2026-12-16T13:45:10.000Z","object":"requirements","revision":"c6cdccc6811aa6c21579be7d0ce45c4daff67bc9","type":"submit","upstream":null}
+{"at":"2026-12-22T07:07:44.709Z","reason":"普通 App 默认受限嵌入，不再需要白名单；保留 Console 防嵌入与权限隔离。","type":"abandon"}

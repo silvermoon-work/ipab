@@ -218,7 +218,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       JSON.parse(String(defaultWeb.files.get("package.json"))),
     ).toMatchObject({
       dependencies: { "@ipab/web-app-sdk": "0.1.0-rc.2" },
-      devDependencies: { "@ipab/cli": "0.2.0-rc.1" },
+      devDependencies: { "@ipab/cli": "0.2.0-rc.2" },
     });
     const framework = object(
       JSON.parse(
@@ -729,21 +729,21 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
 
 describe("Template rendering", { tags: ["unit"] }, () => {
   it.each([
-    { selector: "node" as const, parameters: [], expectedCli: "0.2.0-rc.1" },
+    { selector: "node" as const, parameters: [], expectedCli: "0.2.0-rc.2" },
     {
       selector: "web-app" as const,
       parameters: ["webAppDependency=0.1.0-rc.2"],
-      expectedCli: "0.2.0-rc.1",
+      expectedCli: "0.2.0-rc.2",
     },
     {
       selector: "mcp-app" as const,
       parameters: ["mcpAppsSdkDependency=0.1.0-rc.2"],
-      expectedCli: "0.2.0-rc.1",
+      expectedCli: "0.2.0-rc.2",
     },
     {
       selector: "open-app" as const,
       parameters: ["openSdkDependency=0.1.0-rc.5"],
-      expectedCli: "0.2.0-rc.1",
+      expectedCli: "0.2.0-rc.2",
     },
   ])(
     "renders a $selector project with its local build tools and only esbuild install scripts approved",

@@ -1105,4 +1105,94 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     mismatchedSrc.invalidate();
     unsubThrow();
   });
+
+  it("GW-06 Host L0 refresh: GatewayMembershipSource atomically refreshes matching identity localVerifiedProjection on disk including member removals", async () => {
+    const { loadGatewayIdentity } = await import("@ipab/gateway");
+    const dir = await makeTempDir();
+    const credsDir = join(dir, "creds");
+    const auth = createTestAuthorityFixture();
+    const hostLeaf = createTestLeafIdentity({ deviceId: "dev-host" });
+    const peerLeaf = createTestLeafIdentity({ deviceId: "dev-peer" });
+
+    // Import identity WITHOUT any manual localVerifiedProjection
+    const dirRaw = auth.signDirectory({
+      serial: 1,
+      members: [hostLeaf, peerLeaf],
+    });
+    await importGatewayIdentity({
+      alias: "cli-auto",
+      deviceId: "dev-peer",
+      keyPem: peerLeaf.keyPem,
+      leafDer: peerLeaf.certDer,
+      directoryJson: dirRaw,
+      directoryPublicKeyPem: auth.directoryPublicKeyPem,
+      expectedRoot: auth.rootKeyId,
+      credentialsDir: credsDir,
+    });
+    expect(
+      (
+        await loadGatewayIdentity({
+          alias: "cli-auto",
+          credentialsDir: credsDir,
+        })
+      ).localVerifiedProjection,
+    ).toBeNull();
+
+    const gen1Roster = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-host", "dev-peer"],
+    });
+    const gen2Shrink = auth.signRoster({
+      generation: 2,
+      epoch: 2,
+      members: ["dev-host"],
+    });
+
+    const inspect = vi
+      .fn()
+      .mockResolvedValueOnce({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        roster: gen1Roster,
+      })
+      .mockResolvedValueOnce({
+        root: auth.rootKeyId,
+        generation: "2",
+        epoch: "2",
+        roster: gen2Shrink,
+      });
+
+    const src = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({ trust: { inspect } }) as unknown as KernelClient,
+      selfDeviceId: "dev-host",
+      watermarkPath: join(dir, "roster-watermark.json"),
+      syncCredentialsDir: credsDir,
+    });
+
+    // 1. Initial L0 refresh populates localVerifiedProjection with both members
+    await src.readCurrent();
+    const id1 = await loadGatewayIdentity({
+      alias: "cli-auto",
+      credentialsDir: credsDir,
+    });
+    expect(id1.localVerifiedProjection?.generation).toBe("1");
+    expect(
+      Object.keys(id1.localVerifiedProjection?.members ?? {}).sort(),
+    ).toEqual(["dev-host", "dev-peer"]);
+
+    // 2. Local L0 member removal automatically updates localVerifiedProjection on disk (no manual edit)
+    await src.readCurrent();
+    const id2 = await loadGatewayIdentity({
+      alias: "cli-auto",
+      credentialsDir: credsDir,
+    });
+    expect(id2.localVerifiedProjection?.generation).toBe("2");
+    expect(id2.localVerifiedProjection?.epoch).toBe("2");
+    expect(Object.keys(id2.localVerifiedProjection?.members ?? {})).toEqual([
+      "dev-host",
+    ]);
+  });
 });

@@ -5,6 +5,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   rename,
   rm,
@@ -15,15 +16,19 @@ import { parseStrictJson, RemoteError } from "@ipab/host-client";
 import {
   computeCertSha256,
   computePublicKeySpkiSha256,
+  decodeBase64Url,
   deriveGatewaySanDns,
   derToPem,
   pemToDer,
+  sanitizeEd25519PublicJwk,
   verifyDirectoryEnvelope,
   verifyLeafCertificate,
   verifyRootJwkMatchesId,
   type Ed25519PublicJwk,
   type VerifiedGatewayDirectory,
 } from "./directory.js";
+
+export { sanitizeEd25519PublicJwk };
 
 const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VERSION_RE = /^v[1-9]\d*$/;
@@ -309,7 +314,23 @@ async function readInstanceFile(
       "REMOTE_IDENTITY_INVALID",
     );
   }
-  return obj as unknown as GatewayIdentityInstanceFile;
+  const sanitizedRootPublicJwk =
+    obj.rootPublicJwk !== undefined
+      ? sanitizeEd25519PublicJwk(obj.rootPublicJwk)
+      : undefined;
+  const validatedProjection =
+    obj.localVerifiedProjection !== undefined
+      ? validateLocalVerifiedProjection(obj.localVerifiedProjection)
+      : undefined;
+  return {
+    ...(obj as unknown as GatewayIdentityInstanceFile),
+    ...(sanitizedRootPublicJwk !== undefined
+      ? { rootPublicJwk: sanitizedRootPublicJwk }
+      : {}),
+    ...(validatedProjection !== undefined
+      ? { localVerifiedProjection: validatedProjection }
+      : {}),
+  };
 }
 
 function nextVersionName(current: string | null): string {
@@ -525,17 +546,22 @@ export async function importGatewayIdentity(
   let dirFingerprint: string | null = null;
   const expectedRoot: string | null =
     options.expectedRoot ?? existing?.expectedRoot ?? null;
+  const rawRootJwk = options.rootPublicJwk ?? existing?.rootPublicJwk ?? null;
   const rootPublicJwk: Ed25519PublicJwk | null =
-    options.rootPublicJwk ?? existing?.rootPublicJwk ?? null;
+    rawRootJwk !== null ? sanitizeEd25519PublicJwk(rawRootJwk) : null;
 
   if (rootPublicJwk !== null && expectedRoot !== null) {
     verifyRootJwkMatchesId(rootPublicJwk, expectedRoot);
   }
 
-  const localVerifiedProjection: LocalVerifiedProjection | null =
+  const rawLocalProj =
     options.localVerifiedProjection ??
     existing?.localVerifiedProjection ??
     null;
+  const localVerifiedProjection: LocalVerifiedProjection | null =
+    rawLocalProj !== null
+      ? validateLocalVerifiedProjection(rawLocalProj)
+      : null;
   if (
     localVerifiedProjection !== null &&
     expectedRoot !== null &&
@@ -809,6 +835,81 @@ export async function loadGatewayIdentity(options: {
   };
 }
 
+const ALLOWED_PROJECTION_KEYS = new Set([
+  "root",
+  "generation",
+  "epoch",
+  "rosterDigest",
+  "members",
+]);
+
+/**
+ * Strictly validate a Host/L0-verified local projection shape.
+ */
+export function validateLocalVerifiedProjection(
+  raw: unknown,
+): LocalVerifiedProjection {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new RemoteError(
+      "Local verified projection must be a JSON object.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!ALLOWED_PROJECTION_KEYS.has(key)) {
+      throw new RemoteError(
+        `Unexpected field "${key}" in local verified projection.`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+  }
+  if (
+    typeof rec.root !== "string" ||
+    !rec.root.trim() ||
+    typeof rec.generation !== "string" ||
+    !/^\d+$/.test(rec.generation) ||
+    typeof rec.epoch !== "string" ||
+    !/^\d+$/.test(rec.epoch) ||
+    typeof rec.rosterDigest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(rec.rosterDigest) ||
+    !rec.members ||
+    typeof rec.members !== "object" ||
+    Array.isArray(rec.members)
+  ) {
+    throw new RemoteError(
+      "Local verified projection has invalid or missing fields.",
+      "REMOTE_IDENTITY_INVALID",
+    );
+  }
+  const members: Record<string, string> = {};
+  for (const [devId, memberX] of Object.entries(
+    rec.members as Record<string, unknown>,
+  )) {
+    if (!devId.trim() || typeof memberX !== "string" || !memberX.trim()) {
+      throw new RemoteError(
+        "Local verified projection members must map non-empty deviceId to Ed25519 JWK.x.",
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+    const decoded = decodeBase64Url(memberX, `members[${devId}]`);
+    if (decoded.byteLength !== 32) {
+      throw new RemoteError(
+        `Local verified projection memberX for "${devId}" must decode to 32 bytes.`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+    members[devId] = memberX;
+  }
+  return {
+    root: rec.root,
+    generation: rec.generation,
+    epoch: rec.epoch,
+    rosterDigest: rec.rosterDigest,
+    members,
+  };
+}
+
 /**
  * Persist a Host/L0-verified local membership projection (never called with remote-only data).
  */
@@ -818,6 +919,7 @@ export async function writeLocalVerifiedProjection(options: {
   readonly credentialsDir?: string;
   readonly env?: NodeJS.ProcessEnv;
 }): Promise<void> {
+  const validated = validateLocalVerifiedProjection(options.projection);
   const alias = validateIdentityAlias(options.alias);
   const rootDir = resolveGatewayCredentialsRoot(
     options.env,
@@ -845,13 +947,63 @@ export async function writeLocalVerifiedProjection(options: {
   }
   const nextInstance: GatewayIdentityInstanceFile = {
     ...existing,
-    localVerifiedProjection: options.projection,
+    localVerifiedProjection: validated,
     updatedAt: new Date().toISOString(),
   };
   await writeAtomicPrivateFile(
     join(aliasDir, "instance.json"),
     JSON.stringify(nextInstance, null, 2) + "\n",
   );
+}
+
+/**
+ * Atomically refresh `localVerifiedProjection` across all local Gateway identities
+ * whose pinned `expectedRoot` matches `options.projection.root`.
+ * Called by local Host (`L1Host` / `GatewayMembershipSource`) after verifying an L0 roster snapshot.
+ */
+export async function syncLocalVerifiedProjectionsForRoot(options: {
+  readonly projection: LocalVerifiedProjection;
+  readonly credentialsDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<number> {
+  const validated = validateLocalVerifiedProjection(options.projection);
+  const rootDir = resolveGatewayCredentialsRoot(
+    options.env,
+    options.credentialsDir,
+  );
+  let entries: string[];
+  try {
+    await assertNotSymlink(rootDir);
+    entries = await readdir(rootDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return 0;
+    }
+    throw err;
+  }
+  let updated = 0;
+  for (const name of entries) {
+    if (!ALIAS_RE.test(name)) continue;
+    const aliasDir = join(rootDir, name);
+    try {
+      const st = await lstat(aliasDir);
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      const existing = await readInstanceFile(aliasDir);
+      if (!existing || existing.expectedRoot !== validated.root) continue;
+      await writeLocalVerifiedProjection({
+        alias: name,
+        projection: validated,
+        ...(options.credentialsDir
+          ? { credentialsDir: options.credentialsDir }
+          : {}),
+        ...(options.env ? { env: options.env } : {}),
+      });
+      updated += 1;
+    } catch {
+      // Skip malformed/unrelated credential entries without breaking Host L0 refresh.
+    }
+  }
+  return updated;
 }
 
 /**

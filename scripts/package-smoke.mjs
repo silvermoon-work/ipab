@@ -776,24 +776,6 @@ for (const name of names) {
         await writeFile(clientCertFile, clientLeaf.certDer);
         await writeFile(clientKeyFile, clientLeaf.keyPem);
 
-        const localProjFile = join(cliSmokeDir, "local-projection.json");
-        await writeFile(
-          localProjFile,
-          JSON.stringify({
-            root: rootEd.keyId,
-            generation: "1",
-            epoch: "1",
-            rosterDigest: createHash("sha256")
-              .update(installedRosterJws, "utf8")
-              .digest("hex"),
-            members: {
-              [hostDeviceId]: hostHot.publicJwk.x,
-              [clientDeviceId]: clientHot.publicJwk.x,
-            },
-          }),
-          "utf8",
-        );
-
         for (const [alias, devId, certF, keyF] of [
           ["host-a", hostDeviceId, hostCertFile, hostKeyFile],
           ["client-b", clientDeviceId, clientCertFile, clientKeyFile],
@@ -820,8 +802,6 @@ for (const name of names) {
               rootEd.keyId,
               "--root-key",
               rootJwkPath,
-              "--local-projection",
-              localProjFile,
               "--directory-key-fingerprint",
               dirKeyFp,
               "--json",

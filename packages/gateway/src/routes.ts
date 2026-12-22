@@ -34,6 +34,7 @@ import type {
 import { GatewayHttpError, sendGatewayError } from "./errors.js";
 import {
   assertGatewayMediaType,
+  gateUploadStream,
   parseRawOriginTarget,
   pumpGatewayStream,
   readGatewayJsonBody,
@@ -102,9 +103,16 @@ function jsonPost(
     ctx: HostCallContext,
   ) => Promise<unknown>,
 ): GatewayRouteHandler {
-  return async (req, res, _rawSearch, hostApi, ctx) => {
+  return async (req, res, _rawSearch, hostApi, ctx, tracked) => {
     assertGatewayMediaType(req, "json");
     const body = await readGatewayJsonBody(req);
+    if (tracked.gateStreamStep && !(await tracked.gateStreamStep())) {
+      throw new GatewayHttpError(
+        "MEMBERSHIP_REVOKED",
+        "Gateway membership fence rejected request after body read.",
+        403,
+      );
+    }
     const result = await fn(body, hostApi, ctx);
     sendGatewayJson(res, 200, result);
   };
@@ -355,9 +363,19 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
   ),
 
   // ── Content Byte Streams ──
-  "POST /v1/content/file": async (req, res, _rawSearch, hostApi, ctx) => {
+  "POST /v1/content/file": async (
+    req,
+    res,
+    _rawSearch,
+    hostApi,
+    ctx,
+    tracked,
+  ) => {
     assertGatewayMediaType(req, "octet-stream");
-    const receipt = await hostApi.content.putFile(req, ctx);
+    const receipt = await hostApi.content.putFile(
+      gateUploadStream(req, ctx.signal, tracked.gateStreamStep),
+      ctx,
+    );
     sendGatewayJson(res, 200, receipt);
   },
   "GET /v1/content/file": async (
@@ -393,9 +411,19 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
     res.writeHead(fileRead.status, headers);
     await pumpGatewayStream(fileRead, res, ctx.signal, tracked.gateStreamStep);
   },
-  "POST /v1/content/car": async (req, res, _rawSearch, hostApi, ctx) => {
+  "POST /v1/content/car": async (
+    req,
+    res,
+    _rawSearch,
+    hostApi,
+    ctx,
+    tracked,
+  ) => {
     assertGatewayMediaType(req, "car");
-    const receipt = await hostApi.content.putCar(req, ctx);
+    const receipt = await hostApi.content.putCar(
+      gateUploadStream(req, ctx.signal, tracked.gateStreamStep),
+      ctx,
+    );
     sendGatewayJson(res, 200, receipt);
   },
   "GET /v1/content/car": async (req, res, rawSearch, hostApi, ctx, tracked) => {

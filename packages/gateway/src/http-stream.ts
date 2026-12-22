@@ -261,6 +261,52 @@ export function sendGatewayJson(
   res.end(body);
 }
 
+export async function* gateUploadStream(
+  req: AsyncIterable<Uint8Array>,
+  signal: AbortSignal,
+  gate?: () => Promise<boolean>,
+): AsyncIterable<Uint8Array> {
+  const iter = req[Symbol.asyncIterator]();
+  const isAborted = (): boolean => signal.aborted;
+  try {
+    for (;;) {
+      if (isAborted()) {
+        throw new GatewayHttpError(
+          "MEMBERSHIP_REVOKED",
+          "Upload aborted by Gateway membership fence.",
+          403,
+        );
+      }
+      if (gate && !(await gate())) {
+        throw new GatewayHttpError(
+          "MEMBERSHIP_REVOKED",
+          "Upload rejected by Gateway membership fence before chunk read.",
+          403,
+        );
+      }
+      const next = await iter.next();
+      if (isAborted()) {
+        throw new GatewayHttpError(
+          "MEMBERSHIP_REVOKED",
+          "Upload aborted by Gateway membership fence.",
+          403,
+        );
+      }
+      if (gate && !(await gate())) {
+        throw new GatewayHttpError(
+          "MEMBERSHIP_REVOKED",
+          "Upload rejected by Gateway membership fence after chunk read.",
+          403,
+        );
+      }
+      if (next.done) break;
+      yield next.value;
+    }
+  } finally {
+    await iter.return?.().catch(() => {});
+  }
+}
+
 export async function pumpGatewayStream(
   source: OpenBytes,
   res: ServerResponse,
@@ -284,8 +330,9 @@ export async function pumpGatewayStream(
     source.cancel();
   };
   res.once("close", onClose);
+  const iter = source.bytes[Symbol.asyncIterator]();
   try {
-    for await (const chunk of source.bytes) {
+    for (;;) {
       if (isClosed()) {
         source.cancel();
         break;
@@ -294,11 +341,17 @@ export async function pumpGatewayStream(
         onAbort();
         break;
       }
+      const next = await iter.next();
+      if (next.done) break;
       if (isClosed()) {
         source.cancel();
         break;
       }
-      if (!res.write(chunk)) {
+      if (gate && !(await gate())) {
+        onAbort();
+        break;
+      }
+      if (!res.write(next.value)) {
         await new Promise<void>((resolve) => {
           const done = () => {
             res.off("drain", done);
@@ -322,5 +375,6 @@ export async function pumpGatewayStream(
   } finally {
     signal.removeEventListener("abort", onAbort);
     res.off("close", onClose);
+    await iter.return?.().catch(() => {});
   }
 }

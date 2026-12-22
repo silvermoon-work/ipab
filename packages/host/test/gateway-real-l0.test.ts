@@ -367,6 +367,31 @@ describe(
             expect(cAuth2.generation).toBe("2");
             expect(cAuth2.epoch).toBe("2");
 
+            // GW-06: Host must have atomically refreshed localVerifiedProjection on
+            // local L0 shrink (removing B without any manual projection replacement).
+            const { loadGatewayIdentity } = await import("#gateway");
+            const refreshedHostIdentity = await loadGatewayIdentity({
+              alias: "host-a",
+              env,
+            });
+            expect(
+              refreshedHostIdentity.localVerifiedProjection,
+            ).not.toBeNull();
+            expect(
+              refreshedHostIdentity.localVerifiedProjection?.generation,
+            ).toBe("2");
+            expect(
+              refreshedHostIdentity.localVerifiedProjection?.members[
+                hostDeviceId
+              ],
+            ).toBe(hostHotKey.publicJwk.x);
+            expect(
+              refreshedHostIdentity.localVerifiedProjection?.members[memberCId],
+            ).toBe(memberCHotKey.publicJwk.x);
+            expect(
+              refreshedHostIdentity.localVerifiedProjection?.members[memberBId],
+            ).toBeUndefined();
+
             // ── GW-14: Real L0 remote trust.apply({ roster }) ──
             // 1. Bad signature rejected by real L0 (Authority stays at gen=2).
             const badSigRoster = signRealRoster(

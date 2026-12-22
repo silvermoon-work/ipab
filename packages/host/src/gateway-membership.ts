@@ -6,7 +6,7 @@ import type {
   MembershipSource,
 } from "@ipab/host-client";
 import type { KernelClient } from "@ipab/kernel-client";
-import { verifyRosterJws } from "#gateway";
+import { syncLocalVerifiedProjectionsForRoot, verifyRosterJws } from "#gateway";
 
 export interface GatewayMembershipSourceOptions {
   readonly getKernelClient: () => KernelClient;
@@ -14,6 +14,10 @@ export interface GatewayMembershipSourceOptions {
   readonly selfDeviceId?: string;
   /** Optional path to persist the highest observed (root, generation, epoch, rosterDigest) watermark across restarts. */
   readonly watermarkPath?: string;
+  /** Optional env used to atomically refresh matching local Gateway identity projections from verified L0 rosters. */
+  readonly syncCredentialsEnv?: NodeJS.ProcessEnv;
+  /** Optional explicit credentials dir for atomic local projection refresh. */
+  readonly syncCredentialsDir?: string;
 }
 
 interface RosterWatermark {
@@ -102,6 +106,8 @@ export class GatewayMembershipSource implements MembershipSource {
   private readonly getKernelClient: () => KernelClient;
   private readonly selfDeviceId: string | undefined;
   private readonly watermarkPath: string | undefined;
+  private readonly syncCredentialsEnv: NodeJS.ProcessEnv | undefined;
+  private readonly syncCredentialsDir: string | undefined;
   private readonly listeners = new Set<() => void>();
   private watermark: RosterWatermark | null = null;
   private watermarkLoaded = false;
@@ -111,6 +117,8 @@ export class GatewayMembershipSource implements MembershipSource {
     this.getKernelClient = options.getKernelClient;
     this.selfDeviceId = options.selfDeviceId;
     this.watermarkPath = options.watermarkPath;
+    this.syncCredentialsEnv = options.syncCredentialsEnv;
+    this.syncCredentialsDir = options.syncCredentialsDir;
   }
 
   setDirectorySerial(serial: bigint): void {
@@ -320,6 +328,27 @@ export class GatewayMembershipSource implements MembershipSource {
         ...(requiredDirectoryMinGeneration !== undefined
           ? { requiredDirectoryMinGeneration }
           : {}),
+      });
+    }
+
+    // Atomically refresh localVerifiedProjection on matching local Gateway identities
+    // from this Host/L0-verified roster (including member removals, even before self rejection).
+    if (
+      (this.syncCredentialsDir || this.syncCredentialsEnv) &&
+      Object.values(activeMembers).every((x) => x.length > 0)
+    ) {
+      await syncLocalVerifiedProjectionsForRoot({
+        projection: {
+          root: authority.root,
+          generation: authorityGeneration.toString(),
+          epoch: authorityEpoch.toString(),
+          rosterDigest,
+          members: activeMembers,
+        },
+        ...(this.syncCredentialsDir
+          ? { credentialsDir: this.syncCredentialsDir }
+          : {}),
+        ...(this.syncCredentialsEnv ? { env: this.syncCredentialsEnv } : {}),
       });
     }
 

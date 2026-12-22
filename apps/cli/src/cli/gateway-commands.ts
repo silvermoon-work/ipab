@@ -10,7 +10,9 @@ import {
   importGatewayIdentity,
   initGatewayIdentity,
   rotateGatewayIdentity,
+  sanitizeEd25519PublicJwk,
   showGatewayIdentity,
+  validateLocalVerifiedProjection,
 } from "#gateway-identity";
 import type { CliCommandContext } from "./context.js";
 
@@ -126,20 +128,14 @@ export async function runGatewayCommand(
       ? await readFile(directoryKeyPath, "utf8")
       : undefined;
     const rootPublicJwk = rootKeyPath
-      ? (JSON.parse(await readFile(rootKeyPath, "utf8")) as {
-          readonly kty: "OKP";
-          readonly crv: "Ed25519";
-          readonly x: string;
-        })
+      ? sanitizeEd25519PublicJwk(
+          JSON.parse(await readFile(rootKeyPath, "utf8")),
+        )
       : undefined;
     const localVerifiedProjection = localProjectionPath
-      ? (JSON.parse(await readFile(localProjectionPath, "utf8")) as {
-          readonly root: string;
-          readonly generation: string;
-          readonly epoch: string;
-          readonly rosterDigest: string;
-          readonly members: Readonly<Record<string, string>>;
-        })
+      ? validateLocalVerifiedProjection(
+          JSON.parse(await readFile(localProjectionPath, "utf8")),
+        )
       : undefined;
 
     const summary = await importGatewayIdentity({

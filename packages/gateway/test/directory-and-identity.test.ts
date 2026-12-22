@@ -348,5 +348,175 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
         requireSignature: true,
       }),
     ).toThrow(/Pinned cold-root public key is required/i);
+
+    // Reject private JWK fields (d, p, q, dp, dq, qi, oth, k) and unexpected fields
+    const { sanitizeEd25519PublicJwk } = await import("../src/directory.js");
+    const { validateLocalVerifiedProjection } =
+      await import("../src/identity.js");
+    for (const privField of ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]) {
+      expect(() =>
+        sanitizeEd25519PublicJwk({
+          ...auth.rootPublicJwk,
+          [privField]: "secret-material",
+        }),
+      ).toThrow(/Private JWK field/i);
+    }
+    expect(() =>
+      sanitizeEd25519PublicJwk({
+        ...auth.rootPublicJwk,
+        kid: "extra-field",
+      }),
+    ).toThrow(/Unexpected JWK field/i);
+    const cleaned = sanitizeEd25519PublicJwk(auth.rootPublicJwk);
+    expect(Object.keys(cleaned).sort()).toEqual(["crv", "kty", "x"]);
+
+    // Reject malformed localVerifiedProjection
+    expect(() => validateLocalVerifiedProjection(null)).toThrow(
+      /must be a JSON object/i,
+    );
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: {},
+        extra: true,
+      }),
+    ).toThrow(/Unexpected field/i);
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: { "dev-a": "AAAA" },
+      }),
+    ).toThrow(/32 bytes/i);
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: "   ",
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      }),
+    ).toThrow(/invalid or missing fields/i);
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "bad",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      }),
+    ).toThrow(/invalid or missing fields/i);
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "",
+        members: { "dev-a": auth.rootPublicJwk.x },
+      }),
+    ).toThrow(/invalid or missing fields/i);
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: [],
+      }),
+    ).toThrow(/invalid or missing fields/i);
+    expect(
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: {},
+      }).members,
+    ).toEqual({});
+    expect(() =>
+      validateLocalVerifiedProjection({
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: { "   ": auth.rootPublicJwk.x },
+      }),
+    ).toThrow(/non-empty deviceId/i);
+
+    // syncLocalVerifiedProjectionsForRoot: missing dir -> 0; updates matching root only; skips unrelated/malformed entries
+    const dir = await makeTempDir();
+    const { syncLocalVerifiedProjectionsForRoot } =
+      await import("../src/identity.js");
+    const missingCount = await syncLocalVerifiedProjectionsForRoot({
+      projection: {
+        root: auth.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        rosterDigest: "a".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      },
+      credentialsDir: join(dir, "does-not-exist"),
+    });
+    expect(missingCount).toBe(0);
+
+    const syncDir = join(dir, "sync-creds");
+    const otherAuth = createTestAuthorityFixture();
+    const leafA = createTestLeafIdentity({ deviceId: "dev-a" });
+    const leafOther = createTestLeafIdentity({ deviceId: "dev-other" });
+    await importGatewayIdentity({
+      alias: "match-a",
+      deviceId: "dev-a",
+      keyPem: leafA.keyPem,
+      leafDer: leafA.certDer,
+      expectedRoot: auth.rootKeyId,
+      rootPublicJwk: auth.rootPublicJwk,
+      credentialsDir: syncDir,
+    });
+    await importGatewayIdentity({
+      alias: "other-root",
+      deviceId: "dev-other",
+      keyPem: leafOther.keyPem,
+      leafDer: leafOther.certDer,
+      expectedRoot: otherAuth.rootKeyId,
+      rootPublicJwk: otherAuth.rootPublicJwk,
+      credentialsDir: syncDir,
+    });
+    // Non-matching filename, plain file with valid alias name, and corrupt instance dir
+    await writeFile(join(syncDir, ".ignored"), "x", "utf8");
+    await writeFile(join(syncDir, "plain-file"), "x", "utf8");
+    const { mkdir: mkDirFs } = await import("node:fs/promises");
+    await mkDirFs(join(syncDir, "corrupt-dir"), { recursive: true });
+    await writeFile(
+      join(syncDir, "corrupt-dir", "instance.json"),
+      "{bad-json",
+      "utf8",
+    );
+
+    const updated = await syncLocalVerifiedProjectionsForRoot({
+      projection: {
+        root: auth.rootKeyId,
+        generation: "2",
+        epoch: "2",
+        rosterDigest: "b".repeat(64),
+        members: { "dev-a": auth.rootPublicJwk.x },
+      },
+      credentialsDir: syncDir,
+    });
+    expect(updated).toBe(1);
+    const loadedA = await loadGatewayIdentity({
+      alias: "match-a",
+      credentialsDir: syncDir,
+    });
+    expect(loadedA.localVerifiedProjection?.generation).toBe("2");
+    const loadedOther = await loadGatewayIdentity({
+      alias: "other-root",
+      credentialsDir: syncDir,
+    });
+    expect(loadedOther.localVerifiedProjection).toBeNull();
   });
 });

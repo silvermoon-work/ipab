@@ -320,6 +320,7 @@ export class L1Host {
         getKernelClient: () => this.watchdog!.getClient(),
         selfDeviceId: info.deviceId,
         watermarkPath: join(this.stateDir, "gateway", "roster-watermark.json"),
+        syncCredentialsEnv: this.options.env ?? process.env,
       });
       this.membershipSource = membershipSource;
 
@@ -395,7 +396,12 @@ export class L1Host {
         },
         onTrustMutated: async () => {
           membershipSource.invalidate();
-          await gatewayLifecycleRef?.endTrustMutationBarrier();
+          if (gatewayLifecycleRef?.getStatus().listening) {
+            await gatewayLifecycleRef.endTrustMutationBarrier();
+          } else {
+            await gatewayLifecycleRef?.endTrustMutationBarrier();
+            await membershipSource.readCurrent().catch(() => {});
+          }
         },
       });
       this.hostApi = hostApi;

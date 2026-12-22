@@ -1674,6 +1674,163 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     expect(written).toHaveLength(0);
     expect(sourceCancelled).toBe(true);
     activeStream.release();
+
+    // (a) Post-body-await recheck: pending JSON request across delayed install + revocation MUST NOT dispatch HostApi
+    members = new Set(["dev-server", "dev-client"]);
+    generation = 3n;
+    epoch = 2n;
+    // Re-create clean manager for (a) & (b) so dev-client starts authorized
+    const mgrUpload = new GatewayConnectionManager({
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      directory: verifiedDir,
+      membership: {
+        readCurrent: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation,
+            epoch,
+            members: new Set(members),
+            memberKeys,
+            rawRosterJws: "",
+            rosterDigest: `u-${generation.toString()}-${[...members].join(",")}`,
+          }),
+        onInvalidate: () => () => {},
+      },
+    });
+    await mgrUpload.refreshNow();
+    const uploadReq = await mgrUpload.beginRequest(cliSock, {
+      isStream: true,
+      isSse: false,
+    });
+
+    // (a) Pending JSON request: body finishes during barrier + revocation -> gateStreamStep returns false (0 HostApi dispatch)
+    const { gateUploadStream } = await import("../src/http-stream.js");
+    const { createGatewayRequestHandler } = await import("../src/routes.js");
+    let jsonDispatches = 0;
+    const router = createGatewayRequestHandler({
+      hostApi: {
+        services: {
+          list: () => {
+            jsonDispatches += 1;
+            return Promise.resolve([]);
+          },
+        },
+      } as never,
+      connections: mgrUpload,
+    });
+    const { PassThrough } = await import("node:stream");
+    const jsonBodyStream = new PassThrough();
+    Object.assign(jsonBodyStream, {
+      method: "POST",
+      url: "/v1/services/list",
+      httpVersion: "1.1",
+      headers: { "content-type": "application/json" },
+      rawHeaders: ["content-type", "application/json"],
+      socket: cliSock,
+    });
+    let jsonStatus = 0;
+    const jsonRes = {
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+      once: () => jsonRes,
+      off: () => jsonRes,
+      writeHead: (code: number) => {
+        jsonStatus = code;
+        jsonRes.headersSent = true;
+        return jsonRes;
+      },
+      end: () => {
+        jsonRes.writableEnded = true;
+      },
+      destroy: () => {
+        jsonRes.destroyed = true;
+      },
+    };
+    router(jsonBodyStream as never, jsonRes as never);
+    // Let beginRequest pass while peer is still authorized, then hold barrier & revoke BEFORE finishing JSON body!
+    await new Promise((r) => setTimeout(r, 15));
+    mgrUpload.beginMutationBarrier();
+    jsonBodyStream.end("{}");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(jsonDispatches).toBe(0);
+    members = new Set(["dev-server"]);
+    generation = 4n;
+    epoch = 3n;
+    await mgrUpload.endMutationBarrierAndRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(jsonDispatches).toBe(0);
+    expect(jsonStatus).toBe(403);
+
+    // (b) In-flight File/CAR upload via gateUploadStream across delayed install + revocation:
+    // Chunk 1 succeeds while authorized, then barrier is held before chunk 2 and revokes peer.
+    const uploadMembers = new Set(["dev-server", "dev-client"]);
+    let uploadGen = 10n;
+    let uploadEpoch = 5n;
+    const mgrInFlightUpload = new GatewayConnectionManager({
+      identity: { keyPem: srvLeaf.keyPem, certPem: srvLeaf.certPem },
+      directory: verifiedDir,
+      membership: {
+        readCurrent: () =>
+          Promise.resolve({
+            root: auth.rootKeyId,
+            generation: uploadGen,
+            epoch: uploadEpoch,
+            members: new Set(uploadMembers),
+            memberKeys,
+            rawRosterJws: "",
+            rosterDigest: `u-${uploadGen.toString()}-${[...uploadMembers].join(",")}`,
+          }),
+        onInvalidate: () => () => {},
+      },
+    });
+    await mgrInFlightUpload.refreshNow();
+    const inFlightReq = await mgrInFlightUpload.beginRequest(cliSock, {
+      isStream: true,
+      isSse: false,
+    });
+    const uploadChunks: Buffer[] = [];
+    let releaseChunk2!: () => void;
+    const chunk2Ready = new Promise<void>((r) => {
+      releaseChunk2 = r;
+    });
+    const gatedUpload = gateUploadStream(
+      (async function* () {
+        yield Buffer.from("chunk-1-before-revoke");
+        await chunk2Ready;
+        yield Buffer.from("chunk-2-during-revoke");
+      })(),
+      inFlightReq.tracked.controller.signal,
+      inFlightReq.tracked.gateStreamStep,
+    );
+    const uploadPromise = (async () => {
+      for await (const c of gatedUpload) {
+        uploadChunks.push(Buffer.from(c));
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(uploadChunks.map((b) => b.toString("utf8"))).toEqual([
+      "chunk-1-before-revoke",
+    ]);
+    // Hold mutation barrier while chunk 2 arrives, then revoke dev-client and release barrier.
+    mgrInFlightUpload.beginMutationBarrier();
+    releaseChunk2();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(uploadChunks).toHaveLength(1);
+    uploadMembers.delete("dev-client");
+    uploadGen = 11n;
+    uploadEpoch = 6n;
+    await mgrInFlightUpload.endMutationBarrierAndRefresh();
+    await expect(uploadPromise).rejects.toMatchObject({
+      code: "MEMBERSHIP_REVOKED",
+      statusCode: 403,
+    });
+    expect(uploadChunks).toHaveLength(1);
+    inFlightReq.release();
+    await mgrInFlightUpload.drainAndClose(100);
+
+    uploadReq.release();
+    await mgrUpload.drainAndClose(100);
     await mgr.drainAndClose(100);
   });
 

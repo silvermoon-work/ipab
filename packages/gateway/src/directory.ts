@@ -69,14 +69,24 @@ export function computeRootKeyIdFromJwk(jwk: Ed25519PublicJwk): string {
   return createHash("sha256").update(canonical, "utf8").digest("base64url");
 }
 
+const ALLOWED_ED25519_PUBLIC_JWK_KEYS = new Set(["kty", "crv", "x"]);
+const PRIVATE_JWK_FIELDS = new Set([
+  "d",
+  "p",
+  "q",
+  "dp",
+  "dq",
+  "qi",
+  "oth",
+  "k",
+]);
+
 /**
- * Validate an Ed25519 public JWK, verify it is bound to `expectedRoot` (ABI KeyId),
- * and return its Node `KeyObject`. Fails closed on any mismatch or malformed key.
+ * Strictly validate an Ed25519 public JWK, rejecting any private JWK material
+ * (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`) or unexpected fields, and return
+ * a clean `{ kty: "OKP", crv: "Ed25519", x }` object.
  */
-export function verifyRootJwkMatchesId(
-  jwk: unknown,
-  expectedRoot: string,
-): KeyObject {
+export function sanitizeEd25519PublicJwk(jwk: unknown): Ed25519PublicJwk {
   if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) {
     throw new RemoteError(
       "Pinned cold-root public JWK is missing or malformed.",
@@ -84,6 +94,20 @@ export function verifyRootJwkMatchesId(
     );
   }
   const rec = jwk as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (PRIVATE_JWK_FIELDS.has(key)) {
+      throw new RemoteError(
+        `Private JWK field "${key}" is forbidden in pinned cold-root public key.`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+    if (!ALLOWED_ED25519_PUBLIC_JWK_KEYS.has(key)) {
+      throw new RemoteError(
+        `Unexpected JWK field "${key}" in pinned cold-root public key.`,
+        "REMOTE_IDENTITY_INVALID",
+      );
+    }
+  }
   if (rec.kty !== "OKP" || rec.crv !== "Ed25519" || typeof rec.x !== "string") {
     throw new RemoteError(
       "Pinned cold-root public JWK must be an Ed25519 OKP public key.",
@@ -97,7 +121,18 @@ export function verifyRootJwkMatchesId(
       "REMOTE_AUTH_FAILED",
     );
   }
-  const typed: Ed25519PublicJwk = { kty: "OKP", crv: "Ed25519", x: rec.x };
+  return { kty: "OKP", crv: "Ed25519", x: rec.x };
+}
+
+/**
+ * Validate an Ed25519 public JWK, verify it is bound to `expectedRoot` (ABI KeyId),
+ * and return its Node `KeyObject`. Fails closed on any mismatch or malformed key.
+ */
+export function verifyRootJwkMatchesId(
+  jwk: unknown,
+  expectedRoot: string,
+): KeyObject {
+  const typed = sanitizeEd25519PublicJwk(jwk);
   const computedId = computeRootKeyIdFromJwk(typed);
   if (computedId !== expectedRoot) {
     throw new RemoteError(

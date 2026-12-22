@@ -432,6 +432,73 @@ describe(
       expect(emitted[1]?.text).toContain("Reason:    identity missing");
     });
 
+    it("GW-14 CLI: trust apply dispatches { roster } for ipab-roster-v1+jws and { decision } otherwise", async () => {
+      const { runSessionCommand } =
+        await import("../src/cli/session-commands.js");
+      const calls: unknown[] = [];
+      const emitted: string[] = [];
+
+      const makeJws = (typ: string): string => {
+        const hdr = Buffer.from(
+          JSON.stringify({ alg: "EdDSA", typ }),
+          "utf8",
+        ).toString("base64url");
+        const pay = Buffer.from(JSON.stringify({}), "utf8").toString(
+          "base64url",
+        );
+        return `${hdr}.${pay}.sig`;
+      };
+
+      const rosterJws = makeJws("ipab-roster-v1+jws");
+      const decisionJws = makeJws("ipab-decision-v1+jws");
+
+      const runTrustApply = (
+        token: string,
+        target: { kind: "remote"; name: string } | { kind: "local" } = {
+          kind: "remote",
+          name: "desk",
+        },
+      ) =>
+        runSessionCommand({
+          target,
+          parsed: {
+            path: "trust apply",
+            positionals: [token],
+            options: {},
+            globalOptions: { json: false },
+          },
+          env: {},
+          emit: (_data: unknown, text: string) => {
+            emitted.push(text);
+          },
+          first: token,
+          second: undefined,
+          third: undefined,
+          withWorkbench: (
+            _mode: unknown,
+            fn: (client: never) => Promise<unknown>,
+          ) =>
+            fn({
+              trustApply: (input: unknown) => {
+                calls.push(input);
+                return Promise.resolve({ changed: true });
+              },
+            } as never),
+        } as never);
+
+      expect(await runTrustApply(rosterJws)).toBe(0);
+      expect(await runTrustApply(decisionJws)).toBe(0);
+      expect(await runTrustApply(rosterJws, { kind: "local" })).toBe(0);
+      expect(calls).toEqual([
+        { roster: rosterJws },
+        { decision: decisionJws },
+        { decision: rosterJws },
+      ]);
+      expect(emitted[0]).toContain("Applied roster");
+      expect(emitted[1]).toContain("Applied decision");
+      expect(emitted[2]).toContain("Applied decision");
+    });
+
     it("GW-31 & GW-32: rejects LOCAL_ONLY commands with --remote and never falls back to local IPC on missing remote", async () => {
       const dir = await makeTempDir();
       const env = {

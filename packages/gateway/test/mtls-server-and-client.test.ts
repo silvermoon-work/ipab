@@ -46,6 +46,11 @@ afterEach(async () => {
 interface StubMembership {
   readonly source: MembershipSource;
   setMembers(members: readonly string[], epoch?: bigint): void;
+  setSnapshot(
+    members: readonly string[],
+    generation: bigint,
+    epoch: bigint,
+  ): void;
   setFailure(err: Error | null): void;
 }
 
@@ -54,6 +59,7 @@ function createStubMembership(
   initialMembers: readonly string[],
 ): StubMembership {
   let members = new Set(initialMembers);
+  let generation = 1n;
   let epoch = 1n;
   let failure: Error | null = null;
   const listeners = new Set<() => void>();
@@ -62,13 +68,13 @@ function createStubMembership(
     readCurrent(): Promise<GatewayMembershipSnapshot> {
       if (failure) return Promise.reject(failure);
       const rawRosterJws = auth.signRoster({
-        generation: 1,
+        generation,
         epoch,
         members: [...members],
       });
       return Promise.resolve({
         root: auth.rootKeyId,
-        generation: 1n,
+        generation,
         epoch,
         members: new Set(members),
         rawRosterJws,
@@ -87,7 +93,18 @@ function createStubMembership(
     source,
     setMembers(next: readonly string[], nextEpoch?: bigint) {
       members = new Set(next);
+      generation += 1n;
       epoch = nextEpoch ?? epoch + 1n;
+      for (const fn of listeners) fn();
+    },
+    setSnapshot(
+      next: readonly string[],
+      nextGeneration: bigint,
+      nextEpoch: bigint,
+    ) {
+      members = new Set(next);
+      generation = nextGeneration;
+      epoch = nextEpoch;
       for (const fn of listeners) fn();
     },
     setFailure(err: Error | null) {
@@ -518,6 +535,9 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     try {
       const status = await conn.client.hostStatus();
       expect(status.deviceId).toBe("dev-server");
+      // GW-21: Remote host.status blanks local stateDir and local IPC endpoint
+      expect(status.stateDir).toBe("");
+      expect(status.endpoint).toBe("");
 
       const services = await conn.client.serviceList();
       expect(services.services).toEqual([]);
@@ -718,6 +738,40 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
 
     try {
       membership.setFailure(new Error("L0 unavailable"));
+      await expect(conn.client.hostStatus()).rejects.toThrow();
+    } finally {
+      conn.close();
+    }
+  });
+
+  it("GW-06 & GW-09: GatewayConnectionManager fails closed on host self-removal, rollback, and same-generation divergence", async () => {
+    const { dir, server, membership } = await setupMtlsPair();
+    const conn = await connectRemoteHost({
+      descriptor: {
+        name: "srv",
+        origin: server.origin,
+        deviceId: "dev-server",
+        identityRef: "cli",
+      },
+      credentialsDir: dir,
+    });
+
+    try {
+      // Advance cleanly to gen=2, epoch=2
+      membership.setSnapshot(["dev-server", "dev-client"], 2n, 2n);
+      const ok = await conn.client.hostStatus();
+      expect(ok.deviceId).toBe("dev-server");
+
+      // Rollback to gen=1 fails closed
+      membership.setSnapshot(["dev-server", "dev-client"], 1n, 2n);
+      await expect(conn.client.hostStatus()).rejects.toThrow();
+
+      // Same-generation digest divergence (gen=2, epoch=2, different members) fails closed
+      membership.setSnapshot(["dev-server"], 2n, 2n);
+      await expect(conn.client.hostStatus()).rejects.toThrow();
+
+      // Host self-removal (dev-server omitted) fails closed even at higher gen=3
+      membership.setSnapshot(["dev-client"], 3n, 3n);
       await expect(conn.client.hostStatus()).rejects.toThrow();
     } finally {
       conn.close();

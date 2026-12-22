@@ -265,8 +265,17 @@ describe(
 
           try {
             // Both B and C succeed over real mTLS against real L0/L1.
+            // GW-21: Remote host.status blanks local stateDir and local IPC endpoint,
+            // while local host.status retains real local values.
+            const localStatus = host.getStatus();
+            expect(localStatus.stateDir).toBe(stateDir);
+            expect(localStatus.endpoint.length).toBeGreaterThan(0);
+
             const bStatus = await clientB.hostStatus();
             expect(bStatus.deviceId).toBe(hostDeviceId);
+            expect(bStatus.stateDir).toBe("");
+            expect(bStatus.endpoint).toBe("");
+            expect(bStatus.gateway.endpoint).toBe(origin);
             const cAuth1 = await clientC.trustInspect();
             expect(cAuth1.generation).toBe("1");
 
@@ -318,17 +327,20 @@ describe(
             expect(bStreamEnded).toBe(false);
             expect(cStreamEnded).toBe(false);
 
-            // ── GW-08: Real L0 roster shrink (gen=2, epoch=2, {A, C}) revoking B ──
+            // ── GW-08: Real L0 roster shrink (gen=2, epoch=2, {A, C}) revoking B (<= 1s bound) ──
             const gen2Roster = signRealRoster(root, "2", "2", [
               { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
               { deviceId: memberCId, key: memberCHotKey.publicJwk },
             ]);
+            const shrinkStartMs = performance.now();
             await host
               .getHostApi()
               .trust.install({ roster: gen2Roster }, localCtx);
 
-            // Active SSE stream for revoked B must be terminated promptly.
-            await waitFor(() => bStreamEnded, 5_000);
+            // Active SSE stream for revoked B must be terminated within GW-08 <= 1s bound.
+            await waitFor(() => bStreamEnded, 1_000, 10);
+            const shrinkElapsedMs = performance.now() - shrinkStartMs;
+            expect(shrinkElapsedMs).toBeLessThanOrEqual(1_000);
             await bStreamTask;
 
             // Subsequent mTLS calls by B must fail closed.
@@ -441,13 +453,17 @@ describe(
                 { deviceId: memberCId, key: memberCHotKey.publicJwk },
               ],
             );
+            const revokeStartMs = performance.now();
             const applyResult = await clientC.trustApply({
               roster: revokeRoster,
             });
             expect(applyResult.changed).toBe(true);
 
-            // B's active SSE must already be terminated (socket destroyed before reply).
-            await waitFor(() => bStream2Ended, 2_000);
+            // B's active SSE must already be terminated within GW-08 <= 1s bound.
+            await waitFor(() => bStream2Ended, 1_000, 10);
+            expect(performance.now() - revokeStartMs).toBeLessThanOrEqual(
+              1_000,
+            );
             await bStream2Task;
 
             // Revoked B cannot call remote trust.apply or host.status.

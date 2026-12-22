@@ -114,7 +114,36 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
   // ── Host ──
   "GET /v1/host/status": async (_req, res, _rawSearch, hostApi, ctx) => {
     const result = await hostApi.host.status(ctx);
-    sendGatewayJson(res, 200, result);
+    // Remote projection: blank local filesystem stateDir and local IPC endpoint
+    // while preserving gateway.endpoint (the actual HTTPS address).
+    const raw = result as unknown as Record<string, unknown>;
+    const projected: Record<string, unknown> = {
+      ...raw,
+      stateDir: "",
+      endpoint: "",
+    };
+    const rawWatchdog = raw.watchdog;
+    if (rawWatchdog !== null && typeof rawWatchdog === "object") {
+      projected.watchdog = {
+        ...(rawWatchdog as Record<string, unknown>),
+        stateDir: "",
+        endpoint: null,
+      };
+    }
+    const rawGateway = raw.gateway;
+    if (rawGateway !== null && typeof rawGateway === "object") {
+      const gwRec = rawGateway as Record<string, unknown>;
+      const gwEndpoint =
+        typeof gwRec.endpoint === "string" &&
+        gwRec.endpoint.startsWith("https://")
+          ? gwRec.endpoint
+          : null;
+      projected.gateway = {
+        ...gwRec,
+        endpoint: gwEndpoint,
+      };
+    }
+    sendGatewayJson(res, 200, projected);
   },
 
   // ── Services ──

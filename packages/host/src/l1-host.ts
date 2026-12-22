@@ -1,4 +1,4 @@
-import path from "node:path";
+import path, { join } from "node:path";
 import {
   isL1TransportUnavailableError,
   resolveKernelStateDir,
@@ -318,6 +318,8 @@ export class L1Host {
 
       const membershipSource = new GatewayMembershipSource({
         getKernelClient: () => this.watchdog!.getClient(),
+        selfDeviceId: info.deviceId,
+        watermarkPath: join(this.stateDir, "gateway", "roster-watermark.json"),
       });
       this.membershipSource = membershipSource;
 

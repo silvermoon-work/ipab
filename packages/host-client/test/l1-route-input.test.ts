@@ -311,5 +311,11 @@ describe("l1-route-input parsers", () => {
     expect(() => parseTrustApplyBody({ roster: "jws-2" }, false)).toThrow();
     expect(() => parseTrustApplyBody({ roster: "   " }, true)).toThrow();
     expect(() => parseTrustApplyBody({}, false)).toThrow();
+    expect(() =>
+      parseTrustApplyBody({ decision: "d", root: "did:key:zExtra" }, true),
+    ).toThrow(/Unknown field "root"/);
+    expect(() =>
+      parseTrustApplyBody({ roster: "jws-2", path: "/etc/passwd" }, true),
+    ).toThrow(/Unknown field "path"/);
   });
 });

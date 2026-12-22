@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import type https from "node:https";
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
@@ -6,9 +7,10 @@ import type {
   MembershipSource,
   RemotePrincipal,
 } from "@ipab/host-client";
-import type {
-  DirectoryMemberEntry,
-  VerifiedGatewayDirectory,
+import {
+  computeCertSha256,
+  type DirectoryMemberEntry,
+  type VerifiedGatewayDirectory,
 } from "./directory.js";
 import { GatewayHttpError } from "./errors.js";
 import {
@@ -47,6 +49,7 @@ export interface GatewayConnectionManagerOptions {
   readonly identity: GatewayTlsIdentity;
   readonly directory: VerifiedGatewayDirectory;
   readonly membership: MembershipSource;
+  readonly selfDeviceId?: string;
   readonly limits?: Partial<GatewayLimits>;
   readonly membershipReadTimeoutMs?: number;
   readonly fallbackPollIntervalMs?: number;
@@ -71,6 +74,7 @@ export class GatewayConnectionManager {
   private readonly identity: GatewayTlsIdentity;
   private directory: VerifiedGatewayDirectory;
   private readonly membership: MembershipSource;
+  private readonly selfDeviceId: string | undefined;
   private readonly membershipReadTimeoutMs: number;
   private readonly fallbackPollIntervalMs: number;
   private readonly nowFn: () => number;
@@ -79,6 +83,12 @@ export class GatewayConnectionManager {
 
   private server: https.Server | null = null;
   private snapshot: GatewayMembershipSnapshot | null = null;
+  private highestSeen: {
+    readonly root: string;
+    readonly generation: bigint;
+    readonly epoch: bigint;
+    readonly rosterDigest: string;
+  } | null = null;
   private authorizedByDeviceId = new Map<string, DirectoryMemberEntry>();
   private authorizedByCertSha256 = new Map<string, DirectoryMemberEntry>();
 
@@ -102,6 +112,19 @@ export class GatewayConnectionManager {
     this.identity = options.identity;
     this.directory = options.directory;
     this.membership = options.membership;
+    if (options.selfDeviceId !== undefined) {
+      this.selfDeviceId = options.selfDeviceId;
+    } else {
+      try {
+        const selfCertSha256 = computeCertSha256(
+          new X509Certificate(options.identity.certPem).raw,
+        );
+        this.selfDeviceId =
+          options.directory.membersByCertSha256.get(selfCertSha256)?.deviceId;
+      } catch {
+        this.selfDeviceId = undefined;
+      }
+    }
     this.limits = { ...DEFAULT_GATEWAY_LIMITS, ...options.limits };
     this.membershipReadTimeoutMs = options.membershipReadTimeoutMs ?? 500;
     this.fallbackPollIntervalMs = options.fallbackPollIntervalMs ?? 1_000;
@@ -261,6 +284,37 @@ export class GatewayConnectionManager {
       this.applyFailure("ROSTER_GENERATION_BELOW_DIRECTORY_MINIMUM");
       return;
     }
+    if (
+      !this.selfDeviceId ||
+      !nextSnapshot.members.has(this.selfDeviceId) ||
+      !this.directory.membersByDeviceId.has(this.selfDeviceId)
+    ) {
+      this.applyFailure("SELF_NOT_MEMBER");
+      return;
+    }
+    if (this.highestSeen) {
+      if (
+        nextSnapshot.generation < this.highestSeen.generation ||
+        nextSnapshot.epoch < this.highestSeen.epoch
+      ) {
+        this.applyFailure("ROSTER_ROLLBACK_DETECTED");
+        return;
+      }
+      if (
+        nextSnapshot.generation === this.highestSeen.generation &&
+        (nextSnapshot.epoch !== this.highestSeen.epoch ||
+          nextSnapshot.rosterDigest !== this.highestSeen.rosterDigest)
+      ) {
+        this.applyFailure("ROSTER_DIVERGENCE_DETECTED");
+        return;
+      }
+    }
+    this.highestSeen = {
+      root: nextSnapshot.root,
+      generation: nextSnapshot.generation,
+      epoch: nextSnapshot.epoch,
+      rosterDigest: nextSnapshot.rosterDigest,
+    };
 
     const nextByDevice = new Map<string, DirectoryMemberEntry>();
     const nextByCert = new Map<string, DirectoryMemberEntry>();
@@ -369,7 +423,7 @@ export class GatewayConnectionManager {
     release: () => void;
   }> {
     // If a refresh is in-flight right now, wait for it so valid callers don't race a roster refresh.
-    if (this.frozen && this.refreshInFlight) {
+    while (this.frozen && this.refreshInFlight) {
       await this.refreshInFlight;
     }
     if (this.stopped) {

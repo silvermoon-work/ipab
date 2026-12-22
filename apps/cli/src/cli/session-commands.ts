@@ -725,11 +725,30 @@ export async function runSessionCommand(
   }
 
   if (cmd === "trust apply") {
-    const decision = await resolveJwsInput(first!);
+    const token = await resolveJwsInput(first!);
+    let jwsTyp: string | undefined;
+    const dotIndex = token.indexOf(".");
+    if (dotIndex > 0) {
+      try {
+        const header = JSON.parse(
+          Buffer.from(token.slice(0, dotIndex), "base64url").toString("utf8"),
+        ) as Record<string, unknown>;
+        if (typeof header.typ === "string") {
+          jwsTyp = header.typ;
+        }
+      } catch {
+        // Fall through to decision validation on malformed JWS.
+      }
+    }
+    const isRoster =
+      target.kind === "remote" && jwsTyp === "ipab-roster-v1+jws";
     const res = await withWorkbench("ensure", (client) =>
-      client.trustApply({ decision }),
+      client.trustApply(isRoster ? { roster: token } : { decision: token }),
     );
-    emit(res, `Applied decision (changed=${String(res.changed)})`);
+    emit(
+      res,
+      `Applied ${isRoster ? "roster" : "decision"} (changed=${String(res.changed)})`,
+    );
     return 0;
   }
 

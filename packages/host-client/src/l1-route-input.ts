@@ -383,6 +383,15 @@ export function parseTrustApplyBody(
   body: Record<string, unknown>,
   allowRoster: boolean,
 ): HostTrustApplyInput {
+  for (const key of Object.keys(body)) {
+    if (key !== "decision" && key !== "roster") {
+      throw new L1IpcError(
+        "INVALID_INPUT",
+        `Unknown field "${key}" in trust.apply request.`,
+        400,
+      );
+    }
+  }
   const hasDecision = body.decision !== undefined;
   const hasRoster = body.roster !== undefined;
   if (hasDecision && hasRoster) {

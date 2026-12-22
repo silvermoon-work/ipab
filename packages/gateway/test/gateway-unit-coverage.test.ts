@@ -1273,6 +1273,57 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     await expect(
       mgrLow.beginRequest(sock, { isStream: false, isSse: false }),
     ).rejects.toMatchObject({ statusCode: 503 });
+
+    // Self-membership removal, generation/epoch rollback, and same-generation divergence fail closed
+    const reasons: (string | null)[] = [];
+    let dynamicSnap = {
+      root: auth.rootKeyId,
+      generation: 3n,
+      epoch: 2n,
+      members: new Set(["dev-cli"]),
+      rosterDigest: "digest-gen3-a",
+      rawRosterJws: "",
+    };
+    const dynamicMembership: MembershipSource = {
+      readCurrent: () => Promise.resolve(dynamicSnap),
+      onInvalidate: () => () => {},
+    };
+    const mgrMono = new GatewayConnectionManager({
+      directory: verifiedDir,
+      identity: { keyPem: cliLeaf.keyPem, certPem: cliLeaf.certPem },
+      membership: dynamicMembership,
+      onAvailabilityChanged: (_ok, reason) => {
+        reasons.push(reason);
+      },
+    });
+    await mgrMono.refreshNow();
+    expect(reasons.at(-1)).toBeNull();
+
+    // 1. Same-generation digest divergence -> ROSTER_DIVERGENCE_DETECTED
+    dynamicSnap = { ...dynamicSnap, rosterDigest: "digest-gen3-fork" };
+    await mgrMono.refreshNow();
+    expect(reasons.at(-1)).toBe("ROSTER_DIVERGENCE_DETECTED");
+
+    // 2. Generation rollback -> ROSTER_ROLLBACK_DETECTED
+    dynamicSnap = {
+      ...dynamicSnap,
+      generation: 2n,
+      rosterDigest: "digest-gen2",
+    };
+    await mgrMono.refreshNow();
+    expect(reasons.at(-1)).toBe("ROSTER_ROLLBACK_DETECTED");
+
+    // 3. Host self removed from roster -> SELF_NOT_MEMBER
+    dynamicSnap = {
+      ...dynamicSnap,
+      generation: 4n,
+      epoch: 3n,
+      members: new Set(["dev-other"]),
+      rosterDigest: "digest-gen4-no-self",
+    };
+    await mgrMono.refreshNow();
+    expect(reasons.at(-1)).toBe("SELF_NOT_MEMBER");
+    await mgrMono.drainAndClose(50);
     await mgrLow.drainAndClose(50);
   });
 
@@ -1710,11 +1761,12 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     );
     let currentMembers = new Set(["dev-1", "dev-2"]);
     let invalidateCb: (() => void) | null = null;
+    let currentGen = 1n;
     const dynMembership: MembershipSource = {
       readCurrent() {
         return Promise.resolve({
           root: auth.rootKeyId,
-          generation: 1n,
+          generation: currentGen,
           epoch: 1n,
           members: new Set(currentMembers),
           rosterDigest: [...currentMembers].join(","),
@@ -1756,6 +1808,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       isStream: true,
       isSse: true,
     });
+    currentGen = 2n;
     currentMembers = new Set(["dev-1"]);
     (invalidateCb as (() => void) | null)?.();
     await mgr.refreshNow();
@@ -2060,6 +2113,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     let slowRead = false;
     let mSet = new Set(["dev-1", "dev-2"]);
     let nowClock = Date.now();
+    let mGen = 1n;
     const mgr2 = new GatewayConnectionManager({
       directory: verifiedDir,
       identity: { keyPem: leaf1.keyPem, certPem: leaf1.certPem },
@@ -2079,7 +2133,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
           }
           return {
             root: auth.rootKeyId,
-            generation: 1n,
+            generation: mGen,
             epoch: 1n,
             members: new Set(mSet),
             rosterDigest: [...mSet].join(","),
@@ -2146,6 +2200,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
 
     // Double invalidate + beginRequest waiting on refreshInFlight
     slowRead = true;
+    mGen = 2n;
     mSet = new Set(["dev-1"]);
     mgr2.invalidateNow();
     mgr2.invalidateNow();

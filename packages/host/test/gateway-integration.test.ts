@@ -133,16 +133,171 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       /Inconsistent L0 Authority/,
     );
 
-    // Null roster yields empty member set
+    // Null roster after seeing a signed roster fails closed (anti-rollback)
     inspect.mockResolvedValueOnce({
       root: auth.rootKeyId,
       generation: "3",
       epoch: "7",
       roster: null,
     });
-    const emptySnap = await source.readCurrent();
+    await expect(source.readCurrent()).rejects.toThrow(
+      /no active signed roster/,
+    );
+
+    // Fresh source with no prior watermark and no selfDeviceId yields empty member set
+    const freshSource = new GatewayMembershipSource({
+      getKernelClient: () =>
+        ({ trust: { inspect } }) as unknown as KernelClient,
+    });
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "0",
+      epoch: "0",
+      roster: null,
+    });
+    const emptySnap = await freshSource.readCurrent();
     expect(emptySnap.members.size).toBe(0);
     expect(emptySnap.rawRosterJws).toBe("");
+  });
+
+  it("GW-06 & GW-25: enforces host self-membership and persisted anti-rollback / same-generation divergence across restarts", async () => {
+    const dir = await makeTempDir();
+    const watermarkPath = join(dir, "gateway", "roster-watermark.json");
+    const auth = createTestRosterFixture();
+    const otherAuth = createTestRosterFixture();
+
+    const gen2Roster = auth.signRoster({
+      generation: 2,
+      epoch: 2,
+      members: ["dev-self", "dev-peer"],
+    });
+    const gen2Divergent = auth.signRoster({
+      generation: 2,
+      epoch: 2,
+      members: ["dev-self"],
+    });
+    const gen1Rollback = auth.signRoster({
+      generation: 1,
+      epoch: 2,
+      members: ["dev-self", "dev-peer"],
+    });
+    const epochRollback = auth.signRoster({
+      generation: 3,
+      epoch: 1,
+      members: ["dev-self", "dev-peer"],
+    });
+    const selfRemoved = auth.signRoster({
+      generation: 3,
+      epoch: 3,
+      members: ["dev-peer"],
+    });
+    const gen3Valid = auth.signRoster({
+      generation: 3,
+      epoch: 2,
+      members: ["dev-self", "dev-peer"],
+    });
+
+    const inspect = vi.fn();
+    const makeSource = () =>
+      new GatewayMembershipSource({
+        getKernelClient: () =>
+          ({ trust: { inspect } }) as unknown as KernelClient,
+        selfDeviceId: "dev-self",
+        watermarkPath,
+      });
+
+    // Initial boot persists watermark at (gen=2, epoch=2)
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "2",
+      epoch: "2",
+      roster: gen2Roster,
+    });
+    const s1 = makeSource();
+    const snap1 = await s1.readCurrent();
+    expect(snap1.generation).toBe(2n);
+
+    // Self-removal on refresh fails closed
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "3",
+      roster: selfRemoved,
+    });
+    await expect(s1.readCurrent()).rejects.toThrow(/not present in the active/);
+
+    // Null roster fails closed when selfDeviceId/watermark is active
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "3",
+      roster: null,
+    });
+    await expect(s1.readCurrent()).rejects.toThrow(/no active signed roster/);
+
+    // Simulated restart: fresh GatewayMembershipSource loads persisted watermark
+    const s2 = makeSource();
+    // Generation rollback rejected across restart
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "1",
+      epoch: "2",
+      roster: gen1Rollback,
+    });
+    await expect(s2.readCurrent()).rejects.toThrow(/Roster rollback detected/);
+
+    // Epoch rollback rejected across restart
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "1",
+      roster: epochRollback,
+    });
+    await expect(s2.readCurrent()).rejects.toThrow(/Roster rollback detected/);
+
+    // Same-generation digest divergence rejected across restart
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "2",
+      epoch: "2",
+      roster: gen2Divergent,
+    });
+    await expect(s2.readCurrent()).rejects.toThrow(
+      /Same-generation roster divergence/,
+    );
+
+    // Root mismatch rejected across restart
+    const otherRoster = otherAuth.signRoster({
+      generation: 3,
+      epoch: 3,
+      members: ["dev-self"],
+    });
+    inspect.mockResolvedValueOnce({
+      root: otherAuth.rootKeyId,
+      generation: "3",
+      epoch: "3",
+      roster: otherRoster,
+    });
+    await expect(s2.readCurrent()).rejects.toThrow(
+      /does not match persisted watermark root/,
+    );
+
+    // Strictly higher generation advances persisted watermark cleanly
+    inspect.mockResolvedValueOnce({
+      root: auth.rootKeyId,
+      generation: "3",
+      epoch: "2",
+      roster: gen3Valid,
+    });
+    const snap3 = await s2.readCurrent();
+    expect(snap3.generation).toBe(3n);
+
+    // Corrupt watermark file fails closed on restart
+    await writeFile(watermarkPath, "{not-valid-json", "utf8");
+    const s3 = makeSource();
+    await expect(s3.readCurrent()).rejects.toThrow(
+      /Failed to load persisted roster watermark/,
+    );
   });
 
   it("GW-27: L1HostApi enforces ctx.source='local' on host.shutdown and trust.install, allows remote trust.apply({ roster }), and fires onTrustMutated", async () => {

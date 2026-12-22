@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type {
   GatewayMembershipSnapshot,
   MembershipSource,
@@ -8,29 +10,129 @@ import { verifyRosterJws } from "#gateway";
 
 export interface GatewayMembershipSourceOptions {
   readonly getKernelClient: () => KernelClient;
+  /** Local host deviceId that MUST remain a member on every roster refresh. */
+  readonly selfDeviceId?: string;
+  /** Optional path to persist the highest observed (root, generation, epoch, rosterDigest) watermark across restarts. */
+  readonly watermarkPath?: string;
+}
+
+interface RosterWatermark {
+  readonly root: string;
+  readonly generation: bigint;
+  readonly epoch: bigint;
+  readonly rosterDigest: string;
+}
+
+interface PersistedRosterWatermark {
+  readonly root: string;
+  readonly generation: string;
+  readonly epoch: string;
+  readonly rosterDigest: string;
 }
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+function parseWatermarkJson(raw: string): RosterWatermark {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Persisted roster watermark must be a JSON object.");
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    typeof rec.root !== "string" ||
+    !rec.root ||
+    typeof rec.generation !== "string" ||
+    !/^\d+$/.test(rec.generation) ||
+    typeof rec.epoch !== "string" ||
+    !/^\d+$/.test(rec.epoch) ||
+    typeof rec.rosterDigest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(rec.rosterDigest)
+  ) {
+    throw new Error("Persisted roster watermark has invalid fields.");
+  }
+  return {
+    root: rec.root,
+    generation: BigInt(rec.generation),
+    epoch: BigInt(rec.epoch),
+    rosterDigest: rec.rosterDigest,
+  };
+}
+
 /**
  * Live L0 trust-backed membership source for the Gateway.
  *
  * Reads the current Authority from L0 `trust.inspect()`, cryptographically verifies
- * the active signed Roster JWS against `authority.root` (enforcing `epoch` & `generation`),
+ * the active signed Roster JWS against `authority.root` (enforcing `epoch`, `generation`,
+ * host self-membership, and persisted anti-rollback / anti-divergence watermarks),
  * and exposes `invalidate()` hooks wired to `L1TrustMonitor` (`trust.changed` SSE),
  * `trust.apply` / `trust.install` mutations, and watchdog recovery.
  */
 export class GatewayMembershipSource implements MembershipSource {
   private readonly getKernelClient: () => KernelClient;
+  private readonly selfDeviceId: string | undefined;
+  private readonly watermarkPath: string | undefined;
   private readonly listeners = new Set<() => void>();
+  private watermark: RosterWatermark | null = null;
+  private watermarkLoaded = false;
 
   constructor(options: GatewayMembershipSourceOptions) {
     this.getKernelClient = options.getKernelClient;
+    this.selfDeviceId = options.selfDeviceId;
+    this.watermarkPath = options.watermarkPath;
+  }
+
+  private async ensureWatermarkLoaded(): Promise<RosterWatermark | null> {
+    if (this.watermarkLoaded) {
+      return this.watermark;
+    }
+    if (!this.watermarkPath) {
+      this.watermarkLoaded = true;
+      return this.watermark;
+    }
+    try {
+      const raw = await readFile(this.watermarkPath, "utf8");
+      this.watermark = parseWatermarkJson(raw);
+      this.watermarkLoaded = true;
+      return this.watermark;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        this.watermarkLoaded = true;
+        return null;
+      }
+      throw new Error(
+        `Failed to load persisted roster watermark: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+  }
+
+  private async persistWatermark(next: RosterWatermark): Promise<void> {
+    if (!this.watermarkPath) {
+      this.watermark = next;
+      return;
+    }
+    const payload: PersistedRosterWatermark = {
+      root: next.root,
+      generation: next.generation.toString(),
+      epoch: next.epoch.toString(),
+      rosterDigest: next.rosterDigest,
+    };
+    const dir = path.dirname(this.watermarkPath);
+    await mkdir(dir, { recursive: true });
+    const tmpPath = `${this.watermarkPath}.${randomUUID()}.tmp`;
+    await writeFile(tmpPath, JSON.stringify(payload, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await rename(tmpPath, this.watermarkPath);
+    this.watermark = next;
   }
 
   async readCurrent(signal?: AbortSignal): Promise<GatewayMembershipSnapshot> {
+    const prevWatermark = await this.ensureWatermarkLoaded();
     const client = this.getKernelClient();
     const authority = await client.trust.inspect(
       signal ? { signal } : undefined,
@@ -39,6 +141,11 @@ export class GatewayMembershipSource implements MembershipSource {
     const authorityEpoch = BigInt(authority.epoch);
 
     if (!authority.roster) {
+      if (this.selfDeviceId || prevWatermark) {
+        throw new Error(
+          "L0 Authority has no active signed roster; cannot authorize Gateway membership.",
+        );
+      }
       return {
         root: authority.root,
         generation: authorityGeneration,
@@ -60,13 +167,60 @@ export class GatewayMembershipSource implements MembershipSource {
         `Inconsistent L0 Authority (generation=${authorityGeneration.toString()}, epoch=${authorityEpoch.toString()}) vs signed roster (generation=${verifiedGeneration.toString()}, epoch=${verifiedEpoch.toString()}).`,
       );
     }
+
+    const members = new Set(verified.members);
+    if (this.selfDeviceId && !members.has(this.selfDeviceId)) {
+      throw new Error(
+        `Host self deviceId "${this.selfDeviceId}" is not present in the active L0 roster.`,
+      );
+    }
+
+    const rosterDigest = sha256Hex(authority.roster);
+    if (prevWatermark) {
+      if (prevWatermark.root !== authority.root) {
+        throw new Error(
+          `L0 Authority root "${authority.root}" does not match persisted watermark root "${prevWatermark.root}".`,
+        );
+      }
+      if (
+        authorityGeneration < prevWatermark.generation ||
+        authorityEpoch < prevWatermark.epoch
+      ) {
+        throw new Error(
+          `Roster rollback detected: observed (generation=${authorityGeneration.toString()}, epoch=${authorityEpoch.toString()}) < persisted watermark (generation=${prevWatermark.generation.toString()}, epoch=${prevWatermark.epoch.toString()}).`,
+        );
+      }
+      if (
+        authorityGeneration === prevWatermark.generation &&
+        (authorityEpoch !== prevWatermark.epoch ||
+          rosterDigest !== prevWatermark.rosterDigest)
+      ) {
+        throw new Error(
+          `Same-generation roster divergence detected at generation=${authorityGeneration.toString()}.`,
+        );
+      }
+    }
+
+    const shouldAdvance =
+      !prevWatermark ||
+      authorityGeneration > prevWatermark.generation ||
+      authorityEpoch > prevWatermark.epoch;
+    if (shouldAdvance) {
+      await this.persistWatermark({
+        root: authority.root,
+        generation: authorityGeneration,
+        epoch: authorityEpoch,
+        rosterDigest,
+      });
+    }
+
     return {
       root: authority.root,
       generation: authorityGeneration,
       epoch: authorityEpoch,
-      members: new Set(verified.members),
+      members,
       rawRosterJws: authority.roster,
-      rosterDigest: sha256Hex(authority.roster),
+      rosterDigest,
     };
   }
 

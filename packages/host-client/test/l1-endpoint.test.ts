@@ -921,6 +921,39 @@ describe(
       expect(stuckChild.kill).toHaveBeenCalled();
       await worker.close();
 
+      // startupTimeoutMs applies to cold-start request, requestTimeoutMs applies once warmed up
+      const tieredWorker = new WindowsAclWorker({
+        startupTimeoutMs: 120,
+        requestTimeoutMs: 40,
+        spawnWorker: () => {
+          const c = createFakeChild();
+          let buf = "";
+          c.stdin.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            for (;;) {
+              const nl = buf.indexOf("\n");
+              if (nl === -1) break;
+              const line = buf.slice(0, nl);
+              buf = buf.slice(nl + 1);
+              const req = JSON.parse(line) as { dirPath: string };
+              if (req.dirPath === "slow-boot") {
+                setTimeout(() => {
+                  c.stdout.write(`${JSON.stringify({ ok: true })}\n`);
+                }, 60);
+              }
+            }
+          });
+          return c as unknown as ChildProcessWithoutNullStreams;
+        },
+      });
+      await expect(
+        tieredWorker.send({ op: "verify", dirPath: "slow-boot" }),
+      ).resolves.toBeUndefined();
+      await expect(
+        tieredWorker.send({ op: "verify", dirPath: "warm-hang" }),
+      ).rejects.toThrow(/timed out after 40ms/);
+      await tieredWorker.close();
+
       // mapWindowsAclError preserves all error codes
       expect(
         mapWindowsAclError("C:\\x", new Error("SYMLINK_REJECTED")).code,

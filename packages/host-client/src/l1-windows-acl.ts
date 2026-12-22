@@ -3,6 +3,7 @@ import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { L1EndpointError } from "./l1-endpoint.js";
 
+const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 10_000;
 const CLOSE_GRACE_MS = 1_000;
@@ -122,6 +123,7 @@ export type WindowsAclWorkerRequest =
 
 export interface WindowsAclWorkerOptions {
   readonly requestTimeoutMs?: number;
+  readonly startupTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly closeGraceMs?: number;
   readonly spawnWorker?: () => ChildProcessWithoutNullStreams;
@@ -177,11 +179,13 @@ function defaultSpawnAclWorker(): ChildProcessWithoutNullStreams {
 
 export class WindowsAclWorker {
   private readonly requestTimeoutMs: number;
+  private readonly startupTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly closeGraceMs: number;
   private readonly spawnWorker: () => ChildProcessWithoutNullStreams;
 
   private child: ChildProcessWithoutNullStreams | null = null;
+  private warmedUp = false;
   private stdoutBuffer = "";
   private stderrBuffer = "";
   private inFlight: PendingRequest | null = null;
@@ -192,6 +196,10 @@ export class WindowsAclWorker {
   constructor(options: WindowsAclWorkerOptions = {}) {
     this.requestTimeoutMs =
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.startupTimeoutMs =
+      options.startupTimeoutMs ??
+      options.requestTimeoutMs ??
+      DEFAULT_STARTUP_TIMEOUT_MS;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.closeGraceMs = options.closeGraceMs ?? CLOSE_GRACE_MS;
     this.spawnWorker = options.spawnWorker ?? defaultSpawnAclWorker;
@@ -240,6 +248,7 @@ export class WindowsAclWorker {
   private detachChild(): ChildProcessWithoutNullStreams | null {
     const child = this.child;
     this.child = null;
+    this.warmedUp = false;
     this.stdoutBuffer = "";
     this.stderrBuffer = "";
     if (child) {
@@ -304,13 +313,16 @@ export class WindowsAclWorker {
     const req = this.queue.shift()!;
     this.inFlight = req;
 
+    const timeoutMs = this.warmedUp
+      ? this.requestTimeoutMs
+      : this.startupTimeoutMs;
     this.requestTimer = setTimeout(() => {
       this.failWorker(
         new Error(
-          `Windows ACL worker request timed out after ${String(this.requestTimeoutMs)}ms`,
+          `Windows ACL worker request timed out after ${String(timeoutMs)}ms`,
         ),
       );
-    }, this.requestTimeoutMs);
+    }, timeoutMs);
 
     child.stdin.write(req.payload, "utf8");
   }
@@ -354,6 +366,7 @@ export class WindowsAclWorker {
       }
 
       const response = parsed as { ok: boolean; error?: unknown };
+      this.warmedUp = true;
       clearTimeout(this.requestTimer!);
       this.requestTimer = null;
       const req = this.inFlight;

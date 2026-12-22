@@ -967,4 +967,57 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
       );
     }
   });
+
+  it("reports unexpected entries with actual root, escaped names, and quarantine guidance while staying fail-closed on --fix --yes (GA-01X)", async () => {
+    state!.close();
+    state = undefined;
+
+    await writeFile(
+      join(stateDir, "state.sqlite.bak-20261218-rc-root"),
+      "sensitive-backup",
+      { mode: 0o600 },
+    );
+    await mkdir(join(stateDir, "silvermoon-state"), { recursive: true });
+    await writeFile(
+      join(stateDir, "silvermoon-state", "active.json"),
+      '{"status":"writing"}',
+      { mode: 0o600 },
+    );
+
+    const before = await snapshot();
+    const readOnlyReport = await doctorDevice(stateDir, env, options());
+    expect(readOnlyReport.ready).toBe(false);
+    const readOnlyState = readOnlyReport.checks.find((c) => c.id === "state");
+    expect(readOnlyState).toMatchObject({
+      status: "invalid",
+      repairable: false,
+    });
+    expect(readOnlyState?.message).toContain(JSON.stringify(stateDir));
+    expect(readOnlyState?.message).toContain('"silvermoon-state"');
+    expect(readOnlyState?.message).toContain(
+      '"state.sqlite.bak-20261218-rc-root"',
+    );
+    expect(readOnlyState?.message).toContain("No files were moved or deleted");
+    if (process.platform === "win32") {
+      expect(readOnlyState?.guidance).toContain("Move-Item -LiteralPath");
+      expect(readOnlyState?.guidance).toContain("-WhatIf");
+    }
+    expect(await snapshot()).toEqual(before);
+
+    // Even with --fix --yes, unexpected entries must NEVER be auto-moved or deleted.
+    const fixReport = await doctorDevice(stateDir, env, {
+      fix: true,
+      yes: true,
+      tty: false,
+      confirm,
+    });
+    expect(fixReport.ready).toBe(false);
+    expect(fixReport.checks.find((c) => c.id === "state")).toMatchObject({
+      status: "invalid",
+      repairable: false,
+    });
+    expect(fixReport.repairs).toEqual([]);
+    expect(await snapshot()).toEqual(before);
+    expect(confirm).not.toHaveBeenCalled();
+  });
 });

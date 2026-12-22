@@ -5,8 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   admitStateStorageRoot,
   clearVerifiedStateStorageCache,
+  diagnoseStateStorageForDoctor,
+  formatPosixMode,
   prepareStateStorage,
   openStateStorage,
+  tightenStateStoragePermissions,
   verifyStateStorage,
   verifyStateStorageForDoctor,
 } from "../src/state-storage.js";
@@ -921,5 +924,163 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     put(db, false, 0o600, empty);
     put(`${db}-wal`, false, 0o600, wal);
     expect(prepareStateStorage(root)).toBe(db);
+  });
+
+  it("diagnoses and tightens marker-gated POSIX legacy state permissions without touching unrelated files (GA-01X)", () => {
+    managed();
+    const diagPath = join(root, "console-diagnostics.sqlite");
+    const hubsPath = join(root, "hub-swarms.json");
+    const cacheDir = join(root, "hub-cache");
+    put(diagPath, false, 0o644, Buffer.from("diag"));
+    put(hubsPath, false, 0o664, Buffer.from("{}"));
+    put(cacheDir, true, 0o775);
+    disk.entries.get(diagPath)!.dev = 10;
+    disk.entries.get(diagPath)!.ino = 101;
+    disk.entries.get(hubsPath)!.dev = 10;
+    disk.entries.get(hubsPath)!.ino = 102;
+    disk.entries.get(cacheDir)!.dev = 10;
+    disk.entries.get(cacheDir)!.ino = 103;
+
+    const diag = diagnoseStateStorageForDoctor(root);
+    expect(diag.kind).toBe("posix-permissions");
+    if (diag.kind !== "posix-permissions") return;
+    expect(diag.marked).toBe(true);
+    expect(
+      diag.items.map((item) => [
+        item.name,
+        formatPosixMode(item.currentMode),
+        formatPosixMode(item.targetMode),
+      ]),
+    ).toEqual([
+      ["console-diagnostics.sqlite", "0644", "0600"],
+      ["hub-cache", "0775", "0700"],
+      ["hub-swarms.json", "0664", "0600"],
+    ]);
+    // Read-only diagnosis must not mutate modes.
+    expect(disk.entries.get(diagPath)!.mode).toBe(0o644);
+    expect(disk.entries.get(hubsPath)!.mode).toBe(0o664);
+    expect(disk.entries.get(cacheDir)!.mode).toBe(0o775);
+
+    const results = tightenStateStoragePermissions(root, diag.items);
+    expect(results.map((r) => [r.item.name, r.status])).toEqual([
+      ["console-diagnostics.sqlite", "completed"],
+      ["hub-cache", "completed"],
+      ["hub-swarms.json", "completed"],
+    ]);
+    expect(disk.entries.get(diagPath)!.mode).toBe(0o600);
+    expect(disk.entries.get(hubsPath)!.mode).toBe(0o600);
+    expect(disk.entries.get(cacheDir)!.mode).toBe(0o700);
+    expect(disk.entries.get(db)!.mode).toBe(0o600);
+    expect(disk.handles.size).toBe(0);
+
+    // Second run is an idempotent no-op.
+    expect(diagnoseStateStorageForDoctor(root)).toEqual({
+      kind: "ok",
+      storageKind: "marked",
+    });
+    expect(
+      tightenStateStoragePermissions(root, diag.items).every(
+        (r) => r.status === "skipped",
+      ),
+    ).toBe(true);
+  });
+
+  it("aborts POSIX permission tightening on concurrent inode replacement or fchmod failure and rejects unsafe/unmarked roots (GA-01X)", () => {
+    managed();
+    const hubsPath = join(root, "hub-swarms.json");
+    put(hubsPath, false, 0o664, Buffer.from("{}"));
+    disk.entries.get(hubsPath)!.dev = 10;
+    disk.entries.get(hubsPath)!.ino = 201;
+
+    const diag = diagnoseStateStorageForDoctor(root);
+    expect(diag.kind).toBe("posix-permissions");
+    if (diag.kind !== "posix-permissions") return;
+
+    // Simulate concurrent replacement (inode changed) -> must abort without chmod.
+    disk.entries.get(hubsPath)!.ino = 202;
+    const replaced = tightenStateStoragePermissions(root, diag.items);
+    expect(replaced[0]?.status).toBe("failed");
+    expect(replaced[0]?.error).toContain("identity changed concurrently");
+    expect(disk.entries.get(hubsPath)!.mode).toBe(0o664);
+
+    // Partial/failed fchmodSync -> reports failed and is safe to retry.
+    const freshDiag = diagnoseStateStorageForDoctor(root);
+    expect(freshDiag.kind).toBe("posix-permissions");
+    if (freshDiag.kind !== "posix-permissions") return;
+    disk.chmodFails = true;
+    const failed = tightenStateStoragePermissions(root, freshDiag.items);
+    expect(failed[0]?.status).toBe("failed");
+    expect(disk.entries.get(hubsPath)!.mode).toBe(0o664);
+    disk.chmodFails = false;
+    const retried = tightenStateStoragePermissions(root, freshDiag.items);
+    expect(retried[0]?.status).toBe("completed");
+    expect(disk.entries.get(hubsPath)!.mode).toBe(0o600);
+
+    // Unmarked root with loose permissions is diagnosed read-only with marked:false and refused by tighten.
+    disk.entries.delete(join(root, ".ipab-state-v1"));
+    disk.entries.get(hubsPath)!.mode = 0o664;
+    const unmarked = diagnoseStateStorageForDoctor(root);
+    expect(unmarked.kind).toBe("posix-permissions");
+    if (unmarked.kind === "posix-permissions") {
+      expect(unmarked.marked).toBe(false);
+      expect(() =>
+        tightenStateStoragePermissions(root, unmarked.items),
+      ).toThrow(/account-only|marker/i);
+      expect(disk.entries.get(hubsPath)!.mode).toBe(0o664);
+    }
+
+    // Special mode bits, owner-bit expansion (0444), hardlink, wrong UID, and unexpected entries are rejected.
+    put(join(root, ".ipab-state-v1"), false, 0o600);
+    disk.entries.get(hubsPath)!.mode = 0o2644;
+    expect(diagnoseStateStorageForDoctor(root).kind).toBe("unsafe");
+
+    disk.entries.get(hubsPath)!.mode = 0o444;
+    expect(diagnoseStateStorageForDoctor(root).kind).toBe("unsafe");
+
+    disk.entries.get(hubsPath)!.mode = 0o664;
+    disk.entries.get(hubsPath)!.nlink = 2;
+    expect(diagnoseStateStorageForDoctor(root).kind).toBe("unsafe");
+
+    disk.entries.get(hubsPath)!.nlink = 1;
+    disk.entries.get(hubsPath)!.uid = 999;
+    expect(diagnoseStateStorageForDoctor(root).kind).toBe("unsafe");
+
+    disk.entries.get(hubsPath)!.uid = 1;
+    put(join(root, "state.sqlite.bak-20261218"), false, 0o600);
+    const unexpectedDiag = diagnoseStateStorageForDoctor(root);
+    expect(unexpectedDiag.kind).toBe("unexpected-entries");
+  });
+
+  it("produces actionable Windows quarantine guidance for unexpected entries while staying fail-closed (GA-01X)", async () => {
+    disk.platform = "win32";
+    const winRoot = "C:\\Users\\tester\\AppData\\Local\\ipab";
+    put(winRoot, true, 0o700);
+    put(`${winRoot}\\.ipab-state-v1`, false, 0o600);
+    put(`${winRoot}\\state.sqlite`, false, 0o600);
+    put(`${winRoot}\\state.sqlite.bak-20261218-rc-root`, false, 0o600);
+    put(`${winRoot}\\silvermoon-state`, true, 0o700);
+
+    const diag = diagnoseStateStorageForDoctor(winRoot, {
+      USERPROFILE: "C:\\Users\\tester",
+      LOCALAPPDATA: "C:\\Users\\tester\\AppData\\Local",
+    });
+    expect(diag.kind).toBe("unexpected-entries");
+    if (diag.kind !== "unexpected-entries") return;
+    expect(diag.entries).toEqual([
+      "silvermoon-state",
+      "state.sqlite.bak-20261218-rc-root",
+    ]);
+    expect(diag.message).toContain(JSON.stringify(winRoot));
+    expect(diag.message).toContain('"silvermoon-state"');
+    expect(diag.message).toContain('"state.sqlite.bak-20261218-rc-root"');
+    expect(diag.guidance).toContain("Move-Item -LiteralPath");
+    expect(diag.guidance).toContain("-WhatIf");
+
+    await expect(
+      admitStateStorageRoot(winRoot, {
+        USERPROFILE: "C:\\Users\\tester",
+        LOCALAPPDATA: "C:\\Users\\tester\\AppData\\Local",
+      }),
+    ).rejects.toThrow(/Unexpected entry.*No files were moved or deleted/i);
   });
 });

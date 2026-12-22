@@ -70,8 +70,52 @@ export function classifyStateRootEntryName(name: string): StateRootEntryKind {
   return "unexpected";
 }
 
-function unexpectedEntryReason(name: string): string {
-  return `Unexpected entry ${JSON.stringify(name)} in the state directory. Move backups or unrelated entries outside this directory; keep state.sqlite and the IPAB runtime directories in place. No files were moved or deleted.`;
+function psSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+export function formatPosixMode(mode: number): string {
+  return `0${(mode & 0o7777).toString(8).padStart(3, "0")}`;
+}
+
+export function formatUnexpectedEntriesDiagnostic(
+  directory: string,
+  names: readonly string[],
+  isWindows = windows(),
+): { readonly message: string; readonly guidance: string } {
+  const escaped = names.map((name) => JSON.stringify(name));
+  const message =
+    escaped.length === 1
+      ? `Unexpected entry ${escaped[0]} in state directory ${JSON.stringify(directory)}. No files were moved or deleted.`
+      : `Unexpected entries (${escaped.join(", ")}) in state directory ${JSON.stringify(directory)}. No files were moved or deleted.`;
+  const baseGuidance =
+    "Move backups or unrelated entries outside this directory after confirming provenance. Stop IPAB processes and any external writers first (if another tool writes into this directory, change its output directory first). Keep state.sqlite, its SQLite sidecars (-wal, -shm, -journal), .ipab-state-v1, console-diagnostics.sqlite, hub-swarms.json, and the IPAB runtime directories (runtime, logs, swarm-daemon, hub, hub-cache) in place. Move each unexpected item individually (no wildcards, no overwrite) to a verified same-volume, account-only directory outside the state root, keep a source-to-quarantine record, and re-run ipab doctor.";
+  const first = names[0];
+  const safeExampleName =
+    first !== undefined &&
+    ![...first].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127;
+    })
+      ? first
+      : undefined;
+  if (!isWindows || !safeExampleName) {
+    return { message, guidance: baseGuidance };
+  }
+  const quarantineDir = join(dirname(directory), "ipab-quarantine");
+  const src = psSingleQuote(join(directory, safeExampleName));
+  const dst = psSingleQuote(join(quarantineDir, safeExampleName));
+  return {
+    message,
+    guidance:
+      `${baseGuidance} Preview moving one confirmed item in PowerShell (verify non-reparse-point, missing destination, and post-move ACL; remove -WhatIf only after confirming): ` +
+      `Move-Item -LiteralPath ${src} -Destination ${dst} -WhatIf`,
+  };
+}
+
+function unexpectedEntryReason(directory: string, name: string): string {
+  const diag = formatUnexpectedEntriesDiagnostic(directory, [name]);
+  return `${diag.message} ${diag.guidance}`;
 }
 
 function sleepSyncMs(ms: number): void {
@@ -98,18 +142,18 @@ function scanStateRootLayoutOnce(directory: string): string | undefined {
       const name = entry.name;
       const kind = classifyStateRootEntryName(name);
       if (kind === "unexpected") {
-        unsafe(unexpectedEntryReason(name));
+        unsafe(unexpectedEntryReason(directory, name));
       }
       seen++;
       if (kind === "transient-hub-write") {
         transientCount++;
         firstTransient ??= name;
         if (transientCount > MAX_TRANSIENT_HUB_ENTRIES) {
-          unsafe(unexpectedEntryReason(name));
+          unsafe(unexpectedEntryReason(directory, name));
         }
       }
       if (seen > MAX_STATE_ROOT_SCAN_ENTRIES) {
-        unsafe(unexpectedEntryReason(name));
+        unsafe(unexpectedEntryReason(directory, name));
       }
     }
   } finally {
@@ -135,7 +179,7 @@ function verifyStateRootLayoutSync(
     const transient = scanStateRootLayoutOnce(directory);
     if (transient === undefined) return;
     if (attempt >= delays.length) {
-      unsafe(unexpectedEntryReason(transient));
+      unsafe(unexpectedEntryReason(directory, transient));
     }
     sleep(delays[attempt]!);
   }
@@ -159,7 +203,7 @@ export async function admitStateStorageRoot(
       const transient = scanStateRootLayoutOnce(resolved);
       if (transient === undefined) return;
       if (attempt >= delays.length) {
-        unsafe(unexpectedEntryReason(transient));
+        unsafe(unexpectedEntryReason(resolved, transient));
       }
       await sleep(delays[attempt]!);
     }
@@ -623,7 +667,7 @@ function access(
   for (const name of root ? readdirSync(directory) : []) {
     const kind = classifyStateRootEntryName(name);
     if (kind !== "directory" && kind !== "file") {
-      unsafe(unexpectedEntryReason(name));
+      unsafe(unexpectedEntryReason(directory, name));
     }
     const dir = kind === "directory";
     const info = lstatSync(join(directory, name), { throwIfNoEntry: false });
@@ -866,6 +910,399 @@ export function verifyStateStorageForDoctor(
       throw cause;
     unsafe();
   }
+}
+
+export interface PosixPermissionTightenItem {
+  readonly name: string;
+  readonly path: string;
+  readonly directory: boolean;
+  readonly currentMode: number;
+  readonly targetMode: number;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+export interface PosixPermissionTightenResult {
+  readonly item: PosixPermissionTightenItem;
+  readonly status: "completed" | "failed" | "skipped";
+  readonly error?: string;
+}
+
+export type StateStorageDiagnosis =
+  | {
+      readonly kind: "ok";
+      readonly storageKind: DoctorStateStorageKind;
+    }
+  | {
+      readonly kind: "unexpected-entries";
+      readonly root: string;
+      readonly entries: readonly string[];
+      readonly truncated: boolean;
+      readonly message: string;
+      readonly guidance: string;
+    }
+  | {
+      readonly kind: "posix-permissions";
+      readonly root: string;
+      readonly marked: boolean;
+      readonly items: readonly PosixPermissionTightenItem[];
+      readonly message: string;
+      readonly guidance: string;
+    }
+  | {
+      readonly kind: "unsafe";
+      readonly root: string;
+      readonly reason: string;
+    };
+
+const MAX_DIAGNOSTIC_UNEXPECTED_ENTRIES = 64;
+
+export function diagnoseStateStorageForDoctor(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): StateStorageDiagnosis {
+  const resolved = resolve(directory);
+  try {
+    checkLocation(resolved, env);
+  } catch {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason:
+        "State storage location is invalid, reserved, or below an unsafe ancestor directory.",
+    };
+  }
+  const root = lstatSync(resolved, { throwIfNoEntry: false });
+  if (!root) {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason: "Local state directory is missing.",
+    };
+  }
+  if (!root.isDirectory()) {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason: "State storage root is not a regular directory.",
+    };
+  }
+  if (!windows() && root.uid !== process.geteuid?.()) {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason: "State storage root is not owned by the current user.",
+    };
+  }
+
+  let rawNames: string[];
+  try {
+    rawNames = readdirSync(resolved).sort();
+  } catch {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason: "State storage root could not be read.",
+    };
+  }
+
+  const unexpected: string[] = [];
+  let truncated = false;
+  const entries: Entry[] = [];
+  for (const name of rawNames) {
+    const kind = classifyStateRootEntryName(name);
+    if (kind !== "directory" && kind !== "file") {
+      if (unexpected.length < MAX_DIAGNOSTIC_UNEXPECTED_ENTRIES) {
+        unexpected.push(name);
+      } else {
+        truncated = true;
+      }
+      continue;
+    }
+    const dir = kind === "directory";
+    const info = lstatSync(join(resolved, name), { throwIfNoEntry: false });
+    if (!info) {
+      if (
+        name.startsWith(`${database}-`) ||
+        name.startsWith(`${diagnosticsDatabase}-`)
+      )
+        continue;
+      return {
+        kind: "unsafe",
+        root: resolved,
+        reason: `State storage entry ${JSON.stringify(name)} disappeared during inspection.`,
+      };
+    }
+    entries.push({ name, directory: dir, info });
+  }
+
+  if (unexpected.length > 0) {
+    const diag = formatUnexpectedEntriesDiagnostic(resolved, unexpected);
+    return {
+      kind: "unexpected-entries",
+      root: resolved,
+      entries: unexpected,
+      truncated,
+      message: truncated
+        ? `${diag.message} (Additional unexpected entries were omitted.)`
+        : diag.message,
+      guidance: diag.guidance,
+    };
+  }
+
+  for (const entry of entries) {
+    if (entry.directory) {
+      if (!entry.info.isDirectory()) {
+        return {
+          kind: "unsafe",
+          root: resolved,
+          reason: `State storage entry ${JSON.stringify(entry.name)} must be a regular directory (symlinks and non-directories are rejected).`,
+        };
+      }
+    } else if (!entry.info.isFile() || entry.info.nlink !== 1) {
+      return {
+        kind: "unsafe",
+        root: resolved,
+        reason: `State storage entry ${JSON.stringify(entry.name)} must be a single-link regular file (symlinks and hard links are rejected).`,
+      };
+    }
+    if (!windows() && entry.info.uid !== process.geteuid?.()) {
+      return {
+        kind: "unsafe",
+        root: resolved,
+        reason: `State storage entry ${JSON.stringify(entry.name)} is not owned by the current user.`,
+      };
+    }
+  }
+
+  const markerInfo = lstatSync(join(resolved, marker), {
+    throwIfNoEntry: false,
+  });
+  if (markerInfo) {
+    if (
+      !markerInfo.isFile() ||
+      markerInfo.nlink !== 1 ||
+      (!windows() && markerInfo.uid !== process.geteuid?.()) ||
+      markerInfo.size !== 0
+    ) {
+      return {
+        kind: "unsafe",
+        root: resolved,
+        reason: `State storage marker ${marker} is invalid or unprotected.`,
+      };
+    }
+    if (!entries.some((e) => e.name === marker)) {
+      entries.push({ name: marker, directory: false, info: markerInfo });
+    }
+  }
+  const marked = !!markerInfo;
+  const hasDb = entries.some((e) => e.name === database);
+  if (!hasDb) {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason: `State storage database ${database} is missing.`,
+    };
+  }
+
+  if (windows()) {
+    try {
+      windowsStateAccess(
+        resolved,
+        entries.map((e) => e.name),
+        "verify",
+        marked,
+        undefined,
+        STATE_STORAGE_DIRECTORIES,
+      );
+      return {
+        kind: "ok",
+        storageKind: marked ? "marked" : "unmarked-candidate",
+      };
+    } catch {
+      return {
+        kind: "unsafe",
+        root: resolved,
+        reason: "State storage Windows ACLs or ownership are not account-only.",
+      };
+    }
+  }
+
+  const tightenable: PosixPermissionTightenItem[] = [];
+  const nonTightenable: string[] = [];
+  for (const entry of [{ name: "", directory: true, info: root }, ...entries]) {
+    const expectedMode = entry.directory ? 0o700 : 0o600;
+    const actualMode = entry.info.mode & 0o7777;
+    if (actualMode === expectedMode) continue;
+    const label =
+      entry.name === ""
+        ? resolved
+        : `${entry.name}${entry.directory ? "/" : ""}`;
+    if ((actualMode & 0o7000) !== 0) {
+      nonTightenable.push(
+        `${label} (${formatPosixMode(actualMode)}, special mode bits present)`,
+      );
+    } else if ((actualMode & 0o0700) !== expectedMode) {
+      nonTightenable.push(
+        `${label} (${formatPosixMode(actualMode)}, owner bits differ from ${formatPosixMode(expectedMode)})`,
+      );
+    } else {
+      tightenable.push({
+        name: entry.name,
+        path: entry.name === "" ? resolved : join(resolved, entry.name),
+        directory: entry.directory,
+        currentMode: actualMode,
+        targetMode: expectedMode,
+        dev: entry.info.dev,
+        ino: entry.info.ino,
+      });
+    }
+  }
+
+  if (nonTightenable.length > 0) {
+    return {
+      kind: "unsafe",
+      root: resolved,
+      reason: `State storage has non-tightenable POSIX permissions in ${JSON.stringify(resolved)}: ${nonTightenable.join(", ")}.`,
+    };
+  }
+  if (tightenable.length > 0) {
+    const summary = tightenable
+      .map(
+        (item) =>
+          `${item.name === "" ? resolved : `${item.name}${item.directory ? "/" : ""}`} (${formatPosixMode(item.currentMode)} -> ${formatPosixMode(item.targetMode)})`,
+      )
+      .join(", ");
+    return {
+      kind: "posix-permissions",
+      root: resolved,
+      marked,
+      items: tightenable,
+      message: marked
+        ? `State storage has overly permissive POSIX permissions in ${JSON.stringify(resolved)}: ${summary}. Tightening permissions does not undo prior exposure.`
+        : `Unmarked state storage has overly permissive POSIX permissions in ${JSON.stringify(resolved)}: ${summary}. Automatic permission tightening requires a verified ${marker} marker.`,
+      guidance: marked
+        ? "Run ipab doctor --fix to tighten these permissions after explicit confirmation. Tightening does not undo prior exposure."
+        : "Back up and inspect the unmarked state directory before manually tightening permissions; no permissions or data were changed.",
+    };
+  }
+  return {
+    kind: "ok",
+    storageKind: marked ? "marked" : "unmarked-candidate",
+  };
+}
+
+export function tightenStateStoragePermissions(
+  directory: string,
+  plan: readonly PosixPermissionTightenItem[],
+  env: NodeJS.ProcessEnv = process.env,
+): PosixPermissionTightenResult[] {
+  if (windows()) {
+    unsafe("POSIX permission tightening is not supported on Windows.");
+  }
+  const resolved = resolve(directory);
+  const initial = diagnoseStateStorageForDoctor(resolved, env);
+  if (initial.kind === "ok") {
+    return plan.map((item) => ({ item, status: "skipped" }));
+  }
+  if (initial.kind !== "posix-permissions" || !initial.marked) {
+    unsafe(initial.kind === "unsafe" ? initial.reason : initial.message);
+  }
+
+  const ordered = [
+    ...plan.filter((item) => item.name === ""),
+    ...plan.filter((item) => item.name !== ""),
+  ];
+  const results: PosixPermissionTightenResult[] = [];
+  let abortedReason: string | undefined;
+
+  for (const item of ordered) {
+    if (abortedReason !== undefined) {
+      results.push({ item, status: "failed", error: abortedReason });
+      continue;
+    }
+    const expectedPath =
+      item.name === "" ? resolved : join(resolved, item.name);
+    const expectedMode = item.directory ? 0o700 : 0o600;
+    const expectedKind =
+      item.name === "" ? "directory" : classifyStateRootEntryName(item.name);
+    if (
+      item.path !== expectedPath ||
+      item.targetMode !== expectedMode ||
+      (item.directory ? expectedKind !== "directory" : expectedKind !== "file")
+    ) {
+      results.push({
+        item,
+        status: "failed",
+        error: "Permission repair item is outside the verified allowlist.",
+      });
+      continue;
+    }
+
+    let fd: number | undefined;
+    try {
+      fd = openChecked(expectedPath, item.directory);
+      const before = fstatSync(fd);
+      if (before.dev !== item.dev || before.ino !== item.ino) {
+        results.push({
+          item,
+          status: "failed",
+          error:
+            "Target identity changed concurrently before tightening; aborted without chmod.",
+        });
+        continue;
+      }
+      const actualMode = before.mode & 0o7777;
+      if (actualMode === expectedMode) {
+        results.push({ item, status: "skipped" });
+        continue;
+      }
+      if (
+        (actualMode & 0o7000) !== 0 ||
+        (actualMode & 0o0700) !== expectedMode
+      ) {
+        results.push({
+          item,
+          status: "failed",
+          error: `Mode ${formatPosixMode(actualMode)} is no longer eligible for safe tightening.`,
+        });
+        continue;
+      }
+      fchmodSync(fd, expectedMode);
+      const after = fstatSync(fd);
+      if ((after.mode & 0o7777) !== expectedMode) {
+        results.push({
+          item,
+          status: "failed",
+          error: `Mode did not persist as ${formatPosixMode(expectedMode)} after fchmod.`,
+        });
+        continue;
+      }
+      results.push({ item, status: "completed" });
+    } catch (cause) {
+      results.push({
+        item,
+        status: "failed",
+        error: cause instanceof Error ? cause.message : String(cause),
+      });
+      continue;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+
+    if (item.name === "") {
+      // Children could have changed while the root directory was writable.
+      const recheck = diagnoseStateStorageForDoctor(resolved, env);
+      if (
+        recheck.kind !== "ok" &&
+        (recheck.kind !== "posix-permissions" || !recheck.marked)
+      ) {
+        abortedReason =
+          "State directory layout changed while tightening root permissions; aborted remaining items.";
+      }
+    }
+  }
+  return results;
 }
 
 export function verifyStateLocation(

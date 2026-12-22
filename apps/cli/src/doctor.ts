@@ -41,16 +41,20 @@ import {
 } from "./swarm.js";
 import {
   DEFAULT_SWARM_APP_PATH,
-  parseSwarmRootState,
+  parseLocalSwarmRootState,
   resolveSwarmRootPaths,
 } from "./swarm-meta.js";
 import { bytes } from "./space.js";
 import { applyUnixfsMutations } from "./unixfs-tree.js";
 import {
+  diagnoseStateStorageForDoctor,
+  formatPosixMode,
   prepareStateStorage,
+  tightenStateStoragePermissions,
   verifyStateLocation,
   verifyStateStorage,
   verifyStateStorageForDoctor,
+  type PosixPermissionTightenItem,
 } from "./state-storage.js";
 import {
   MAX_SQLITE_SNAPSHOT_BYTES,
@@ -522,7 +526,9 @@ async function inspectLocalSwarmConsoleApp(
           ),
         ),
       );
-      const paths = resolveSwarmRootPaths(parseSwarmRootState(rawEntry));
+      const paths = resolveSwarmRootPaths(
+        parseLocalSwarmRootState(rootBundle.schemaKey, rawEntry),
+      );
       if (paths.appPath) appPath = paths.appPath;
     } catch {
       signal?.throwIfAborted();
@@ -852,6 +858,11 @@ async function repairLocalSwarm(
 
 type DoctorInspectPurpose = "read-only" | "fix";
 
+interface DoctorInspection {
+  readonly report: DoctorReport;
+  readonly posixPermissionPlan: readonly PosixPermissionTightenItem[];
+}
+
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -860,9 +871,10 @@ async function inspect(
     "signal" | "diagnostic" | "skillsPort" | "fetch"
   >,
   purpose: DoctorInspectPurpose,
-): Promise<DoctorReport> {
+): Promise<DoctorInspection> {
   const checks: DoctorCheck[] = [];
   const report: DoctorReport = { ready: false, checks, repairs: [] };
+  let posixPermissionPlan: readonly PosixPermissionTightenItem[] = [];
   let registry: Awaited<ReturnType<typeof stateSnapshot>>["swarms"] | undefined;
   let localSwarm:
     Awaited<ReturnType<typeof stateSnapshot>>["localSwarm"] | undefined;
@@ -940,21 +952,136 @@ async function inspect(
     }
   } catch (cause) {
     options.signal?.throwIfAborted();
-    const isBusy =
-      cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY";
-    const isInvalidWal =
-      cause instanceof HostError && cause.code === "INVALID_SQLITE_WAL";
-    checks.push(
-      check(
-        "state",
-        isBusy ? "blocked" : "invalid",
-        isBusy || isInvalidWal
-          ? cause.message
-          : "Local state or configuration is invalid or unprotected.",
-        false,
-        "Back up and inspect the existing state/configuration; no permissions or data were changed.",
-      ),
-    );
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE") {
+      const diagnosis = diagnoseStateStorageForDoctor(stateDir, env);
+      if (diagnosis.kind === "unexpected-entries") {
+        checks.push(
+          check(
+            "state",
+            "invalid",
+            diagnosis.message,
+            false,
+            diagnosis.guidance,
+          ),
+        );
+      } else if (diagnosis.kind === "posix-permissions") {
+        if (!diagnosis.marked) {
+          checks.push(
+            check(
+              "state",
+              "invalid",
+              diagnosis.message,
+              false,
+              diagnosis.guidance,
+            ),
+          );
+        } else {
+          // Verify database health read-only before offering POSIX permission tightening.
+          const file = join(stateDir, "state.sqlite");
+          try {
+            if (
+              (await present(`${file}-journal`)) &&
+              (await lstat(`${file}-journal`)).size > 0
+            ) {
+              checks.push(
+                check(
+                  "state",
+                  "blocked",
+                  "State has a nonempty rollback journal; permissions cannot be safely tightened while a rollback transaction is pending.",
+                  false,
+                  "Preserve the sidecars and recover the database through normal SQLite operations before retrying.",
+                ),
+              );
+            } else {
+              const mainSize = (await lstat(file)).size;
+              const walSize = (await present(`${file}-wal`))
+                ? (await lstat(`${file}-wal`)).size
+                : 0;
+              if (mainSize > 0 || walSize > 0) {
+                const snapshot = await stateSnapshot(file, options.signal);
+                const raw = Object.fromEntries(
+                  snapshot.config.map((row) => {
+                    if (
+                      typeof row.key !== "string" ||
+                      typeof row.value !== "string"
+                    )
+                      throw new Error("Invalid configuration.");
+                    return [row.key, JSON.parse(row.value) as unknown];
+                  }),
+                );
+                user = validateUserConfig(raw);
+              }
+              effectiveConfig(user, { json: false, stateDir }, env);
+              posixPermissionPlan = diagnosis.items;
+              checks.push(
+                check(
+                  "state",
+                  "invalid",
+                  diagnosis.message,
+                  true,
+                  diagnosis.guidance,
+                ),
+              );
+            }
+          } catch (dbCause) {
+            options.signal?.throwIfAborted();
+            const dbBusy =
+              dbCause instanceof HostError &&
+              dbCause.code === "STATE_SNAPSHOT_BUSY";
+            const dbInvalidWal =
+              dbCause instanceof HostError &&
+              dbCause.code === "INVALID_SQLITE_WAL";
+            checks.push(
+              check(
+                "state",
+                dbBusy ? "blocked" : "invalid",
+                dbBusy || dbInvalidWal
+                  ? dbCause.message
+                  : `State database or configuration is invalid; refusing automatic permission tightening. ${diagnosis.message}`,
+                false,
+                "Back up and inspect the existing state/configuration; no permissions or data were changed.",
+              ),
+            );
+          }
+        }
+      } else if (diagnosis.kind === "unsafe") {
+        checks.push(
+          check(
+            "state",
+            "invalid",
+            diagnosis.reason,
+            false,
+            "Back up and inspect the existing state/configuration; no permissions or data were changed.",
+          ),
+        );
+      } else {
+        checks.push(
+          check(
+            "state",
+            "invalid",
+            "Local state or configuration is invalid or unprotected.",
+            false,
+            "Back up and inspect the existing state/configuration; no permissions or data were changed.",
+          ),
+        );
+      }
+    } else {
+      const isBusy =
+        cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY";
+      const isInvalidWal =
+        cause instanceof HostError && cause.code === "INVALID_SQLITE_WAL";
+      checks.push(
+        check(
+          "state",
+          isBusy ? "blocked" : "invalid",
+          isBusy || isInvalidWal
+            ? cause.message
+            : "Local state or configuration is invalid or unprotected.",
+          false,
+          "Back up and inspect the existing state/configuration; no permissions or data were changed.",
+        ),
+      );
+    }
   }
   const home = resolve(env.HOME ?? env.USERPROFILE ?? homedir());
   const parent = join(home, ".ipab"),
@@ -1519,7 +1646,7 @@ async function inspect(
   }
   report.ready = ready(report);
   options.signal?.throwIfAborted();
-  return report;
+  return { report, posixPermissionPlan };
 }
 function formatSkillRepairAction(detail: string): string {
   const trimmed = detail.trim().replace(/\.+$/, "");
@@ -1528,6 +1655,9 @@ function formatSkillRepairAction(detail: string): string {
     ? `Install/update bundled IPAB Skill: ${stripped}`
     : "Install/update bundled IPAB Skill";
 }
+function formatPosixPermissionAction(item: PosixPermissionTightenItem): string {
+  return `Tighten POSIX permissions on ${item.path}${item.directory ? "/" : ""} (${formatPosixMode(item.currentMode)} -> ${formatPosixMode(item.targetMode)})`;
+}
 export async function doctorDevice(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -1535,9 +1665,99 @@ export async function doctorDevice(
 ): Promise<DoctorReport> {
   options.signal?.throwIfAborted();
   const purpose: DoctorInspectPurpose = options.fix ? "fix" : "read-only";
-  let report = await inspect(stateDir, env, options, purpose);
+  let inspection = await inspect(stateDir, env, options, purpose);
+  let report = inspection.report;
   if (!options.fix) return report;
   const state = report.checks.find((item) => item.id === "state")!;
+
+  if (
+    state.status === "invalid" &&
+    state.repairable &&
+    inspection.posixPermissionPlan.length > 0
+  ) {
+    const plan = inspection.posixPermissionPlan;
+    const plannedActions = plan.map((item) => ({
+      item,
+      id: "state",
+      action: formatPosixPermissionAction(item),
+    }));
+    for (const entry of plannedActions) {
+      options.diagnostic?.(`Planned repair: ${entry.action}.`);
+    }
+    options.diagnostic?.(
+      "Note: tightening permissions does not undo prior exposure.",
+    );
+    if (
+      !options.yes &&
+      (!options.tty ||
+        !(await authorize(options, [
+          ...plannedActions.map((entry) => entry.action),
+          "Note: tightening permissions does not undo prior exposure.",
+        ])))
+    ) {
+      options.diagnostic?.(
+        "Repairs were not authorized; use ipab doctor --fix --yes outside an interactive terminal.",
+      );
+      report.repairs = plannedActions.map(({ id, action }) => ({
+        id,
+        action,
+        status: "skipped" as const,
+      }));
+      report.ready = false;
+      return report;
+    }
+
+    const repairs: DoctorReport["repairs"] = [];
+    options.signal?.throwIfAborted();
+    try {
+      const current = await inspect(stateDir, env, options, "fix");
+      const currentState = current.report.checks.find(
+        (entry) => entry.id === "state",
+      )!;
+      if (currentState.status === "ok") {
+        for (const { id, action } of plannedActions) {
+          repairs.push({ id, action, status: "skipped" });
+        }
+      } else if (
+        !currentState.repairable ||
+        current.posixPermissionPlan.length === 0
+      ) {
+        for (const { id, action } of plannedActions) {
+          options.diagnostic?.(
+            `Repair failed: ${action}. State storage is no longer eligible for safe permission tightening.`,
+          );
+          repairs.push({ id, action, status: "failed" });
+        }
+      } else {
+        const results = tightenStateStoragePermissions(stateDir, plan, env);
+        for (const result of results) {
+          const action = formatPosixPermissionAction(result.item);
+          if (result.status === "failed") {
+            options.diagnostic?.(
+              `Repair failed: ${action}. ${result.error ?? "Permission tightening failed."} Existing data was not replaced; inspect the state directory and retry.`,
+            );
+          }
+          repairs.push({ id: "state", action, status: result.status });
+        }
+      }
+    } catch (cause) {
+      options.signal?.throwIfAborted();
+      const detail = message(cause);
+      for (const { id, action } of plannedActions) {
+        options.diagnostic?.(
+          `Repair failed: ${action}. ${detail} Existing data was not replaced; inspect the state directory and retry.`,
+        );
+        repairs.push({ id, action, status: "failed" });
+      }
+    }
+    inspection = await inspect(stateDir, env, options, "fix");
+    report = inspection.report;
+    report.repairs = repairs;
+    report.ready = ready(report);
+    options.signal?.throwIfAborted();
+    return report;
+  }
+
   const actions = report.checks
     .filter((item) => item.repairable)
     .filter(
@@ -1582,7 +1802,7 @@ export async function doctorDevice(
     try {
       // Inspect again immediately before each action; concurrent actors may
       // have filled a missing resource or made its path unsafe.
-      const current = await inspect(stateDir, env, options, "fix");
+      const current = (await inspect(stateDir, env, options, "fix")).report;
       const item = current.checks.find((entry) => entry.id === action.id)!;
       if (item.status === "ok") {
         repairs.push({ ...action, status: "skipped" });
@@ -1629,7 +1849,7 @@ export async function doctorDevice(
       repairs.push({ ...action, status: "failed" });
     }
   }
-  report = await inspect(stateDir, env, options, "fix");
+  report = (await inspect(stateDir, env, options, "fix")).report;
   report.repairs = repairs;
   report.ready = ready(report);
   options.signal?.throwIfAborted();

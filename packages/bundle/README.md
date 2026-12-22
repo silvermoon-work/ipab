@@ -1,6 +1,6 @@
 # Bundle runtime
 
-The `0.2.0-rc.2` candidate uses the current Bundle and Swarm Root contracts.
+The `0.2.0` release uses the current Bundle and Swarm Root contracts.
 Node >=22.20.0 is unchanged. Historical Scope/Variable clients and retired
 Bundle subpaths are not part of the current public API.
 

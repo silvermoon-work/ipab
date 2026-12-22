@@ -8,6 +8,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Changed
+
+- Promote the `0.2.0` release line to stable GA across all seven core packages
+  (`@ipab/app-protocol`, `@ipab/ipfs-store`, `@ipab/bundle`,
+  `@ipab/bundle-builder`, `@ipab/hub-protocol`, `@ipab/hub`, `@ipab/cli`) and
+  four template CLI defaults, retaining the independently published SDK version
+  mapping.
+- Consolidate all `0.2.0-rc.0`, `0.2.0-rc.1`, and `0.2.0-rc.2` protocol
+  streamlining, on-demand preview CSP `viewGrant`, Windows subprocess window
+  hiding, multi-generation SQLite WAL validation, and `0.1.x` local/Hub
+  compatibility hardening into the `0.2.0` stable release.
+
 ## [0.2.0-rc.2] - 2026-12-22
 
 ### Added

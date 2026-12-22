@@ -41,6 +41,7 @@ import {
   type HubCacheGcResult,
   type HubCacheReclaimResult,
 } from "./hub-cache.js";
+import { parseHubRootPaths } from "./hub-root-paths.js";
 import {
   HubClient,
   prefetchDagBlocks,
@@ -71,8 +72,6 @@ import {
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
-  parseSwarmRootState,
-  resolveSwarmRootPaths,
   type ResolvedSwarmRootPaths,
 } from "./swarm-meta.js";
 import {
@@ -1500,8 +1499,7 @@ export class DaemonHubManager {
         const parsedEntry: unknown = JSON.parse(
           new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
         );
-        const rootState = parseSwarmRootState(parsedEntry);
-        return resolveSwarmRootPaths(rootState);
+        return parseHubRootPaths(parsedEntry);
       }
     } catch {
       // Fall through to legacy .ipab/meta fallback.
@@ -1636,8 +1634,7 @@ export class DaemonHubManager {
       const parsedEntry: unknown = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
       );
-      const rootState = parseSwarmRootState(parsedEntry);
-      return resolveSwarmRootPaths(rootState);
+      return parseHubRootPaths(parsedEntry);
     } catch {
       // Fall through to direct entry.json read (when .bundle.yaml was not cached online).
     }
@@ -1651,8 +1648,7 @@ export class DaemonHubManager {
         const parsedEntry: unknown = JSON.parse(
           new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
         );
-        const rootState = parseSwarmRootState(parsedEntry);
-        return resolveSwarmRootPaths(rootState);
+        return parseHubRootPaths(parsedEntry);
       }
     } catch {
       // Fall through to legacy .ipab/meta fallback.
@@ -3541,7 +3537,7 @@ export class DaemonHubManager {
         );
       }
       try {
-        return resolveSwarmRootPaths(parseSwarmRootState(parsedEntry));
+        return parseHubRootPaths(parsedEntry);
       } catch (cause) {
         throw new HostError(
           `Hub Swarm root metadata (entry.json) is invalid: ${cause instanceof Error ? cause.message : String(cause)}`,

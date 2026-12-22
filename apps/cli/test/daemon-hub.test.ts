@@ -15,7 +15,15 @@ import { CID } from "multiformats/cid";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema, openBundle } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
-import { HubError } from "@ipab/hub-protocol";
+import {
+  decodeDagCborBlock,
+  encodeDagCborBlock,
+  HubError,
+  type HubHead,
+  type HubSnapshot,
+} from "@ipab/hub-protocol";
+import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
+import { IpfsStore } from "@ipab/ipfs-store";
 import { runCli, type IO } from "../src/cli.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
@@ -2330,6 +2338,146 @@ describe(
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });
+    }, 30_000);
+
+    it("UT-ROOT-08 (BUG-038): reads released 0.1.x five-field Hub entry.json with custom paths online and primed offline", async () => {
+      const root = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-daemon-hub-01x-"),
+      );
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: join(root, "owner-home"),
+        USERPROFILE: join(root, "owner-home"),
+      };
+      const memberEnv: NodeJS.ProcessEnv = {
+        HOME: join(root, "member-home"),
+        USERPROFILE: join(root, "member-home"),
+      };
+      const memberState = join(root, "member-state");
+      const hubDir = join(root, "hub-data");
+
+      const ownerIdentity = await accountIdentity(ownerEnv, true);
+      const initialized = await initHub({
+        hubDir,
+        name: "Legacy 0.1.x Custom Paths Hub",
+        ownerIdentity,
+      });
+
+      // Rewrite genesis fsRoot before starting Hub to exact released 0.1.x 5-field schema + custom paths
+      const customPaths = {
+        appPath: "custom/apps",
+        bindingPath: "custom/bindings",
+        skillPath: "custom/skills",
+        templatePath: "custom/templates",
+      };
+      const legacyRootType = {
+        contentType: "application/json",
+        schema: {
+          type: "object",
+          required: [
+            "configUrl",
+            "appPath",
+            "bindingPath",
+            "skillPath",
+            "templatePath",
+          ],
+          properties: {
+            configUrl: { type: "string", minLength: 1, maxLength: 512 },
+            appPath: { type: "string", minLength: 1, maxLength: 196 },
+            bindingPath: { type: "string", minLength: 1, maxLength: 196 },
+            skillPath: { type: "string", minLength: 1, maxLength: 196 },
+            templatePath: { type: "string", minLength: 1, maxLength: 196 },
+          },
+          additionalProperties: false,
+        },
+      };
+      const hubBlocks = new IpfsStore({ dataDir: join(hubDir, "blocks") });
+      try {
+        const statePath = join(hubDir, "hub-state.json");
+        const persisted = JSON.parse(await readFile(statePath, "utf8")) as {
+          headCid: string;
+        };
+        const oldHeadCid = CID.parse(persisted.headCid).toV1();
+        const oldHead = decodeDagCborBlock<HubHead>(
+          oldHeadCid,
+          await hubBlocks.block.get(oldHeadCid.toString()),
+        );
+        const oldSnap = decodeDagCborBlock<HubSnapshot>(
+          oldHead.current,
+          await hubBlocks.block.get(oldHead.current.toV1().toString()),
+        );
+        const legacyFsRootStr = await createJsonBundle(
+          hubBlocks,
+          legacyRootType,
+          {
+            configUrl: `https://example.invalid/v1/${initialized.swarmId}/${initialized.swarmId}`,
+            ...customPaths,
+          },
+        );
+        const newSnapBlock = await encodeDagCborBlock({
+          ...oldSnap,
+          fsRootCid: CID.parse(legacyFsRootStr).toV1(),
+        });
+        const newHeadBlock = await encodeDagCborBlock({
+          v: 1,
+          current: newSnapBlock.cid,
+          history: [],
+        } satisfies HubHead);
+        await hubBlocks.put(newSnapBlock.cid, newSnapBlock.bytes);
+        await hubBlocks.put(newHeadBlock.cid, newHeadBlock.bytes);
+        persisted.headCid = newHeadBlock.cid.toString();
+        await writeFile(statePath, JSON.stringify(persisted, null, 2), "utf8");
+      } finally {
+        await hubBlocks.close();
+      }
+
+      const hub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => hub.close());
+
+      const service = await DaemonService.create({
+        stateDir: memberState,
+        env: memberEnv,
+      });
+      cleanups.push(() => service.close());
+
+      const joined = await service.hubManager.join({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "Legacy01xAgent",
+        alias: "legacy",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await service.hubManager.connect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "legacy",
+      });
+
+      const onlineStatus = await service.hubManager.status("legacy");
+      expect(onlineStatus.offline).toBeUndefined();
+      expect(onlineStatus.meta).toEqual(customPaths);
+
+      const resolvedOnline =
+        await service.hubManager.resolveSwarmPaths("legacy");
+      expect(resolvedOnline.paths).toEqual(customPaths);
+
+      // Close Hub and verify primed offline status + resolveSwarmPaths still return custom paths
+      await hub.close();
+      const offlineStatus = await service.hubManager.status("legacy");
+      expect(offlineStatus.offline).toBe(true);
+      expect(offlineStatus.meta).toEqual(customPaths);
+
+      const resolvedOffline =
+        await service.hubManager.resolveSwarmPaths("legacy");
+      expect(resolvedOffline.paths).toEqual(customPaths);
     }, 30_000);
 
     it("records hub-cli diagnostic observations for succeeded, forbidden, and unavailable mutations", async () => {

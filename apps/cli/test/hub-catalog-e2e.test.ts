@@ -1,19 +1,35 @@
-import { access, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import {
+  access,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { CID } from "multiformats/cid";
 import { afterEach, describe, expect, it } from "vitest";
 import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
 import { initHub, startHubServer } from "@ipab/hub";
+import {
+  decodeDagCborBlock,
+  encodeDagCborBlock,
+  type HubHead,
+  type HubSnapshot,
+} from "@ipab/hub-protocol";
+import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
+import { IpfsStore } from "@ipab/ipfs-store";
 import { runCli, type IO } from "../src/cli.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
 import { createDaemonMcpHandler, DaemonMcpServer } from "../src/daemon-mcp.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
 import { skillType } from "../src/skill-definition.js";
-import { content } from "./helpers.js";
+import { app, content } from "./helpers.js";
 
 const distBuiltinsDir = fileURLToPath(
   new URL("../dist/builtins", import.meta.url),
@@ -130,7 +146,9 @@ async function createActor(
     const err: string[] = [];
     const io: IO = {
       out: (t) => out.push(t),
-      outBytes: () => {},
+      outBytes: (b) => {
+        out.push(new TextDecoder().decode(b));
+      },
       err: (t) => err.push(t),
       tty: false,
       stdoutIsTty: false,
@@ -840,6 +858,338 @@ describe(
         ).toMatchObject({ items: [], typeSkills: [] });
 
         // Zero unsolicited agent/skills directory writes in either writer or peer HOME!
+        for (const home of [writer.home, peer.home]) {
+          await expect(access(join(home, ".ipab", "skills"))).rejects.toThrow();
+          await expect(access(join(home, ".agents"))).rejects.toThrow();
+        }
+      },
+    );
+
+    it(
+      "supports released 0.1.x five-field Hub root metadata across two clean actors online and primed offline without mutating HEAD or root metadata (BUG-038)",
+      { timeout: 90_000 },
+      async () => {
+        const root = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-hub-catalog-01x-e2e-"),
+        );
+        cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+        const ownerHome = join(root, "owner-home");
+        const ownerEnv: NodeJS.ProcessEnv = {
+          HOME: ownerHome,
+          USERPROFILE: ownerHome,
+        };
+        const ownerIdentity = await accountIdentity(ownerEnv, true);
+        const hubDir = join(root, "hub-data");
+        const initialized = await initHub({
+          hubDir,
+          name: "Legacy 0.1.x Catalog Hub",
+          ownerIdentity,
+        });
+
+        // Replace genesis fsRoot with exact released 0.1.x 5-field schema and entry before serving
+        const expectedEntry = {
+          configUrl: `https://example.invalid/v1/${initialized.swarmId}/${initialized.swarmId}`,
+          appPath: "ipab/apps",
+          bindingPath: "ipab/bindings",
+          skillPath: "ipab/skills",
+          templatePath: "ipab/templates",
+        };
+        const legacyRootType = {
+          contentType: "application/json",
+          schema: {
+            type: "object",
+            required: [
+              "configUrl",
+              "appPath",
+              "bindingPath",
+              "skillPath",
+              "templatePath",
+            ],
+            properties: {
+              configUrl: { type: "string", minLength: 1, maxLength: 512 },
+              appPath: { type: "string", minLength: 1, maxLength: 196 },
+              bindingPath: { type: "string", minLength: 1, maxLength: 196 },
+              skillPath: { type: "string", minLength: 1, maxLength: 196 },
+              templatePath: { type: "string", minLength: 1, maxLength: 196 },
+            },
+            additionalProperties: false,
+          },
+        };
+        const hubBlocks = new IpfsStore({ dataDir: join(hubDir, "blocks") });
+        try {
+          const statePath = join(hubDir, "hub-state.json");
+          const persisted = JSON.parse(await readFile(statePath, "utf8")) as {
+            headCid: string;
+          };
+          const oldHeadCid = CID.parse(persisted.headCid).toV1();
+          const oldHead = decodeDagCborBlock<HubHead>(
+            oldHeadCid,
+            await hubBlocks.block.get(oldHeadCid.toString()),
+          );
+          const oldSnap = decodeDagCborBlock<HubSnapshot>(
+            oldHead.current,
+            await hubBlocks.block.get(oldHead.current.toV1().toString()),
+          );
+          const legacyFsRootStr = await createJsonBundle(
+            hubBlocks,
+            legacyRootType,
+            expectedEntry,
+          );
+          const newSnapBlock = await encodeDagCborBlock({
+            ...oldSnap,
+            fsRootCid: CID.parse(legacyFsRootStr).toV1(),
+          });
+          const newHeadBlock = await encodeDagCborBlock({
+            v: 1,
+            current: newSnapBlock.cid,
+            history: [],
+          } satisfies HubHead);
+          await hubBlocks.put(newSnapBlock.cid, newSnapBlock.bytes);
+          await hubBlocks.put(newHeadBlock.cid, newHeadBlock.bytes);
+          persisted.headCid = newHeadBlock.cid.toString();
+          await writeFile(
+            statePath,
+            JSON.stringify(persisted, null, 2),
+            "utf8",
+          );
+        } finally {
+          await hubBlocks.close();
+        }
+
+        const hub = await startHubServer({
+          hubDir,
+          host: "127.0.0.1",
+          port: 0,
+        });
+        cleanups.push(() => hub.close());
+
+        const writer = await createActor(root, "legacy-writer");
+        const peer = await createActor(root, "legacy-peer");
+
+        for (const actor of [writer, peer]) {
+          const joined = await actor.cli([
+            "swarm",
+            "join",
+            hub.url,
+            "--owner-key",
+            initialized.owner,
+            "--alias",
+            "legacy",
+            "--json",
+          ]);
+          expect(joined.code, joined.err).toBe(0);
+          const { requestId } = JSON.parse(joined.out) as { requestId: string };
+          await hub.engine.reviewJoinRequest(initialized.owner, {
+            requestId,
+            decision: "approve",
+          });
+          const connected = await actor.cli([
+            "swarm",
+            "connect",
+            hub.url,
+            "--owner-key",
+            initialized.owner,
+            "--alias",
+            "legacy",
+            "--json",
+          ]);
+          expect(connected.code, connected.err).toBe(0);
+        }
+
+        // Verify old 5-field schema and entry.json are actually live on this disposable Hub
+        const catEntry = await peer.cli([
+          "fs",
+          "cat",
+          "entry.json",
+          "--swarm",
+          "legacy",
+          "--refresh",
+        ]);
+        expect(catEntry.code, catEntry.err).toBe(0);
+        expect(JSON.parse(catEntry.out)).toEqual(expectedEntry);
+
+        const catSchema = await peer.cli([
+          "fs",
+          "cat",
+          ".bundle-type.yaml",
+          "--swarm",
+          "legacy",
+          "--refresh",
+        ]);
+        expect(catSchema.code, catSchema.err).toBe(0);
+        expect(catSchema.out).toContain("configUrl");
+
+        // All three list commands succeed on empty 0.1.x genesis root
+        for (const cmd of [
+          ["app", "list", "--swarm", "legacy", "--json"],
+          ["template", "list", "--swarm", "legacy", "--refresh", "--json"],
+          ["skill", "list", "--swarm", "legacy", "--refresh", "--json"],
+        ]) {
+          const res = await peer.cli(cmd);
+          expect(res.code, res.err).toBe(0);
+        }
+
+        // Seed non-empty catalogs only in this disposable test Hub
+        const writerStore = await writer.service.getStore();
+        const demoAppCid = await app(writerStore, "console.log('legacy-app');");
+        const setAppRes = await writer.cli([
+          "app",
+          "set",
+          "demo-app",
+          demoAppCid,
+          "--swarm",
+          "legacy",
+          "--json",
+        ]);
+        expect(setAppRes.code, setAppRes.err).toBe(0);
+
+        const templateNodeCar = join(distBuiltinsDir, "template.node.car");
+        const setTplRes = await writer.cli([
+          "template",
+          "publish",
+          "node",
+          templateNodeCar,
+          "--swarm",
+          "legacy",
+          "--json",
+        ]);
+        expect(setTplRes.code, setTplRes.err).toBe(0);
+        const seededTplCid = (
+          JSON.parse(setTplRes.out) as { targetCid: string }
+        ).targetCid;
+
+        const skillBundle = await buildDisposableSkillCar(
+          root,
+          "legacy-skill",
+          "legacy-skill",
+          "Legacy 0.1.x Hub skill body",
+        );
+        const docBundle = await content(writerStore, { topic: "legacy-01x" });
+        const setSkillRes = await writer.cli([
+          "skill",
+          "set",
+          skillBundle.path,
+          "--global",
+          "--schema",
+          docBundle.schema,
+          "--swarm",
+          "legacy",
+          "--json",
+        ]);
+        expect(setSkillRes.code, setSkillRes.err).toBe(0);
+
+        const statusBeforeLists = JSON.parse(
+          (
+            await writer.cli([
+              "swarm",
+              "status",
+              "legacy",
+              "--refresh",
+              "--json",
+            ])
+          ).out,
+        ) as { seq: number; headCid: string };
+
+        // Compare writer vs clean peer across all three list commands (run twice each)
+        const readAllThree = async (
+          actor: typeof writer,
+          extraFlags: string[],
+        ) => {
+          const apps = await actor.cli([
+            "app",
+            "list",
+            "--swarm",
+            "legacy",
+            ...extraFlags,
+            "--json",
+          ]);
+          expect(apps.code, apps.err).toBe(0);
+          const templates = await actor.cli([
+            "template",
+            "list",
+            "--swarm",
+            "legacy",
+            ...extraFlags,
+            "--json",
+          ]);
+          expect(templates.code, templates.err).toBe(0);
+          const skills = await actor.cli([
+            "skill",
+            "list",
+            "--swarm",
+            "legacy",
+            ...extraFlags,
+            "--json",
+          ]);
+          expect(skills.code, skills.err).toBe(0);
+          return {
+            apps: (
+              JSON.parse(apps.out) as {
+                apps: Array<{ name: string; cid: string }>;
+              }
+            ).apps.map((x) => ({ name: x.name, cid: x.cid })),
+            templates: (
+              JSON.parse(templates.out) as {
+                items: Array<{ name: string; targetCid: string }>;
+              }
+            ).items.map((x) => ({ name: x.name, targetCid: x.targetCid })),
+            globalSkills: (
+              JSON.parse(skills.out) as {
+                items: Array<{ identity: string; cid: string }>;
+              }
+            ).items.map((x) => ({ identity: x.identity, cid: x.cid })),
+            typeSkills: (
+              JSON.parse(skills.out) as {
+                typeSkills: Array<{ schemaCid: string; cid: string }>;
+              }
+            ).typeSkills.map((x) => ({ schemaCid: x.schemaCid, cid: x.cid })),
+          };
+        };
+
+        const writerOnline = await readAllThree(writer, ["--refresh"]);
+        const peerOnline1 = await readAllThree(peer, ["--refresh"]);
+        const peerOnline2 = await readAllThree(peer, []);
+        expect(peerOnline1).toEqual(writerOnline);
+        expect(peerOnline2).toEqual(writerOnline);
+        expect(peerOnline1.apps).toEqual([
+          { name: "Fixture App", cid: demoAppCid },
+        ]);
+        expect(peerOnline1.templates).toEqual([
+          { name: "ipab/templates/node", targetCid: seededTplCid },
+        ]);
+        expect(peerOnline1.globalSkills).toEqual([
+          { identity: "legacy-skill", cid: skillBundle.cid },
+        ]);
+        expect(peerOnline1.typeSkills).toEqual([
+          { schemaCid: docBundle.schema, cid: skillBundle.cid },
+        ]);
+
+        // Verify list calls never advanced HEAD or modified the 5-field entry.json
+        const statusAfterLists = JSON.parse(
+          (await peer.cli(["swarm", "status", "legacy", "--refresh", "--json"]))
+            .out,
+        ) as { seq: number; headCid: string };
+        expect(statusAfterLists.seq).toBe(statusBeforeLists.seq);
+        expect(statusAfterLists.headCid).toBe(statusBeforeLists.headCid);
+
+        const entryAfterLists = await peer.cli([
+          "fs",
+          "cat",
+          "entry.json",
+          "--swarm",
+          "legacy",
+          "--refresh",
+        ]);
+        expect(entryAfterLists.code, entryAfterLists.err).toBe(0);
+        expect(JSON.parse(entryAfterLists.out)).toEqual(expectedEntry);
+
+        // Repeat primed offline after closing Hub
+        await hub.close();
+        const peerOffline = await readAllThree(peer, []);
+        expect(peerOffline).toEqual(writerOnline);
+
+        // Zero unsolicited installs in either HOME
         for (const home of [writer.home, peer.home]) {
           await expect(access(join(home, ".ipab", "skills"))).rejects.toThrow();
           await expect(access(join(home, ".agents"))).rejects.toThrow();

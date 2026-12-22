@@ -86,13 +86,13 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
     });
     expect(() => verifyLeafCertificate(future.certDer, "dev-future")).toThrow();
 
-    // Ed25519 leaf cert is also supported; unsupported curve (P-384) rejected
+    // D1 key-purpose isolation: Ed25519 TLS leaf certificates MUST be rejected (dedicated P-256 only)
     const edCert = createTestLeafIdentity({
       deviceId: "dev-ed",
       keyType: "ed25519",
     });
-    expect(verifyLeafCertificate(edCert.certDer, "dev-ed").sanDns).toBe(
-      deriveGatewaySanDns("dev-ed"),
+    expect(() => verifyLeafCertificate(edCert.certDer, "dev-ed")).toThrow(
+      /dedicated P-256 EC key/i,
     );
   });
 
@@ -284,6 +284,18 @@ describe("Gateway directory, leaf certificate, identity, and remotes (GW-01..GW-
       { remotesPath },
     );
     expect(added.alias).toBe("lab");
+    // Adding an already-existing alias must fail without silent overwrite
+    await expect(
+      addRemote(
+        {
+          alias: "lab",
+          origin: "https://127.0.0.1:9443",
+          deviceId: "dev-lab-2",
+          identityRef: "client-2",
+        },
+        { remotesPath },
+      ),
+    ).rejects.toMatchObject({ code: "REMOTE_ALIAS_EXISTS" });
     expect((await getRemote("lab", { remotesPath }))?.origin).toBe(
       "https://127.0.0.1:8443",
     );

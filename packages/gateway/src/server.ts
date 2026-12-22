@@ -241,5 +241,10 @@ export function createGatewayController(
       }
       return state;
     },
+    async refreshMembership(): Promise<void> {
+      if (handle) {
+        await handle.connections.refreshNow();
+      }
+    },
   };
 }

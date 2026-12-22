@@ -43,4 +43,5 @@ export interface GatewayController {
   start(options: GatewayStartOptions): Promise<GatewayStatus>;
   stop(options?: { readonly deadlineMs?: number }): Promise<void>;
   getStatus(): GatewayStatus;
+  refreshMembership?(): Promise<void>;
 }

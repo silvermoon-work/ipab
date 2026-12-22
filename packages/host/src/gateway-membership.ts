@@ -52,13 +52,18 @@ export class GatewayMembershipSource implements MembershipSource {
     const verified = verifyRosterJws(authority.roster, authority.root);
     const verifiedGeneration = BigInt(verified.generation);
     const verifiedEpoch = BigInt(verified.epoch);
+    if (
+      verifiedGeneration !== authorityGeneration ||
+      verifiedEpoch !== authorityEpoch
+    ) {
+      throw new Error(
+        `Inconsistent L0 Authority (generation=${authorityGeneration.toString()}, epoch=${authorityEpoch.toString()}) vs signed roster (generation=${verifiedGeneration.toString()}, epoch=${verifiedEpoch.toString()}).`,
+      );
+    }
     return {
       root: authority.root,
-      generation:
-        verifiedGeneration > authorityGeneration
-          ? verifiedGeneration
-          : authorityGeneration,
-      epoch: verifiedEpoch > authorityEpoch ? verifiedEpoch : authorityEpoch,
+      generation: authorityGeneration,
+      epoch: authorityEpoch,
       members: new Set(verified.members),
       rawRosterJws: authority.roster,
       rosterDigest: sha256Hex(authority.roster),

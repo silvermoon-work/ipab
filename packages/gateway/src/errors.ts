@@ -67,10 +67,16 @@ export function sendGatewayError(res: ServerResponse, cause: unknown): void {
   if (isHostFailureError(cause)) {
     statusCode = cause.httpStatus;
     const detail = (cause as { detail?: unknown }).detail;
+    const prefix = `${cause.code} (HTTP ${String(cause.httpStatus)}): `;
+    const rawMessage = cause.message.startsWith(prefix)
+      ? cause.message.slice(prefix.length)
+      : cause.message;
     payload = {
-      code: cause.code,
-      message: sanitizeErrorMessage(cause.code, cause.message),
-      ...(detail !== undefined ? { detail } : {}),
+      error: {
+        code: cause.code,
+        message: sanitizeErrorMessage(cause.code, rawMessage),
+        detail: detail ?? null,
+      },
     };
   } else if (cause instanceof HostApiError) {
     statusCode = cause.statusCode;

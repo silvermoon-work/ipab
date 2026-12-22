@@ -1,0 +1,488 @@
+import {
+  createHash,
+  generateKeyPairSync,
+  randomUUID,
+  sign as cryptoSign,
+  type KeyObject,
+} from "node:crypto";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { connectRemoteHostDirect, importGatewayIdentity } from "@ipab/gateway";
+import { L1Host } from "../src/l1-host.js";
+import {
+  createTestAuthorityFixture,
+  createTestLeafIdentity,
+} from "./helpers/pki-fixture.js";
+
+interface PublicJwk {
+  readonly kty: "OKP";
+  readonly crv: "Ed25519";
+  readonly x: string;
+}
+
+interface Ed25519Identity {
+  readonly publicJwk: PublicJwk;
+  readonly privateKey: KeyObject;
+  readonly keyId: string;
+}
+
+function generateEd25519Identity(): Ed25519Identity {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const jwk = publicKey.export({ format: "jwk" }) as {
+    kty: string;
+    crv: string;
+    x: string;
+  };
+  const publicJwk: PublicJwk = { kty: "OKP", crv: "Ed25519", x: jwk.x };
+  const canonical = JSON.stringify({
+    crv: "Ed25519",
+    kty: "OKP",
+    x: publicJwk.x,
+  });
+  const keyId = createHash("sha256").update(canonical).digest("base64url");
+  return { publicJwk, privateKey, keyId };
+}
+
+function signRealRoster(
+  root: Ed25519Identity,
+  generation: string,
+  epoch: string,
+  members: readonly { deviceId: string; key: PublicJwk }[],
+  overrideSigner?: KeyObject,
+): string {
+  const sorted = [...members].sort((a, b) =>
+    a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0,
+  );
+  const headerB64 = Buffer.from(
+    JSON.stringify({
+      alg: "EdDSA",
+      kid: root.keyId,
+      typ: "ipab-roster-v1+jws",
+    }),
+    "utf8",
+  ).toString("base64url");
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      root: root.keyId,
+      generation,
+      epoch,
+      members: sorted,
+    }),
+    "utf8",
+  ).toString("base64url");
+  const sigB64 = cryptoSign(
+    null,
+    Buffer.from(`${headerB64}.${payloadB64}`, "ascii"),
+    overrideSigner ?? root.privateKey,
+  ).toString("base64url");
+  return `${headerB64}.${payloadB64}.${sigB64}`;
+}
+
+async function allocateFreePort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => {
+          reject(new Error("Failed to allocate ephemeral TCP port."));
+        });
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+  });
+}
+
+async function waitFor(
+  predicate: () => Promise<boolean> | boolean,
+  timeoutMs = 10_000,
+  intervalMs = 50,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(
+    `Timed out after ${String(timeoutMs)}ms waiting for condition.`,
+  );
+}
+
+describe(
+  "Gateway real L0 ipab-kernel integration (GW-08, GW-14)",
+  { tags: ["release-e2e"] },
+  () => {
+    it(
+      "GW-08 + GW-14: real L0 roster shrink terminates active mTLS SSE and remote trust.apply({ roster }) enforces serialized revalidation and awaited cleanup",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(path.join(tmpdir(), "ipab-gw-real-l0-"));
+        const stateDir = path.join(workDir, "state");
+        const envDir = path.join(workDir, "gw-home");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          IPAB_GATEWAY_CONFIG_DIR: envDir,
+          XDG_CONFIG_HOME: envDir,
+          APPDATA: envDir,
+          HOME: envDir,
+          USERPROFILE: envDir,
+        };
+
+        const root = generateEd25519Identity();
+        const rogue = generateEd25519Identity();
+        const hostHotKey = generateEd25519Identity();
+        const memberBHotKey = generateEd25519Identity();
+        const memberCHotKey = generateEd25519Identity();
+
+        const rootPath = path.join(workDir, "trust-root.jwk.json");
+        await writeFile(rootPath, JSON.stringify(root.publicJwk), "utf8");
+        await chmod(rootPath, 0o400);
+
+        const memberBId = randomUUID();
+        const memberCId = randomUUID();
+        const localCtx = {
+          source: "local" as const,
+          signal: new AbortController().signal,
+        };
+
+        // Phase 1: Boot real L0 kernel to persist deviceId & install gen=1 roster {A, B, C}.
+        let hostDeviceId: string;
+        const bootstrapHost = new L1Host({
+          stateDir,
+          trustRoot: rootPath,
+          initTrust: true,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+        });
+        try {
+          const bootStatus = await bootstrapHost.start();
+          expect(bootStatus.kernel?.implementation.version).toBe("0.3.0");
+          hostDeviceId = bootStatus.deviceId;
+          const gen1Roster = signRealRoster(root, "1", "1", [
+            { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+            { deviceId: memberBId, key: memberBHotKey.publicJwk },
+            { deviceId: memberCId, key: memberCHotKey.publicJwk },
+          ]);
+          await bootstrapHost
+            .getHostApi()
+            .trust.install({ roster: gen1Roster }, localCtx);
+        } finally {
+          await bootstrapHost.stop();
+        }
+
+        // Phase 2: Provision dedicated P-256 mTLS leaf certs & signed Gateway directory.
+        const dirAuth = createTestAuthorityFixture();
+        const hostLeaf = createTestLeafIdentity({ deviceId: hostDeviceId });
+        const memberBLeaf = createTestLeafIdentity({ deviceId: memberBId });
+        const memberCLeaf = createTestLeafIdentity({ deviceId: memberCId });
+
+        const rawDirectory = dirAuth.signDirectory({
+          serial: 1,
+          members: [hostLeaf, memberBLeaf, memberCLeaf],
+          overrideRoot: root.keyId,
+        });
+
+        await mkdir(path.join(stateDir, "gateway"), { recursive: true });
+        const directoryPath = path.join(stateDir, "gateway", "directory.json");
+        await writeFile(directoryPath, rawDirectory);
+
+        await importGatewayIdentity({
+          alias: "host-a",
+          deviceId: hostDeviceId,
+          keyPem: hostLeaf.keyPem,
+          leafDer: hostLeaf.certDer,
+          directoryJson: rawDirectory,
+          directoryPublicKeyPem: dirAuth.directoryPublicKeyPem,
+          expectedRoot: root.keyId,
+          expectedDirectoryKeyFingerprint: dirAuth.directoryKeyFingerprint,
+          env,
+        });
+
+        const port = await allocateFreePort();
+        await writeFile(
+          path.join(stateDir, "config.json"),
+          JSON.stringify(
+            {
+              "gateway.enabled": true,
+              "gateway.host": "127.0.0.1",
+              "gateway.port": port,
+              "gateway.identityRef": "ref:host-a",
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        );
+
+        // Phase 3: Boot real L1Host + real L0 ipab-kernel + real embedded Gateway (zero mocks).
+        const host = new L1Host({
+          stateDir,
+          trustRoot: rootPath,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
+          env,
+        });
+
+        try {
+          const liveStatus = await host.start();
+          expect(liveStatus.gateway.state).toBe("listening");
+          expect(liveStatus.gateway.listening).toBe(true);
+
+          const origin = `https://127.0.0.1:${String(port)}`;
+          const connB = connectRemoteHostDirect({
+            origin,
+            targetDeviceId: hostDeviceId,
+            targetLeafPem: hostLeaf.certPem,
+            targetLeafSha256: hostLeaf.certSha256,
+            clientIdentity: {
+              keyPem: memberBLeaf.keyPem,
+              certPem: memberBLeaf.certPem,
+            },
+          });
+          const connC = connectRemoteHostDirect({
+            origin,
+            targetDeviceId: hostDeviceId,
+            targetLeafPem: hostLeaf.certPem,
+            targetLeafSha256: hostLeaf.certSha256,
+            clientIdentity: {
+              keyPem: memberCLeaf.keyPem,
+              certPem: memberCLeaf.certPem,
+            },
+          });
+          const clientB = connB.client;
+          const clientC = connC.client;
+
+          try {
+            // Both B and C succeed over real mTLS against real L0/L1.
+            const bStatus = await clientB.hostStatus();
+            expect(bStatus.deviceId).toBe(hostDeviceId);
+            const cAuth1 = await clientC.trustInspect();
+            expect(cAuth1.generation).toBe("1");
+
+            // Open real SSE event streams for both B and C.
+            const acB1 = new AbortController();
+            const acC = new AbortController();
+            let bStreamEnded = false;
+            let cStreamEnded = false;
+
+            const bSse1 = await clientB.openEvents({
+              topics: "*",
+              sessions: "*",
+              signal: acB1.signal,
+            });
+            const cSse = await clientC.openEvents({
+              topics: "*",
+              sessions: "*",
+              signal: acC.signal,
+            });
+
+            const bStreamTask = (async () => {
+              try {
+                for await (const chunk of bSse1.bytes) {
+                  void chunk;
+                  // Keep reading until server terminates B on revocation.
+                }
+              } catch {
+                // Expected connection close / reset on revocation.
+              } finally {
+                bStreamEnded = true;
+              }
+            })();
+
+            const cStreamTask = (async () => {
+              try {
+                for await (const chunk of cSse.bytes) {
+                  void chunk;
+                  // Keep reading.
+                }
+              } catch {
+                // Only expected on explicit abort at cleanup.
+              } finally {
+                cStreamEnded = true;
+              }
+            })();
+
+            // Allow SSE streams to establish cleanly before shrinking roster.
+            await new Promise((r) => setTimeout(r, 200));
+            expect(bStreamEnded).toBe(false);
+            expect(cStreamEnded).toBe(false);
+
+            // ── GW-08: Real L0 roster shrink (gen=2, epoch=2, {A, C}) revoking B ──
+            const gen2Roster = signRealRoster(root, "2", "2", [
+              { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+              { deviceId: memberCId, key: memberCHotKey.publicJwk },
+            ]);
+            await host
+              .getHostApi()
+              .trust.install({ roster: gen2Roster }, localCtx);
+
+            // Active SSE stream for revoked B must be terminated promptly.
+            await waitFor(() => bStreamEnded, 5_000);
+            await bStreamTask;
+
+            // Subsequent mTLS calls by B must fail closed.
+            await expect(clientB.hostStatus()).rejects.toThrow();
+
+            // Non-revoked member C remains connected and operational.
+            expect(cStreamEnded).toBe(false);
+            const cAuth2 = await clientC.trustInspect();
+            expect(cAuth2.generation).toBe("2");
+            expect(cAuth2.epoch).toBe("2");
+
+            // ── GW-14: Real L0 remote trust.apply({ roster }) ──
+            // 1. Bad signature rejected by real L0 (Authority stays at gen=2).
+            const badSigRoster = signRealRoster(
+              root,
+              "3",
+              "2",
+              [
+                { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+                { deviceId: memberCId, key: memberCHotKey.publicJwk },
+              ],
+              rogue.privateKey,
+            );
+            await expect(
+              clientC.trustApply({ roster: badSigRoster }),
+            ).rejects.toThrow();
+            expect((await clientC.trustInspect()).generation).toBe("2");
+
+            // 2. Replay (gen=2 <= current gen=2) rejected (403).
+            await expect(
+              clientC.trustApply({ roster: gen2Roster }),
+            ).rejects.toThrow();
+            expect((await clientC.trustInspect()).generation).toBe("2");
+
+            // 3. Concurrent same-generation (gen=3) fork serialized: exactly one wins, one fails closed.
+            const gen3RosterA = signRealRoster(root, "3", "2", [
+              { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+              { deviceId: memberBId, key: memberBHotKey.publicJwk },
+              { deviceId: memberCId, key: memberCHotKey.publicJwk },
+            ]);
+            const gen3RosterB = signRealRoster(root, "3", "2", [
+              { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+              { deviceId: memberCId, key: memberCHotKey.publicJwk },
+            ]);
+            const [r1, r2] = await Promise.allSettled([
+              clientC.trustApply({ roster: gen3RosterA }),
+              clientC.trustApply({ roster: gen3RosterB }),
+            ]);
+            const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+            const rejected = [r1, r2].filter((r) => r.status === "rejected");
+            expect(fulfilled).toHaveLength(1);
+            expect(rejected).toHaveLength(1);
+            expect((await clientC.trustInspect()).generation).toBe("3");
+
+            // Ensure B is reinstated (if gen3RosterB won the race, install gen=4 with B).
+            const authAfterGen3 = await clientC.trustInspect();
+            const decodedGen3Payload = authAfterGen3.roster
+              ? (JSON.parse(
+                  Buffer.from(
+                    authAfterGen3.roster.split(".")[1] ?? "",
+                    "base64url",
+                  ).toString("utf8"),
+                ) as { members: readonly { deviceId: string }[] })
+              : { members: [] };
+            const hasBAtGen3 = decodedGen3Payload.members.some(
+              (m) => m.deviceId === memberBId,
+            );
+            let nextGen = 4;
+            if (!hasBAtGen3) {
+              const reinstate = signRealRoster(root, String(nextGen), "2", [
+                { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+                { deviceId: memberBId, key: memberBHotKey.publicJwk },
+                { deviceId: memberCId, key: memberCHotKey.publicJwk },
+              ]);
+              await clientC.trustApply({ roster: reinstate });
+              nextGen += 1;
+            }
+
+            // 4. Reconnect B, open active SSE stream, then C revokes B via remote trust.apply({ roster })
+            //    and verify post-install cleanup is AWAITED before reply returns.
+            const acB2 = new AbortController();
+            let bStream2Ended = false;
+            const bSse2 = await clientB.openEvents({
+              topics: "*",
+              sessions: "*",
+              signal: acB2.signal,
+            });
+            const bStream2Task = (async () => {
+              try {
+                for await (const chunk of bSse2.bytes) {
+                  void chunk;
+                  // Wait for server-initiated termination.
+                }
+              } catch {
+                // Expected on revocation.
+              } finally {
+                bStream2Ended = true;
+              }
+            })();
+            await new Promise((r) => setTimeout(r, 200));
+            expect(bStream2Ended).toBe(false);
+
+            const revokeEpoch = String(nextGen);
+            const revokeRoster = signRealRoster(
+              root,
+              String(nextGen),
+              revokeEpoch,
+              [
+                { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+                { deviceId: memberCId, key: memberCHotKey.publicJwk },
+              ],
+            );
+            const applyResult = await clientC.trustApply({
+              roster: revokeRoster,
+            });
+            expect(applyResult.changed).toBe(true);
+
+            // B's active SSE must already be terminated (socket destroyed before reply).
+            await waitFor(() => bStream2Ended, 2_000);
+            await bStream2Task;
+
+            // Revoked B cannot call remote trust.apply or host.status.
+            const futureRoster = signRealRoster(
+              root,
+              String(nextGen + 1),
+              revokeEpoch,
+              [
+                { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
+                { deviceId: memberBId, key: memberBHotKey.publicJwk },
+                { deviceId: memberCId, key: memberCHotKey.publicJwk },
+              ],
+            );
+            await expect(
+              clientB.trustApply({ roster: futureRoster }),
+            ).rejects.toThrow();
+
+            // Real L0 Authority reflects exact final generation/epoch.
+            const finalAuth = await clientC.trustInspect();
+            expect(finalAuth.generation).toBe(String(nextGen));
+            expect(finalAuth.epoch).toBe(revokeEpoch);
+
+            acB1.abort();
+            acB2.abort();
+            acC.abort();
+            await cStreamTask;
+          } finally {
+            connB.close();
+            connC.close();
+          }
+        } finally {
+          await host.stop();
+          await rm(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);

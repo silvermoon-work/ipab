@@ -42,6 +42,7 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "config unset",
   "doctor",
   "bundle build",
+  "gateway status",
   "gateway identity init",
   "gateway identity import",
   "gateway identity rotate",
@@ -49,7 +50,7 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "remote add",
   "remote list",
   "remote remove",
-  "remote probe",
+  "remote test",
 ]);
 
 function assertLocalTarget(

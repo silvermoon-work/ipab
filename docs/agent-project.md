@@ -74,14 +74,15 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 - **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
   负责承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
-| 分类                    | 目录                      | 包名                   | 角色与 0.3.0 后去向                                                                                                                                                                                                                   |
-| ----------------------- | ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 核心（长期留仓）** | `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选 Gateway 槽                                                                                                                                                         |
-| **L1 核心（长期留仓）** | `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                                                                |
-| **L1 核心（长期留仓）** | `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，零 `@ipab/kernel` 直接依赖）                                                                                                                                                                         |
-| **0.3.0 暂留待抽离**    | `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                               |
-| **0.3.0 暂留待抽离**    | `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                                                        |
-| **0.3.0 暂留待迁移**    | `packages/app-protocol`   | `@ipab/app-protocol`   | 零运行期依赖的 Kernel ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包（`Down`/`Up` 帧、128 KiB / 64 KiB 限长编解码、`IPAB_KERNEL_ENDPOINT`、`argv` 校验与最小回调契约）；0.3.0 后计划迁入 `ipab-kernel`（**不迁往 `ipab-sdk`**） |
+| 分类                      | 目录                      | 包名                   | 角色与 0.3.0 后去向                                                                                                                                                                                                                   |
+| ------------------------- | ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 核心（长期留仓）**   | `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选内置 mTLS Gateway 槽                                                                                                                                                |
+| **L1 核心（长期留仓）**   | `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                                                                |
+| **L1 私有内嵌（不发布）** | `packages/gateway`        | `@ipab/gateway`        | `private: true` 可选 TLS 1.3 mTLS Gateway 服务端、远端传输与 P-256 身份管理；编译期嵌入 `@ipab/host`（`#gateway`）与 `@ipab/cli`（`#gateway-client` / `#gateway-identity`），默认关闭零监听                                           |
+| **L1 核心（长期留仓）**   | `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖）                                                                                         |
+| **0.3.0 暂留待抽离**      | `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                               |
+| **0.3.0 暂留待抽离**      | `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                                                        |
+| **0.3.0 暂留待迁移**      | `packages/app-protocol`   | `@ipab/app-protocol`   | 零运行期依赖的 Kernel ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包（`Down`/`Up` 帧、128 KiB / 64 KiB 限长编解码、`IPAB_KERNEL_ENDPOINT`、`argv` 校验与最小回调契约）；0.3.0 后计划迁入 `ipab-kernel`（**不迁往 `ipab-sdk`**） |
 
 - **非 npm 待抽离资产暂存区（`extract/`）**：原根级 `templates/*`（→
   `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与
@@ -110,7 +111,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   领域生态位于 `silvermoon-work/silvermoon`、`ipab-slides`、`ipab-incubator`。
 - **旧包退役边界**：`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store` 已退出
   主仓源码与交付；不将旧 TypeScript Store 搬迁或改名复制，离线内容工具不启动
-  Kernel；Gateway 仅为 Host 的可选入口（未实现），Sync 规划为独立 App（未实现）。
+  Kernel；可选 mTLS Gateway 已作为私有包 `@ipab/gateway`
+  实现并嵌入 Host/CLI（默认关闭、独立降级），Sync 仍规划为独立 App（未实现）。
   历史部署与存量迁移注意事项见
   [旧自托管 Hub 退役与迁移说明](self-hosted-hub.md)。
 

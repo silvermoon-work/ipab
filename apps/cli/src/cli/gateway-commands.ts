@@ -55,7 +55,23 @@ function readDerOrPemCert(raw: Buffer): Buffer {
 export async function runGatewayCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
-  const { parsed, env, emit, first, second } = ctx;
+  const { parsed, env, emit, first, second, withWorkbench } = ctx;
+
+  if (parsed.path === "gateway status") {
+    const status = await withWorkbench("existing", (client) =>
+      client.hostStatus(),
+    );
+    const gw = status.gateway;
+    const lines = [
+      `Gateway State: ${gw.state}`,
+      `  Enabled:   ${String(gw.enabled)}`,
+      `  Listening: ${String(gw.listening)}`,
+      ...(gw.endpoint ? [`  Endpoint:  ${gw.endpoint}`] : []),
+      ...(gw.reason ? [`  Reason:    ${gw.reason}`] : []),
+    ];
+    emit(gw, lines.join("\n"));
+    return 0;
+  }
 
   if (parsed.path === "gateway identity init") {
     const alias = first!;
@@ -185,7 +201,7 @@ export async function runGatewayCommand(
     const alias = first!;
     const origin = second!;
     const deviceId = requiredOptString(parsed.options, "device-id");
-    const identityRef = requiredOptString(parsed.options, "identity");
+    const identityRef = requiredOptString(parsed.options, "identity-ref");
     const entry = await addRemote(
       { alias, origin, deviceId, identityRef },
       { env },
@@ -215,6 +231,12 @@ export async function runGatewayCommand(
 
   if (parsed.path === "remote remove") {
     const alias = first!;
+    const confirm = requiredOptString(parsed.options, "confirm");
+    if (confirm !== alias) {
+      syntax(
+        `Confirmation mismatch: pass --confirm ${alias} to remove remote "${alias}".`,
+      );
+    }
     const removed = await removeRemote(alias, { env });
     if (!removed) {
       throw new HostError(
@@ -227,7 +249,7 @@ export async function runGatewayCommand(
     return 0;
   }
 
-  if (parsed.path === "remote probe") {
+  if (parsed.path === "remote test") {
     const alias = first!;
     const result = await probeRemoteHost({
       descriptor: { name: alias },

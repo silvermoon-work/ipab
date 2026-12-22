@@ -44,7 +44,9 @@ ipab --version
 
 pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true`）：
 
-- `packages/`：5 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）、0.3.0 暂留待抽离内容包（`@ipab/bundle`、`@ipab/bundle-builder`）以及 0.3.0 暂留待迁移 L0 子进程协议包（`@ipab/app-protocol`）。
+- `packages/`：6 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）、私有可选 mTLS
+  Gateway 库（`@ipab/gateway`，`private: true`，编译期嵌入 `@ipab/host` 与
+  `@ipab/cli`、不独立发布到 npm）、0.3.0 暂留待抽离内容包（`@ipab/bundle`、`@ipab/bundle-builder`）以及 0.3.0 暂留待迁移 L0 子进程协议包（`@ipab/app-protocol`）。
 - `apps/`：1 个可执行应用包（`@ipab/cli`，客户端 CLI 与内置 stdio MCP 控制桥）。
 - `skills/ipab`、`scenarios/`：配套 Agent Skill 规范与 Tier 2 黑盒 Scenario
   Bundles（非代码 workspace）。

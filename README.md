@@ -41,8 +41,10 @@ Handoff Note 协同工作。
 - **清晰的内容与宿主边界**：保留 Rust `ipab-store`（L0 `ipab-kernel`）、Kernel
   ABI 与离线内容工具链（`@ipab/bundle` / `@ipab/bundle-builder`）；旧版
   TypeScript `@ipab/hub` / `@ipab/hub-protocol` / `@ipab/ipfs-store` 已退出主仓
-  交付。后续跨设备同步规划为独立 Sync App（当前未实现），Gateway 仅为 Host
-  的可选入口（当前未实现）；历史部署与迁移注意事项见
+  交付。可选 mTLS Gateway（私有 workspace 包 `@ipab/gateway`，编译期嵌入
+  `@ipab/host` 与 `@ipab/cli`，默认关闭、零默认监听）已作为 Host 的可选远端访问
+  入口实现；后续跨设备同步仍规划为独立 Sync App（当前未实现）。历史部署与迁移
+  注意事项见
   [旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md)。
 
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
@@ -109,15 +111,17 @@ ipab host service-spec --platform win32 --account .\alice
 
 顶层全局选项包括
 `-h/--help`、`--version`、`--state-dir PATH`、`--remote NAME`（与 `--state-dir`
-互斥，仅用于显式远端目标选择；当前 0.3.0 本地阶段未开放网络传输）；完整命令帮助可通过
+互斥，显式选路到已注册的远端 mTLS
+Gateway 工作台，永不静默回退本地）；完整命令帮助可通过
 `ipab --help` 与 `ipab <command> --help` 查看。
 
-| 层级                     | 命令                                     | 职责                                                                                                |
-| ------------------------ | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| **L0 内容树与 Bundle**   | `ipab fs` / `bundle` / `app` / `binding` | 单树读写（`ls`/`stat`/`cat`/`get`/`set`/`rm`）、Bundle 构建校验导入、App 与 Schema 绑定管理         |
-| **L1 宿主与常驻服务**    | `ipab host` / `service` / `trust`        | L1 宿主运行/状态/停机/OS 托管描述（`service-spec`）、仿 `systemd` 常驻服务编排、L0 Trust 查询与评估 |
-| **L1 会话与 MCP 控制壳** | `ipab open` / `exec` / `session` / `mcp` | 无 UI 活动会话治理（实例锁/租约/挂起/强杀/日志）、版本 CAS `session note`、stdio MCP 控制桥         |
-| **本机配置与诊断**       | `ipab config` / `doctor`                 | 宿主配置读写与 `ipab-kernel` / 状态目录健康诊断                                                     |
+| 层级                     | 命令                                     | 职责                                                                                                                                       |
+| ------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **L0 内容树与 Bundle**   | `ipab fs` / `bundle` / `app` / `binding` | 单树读写（`ls`/`stat`/`cat`/`get`/`set`/`rm`）、Bundle 构建校验导入、App 与 Schema 绑定管理                                                |
+| **L1 宿主与常驻服务**    | `ipab host` / `service` / `trust`        | L1 宿主运行/状态/停机/OS 托管描述（`service-spec`）、仿 `systemd` 常驻服务编排、L0 Trust 查询与评估                                        |
+| **L1 会话与 MCP 控制壳** | `ipab open` / `exec` / `session` / `mcp` | 无 UI 活动会话治理（实例锁/租约/挂起/强杀/日志）、版本 CAS `session note`、stdio MCP 控制桥                                                |
+| **可选 mTLS Gateway**    | `ipab gateway` / `remote`                | 只读本地 Gateway 状态（`gateway status`）、P-256 身份管理（`gateway identity`）、远端别名管理与连通性测试（`remote add/list/remove/test`） |
+| **本机配置与诊断**       | `ipab config` / `doctor`                 | 宿主配置读写与 `ipab-kernel` / 状态目录健康诊断                                                                                            |
 
 ---
 

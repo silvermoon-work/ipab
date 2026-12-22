@@ -116,8 +116,8 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     source.invalidate();
     expect(onInv).toHaveBeenCalledTimes(1);
 
-    // Higher verified generation/epoch wins over stale authority counters
-    const higherRoster = auth.signRoster({
+    // D1: Inconsistent Authority vs signed roster generation/epoch must fail closed
+    const mismatchedRoster = auth.signRoster({
       generation: 5,
       epoch: 9,
       members: ["dev-a"],
@@ -126,12 +126,12 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       root: auth.rootKeyId,
       generation: "3",
       epoch: "7",
-      roster: higherRoster,
+      roster: mismatchedRoster,
     });
     const ac = new AbortController();
-    const higherSnap = await source.readCurrent(ac.signal);
-    expect(higherSnap.generation).toBe(5n);
-    expect(higherSnap.epoch).toBe(9n);
+    await expect(source.readCurrent(ac.signal)).rejects.toThrow(
+      /Inconsistent L0 Authority/,
+    );
 
     // Null roster yields empty member set
     inspect.mockResolvedValueOnce({
@@ -147,8 +147,64 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
 
   it("GW-27: L1HostApi enforces ctx.source='local' on host.shutdown and trust.install, allows remote trust.apply({ roster }), and fires onTrustMutated", async () => {
     const trustApply = vi.fn().mockResolvedValue({ applied: true });
-    const trustInstall = vi.fn().mockResolvedValue({ root: "r" });
-    const onTrustMutated = vi.fn();
+    const auth = createTestAuthorityFixture();
+    const rosterGen1 = auth.signRoster({
+      generation: 1,
+      epoch: 1,
+      members: ["dev-local", "dev-peer", "dev-other"],
+    });
+    const rosterGen2 = auth.signRoster({
+      generation: 2,
+      epoch: 1,
+      members: ["dev-local", "dev-peer"],
+    });
+    const rosterGen2Fork = auth.signRoster({
+      generation: 2,
+      epoch: 1,
+      members: ["dev-local", "dev-other"],
+    });
+    const rosterDowngradeEpoch = auth.signRoster({
+      generation: 3,
+      epoch: 0,
+      members: ["dev-local", "dev-peer"],
+    });
+    const otherAuth = createTestAuthorityFixture();
+    const wrongRootRoster = otherAuth.signRoster({
+      generation: 2,
+      epoch: 1,
+      members: ["dev-local", "dev-peer"],
+    });
+
+    let currentAuthority: {
+      root: string;
+      generation: string;
+      epoch: string;
+      roster: string | null;
+    } = {
+      root: auth.rootKeyId,
+      generation: "1",
+      epoch: "1",
+      roster: rosterGen1,
+    };
+
+    const cleanupEvents: string[] = [];
+    const trustInstall = vi
+      .fn()
+      .mockImplementation((inp: { roster?: string }) => {
+        if (inp.roster === rosterGen2) {
+          currentAuthority = {
+            root: auth.rootKeyId,
+            generation: "2",
+            epoch: "1",
+            roster: rosterGen2,
+          };
+        }
+        return Promise.resolve({ root: currentAuthority.root });
+      });
+    const onTrustMutated = vi.fn().mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      cleanupEvents.push("cleanup-done");
+    });
     const onShutdown = vi.fn();
 
     const deps: L1HostApiDeps = {
@@ -160,7 +216,9 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
           trust: {
             apply: trustApply,
             install: trustInstall,
-            inspect: vi.fn(),
+            inspect: vi
+              .fn()
+              .mockImplementation(() => Promise.resolve(currentAuthority)),
             evaluate: vi.fn(),
             list: vi.fn(),
           },
@@ -179,7 +237,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
       source: "remote",
       principal: {
         deviceId: "dev-peer",
-        root: "root-1",
+        root: auth.rootKeyId,
         generation: 1n,
         epoch: 1n,
       },
@@ -200,7 +258,7 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     // Remote trust.install -> 403 LOCAL_ONLY_OPERATION
     await expect(
       api.trust.install(
-        { root: "r", roster: "jws" } as unknown as Parameters<
+        { root: auth.rootKeyId, roster: rosterGen2 } as unknown as Parameters<
           HostApi["trust"]["install"]
         >[0],
         remoteCtx,
@@ -211,17 +269,113 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     });
     expect(trustInstall).not.toHaveBeenCalled();
 
-    // Remote trust.apply({ roster }) -> allowed, delegates to L0 trust.install, and triggers onTrustMutated
-    await api.trust.apply({ roster: "signed-roster-jws" }, remoteCtx);
-    expect(trustInstall).toHaveBeenCalledTimes(1);
-    expect(onTrustMutated).toHaveBeenCalledTimes(1);
-
-    // Local trust.apply({ roster }) -> rejected (400 INVALID_REQUEST)
+    // Both decision and roster -> 400 INVALID_INPUT
     await expect(
-      api.trust.apply({ roster: "signed-roster-jws" }, localCtx),
+      api.trust.apply(
+        { decision: "d", roster: rosterGen2 } as unknown as Parameters<
+          HostApi["trust"]["apply"]
+        >[0],
+        remoteCtx,
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT", statusCode: 400 });
+
+    // Local trust.apply({ roster }) -> rejected (400 INVALID_INPUT)
+    await expect(
+      api.trust.apply({ roster: rosterGen2 }, localCtx),
     ).rejects.toMatchObject({
       statusCode: 400,
     });
+
+    // Wrong root / bad signature -> 403 FORBIDDEN
+    await expect(
+      api.trust.apply({ roster: wrongRootRoster }, remoteCtx),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+
+    // Replay / non-increasing generation -> 403 FORBIDDEN
+    await expect(
+      api.trust.apply({ roster: rosterGen1 }, remoteCtx),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+
+    // Decreasing epoch -> 403 FORBIDDEN
+    await expect(
+      api.trust.apply({ roster: rosterDowngradeEpoch }, remoteCtx),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+
+    // Uninitialized Authority -> 403 FORBIDDEN (no remote bootstrap)
+    const savedAuth = currentAuthority;
+    currentAuthority = { root: "", generation: "0", epoch: "0", roster: null };
+    await expect(
+      api.trust.apply({ roster: rosterGen2 }, remoteCtx),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+    currentAuthority = savedAuth;
+
+    // Revoked / non-member caller -> 403 MEMBER_REVOKED
+    await expect(
+      api.trust.apply(
+        { roster: rosterGen2 },
+        {
+          ...remoteCtx,
+          principal: { ...remoteCtx.principal, deviceId: "dev-outsider" },
+        },
+      ),
+    ).rejects.toMatchObject({ code: "MEMBER_REVOKED", statusCode: 403 });
+
+    // Serialized concurrent same-generation updates: first succeeds AND awaits cleanup BEFORE resolving; second fails 403!
+    const [firstRes, secondRes] = await Promise.allSettled([
+      api.trust.apply({ roster: rosterGen2 }, remoteCtx).then((r) => {
+        cleanupEvents.push("caller-resolved");
+        return r;
+      }),
+      api.trust.apply({ roster: rosterGen2Fork }, remoteCtx),
+    ]);
+    expect(firstRes.status).toBe("fulfilled");
+    expect(secondRes.status).toBe("rejected");
+    if (secondRes.status === "rejected") {
+      expect(secondRes.reason).toMatchObject({
+        code: "FORBIDDEN",
+        statusCode: 403,
+      });
+    }
+    expect(trustInstall).toHaveBeenCalledTimes(1);
+    expect(onTrustMutated).toHaveBeenCalledTimes(1);
+    expect(cleanupEvents).toEqual(["cleanup-done", "caller-resolved"]);
+
+    // D3 serialized revalidation edge cases:
+    // 0. Empty roster string -> 400 INVALID_INPUT
+    await expect(
+      api.trust.apply({ roster: "" }, remoteCtx),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT", statusCode: 400 });
+
+    // 0b. Corrupted current L0 Authority roster -> 503 TRUST_UNAVAILABLE
+    const savedAuth2 = currentAuthority;
+    currentAuthority = {
+      ...savedAuth2,
+      roster: "not-a-valid-jws",
+    };
+    await expect(
+      api.trust.apply({ roster: rosterGen2 }, remoteCtx),
+    ).rejects.toMatchObject({ code: "TRUST_UNAVAILABLE", statusCode: 503 });
+
+    // 0c. Mismatched current L0 Authority generation vs signed roster -> 503 TRUST_UNAVAILABLE
+    currentAuthority = {
+      ...savedAuth2,
+      generation: "99",
+    };
+    await expect(
+      api.trust.apply({ roster: rosterGen2 }, remoteCtx),
+    ).rejects.toMatchObject({ code: "TRUST_UNAVAILABLE", statusCode: 503 });
+    currentAuthority = savedAuth2;
+
+    // 1. Missing authenticated peer deviceId -> 403 FORBIDDEN
+    await expect(
+      api.trust.apply(
+        { roster: rosterGen2 },
+        {
+          ...remoteCtx,
+          principal: { ...remoteCtx.principal, deviceId: "" },
+        },
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
 
     // Local host.shutdown -> allowed
     const shut = await api.host.shutdown(localCtx);
@@ -652,12 +806,13 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     );
     expect(emptySnap.members.size).toBe(0);
 
-    const higherRoster = auth.signRoster({
+    // D1: inconsistent Authority vs signed roster generation/epoch MUST fail closed (never Math.max)
+    const mismatchedRoster = auth.signRoster({
       generation: 5,
       epoch: 7,
       members: ["dev-host"],
     });
-    const higherSrc = new GatewayMembershipSource({
+    const mismatchedSrc = new GatewayMembershipSource({
       getKernelClient: () =>
         ({
           trust: {
@@ -666,18 +821,18 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
                 root: auth.rootKeyId,
                 generation: "1",
                 epoch: "1",
-                roster: higherRoster,
+                roster: mismatchedRoster,
               }),
           },
         }) as unknown as KernelClient,
     });
-    const higherSnap = await higherSrc.readCurrent();
-    expect(higherSnap.generation).toBe(5n);
-    expect(higherSnap.epoch).toBe(7n);
-    const unsubThrow = higherSrc.onInvalidate(() => {
+    await expect(mismatchedSrc.readCurrent()).rejects.toThrow(
+      /Inconsistent L0 Authority/i,
+    );
+    const unsubThrow = mismatchedSrc.onInvalidate(() => {
       throw new Error("listener-err");
     });
-    higherSrc.invalidate();
+    mismatchedSrc.invalidate();
     unsubThrow();
   });
 });

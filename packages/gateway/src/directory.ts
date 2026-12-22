@@ -214,17 +214,16 @@ export function verifyLeafCertificate(
   }
 
   const keyType = cert.publicKey.asymmetricKeyType;
-  if (keyType === "ec") {
-    const details = cert.publicKey.asymmetricKeyDetails;
-    if (details?.namedCurve !== "prime256v1") {
-      throw new RemoteError(
-        `Leaf certificate for "${expectedDeviceId}" uses unsupported EC curve "${String(details?.namedCurve)}"; expected P-256.`,
-        "REMOTE_DIRECTORY_INVALID",
-      );
-    }
-  } else if (keyType !== "ed25519") {
+  if (keyType !== "ec") {
     throw new RemoteError(
-      `Leaf certificate for "${expectedDeviceId}" uses unsupported key type "${String(keyType)}"; expected P-256 or Ed25519.`,
+      `Leaf certificate for "${expectedDeviceId}" uses unsupported key type "${String(keyType)}"; expected dedicated P-256 EC key.`,
+      "REMOTE_DIRECTORY_INVALID",
+    );
+  }
+  const details = cert.publicKey.asymmetricKeyDetails;
+  if (details?.namedCurve !== "prime256v1") {
+    throw new RemoteError(
+      `Leaf certificate for "${expectedDeviceId}" uses unsupported EC curve "${String(details?.namedCurve)}"; expected P-256.`,
       "REMOTE_DIRECTORY_INVALID",
     );
   }

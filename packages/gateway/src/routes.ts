@@ -443,12 +443,12 @@ async function handleGatewayRequest(
   const { principal, tracked, release } =
     await options.connections.beginRequest(tlsSocket, streamFlags);
 
-  const onReqClose = () => {
+  const onResClose = () => {
     if (!res.writableEnded) {
       tracked.controller.abort(new Error("Client disconnected"));
     }
   };
-  req.once("close", onReqClose);
+  res.once("close", onResClose);
 
   try {
     if (LOCAL_ONLY_ROUTES.has(routeKey)) {
@@ -471,7 +471,7 @@ async function handleGatewayRequest(
     const ctx = makeRemoteContext(principal, tracked.controller.signal);
     await handler(req, res, rawSearch, options.hostApi, ctx, tracked);
   } finally {
-    req.off("close", onReqClose);
+    res.off("close", onResClose);
     release();
   }
 }

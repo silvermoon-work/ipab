@@ -31,6 +31,7 @@ export interface GatewayController {
     signal: AbortSignal,
   ): Promise<void> | void;
   status?(): GatewayStatus;
+  refreshMembership?(): Promise<void>;
   stop(signal: AbortSignal): Promise<void> | void;
 }
 
@@ -283,6 +284,10 @@ export function createEmbeddedGatewayController(
       }
       return inner.getStatus();
     },
+    async refreshMembership() {
+      if (!inner?.refreshMembership) return;
+      await inner.refreshMembership();
+    },
     async stop() {
       if (!inner) return;
       const current = inner;
@@ -363,6 +368,19 @@ export class GatewayLifecycle {
       }
     }
     return this.currentStatus;
+  }
+
+  /**
+   * Synchronously await a membership refresh and revoked-connection cleanup on the active controller.
+   */
+  async refreshMembership(): Promise<void> {
+    if (
+      this.controllerActive &&
+      this.controller?.refreshMembership &&
+      !this.stopped
+    ) {
+      await this.controller.refreshMembership();
+    }
   }
 
   /**

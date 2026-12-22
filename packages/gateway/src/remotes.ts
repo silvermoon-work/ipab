@@ -188,6 +188,12 @@ export async function addRemote(
 
   const filePath = resolveRemotesFilePath(options?.env, options?.remotesPath);
   const data = await readRemotesFile(filePath);
+  if (alias in data.remotes) {
+    throw new RemoteError(
+      `Remote alias "${alias}" already exists; remove it first before adding again.`,
+      "REMOTE_ALIAS_EXISTS",
+    );
+  }
   const record: RemoteAliasEntry = {
     alias,
     origin,

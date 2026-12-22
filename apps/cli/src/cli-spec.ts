@@ -70,12 +70,12 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   },
   gateway: {
     path: "gateway",
-    summary: "Manage local mTLS Gateway identities",
+    summary: "Inspect local Gateway status and manage mTLS Gateway identities",
     subgroups: ["identity"],
   },
   remote: {
     path: "remote",
-    summary: "Manage and probe remote Gateway workbench aliases",
+    summary: "Manage and test remote Gateway workbench aliases",
   },
 };
 
@@ -158,7 +158,7 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
       },
       {
         command: "remote",
-        summary: "Manage and probe remote Gateway workbench aliases",
+        summary: "Manage and test remote Gateway workbench aliases",
       },
     ],
   },
@@ -1032,6 +1032,19 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     examples: ["ipab mcp", "ipab --remote lab mcp"],
   },
 
+  // ---- gateway ----
+  "gateway status": {
+    path: "gateway status",
+    usage: "ipab gateway status",
+    summary: "Show local Gateway runtime status without starting the Host",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab gateway status", "ipab gateway status --json"],
+  },
+
   // ---- gateway identity ----
   "gateway identity init": {
     path: "gateway identity init",
@@ -1097,15 +1110,16 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   // ---- remote ----
   "remote add": {
     path: "remote add",
-    usage: "ipab remote add ALIAS ORIGIN --device-id ID --identity REF",
-    summary: "Register or update a named remote Gateway workbench alias",
+    usage: "ipab remote add NAME ORIGIN --device-id ID --identity-ref REF",
+    summary:
+      "Register a new named remote Gateway workbench alias (does not overwrite existing aliases)",
     booleans: [],
-    values: ["device-id", "identity"],
+    values: ["device-id", "identity-ref"],
     repeatableValues: [],
     positionalRange: [2, 2],
     acceptsJson: true,
     examples: [
-      "ipab remote add lab https://127.0.0.1:8443 --device-id dev-lab --identity client-1",
+      "ipab remote add lab https://127.0.0.1:8443 --device-id dev-lab --identity-ref client-1",
     ],
   },
   "remote list": {
@@ -1121,25 +1135,26 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "remote remove": {
     path: "remote remove",
-    usage: "ipab remote remove ALIAS",
-    summary: "Remove a configured remote Gateway workbench alias",
+    usage: "ipab remote remove NAME --confirm NAME",
+    summary:
+      "Remove a configured remote Gateway workbench alias (does not delete identity keys)",
     booleans: [],
-    values: [],
+    values: ["confirm"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
-    examples: ["ipab remote remove lab"],
+    examples: ["ipab remote remove lab --confirm lab"],
   },
-  "remote probe": {
-    path: "remote probe",
-    usage: "ipab remote probe ALIAS",
+  "remote test": {
+    path: "remote test",
+    usage: "ipab remote test NAME",
     summary: "Verify mTLS connectivity and inspect status of a remote Gateway",
     booleans: [],
     values: [],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
-    examples: ["ipab remote probe lab --json"],
+    examples: ["ipab remote test lab --json"],
   },
 };
 

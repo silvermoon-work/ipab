@@ -321,6 +321,8 @@ export class L1Host {
       });
       this.membershipSource = membershipSource;
 
+      let gatewayLifecycleRef: GatewayLifecycle | null = null;
+
       const trustMonitor = new L1TrustMonitor({
         ...this.options.trustMonitorOptions,
         store,
@@ -328,6 +330,7 @@ export class L1Host {
         deviceId: info.deviceId,
         onTrustChanged: () => {
           membershipSource.invalidate();
+          void gatewayLifecycleRef?.refreshMembership();
         },
       });
       this.trustMonitor = trustMonitor;
@@ -385,8 +388,9 @@ export class L1Host {
         serviceManager,
         activityManager,
         handoffNote,
-        onTrustMutated: () => {
+        onTrustMutated: async () => {
           membershipSource.invalidate();
+          await gatewayLifecycleRef?.refreshMembership();
         },
       });
       this.hostApi = hostApi;
@@ -403,6 +407,7 @@ export class L1Host {
             ...(this.options.env ? { env: this.options.env } : {}),
           }),
       });
+      gatewayLifecycleRef = gatewayLifecycle;
       this.gatewayLifecycle = gatewayLifecycle;
 
       const ipcServer = new L1IpcServer({

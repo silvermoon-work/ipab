@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   access,
   chmod,
@@ -10,8 +11,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
-import { describe, expect, it, vi } from "vitest";
+import { PassThrough } from "node:stream";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   canonicalizeStateDir,
   computeSidHash,
@@ -25,71 +26,274 @@ import {
   L1EndpointError,
   resolveKernelStateDir,
 } from "../src/index.js";
-import { ensureWindowsSecureDirectorySegments } from "../src/l1-windows-acl.js";
+import {
+  closeWindowsAclWorker,
+  ensureWindowsSecureDirectorySegments,
+  mapWindowsAclError,
+  WindowsAclWorker,
+} from "../src/l1-windows-acl.js";
 
-const execFileAsync = promisify(execFile);
 const WIN_PS_TIMEOUT = process.platform === "win32" ? 120_000 : 30_000;
 
-const RESTORE_OWNER_FULL_CONTROL_PS = `
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = New-Object System.Security.AccessControl.DirectorySecurity
-$acl.SetAccessRuleProtection($true, $false)
-$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-  $sid,
-  [System.Security.AccessControl.FileSystemRights]::FullControl,
-  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-  [System.Security.AccessControl.PropagationFlags]::None,
-  [System.Security.AccessControl.AccessControlType]::Allow
-)
-$acl.AddAccessRule($rule)
-[System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
-`;
+const WIN_FIXTURE_WORKER_PS = `
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::SetIn((New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)))
+$outWriter = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8NoBom)
+$outWriter.AutoFlush = $true
+[Console]::SetOut($outWriter)
 
-async function runHiddenPowershell(
-  script: string,
-  envExtra: Record<string, string>,
-): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
-    {
-      windowsHide: true,
-      env: { ...process.env, ...envExtra },
-    },
-  );
-  return stdout.trim();
+function Restore-IpabTestOwnerFullControl {
+  param([string]$dirPath)
+  $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $sid,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+  )
+  $acl.AddAccessRule($rule)
+  [System.IO.Directory]::SetAccessControl($dirPath, $acl)
 }
 
+function Invoke-IpabTestFixture {
+  param([object]$req)
+  $dirPath = [string]$req.dirPath
+  switch ([string]$req.op) {
+    'getSddl' {
+      return (Get-Acl -LiteralPath $dirPath).Sddl
+    }
+    'mutateAndGetSddl' {
+      switch ([string]$req.mutation) {
+        'other-principal' {
+          $acl = [System.IO.Directory]::GetAccessControl($dirPath, [System.Security.AccessControl.AccessControlSections]::Access)
+          $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')),
+            [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
+            ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+          )
+          $acl.AddAccessRule($rule)
+          [System.IO.Directory]::SetAccessControl($dirPath, $acl)
+        }
+        'partial-rights' {
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $acl.SetAccessRuleProtection($true, $false)
+          $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid,
+            [System.Security.AccessControl.FileSystemRights]::Modify,
+            ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+          )
+          $acl.AddAccessRule($rule)
+          [System.IO.Directory]::SetAccessControl($dirPath, $acl)
+        }
+        'missing-object-inherit' {
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $acl.SetAccessRuleProtection($true, $false)
+          $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+          )
+          $acl.AddAccessRule($rule)
+          [System.IO.Directory]::SetAccessControl($dirPath, $acl)
+        }
+        'inherit-only-propagation' {
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $acl.SetAccessRuleProtection($true, $false)
+          $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [System.Security.AccessControl.PropagationFlags]::InheritOnly,
+            [System.Security.AccessControl.AccessControlType]::Allow
+          )
+          $acl.AddAccessRule($rule)
+          [System.IO.Directory]::SetAccessControl($dirPath, $acl)
+        }
+        'deny-ace' {
+          $acl = [System.IO.Directory]::GetAccessControl($dirPath, [System.Security.AccessControl.AccessControlSections]::Access)
+          $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')),
+            [System.Security.AccessControl.FileSystemRights]::Write,
+            [System.Security.AccessControl.InheritanceFlags]::None,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Deny
+          )
+          $acl.AddAccessRule($rule)
+          [System.IO.Directory]::SetAccessControl($dirPath, $acl)
+        }
+        default { throw "UNKNOWN_MUTATION:$($req.mutation)" }
+      }
+      return (Get-Acl -LiteralPath $dirPath).Sddl
+    }
+    'getSddlAndRestore' {
+      $sddl = (Get-Acl -LiteralPath $dirPath).Sddl
+      Restore-IpabTestOwnerFullControl $dirPath
+      return $sddl
+    }
+    'restore' {
+      Restore-IpabTestOwnerFullControl $dirPath
+      return ''
+    }
+    default { throw "UNKNOWN_FIXTURE_OP:$($req.op)" }
+  }
+}
+
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line.Length -eq 0) { continue }
+  try {
+    $req = $line | ConvertFrom-Json
+    $val = Invoke-IpabTestFixture $req
+    [Console]::Out.WriteLine((@{ ok = $true; value = [string]$val } | ConvertTo-Json -Compress))
+  } catch {
+    [Console]::Out.WriteLine((@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
+  }
+}
+`;
+
+class WindowsFixtureWorker {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private stdoutBuffer = "";
+  private inFlight: {
+    resolve: (value: string) => void;
+    reject: (err: Error) => void;
+  } | null = null;
+
+  send(request: Record<string, string>): Promise<string> {
+    if (!this.child) {
+      const child = spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          WIN_FIXTURE_WORKER_PS,
+        ],
+        {
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+      this.child = child;
+      this.stdoutBuffer = "";
+      child.stdout.on("data", (chunk: Buffer | string) => {
+        if (this.child !== child) return;
+        this.stdoutBuffer += chunk.toString("utf8");
+        for (;;) {
+          const nl = this.stdoutBuffer.indexOf("\n");
+          if (nl === -1) break;
+          const line = this.stdoutBuffer.slice(0, nl).replace(/\r$/, "").trim();
+          this.stdoutBuffer = this.stdoutBuffer.slice(nl + 1);
+          if (!line || !this.inFlight) continue;
+          const active = this.inFlight;
+          this.inFlight = null;
+          const parsed = JSON.parse(line) as {
+            ok: boolean;
+            value?: string;
+            error?: string;
+          };
+          if (parsed.ok) {
+            active.resolve(parsed.value ?? "");
+          } else {
+            active.reject(new Error(parsed.error ?? "Fixture worker error"));
+          }
+        }
+      });
+      child.on("exit", (code) => {
+        if (this.child !== child) return;
+        this.child = null;
+        if (this.inFlight) {
+          const active = this.inFlight;
+          this.inFlight = null;
+          active.reject(
+            new Error(`Fixture worker exited unexpectedly: ${String(code)}`),
+          );
+        }
+      });
+    }
+
+    const child = this.child;
+    return new Promise<string>((resolve, reject) => {
+      this.inFlight = { resolve, reject };
+      child.stdin.write(`${JSON.stringify(request)}\n`, "utf8", (err) => {
+        if (err && this.inFlight) {
+          const active = this.inFlight;
+          this.inFlight = null;
+          active.reject(err);
+        }
+      });
+    });
+  }
+
+  async close(): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    this.stdoutBuffer = "";
+    if (!child) return;
+    const waitExit =
+      child.exitCode === null && child.signalCode === null
+        ? new Promise<void>((resolve) => {
+            const forceKill = setTimeout(() => {
+              child.kill();
+              resolve();
+            }, 1_000);
+            forceKill.unref();
+            child.once("exit", () => {
+              clearTimeout(forceKill);
+              resolve();
+            });
+          })
+        : Promise.resolve();
+    child.stdin.end();
+    await waitExit;
+  }
+}
+
+const fixtureWorker = new WindowsFixtureWorker();
+
 async function getWindowsSddl(dirPath: string): Promise<string> {
-  return runHiddenPowershell(
-    "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath $env:IPAB_TEST_DIR).Sddl",
-    { IPAB_TEST_DIR: dirPath },
-  );
+  return fixtureWorker.send({ op: "getSddl", dirPath });
 }
 
 async function mutateAndGetWindowsSddl(
   dirPath: string,
-  psMutate: string,
+  mutation: string,
 ): Promise<string> {
-  return runHiddenPowershell(
-    `$ErrorActionPreference = 'Stop'\n${psMutate}\n(Get-Acl -LiteralPath $env:IPAB_TEST_DIR).Sddl`,
-    { IPAB_TEST_DIR: dirPath },
-  );
+  return fixtureWorker.send({ op: "mutateAndGetSddl", dirPath, mutation });
 }
 
 async function getWindowsSddlAndRestoreOwnerFullControl(
   dirPath: string,
 ): Promise<string> {
-  return runHiddenPowershell(
-    `$ErrorActionPreference = 'Stop'\n$sddl = (Get-Acl -LiteralPath $env:IPAB_TEST_DIR).Sddl\n${RESTORE_OWNER_FULL_CONTROL_PS}\n$sddl`,
-    { IPAB_TEST_DIR: dirPath },
-  );
+  return fixtureWorker.send({ op: "getSddlAndRestore", dirPath });
+}
+
+async function restoreWindowsOwnerFullControl(dirPath: string): Promise<void> {
+  await fixtureWorker.send({ op: "restore", dirPath });
 }
 
 describe(
   "l1-endpoint derivation and directory security",
   { tags: ["unit"] },
   () => {
+    afterAll(async () => {
+      await Promise.all([fixtureWorker.close(), closeWindowsAclWorker()]);
+    });
+
     it("validates resolveKernelStateDir and computes deterministic hashes", () => {
       expect(() => resolveKernelStateDir("   ")).toThrow(/must not be empty/);
       expect(() => resolveKernelStateDir("/tmp/a\0b")).toThrow(/NUL bytes/);
@@ -388,98 +592,22 @@ describe(
         if (process.platform !== "win32") return;
         const base = await mkdtemp(path.join(tmpdir(), "ipab-hc-acl-"));
         try {
-          const cases: Array<{ name: string; psMutate: string }> = [
-            {
-              name: "other-principal",
-              psMutate: `
-                $acl = [System.IO.Directory]::GetAccessControl($env:IPAB_TEST_DIR, [System.Security.AccessControl.AccessControlSections]::Access)
-                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                  (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')),
-                  [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
-                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-                  [System.Security.AccessControl.PropagationFlags]::None,
-                  [System.Security.AccessControl.AccessControlType]::Allow
-                )
-                $acl.AddAccessRule($rule)
-                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
-              `,
-            },
-            {
-              name: "partial-rights",
-              psMutate: `
-                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-                $acl = New-Object System.Security.AccessControl.DirectorySecurity
-                $acl.SetAccessRuleProtection($true, $false)
-                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                  $sid,
-                  [System.Security.AccessControl.FileSystemRights]::Modify,
-                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-                  [System.Security.AccessControl.PropagationFlags]::None,
-                  [System.Security.AccessControl.AccessControlType]::Allow
-                )
-                $acl.AddAccessRule($rule)
-                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
-              `,
-            },
-            {
-              name: "missing-object-inherit",
-              psMutate: `
-                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-                $acl = New-Object System.Security.AccessControl.DirectorySecurity
-                $acl.SetAccessRuleProtection($true, $false)
-                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                  $sid,
-                  [System.Security.AccessControl.FileSystemRights]::FullControl,
-                  [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
-                  [System.Security.AccessControl.PropagationFlags]::None,
-                  [System.Security.AccessControl.AccessControlType]::Allow
-                )
-                $acl.AddAccessRule($rule)
-                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
-              `,
-            },
-            {
-              name: "inherit-only-propagation",
-              psMutate: `
-                $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-                $acl = New-Object System.Security.AccessControl.DirectorySecurity
-                $acl.SetAccessRuleProtection($true, $false)
-                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                  $sid,
-                  [System.Security.AccessControl.FileSystemRights]::FullControl,
-                  ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-                  [System.Security.AccessControl.PropagationFlags]::InheritOnly,
-                  [System.Security.AccessControl.AccessControlType]::Allow
-                )
-                $acl.AddAccessRule($rule)
-                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
-              `,
-            },
-            {
-              name: "deny-ace",
-              psMutate: `
-                $acl = [System.IO.Directory]::GetAccessControl($env:IPAB_TEST_DIR, [System.Security.AccessControl.AccessControlSections]::Access)
-                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                  (New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')),
-                  [System.Security.AccessControl.FileSystemRights]::Write,
-                  [System.Security.AccessControl.InheritanceFlags]::None,
-                  [System.Security.AccessControl.PropagationFlags]::None,
-                  [System.Security.AccessControl.AccessControlType]::Deny
-                )
-                $acl.AddAccessRule($rule)
-                [System.IO.Directory]::SetAccessControl($env:IPAB_TEST_DIR, $acl)
-              `,
-            },
-          ];
+          const cases = [
+            "other-principal",
+            "partial-rights",
+            "missing-object-inherit",
+            "inherit-only-propagation",
+            "deny-ace",
+          ] as const;
 
-          for (const c of cases) {
-            const badDir = path.join(base, `bad-${c.name}`);
+          for (const caseName of cases) {
+            const badDir = path.join(base, `bad-${caseName}`);
             await ensureSecureDirectory(badDir);
             let restored = false;
             try {
               const badSddlBefore = await mutateAndGetWindowsSddl(
                 badDir,
-                c.psMutate,
+                caseName,
               );
               await expect(ensureSecureDirectory(badDir)).rejects.toMatchObject(
                 {
@@ -494,10 +622,7 @@ describe(
             } finally {
               if (!restored) {
                 // Restore current-user FullControl so temp fixture cleanup can remove InheritOnly/restricted dirs
-                await runHiddenPowershell(
-                  `$ErrorActionPreference = 'Stop'\n${RESTORE_OWNER_FULL_CONTROL_PS}`,
-                  { IPAB_TEST_DIR: badDir },
-                ).catch(() => {});
+                await restoreWindowsOwnerFullControl(badDir).catch(() => {});
               }
             }
           }
@@ -594,5 +719,177 @@ describe(
         }
       },
     );
+
+    it("serializes WindowsAclWorker requests, handles timeouts/crashes/malformed output, and reaps idle workers", async () => {
+      interface FakeChild extends EventEmitter {
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        killed: boolean;
+        kill: ReturnType<typeof vi.fn>;
+        ref: ReturnType<typeof vi.fn>;
+        unref: ReturnType<typeof vi.fn>;
+      }
+
+      const spawned: FakeChild[] = [];
+      const createFakeChild = (): FakeChild => {
+        const ee = new EventEmitter() as FakeChild;
+        ee.stdin = new PassThrough();
+        ee.stdout = new PassThrough();
+        ee.stderr = new PassThrough();
+        ee.exitCode = null;
+        ee.signalCode = null;
+        ee.killed = false;
+        ee.ref = vi.fn();
+        ee.unref = vi.fn();
+        ee.kill = vi.fn(() => {
+          ee.killed = true;
+          ee.exitCode = 1;
+          ee.emit("exit", 1, null);
+          return true;
+        });
+        ee.stdin.on("finish", () => {
+          if (ee.exitCode === null) {
+            ee.exitCode = 0;
+            ee.emit("exit", 0, null);
+          }
+        });
+        spawned.push(ee);
+        return ee;
+      };
+
+      // 1. Serialized queue + error propagation + idle reap
+      const receivedLines: string[] = [];
+      const worker = new WindowsAclWorker({
+        requestTimeoutMs: 200,
+        idleTimeoutMs: 40,
+        closeGraceMs: 30,
+        spawnWorker: () => {
+          const c = createFakeChild();
+          let buf = "";
+          c.stdin.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            for (;;) {
+              const nl = buf.indexOf("\n");
+              if (nl === -1) break;
+              const line = buf.slice(0, nl);
+              buf = buf.slice(nl + 1);
+              receivedLines.push(line);
+              const req = JSON.parse(line) as { dirPath: string };
+              if (req.dirPath === "bad") {
+                c.stdout.write(
+                  `\n${JSON.stringify({ ok: false, error: "OWNER_MISMATCH:S-1-5-18" })}\n`,
+                );
+              } else if (req.dirPath === "bad-empty") {
+                c.stdout.write(`${JSON.stringify({ ok: false })}\n`);
+              } else if (req.dirPath === "hang") {
+                // intentionally no response to trigger timeout
+              } else if (req.dirPath === "malformed") {
+                c.stdout.write("not-json\n");
+              } else if (req.dirPath === "bad-shape") {
+                c.stdout.write(`${JSON.stringify({ ok: "yes" })}\n`);
+              } else if (req.dirPath === "stdin-err") {
+                setTimeout(() => c.stdin.emit("error", new Error("EPIPE")), 5);
+              } else if (req.dirPath === "spawn-err") {
+                setTimeout(() => c.emit("error", new Error("ENOENT")), 5);
+              } else if (req.dirPath === "crash") {
+                setTimeout(() => {
+                  c.stderr.write("fatal boom");
+                  c.exitCode = 2;
+                  c.emit("exit", 2, null);
+                }, 10);
+              } else if (req.dirPath === "stuck-close") {
+                c.stdin.removeAllListeners("finish");
+                c.stdout.write(`${JSON.stringify({ ok: true })}\n`);
+              } else {
+                c.stdout.write(`${JSON.stringify({ ok: true })}\n`);
+              }
+            }
+          });
+          return c as unknown as ChildProcessWithoutNullStreams;
+        },
+      });
+
+      const p1 = worker.send({ op: "verify", dirPath: "d1" });
+      const p2 = worker.send({
+        op: "ensure",
+        anchorDir: "a",
+        segments: ["d2"],
+        dirPath: "d2",
+      });
+      await Promise.all([p1, p2]);
+      expect(spawned).toHaveLength(1);
+      expect(receivedLines).toHaveLength(2);
+
+      await expect(
+        worker.send({ op: "verify", dirPath: "bad" }),
+      ).rejects.toThrow("OWNER_MISMATCH:S-1-5-18");
+      await expect(
+        worker.send({ op: "verify", dirPath: "bad-empty" }),
+      ).rejects.toThrow("Unknown Windows ACL worker error");
+
+      // Wait for idle auto-reap to close the worker cleanly
+      await new Promise((r) => setTimeout(r, 90));
+      expect(spawned[0]!.exitCode).toBe(0);
+
+      // Next request lazily spawns a fresh worker
+      await expect(
+        worker.send({ op: "verify", dirPath: "d3" }),
+      ).resolves.toBeUndefined();
+      expect(spawned).toHaveLength(2);
+
+      // Unexpected stdout while idle resets worker
+      spawned[1]!.stdout.write("stray-output\n");
+      expect(spawned[1]!.kill).toHaveBeenCalled();
+
+      // Timeout kills & discards dead worker, next call respawns
+      await expect(
+        worker.send({ op: "verify", dirPath: "hang" }),
+      ).rejects.toThrow(/timed out/);
+      expect(spawned[2]!.kill).toHaveBeenCalled();
+
+      // Crash rejects both in-flight and queued requests, then respawns cleanly
+      const crashP1 = worker.send({ op: "verify", dirPath: "crash" });
+      const crashP2 = worker.send({ op: "verify", dirPath: "queued-after" });
+      await expect(crashP1).rejects.toThrow(/exited unexpectedly.*fatal boom/);
+      await expect(crashP2).rejects.toThrow(/exited unexpectedly.*fatal boom/);
+
+      // Stdin error, spawn error, malformed JSON, and invalid response shape fail & reset worker
+      await expect(
+        worker.send({ op: "verify", dirPath: "stdin-err" }),
+      ).rejects.toThrow(/stdin error: EPIPE/);
+      await expect(
+        worker.send({ op: "verify", dirPath: "spawn-err" }),
+      ).rejects.toThrow(/spawn error: ENOENT/);
+      await expect(
+        worker.send({ op: "verify", dirPath: "malformed" }),
+      ).rejects.toThrow(/Malformed response/);
+      await expect(
+        worker.send({ op: "verify", dirPath: "bad-shape" }),
+      ).rejects.toThrow(/Invalid response/);
+
+      // Force-kill fallback when child ignores stdin EOF on close, plus idempotent close
+      await expect(
+        worker.send({ op: "verify", dirPath: "stuck-close" }),
+      ).resolves.toBeUndefined();
+      const stuckChild = spawned[spawned.length - 1]!;
+      await worker.close();
+      expect(stuckChild.kill).toHaveBeenCalled();
+      await worker.close();
+
+      // mapWindowsAclError preserves all error codes
+      expect(
+        mapWindowsAclError("C:\\x", new Error("SYMLINK_REJECTED")).code,
+      ).toBe("SYMLINK_REJECTED");
+      expect(mapWindowsAclError("C:\\x", new Error("NOT_DIRECTORY")).code).toBe(
+        "INSECURE_DIRECTORY",
+      );
+      expect(
+        mapWindowsAclError("C:\\x", { stderr: "OWNER_MISMATCH:S-1" }).code,
+      ).toBe("ACL_VIOLATION");
+      expect(mapWindowsAclError("C:\\x", "RAW_ERR").code).toBe("ACL_VIOLATION");
+    });
   },
 );

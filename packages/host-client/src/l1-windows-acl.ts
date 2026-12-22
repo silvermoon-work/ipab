@@ -1,12 +1,21 @@
-import { execFile } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { L1EndpointError } from "./l1-endpoint.js";
 
-const execFileAsync = promisify(execFile);
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 10_000;
+const CLOSE_GRACE_MS = 1_000;
+const MAX_STDERR_CHARS = 4_096;
 
-const WIN_VERIFY_ACL_PS_FN = `
+const WIN_ACL_WORKER_PS = `
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::SetIn((New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)))
+$outWriter = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8NoBom)
+$outWriter.AutoFlush = $true
+[Console]::SetOut($outWriter)
+
 function Assert-IpabSecureDirectory {
   param([string]$targetPath)
   $item = Get-Item -LiteralPath $targetPath -Force
@@ -44,7 +53,361 @@ function Assert-IpabSecureDirectory {
   }
   if (-not $hasValidCurrentFull) { throw "MISSING_OWNER_FULL_CONTROL" }
 }
+
+function Ensure-IpabSecureDirectory {
+  param(
+    [string]$anchorDir,
+    [object[]]$segments,
+    [string]$targetPath
+  )
+  $anchorItem = Get-Item -LiteralPath $anchorDir -Force -ErrorAction SilentlyContinue
+  if ($null -eq $anchorItem) { throw "MISSING_ROOT_ANCHOR" }
+  if (-not $anchorItem.PSIsContainer) { throw "NOT_DIRECTORY" }
+  if ($anchorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
+  $currentSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $sec = New-Object System.Security.AccessControl.DirectorySecurity
+  $sec.SetOwner($currentSidObj)
+  $sec.SetAccessRuleProtection($true, $false)
+  $bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $currentSidObj,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    $bothInherit,
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+  )
+  $sec.AddAccessRule($rule)
+  if ($null -ne $segments) {
+    foreach ($seg in $segments) {
+      if ([string]::IsNullOrEmpty([string]$seg)) { continue }
+      $segItem = Get-Item -LiteralPath $seg -Force -ErrorAction SilentlyContinue
+      if ($null -eq $segItem) {
+        [void][System.IO.Directory]::CreateDirectory($seg, $sec)
+      }
+      Assert-IpabSecureDirectory $seg
+    }
+  }
+  Assert-IpabSecureDirectory $targetPath
+}
+
+function Invoke-IpabAclRequest {
+  param([object]$req)
+  switch ([string]$req.op) {
+    'verify' { Assert-IpabSecureDirectory ([string]$req.dirPath) }
+    'ensure' { Ensure-IpabSecureDirectory ([string]$req.anchorDir) @($req.segments) ([string]$req.dirPath) }
+    default { throw "UNKNOWN_OP:$($req.op)" }
+  }
+}
+
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line.Length -eq 0) { continue }
+  try {
+    $req = $line | ConvertFrom-Json
+    Invoke-IpabAclRequest $req
+    [Console]::Out.WriteLine((@{ ok = $true } | ConvertTo-Json -Compress))
+  } catch {
+    [Console]::Out.WriteLine((@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
+  }
+}
 `;
+
+export type WindowsAclWorkerRequest =
+  | { readonly op: "verify"; readonly dirPath: string }
+  | {
+      readonly op: "ensure";
+      readonly anchorDir: string;
+      readonly segments: readonly string[];
+      readonly dirPath: string;
+    };
+
+export interface WindowsAclWorkerOptions {
+  readonly requestTimeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly closeGraceMs?: number;
+  readonly spawnWorker?: () => ChildProcessWithoutNullStreams;
+}
+
+interface PendingRequest {
+  readonly payload: string;
+  readonly resolve: () => void;
+  readonly reject: (err: Error) => void;
+}
+
+interface Refable {
+  ref?: () => void;
+  unref?: () => void;
+}
+
+function setChildRef(
+  child: ChildProcessWithoutNullStreams,
+  ref: boolean,
+): void {
+  const handles: ReadonlyArray<Refable> = [
+    child,
+    child.stdin as unknown as Refable,
+    child.stdout as unknown as Refable,
+    child.stderr as unknown as Refable,
+  ];
+  for (const h of handles) {
+    if (ref) {
+      h.ref?.();
+    } else {
+      h.unref?.();
+    }
+  }
+}
+
+function defaultSpawnAclWorker(): ChildProcessWithoutNullStreams {
+  return spawn(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      WIN_ACL_WORKER_PS,
+    ],
+    {
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+}
+
+export class WindowsAclWorker {
+  private readonly requestTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly closeGraceMs: number;
+  private readonly spawnWorker: () => ChildProcessWithoutNullStreams;
+
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private stdoutBuffer = "";
+  private stderrBuffer = "";
+  private inFlight: PendingRequest | null = null;
+  private readonly queue: PendingRequest[] = [];
+  private requestTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(options: WindowsAclWorkerOptions = {}) {
+    this.requestTimeoutMs =
+      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.closeGraceMs = options.closeGraceMs ?? CLOSE_GRACE_MS;
+    this.spawnWorker = options.spawnWorker ?? defaultSpawnAclWorker;
+  }
+
+  send(request: WindowsAclWorkerRequest): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.queue.push({
+        payload: `${JSON.stringify(request)}\n`,
+        resolve,
+        reject,
+      });
+      this.drain();
+    });
+  }
+
+  async close(): Promise<void> {
+    this.clearTimers();
+    const child = this.detachChild();
+    this.rejectAll(new Error("Windows ACL worker closed"));
+    if (!child) return;
+
+    const waitExit =
+      child.exitCode === null && child.signalCode === null
+        ? new Promise<void>((resolve) => {
+            const forceKill = setTimeout(() => {
+              child.kill();
+              resolve();
+            }, this.closeGraceMs);
+            forceKill.unref();
+            child.once("exit", () => {
+              clearTimeout(forceKill);
+              resolve();
+            });
+          })
+        : Promise.resolve();
+
+    child.stdin.end();
+    await waitExit;
+  }
+
+  private detachChild(): ChildProcessWithoutNullStreams | null {
+    const child = this.child;
+    this.child = null;
+    this.stdoutBuffer = "";
+    this.stderrBuffer = "";
+    if (child) {
+      child.stdout.removeAllListeners("data");
+      child.stderr.removeAllListeners("data");
+      child.stdin.removeAllListeners("error");
+      child.removeAllListeners("error");
+      child.removeAllListeners("exit");
+    }
+    return child;
+  }
+
+  private ensureChild(): ChildProcessWithoutNullStreams {
+    if (this.child) return this.child;
+    const child = this.spawnWorker();
+    this.child = child;
+    this.stdoutBuffer = "";
+    this.stderrBuffer = "";
+
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      this.handleStdout(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      this.stderrBuffer = (this.stderrBuffer + chunk.toString("utf8")).slice(
+        -MAX_STDERR_CHARS,
+      );
+    });
+    child.stdin.on("error", (err: Error) => {
+      this.failWorker(
+        new Error(`Windows ACL worker stdin error: ${err.message}`),
+      );
+    });
+    child.on("error", (err: Error) => {
+      this.failWorker(
+        new Error(`Windows ACL worker spawn error: ${err.message}`),
+      );
+    });
+    child.on("exit", (code, signal) => {
+      const detail = this.stderrBuffer.trim();
+      const suffix = detail ? `: ${detail}` : "";
+      this.failWorker(
+        new Error(
+          `Windows ACL worker exited unexpectedly (code=${String(code)}, signal=${String(signal)})${suffix}`,
+        ),
+      );
+    });
+    return child;
+  }
+
+  private drain(): void {
+    if (this.inFlight || this.queue.length === 0) return;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+
+    const child = this.ensureChild();
+    setChildRef(child, true);
+    const req = this.queue.shift()!;
+    this.inFlight = req;
+
+    this.requestTimer = setTimeout(() => {
+      this.failWorker(
+        new Error(
+          `Windows ACL worker request timed out after ${String(this.requestTimeoutMs)}ms`,
+        ),
+      );
+    }, this.requestTimeoutMs);
+
+    child.stdin.write(req.payload, "utf8");
+  }
+
+  private handleStdout(chunk: Buffer | string): void {
+    this.stdoutBuffer += chunk.toString("utf8");
+    for (;;) {
+      const nl = this.stdoutBuffer.indexOf("\n");
+      if (nl === -1) break;
+      const rawLine = this.stdoutBuffer.slice(0, nl).replace(/\r$/, "").trim();
+      this.stdoutBuffer = this.stdoutBuffer.slice(nl + 1);
+      if (!rawLine) continue;
+
+      if (!this.inFlight) {
+        this.failWorker(
+          new Error(`Unexpected output from Windows ACL worker: ${rawLine}`),
+        );
+        return;
+      }
+
+      let parsed: { ok?: unknown; error?: unknown };
+      try {
+        parsed = JSON.parse(rawLine) as { ok?: unknown; error?: unknown };
+      } catch {
+        this.failWorker(
+          new Error(`Malformed response from Windows ACL worker: ${rawLine}`),
+        );
+        return;
+      }
+
+      if (typeof parsed.ok !== "boolean") {
+        this.failWorker(
+          new Error(`Invalid response from Windows ACL worker: ${rawLine}`),
+        );
+        return;
+      }
+
+      clearTimeout(this.requestTimer!);
+      this.requestTimer = null;
+      const req = this.inFlight;
+      this.inFlight = null;
+
+      if (parsed.ok) {
+        req.resolve();
+      } else {
+        const msg =
+          typeof parsed.error === "string" && parsed.error.length > 0
+            ? parsed.error
+            : "Unknown Windows ACL worker error";
+        req.reject(new Error(msg));
+      }
+
+      if (this.queue.length > 0) {
+        this.drain();
+      } else {
+        this.scheduleIdleReap();
+      }
+    }
+  }
+
+  private scheduleIdleReap(): void {
+    if (!this.child) return;
+    setChildRef(this.child, false);
+    this.idleTimer = setTimeout(() => {
+      void this.close();
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref();
+  }
+
+  private clearTimers(): void {
+    if (this.requestTimer) {
+      clearTimeout(this.requestTimer);
+      this.requestTimer = null;
+    }
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private rejectAll(err: Error): void {
+    const active = this.inFlight;
+    this.inFlight = null;
+    if (active) active.reject(err);
+    while (this.queue.length > 0) {
+      this.queue.shift()!.reject(err);
+    }
+  }
+
+  private failWorker(err: Error): void {
+    this.clearTimers();
+    const child = this.detachChild();
+    if (child) {
+      child.kill();
+    }
+    this.rejectAll(err);
+  }
+}
+
+const sharedWindowsAclWorker = new WindowsAclWorker();
+
+export async function closeWindowsAclWorker(): Promise<void> {
+  await sharedWindowsAclWorker.close();
+}
 
 export function mapWindowsAclError(
   dirPath: string,
@@ -80,16 +443,8 @@ export function mapWindowsAclError(
 export async function verifyWindowsDirectoryAcl(
   dirPath: string,
 ): Promise<void> {
-  const psScript = `$ErrorActionPreference = 'Stop'\n${WIN_VERIFY_ACL_PS_FN}\nAssert-IpabSecureDirectory $env:IPAB_L1_DIR`;
   try {
-    await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      {
-        windowsHide: true,
-        env: { ...process.env, IPAB_L1_DIR: dirPath },
-      },
-    );
+    await sharedWindowsAclWorker.send({ op: "verify", dirPath });
   } catch (err) {
     throw mapWindowsAclError(dirPath, err);
   }
@@ -100,50 +455,13 @@ export async function ensureWindowsSecureDirectorySegments(
   segmentsToCreate: readonly string[],
   dirPath: string,
 ): Promise<void> {
-  const psScript = `
-$ErrorActionPreference = 'Stop'
-${WIN_VERIFY_ACL_PS_FN}
-$anchorItem = Get-Item -LiteralPath $env:IPAB_L1_ANCHOR -Force -ErrorAction SilentlyContinue
-if ($null -eq $anchorItem) { throw "MISSING_ROOT_ANCHOR" }
-if (-not $anchorItem.PSIsContainer) { throw "NOT_DIRECTORY" }
-if ($anchorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "SYMLINK_REJECTED" }
-$currentSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$sec = New-Object System.Security.AccessControl.DirectorySecurity
-$sec.SetOwner($currentSidObj)
-$sec.SetAccessRuleProtection($true, $false)
-$bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-  $currentSidObj,
-  [System.Security.AccessControl.FileSystemRights]::FullControl,
-  $bothInherit,
-  [System.Security.AccessControl.PropagationFlags]::None,
-  [System.Security.AccessControl.AccessControlType]::Allow
-)
-$sec.AddAccessRule($rule)
-$segments = @($env:IPAB_L1_SEGMENTS -split "\`n" | Where-Object { $_.Length -gt 0 })
-foreach ($seg in $segments) {
-  $segItem = Get-Item -LiteralPath $seg -Force -ErrorAction SilentlyContinue
-  if ($null -eq $segItem) {
-    [void][System.IO.Directory]::CreateDirectory($seg, $sec)
-  }
-  Assert-IpabSecureDirectory $seg
-}
-Assert-IpabSecureDirectory $env:IPAB_L1_DIR
-`;
   try {
-    await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      {
-        windowsHide: true,
-        env: {
-          ...process.env,
-          IPAB_L1_ANCHOR: anchorDir,
-          IPAB_L1_SEGMENTS: segmentsToCreate.join("\n"),
-          IPAB_L1_DIR: dirPath,
-        },
-      },
-    );
+    await sharedWindowsAclWorker.send({
+      op: "ensure",
+      anchorDir,
+      segments: segmentsToCreate,
+      dirPath,
+    });
   } catch (err) {
     throw mapWindowsAclError(dirPath, err);
   }

@@ -234,7 +234,7 @@ export function mapKernelError(cause: unknown, context?: string): never {
             : "";
       throw new HostError(
         `${prefix}CAS conflict (${cause.code}): ${cause.message}${detailText}`,
-        1,
+        3,
         "CONFLICT",
         "state",
         meta,

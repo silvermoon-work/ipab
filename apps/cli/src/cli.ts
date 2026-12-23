@@ -244,7 +244,10 @@ async function performCli(
       } else {
         io.err(`Error: ${cause.code}: ${cause.message}`);
       }
-      return 1;
+      return cause.code === "content.headConflict" ||
+        cause.code === "content.pathConflict"
+        ? 3
+        : 1;
     }
     if (cause instanceof L1IpcError) {
       if (jsonOutput) {

@@ -171,18 +171,18 @@ describe(
           // 4. CAS conflict tests: absent conflict, stale expect, stale expectedHead, concurrent race
           await expect(
             fsSet(client, "/notes/hello.txt", helloFile),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
 
           const wrongCid = setBundleRes.cid;
           await expect(
             fsSet(client, "/notes/hello.txt", helloFile, { expect: wrongCid }),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
 
           await expect(
             fsSet(client, "/notes/stale-head.txt", helloFile, {
               expectedHead: setFileRes.previousHead,
             }),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
 
           // Concurrent CAS race on the same new path: exactly 1 succeeds, 1 fails with CONFLICT
           const fileA = path.join(workDir, "race-a.txt");
@@ -200,6 +200,7 @@ describe(
           expect(rejected).toHaveLength(1);
           expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
             code: "CONFLICT",
+            exitCode: 3,
           });
 
           // Existing file untouched after all conflict attempts

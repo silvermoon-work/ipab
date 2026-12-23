@@ -327,7 +327,7 @@ describe(
         ).toBe(0);
         expect(withWorkbenchSpy).toHaveBeenCalledTimes(1);
 
-        // KernelApiError formatting in CLI both human and --json
+        // KernelApiError formatting in CLI both human and --json (CAS conflicts exit 3, other errors exit 1)
         const kErr = new KernelApiError({
           code: "content.headConflict",
           message: "stale head",
@@ -345,7 +345,7 @@ describe(
                 Promise.reject(kErr)) as unknown as typeof withWorkbench,
             },
           ),
-        ).toBe(1);
+        ).toBe(3);
         expect(JSON.parse(capKJson.outLines[0]!)).toEqual({
           error: {
             code: "content.headConflict",
@@ -360,8 +360,24 @@ describe(
             withWorkbench: (() =>
               Promise.reject(kErr)) as unknown as typeof withWorkbench,
           }),
-        ).toBe(1);
+        ).toBe(3);
         expect(capKHuman.errLines[0]).toContain("content.headConflict");
+
+        const kNonConflictErr = new KernelApiError({
+          code: "content.notFound",
+          message: "missing",
+          httpStatus: 404,
+          detail: null,
+        });
+        const capKNotFound = createCapturedIO();
+        expect(
+          await runCli(["service", "list"], capKNotFound.io, process.env, {
+            withWorkbench: (() =>
+              Promise.reject(
+                kNonConflictErr,
+              )) as unknown as typeof withWorkbench,
+          }),
+        ).toBe(1);
 
         // --version works without connecting
         const capVer = createCapturedIO();

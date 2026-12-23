@@ -158,6 +158,7 @@ describe("ipab open webUrl & --no-browser", { tags: ["unit"] }, () => {
       }),
       content: {
         inspect: vi.fn().mockResolvedValue({
+          cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           node: {
             cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
             kind: "file",
@@ -213,6 +214,7 @@ describe("ipab open webUrl & --no-browser", { tags: ["unit"] }, () => {
       }),
       content: {
         inspect: vi.fn().mockResolvedValue({
+          cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           node: {
             cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
             kind: "file",

@@ -8,7 +8,12 @@ import {
   type ActivityTerminalReason,
   type RestartPolicy,
 } from "@ipab/host-client";
-import { appInspect, bindingResolve } from "../kernel-content.js";
+import {
+  appInspect,
+  bindingResolveBySchemaCid,
+  fsStat,
+  parseKernelTarget,
+} from "../kernel-content.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
@@ -108,6 +113,26 @@ async function launchSystemBrowser(
       finish();
     }
   });
+}
+
+function hasExplicitAppCidArg(argv: readonly string[]): boolean {
+  for (const arg of argv) {
+    if (arg === "--") break;
+    if (arg === "--app-cid" || arg.startsWith("--app-cid=")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildOpenLaunchArgv(
+  appCid: string,
+  targetCid: string,
+  extraArgv: readonly string[],
+): string[] {
+  return hasExplicitAppCidArg(extraArgv)
+    ? [targetCid, ...extraArgv]
+    : ["--app-cid", appCid, targetCid, ...extraArgv];
 }
 
 function formatOpenResult(res: {
@@ -770,6 +795,7 @@ export async function runSessionCommand(
   // ── open / exec (single workbench scope for content lookup + managed launch) ──
   if (cmd === "open") {
     const openTarget = first!;
+    const extraArgv = parsed.passthrough ?? [];
     const explicitApp =
       typeof parsed.options.app === "string" ? parsed.options.app : undefined;
     const participantId =
@@ -781,10 +807,25 @@ export async function runSessionCommand(
       "--lease-ttl-ms",
     );
     const res = await withWorkbench(async (client) => {
+      const targetStat = await fsStat(
+        client,
+        parseKernelTarget(openTarget, { allowEmpty: false }),
+      );
       const appCid = explicitApp
         ? (await appInspect(client, explicitApp)).cid
         : await (async () => {
-            const resolved = await bindingResolve(client, openTarget);
+            if (!targetStat.isBundle || !targetStat.tid) {
+              throw new HostError(
+                `Target "${openTarget}" is not a Content Bundle with a Schema TID.`,
+                1,
+                "WRONG_KIND",
+              );
+            }
+            const resolved = await bindingResolveBySchemaCid(
+              client,
+              targetStat.tid,
+              openTarget,
+            );
             if (!resolved.appCid) {
               throw new HostError(
                 `No App binding found for "${openTarget}". Pass --app to specify an App.`,
@@ -792,10 +833,12 @@ export async function runSessionCommand(
             }
             return resolved.appCid;
           })();
+      const argv = buildOpenLaunchArgv(appCid, targetStat.cid, extraArgv);
       return client.activityOpen({
         appCid,
         targetId: openTarget,
         canonicalTargetIdentity: openTarget,
+        argv,
         singleton: Boolean(parsed.options.singleton),
         forceNew: Boolean(parsed.options["force-new"]),
         participantId,

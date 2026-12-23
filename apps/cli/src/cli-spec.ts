@@ -7,6 +7,7 @@ export interface CommandSpec {
   readonly repeatableValues: readonly string[];
   readonly shortAliases?: Readonly<Record<string, string>>;
   readonly positionalRange: readonly [number, number];
+  readonly acceptsPassthroughArgs?: boolean;
   readonly acceptsJson: boolean;
   readonly arguments?: readonly string[];
   readonly options?: readonly string[];
@@ -968,7 +969,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     booleans: ["force-new", "singleton", "no-browser"],
     values: ["app", "participant", "lease-ttl-ms"],
     repeatableValues: [],
-    positionalRange: [1, 256],
+    positionalRange: [1, 1],
+    acceptsPassthroughArgs: true,
     acceptsJson: true,
     options: [
       "--app APP          Explicit App name or CID to open TARGET with",

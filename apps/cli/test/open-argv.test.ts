@@ -6,6 +6,8 @@ import { runCli, type IO } from "../src/cli.js";
 const APP_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 const TARGET_CID =
   "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+const REBOUND_FILE_CID =
+  "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
 const OVERRIDE_APP_CID =
   "bafybeif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu";
 const SCHEMA_CID =
@@ -293,6 +295,120 @@ describe("ipab open launch argv", { tags: ["unit"] }, () => {
 
     expect(code).toBe(1);
     expect(err.join("\n")).toContain("/qa/missing");
+    expect(activityOpen).not.toHaveBeenCalled();
+  });
+
+  it("WI62: derives binding TID and argv CID from one target inspection even if path is rebound", async () => {
+    let targetReads = 0;
+    const { client, activityOpen } = createMockClient(({ target }) => {
+      if (target.root === null && target.path === "/qa/bug") {
+        targetReads += 1;
+        if (targetReads === 1) {
+          return {
+            cid: TARGET_CID,
+            node: {
+              kind: "bundle",
+              tid: SCHEMA_CID,
+              manifest: {
+                title: "Bundle A",
+                entry: "bug.json",
+                tid: SCHEMA_CID,
+              },
+            },
+          };
+        }
+        return {
+          cid: REBOUND_FILE_CID,
+          node: {
+            kind: "file",
+            size: 42,
+          },
+        };
+      }
+      if (
+        target.root === null &&
+        target.path === `/ipab/bindings/${SCHEMA_CID}`
+      ) {
+        return {
+          cid: APP_CID,
+          node: {
+            kind: "bundle",
+            tid: SCHEMA_CID,
+            manifest: {
+              title: "App A",
+              entry: "dist/entry.mjs",
+              tid: SCHEMA_CID,
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
+    });
+
+    const { io, err } = createTestIO();
+    const code = await runCli(
+      ["open", "/qa/bug", "--no-browser", "--json"],
+      io,
+      {},
+      { workbenchClient: client },
+    );
+
+    expect(code, err.join("\n")).toBe(0);
+    expect(targetReads).toBe(1);
+    expect(activityOpen).toHaveBeenCalledTimes(1);
+    expect(activityOpen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        appCid: APP_CID,
+        targetId: "/qa/bug",
+        canonicalTargetIdentity: "/qa/bug",
+        argv: ["--app-cid", APP_CID, TARGET_CID],
+      }),
+    );
+  });
+
+  it("WI62: rejects non-Bundle target when --app is omitted without launching", async () => {
+    const { client, activityOpen } = createMockClient(({ target }) => {
+      if (target.root === null && target.path === "/qa/plain.txt") {
+        return {
+          cid: REBOUND_FILE_CID,
+          node: {
+            kind: "file",
+            size: 12,
+          },
+        };
+      }
+      throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
+    });
+
+    const { io, err } = createTestIO();
+    const code = await runCli(
+      ["open", "/qa/plain.txt", "--no-browser"],
+      io,
+      {},
+      { workbenchClient: client },
+    );
+
+    expect(code).toBe(1);
+    expect(err.join("\n")).toContain("not a Content Bundle with a Schema TID");
+    expect(activityOpen).not.toHaveBeenCalled();
+  });
+
+  it("WI63: rejects extra positional arguments before -- with exit 2 and no launch", async () => {
+    const { client, activityOpen, inspect } = createMockClient(() => {
+      throw new Error("Should not inspect when CLI syntax is invalid");
+    });
+
+    for (const argv of [
+      ["open", "/qa/bug", "extra", "--no-browser"],
+      ["open", "/qa/bug", "extra", "--", "--no-open"],
+      ["open", "--", "--no-open"],
+    ]) {
+      const { io, err } = createTestIO();
+      const code = await runCli(argv, io, {}, { workbenchClient: client });
+      expect(code, `argv=${JSON.stringify(argv)}`).toBe(2);
+      expect(err.join("\n")).toContain("Invalid argument count");
+    }
+    expect(inspect).not.toHaveBeenCalled();
     expect(activityOpen).not.toHaveBeenCalled();
   });
 });

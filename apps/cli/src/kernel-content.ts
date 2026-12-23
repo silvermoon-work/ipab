@@ -1780,6 +1780,38 @@ export async function bindingRm(
   return fsRm(client, `${KERNEL_BINDINGS_PATH}/${schemaCid}`, options);
 }
 
+export async function bindingResolveBySchemaCid(
+  client: ContentClient,
+  schemaCid: string,
+  targetLabel: string | null = null,
+  options: KernelContentOptions = {},
+): Promise<KernelBindingResolution> {
+  const bindingPath = `${KERNEL_BINDINGS_PATH}/${schemaCid}`;
+  try {
+    const bound = await fsStat(
+      client,
+      { root: null, path: bindingPath },
+      options,
+    );
+    return {
+      target: targetLabel,
+      schemaCid,
+      appCid: bound.cid,
+      bindingPath,
+    };
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      return {
+        target: targetLabel,
+        schemaCid,
+        appCid: null,
+        bindingPath,
+      };
+    }
+    throw cause;
+  }
+}
+
 export async function bindingResolve(
   client: ContentClient,
   targetOrSchemaCid: string,
@@ -1812,28 +1844,5 @@ export async function bindingResolve(
     targetLabel = trimmed;
   }
 
-  const bindingPath = `${KERNEL_BINDINGS_PATH}/${schemaCid}`;
-  try {
-    const bound = await fsStat(
-      client,
-      { root: null, path: bindingPath },
-      options,
-    );
-    return {
-      target: targetLabel,
-      schemaCid,
-      appCid: bound.cid,
-      bindingPath,
-    };
-  } catch (cause) {
-    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
-      return {
-        target: targetLabel,
-        schemaCid,
-        appCid: null,
-        bindingPath,
-      };
-    }
-    throw cause;
-  }
+  return bindingResolveBySchemaCid(client, schemaCid, targetLabel, options);
 }

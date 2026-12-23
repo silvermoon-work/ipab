@@ -18,6 +18,7 @@ export interface Parsed {
   flags: GlobalOptions;
   path: string;
   positional: string[];
+  passthrough?: string[];
   options: Record<string, string | boolean>;
   help: boolean;
   version: boolean;
@@ -188,13 +189,18 @@ export function parse(argv: readonly string[]): Parsed {
 
   const options: Record<string, string | boolean> = {};
   const positional: string[] = [];
+  const passthrough: string[] = [];
   const rest = remaining.slice(cursor);
   let posOnly = false;
 
   for (let idx = 0; idx < rest.length; idx++) {
     const token = rest[idx]!;
     if (posOnly) {
-      positional.push(token);
+      if (spec.acceptsPassthroughArgs) {
+        passthrough.push(token);
+      } else {
+        positional.push(token);
+      }
       continue;
     }
     if (token === "--") {
@@ -272,6 +278,7 @@ export function parse(argv: readonly string[]): Parsed {
     flags,
     path: commandPath,
     positional,
+    ...(spec.acceptsPassthroughArgs ? { passthrough } : {}),
     options,
     help: false,
     version: false,

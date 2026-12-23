@@ -10,7 +10,7 @@ import {
 } from "@ipab/host-client";
 import {
   appInspect,
-  bindingResolve,
+  bindingResolveBySchemaCid,
   fsStat,
   parseKernelTarget,
 } from "../kernel-content.js";
@@ -782,7 +782,7 @@ export async function runSessionCommand(
   // ── open / exec (single workbench scope for content lookup + managed launch) ──
   if (cmd === "open") {
     const openTarget = first!;
-    const extraArgv = parsed.positional.slice(1);
+    const extraArgv = parsed.passthrough ?? [];
     const explicitApp =
       typeof parsed.options.app === "string" ? parsed.options.app : undefined;
     const participantId =
@@ -794,10 +794,25 @@ export async function runSessionCommand(
       "--lease-ttl-ms",
     );
     const res = await withWorkbench(async (client) => {
+      const targetStat = await fsStat(
+        client,
+        parseKernelTarget(openTarget, { allowEmpty: false }),
+      );
       const appCid = explicitApp
         ? (await appInspect(client, explicitApp)).cid
         : await (async () => {
-            const resolved = await bindingResolve(client, openTarget);
+            if (!targetStat.isBundle || !targetStat.tid) {
+              throw new HostError(
+                `Target "${openTarget}" is not a Content Bundle with a Schema TID.`,
+                1,
+                "WRONG_KIND",
+              );
+            }
+            const resolved = await bindingResolveBySchemaCid(
+              client,
+              targetStat.tid,
+              openTarget,
+            );
             if (!resolved.appCid) {
               throw new HostError(
                 `No App binding found for "${openTarget}". Pass --app to specify an App.`,
@@ -805,10 +820,6 @@ export async function runSessionCommand(
             }
             return resolved.appCid;
           })();
-      const targetStat = await fsStat(
-        client,
-        parseKernelTarget(openTarget, { allowEmpty: false }),
-      );
       const argv = buildOpenLaunchArgv(appCid, targetStat.cid, extraArgv);
       return client.activityOpen({
         appCid,

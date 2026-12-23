@@ -317,8 +317,8 @@ MCP App 会话的工具与 `ui://` Resource：
 | `app_list`             | L0     | 无                                                                                 | 列出 `/ipab/apps` 下已注册的应用及 CID                           |
 | `fs_ls`                | L0     | 可选 `target`（目录路径）/`all`/`recursive`                                        | 列出内容树目录条目（须传目录路径；单文件或 Bundle 用 `fs_stat`） |
 | `fs_stat`              | L0     | 可选 `target`                                                                      | 查看单个文件、目录、Bundle 或 CID 元数据                         |
-| `fs_set`               | L0     | `path`, `source`（本地路径或已有 CID）, 可选 `expect`/`replace`/`expectedHead`     | 将本地文件/目录/`.car` 或 CID 绑定到内容树路径（支持 CAS）       |
-| `fs_get`               | L0     | `target`, `outputPath`                                                             | 将内容树路径或 CID 导出到本地文件或目录                          |
+| `fs_set`               | L0     | `path`, `source`（本地路径或已有 CID）, 可选 `expect`/`replace`                    | 将本地文件/目录/`.car` 或 CID 绑定到内容树路径（支持 CAS）       |
+| `fs_get`               | L0     | `target`, `output`                                                                 | 将内容树路径或 CID 导出到本地文件或目录                          |
 
 ## 常见错误码与恢复指引
 

@@ -329,6 +329,35 @@ function extractMcpToolNames(markdown: string): string[] {
   return [...found].sort();
 }
 
+function extractMcpToolTableParams(markdown: string): Map<string, string[]> {
+  const rows = new Map<string, string[]>();
+  for (const line of markdown.split(/\r?\n/u)) {
+    if (!line.trim().startsWith("|")) continue;
+    const cells = line
+      .split("|")
+      .slice(1, -1)
+      .map((cell) => cell.trim());
+    if (cells.length < 3) continue;
+    const toolMatch =
+      /^`((?:host|service|session|trust|app|fs)_[a-z][a-z0-9_]*)`$/u.exec(
+        cells[0] ?? "",
+      );
+    if (!toolMatch) continue;
+    const toolName = toolMatch[1]!;
+    const paramsCell = (cells[2] ?? "")
+      .replace(/（[^）]*）/gu, "")
+      .replace(/\([^)]*\)/gu, "");
+    const params: string[] = [];
+    for (const paramMatch of paramsCell.matchAll(
+      /`([a-zA-Z][a-zA-Z0-9_]*)`/gu,
+    )) {
+      params.push(paramMatch[1]!);
+    }
+    rows.set(toolName, params);
+  }
+  return rows;
+}
+
 describe(
   "Tier 1B static contract: CLI spec, in-process MCP tools/list, and skills/ipab docs",
   { tags: ["unit"] },
@@ -442,6 +471,30 @@ describe(
           usageTools.has(toolName),
           `skills/ipab/references/USAGE.md: missing documentation for MCP tool "${toolName}"`,
         ).toBe(true);
+      }
+    });
+
+    it("verifies every MCP tool table parameter in USAGE.md matches tools/list inputSchema properties", async () => {
+      const authoritativeTools = await listServerTools();
+      const usageContent = await readFile(SKILL_DOCS[1]!.url, "utf8");
+      const documentedTable = extractMcpToolTableParams(usageContent);
+
+      for (const tool of authoritativeTools) {
+        expect(
+          documentedTable.has(tool.name),
+          `skills/ipab/references/USAGE.md: missing MCP tool table row for "${tool.name}"`,
+        ).toBe(true);
+
+        const documentedParams = documentedTable.get(tool.name) ?? [];
+        const properties =
+          (tool.inputSchema.properties as
+            Record<string, unknown> | undefined) ?? {};
+        const schemaParams = Object.keys(properties);
+
+        expect(
+          [...documentedParams].sort(),
+          `skills/ipab/references/USAGE.md: parameter mismatch for MCP tool "${tool.name}"`,
+        ).toEqual([...schemaParams].sort());
       }
     });
 

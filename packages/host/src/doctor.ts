@@ -1,4 +1,5 @@
 import { access, constants, lstat, mkdir, open } from "node:fs/promises";
+import { userInfo } from "node:os";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   createKernelClient,
@@ -6,6 +7,11 @@ import {
   isKernelResponsive,
   resolveKernelStateDir,
 } from "./kernel-host.js";
+import {
+  defaultVerifyWindowsDirectoryAcl,
+  ensureSecureDirectory,
+  L1EndpointError,
+} from "./l1-endpoint.js";
 
 function message(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -30,6 +36,38 @@ function posixDirOpenFlags(): number {
   const noFollowFlag =
     typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
   return constants.O_RDONLY | dirFlag | noFollowFlag;
+}
+
+function resolveWindowsRemediationUser(env: NodeJS.ProcessEnv): string {
+  const envUser = env.USERNAME?.trim();
+  if (envUser) {
+    return envUser;
+  }
+  return userInfo().username.trim() || "%USERNAME%";
+}
+
+export function formatWindowsAclFailure(
+  stateDir: string,
+  err: L1EndpointError,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly summary: string; readonly detail: string } {
+  if (err.code === "SYMLINK_REJECTED") {
+    return {
+      summary: `State directory must not be a symbolic link or reparse point: ${stateDir}`,
+      detail: `${err.message}. Remove the symbolic link or reparse point and run \`ipab doctor --fix\` to create a real directory with exclusive current-user Windows ACLs.`,
+    };
+  }
+  const user = resolveWindowsRemediationUser(env);
+  const ownerStep = err.message.includes("OWNER_MISMATCH")
+    ? `\`icacls "${stateDir}" /setowner "${user}"\`, `
+    : "";
+  return {
+    summary: `State directory failed Windows ACL verification: ${stateDir}`,
+    detail:
+      `${err.message}. Windows requires the state directory to be owned by the current user with exclusive inheritable FullControl (no other principals such as SYSTEM or Administrators). ` +
+      `If this directory is empty, remove it and run \`ipab doctor --fix\` to recreate it with a compliant ACL. ` +
+      `Otherwise, run ${ownerStep}\`icacls "${stateDir}" /reset\` followed by \`icacls "${stateDir}" /inheritance:r /grant:r "${user}:(OI)(CI)F"\`.`,
+  };
 }
 
 export type CheckStatus = "ok" | "missing" | "invalid" | "warning";
@@ -159,26 +197,37 @@ export async function doctorDevice(
       }
     } else {
       try {
+        await defaultVerifyWindowsDirectoryAcl(stateDir);
         await access(stateDir, constants.R_OK | constants.W_OK);
         stateDirReady = true;
         checks.push({
           id: "state-dir",
           status: "ok",
-          summary: `State directory is readable and writable: ${stateDir}`,
+          summary: `State directory is readable and writable with valid Windows ACL: ${stateDir}`,
         });
-      } catch (accessErr) {
-        checks.push({
-          id: "state-dir",
-          status: "invalid",
-          summary: `State directory is not readable and writable: ${stateDir}`,
-          detail: message(accessErr),
-        });
+      } catch (winErr) {
+        if (winErr instanceof L1EndpointError) {
+          const formatted = formatWindowsAclFailure(stateDir, winErr, env);
+          checks.push({
+            id: "state-dir",
+            status: "invalid",
+            summary: formatted.summary,
+            detail: formatted.detail,
+          });
+        } else {
+          checks.push({
+            id: "state-dir",
+            status: "invalid",
+            summary: `State directory is not readable and writable: ${stateDir}`,
+            detail: message(winErr),
+          });
+        }
       }
     }
   } else if (options.fix && isEnoent(lstatError)) {
     try {
-      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       if (process.platform !== "win32") {
+        await mkdir(stateDir, { recursive: true, mode: 0o700 });
         const handle = await open(stateDir, posixDirOpenFlags());
         try {
           await handle.chmod(0o700);
@@ -196,6 +245,7 @@ export async function doctorDevice(
           constants.R_OK | constants.W_OK | constants.X_OK,
         );
       } else {
+        await ensureSecureDirectory(stateDir);
         await access(stateDir, constants.R_OK | constants.W_OK);
       }
       stateDirReady = true;

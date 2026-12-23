@@ -1,3 +1,4 @@
+import { HostError } from "@ipab/host-client";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -23,6 +24,8 @@ import {
   type McpAppBridgeRegistryOptions,
 } from "./l1-mcp-bridge.js";
 import {
+  createDeferredLocalWorkbenchClient,
+  createDeferredScopedWorkbenchClient,
   withWorkbench,
   type WorkbenchClient,
   type WorkbenchConnectionOptions,
@@ -715,109 +718,146 @@ export interface RunL1McpStdioOptions {
   readonly withWorkbenchFn?: typeof withWorkbench;
 }
 
+async function serveL1McpStdioWithClient(
+  client: WorkbenchClient,
+  options: RunL1McpStdioOptions,
+): Promise<void> {
+  const closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
+  const server = createL1McpServer({ client });
+  const transport = options.transport ?? new StdioServerTransport();
+  const stdinStream: McpStdinStream | undefined =
+    options.stdin ?? (options.transport ? undefined : process.stdin);
+
+  const prevTransportOnClose = transport.onclose;
+  const prevTransportOnError = transport.onerror;
+  let prevCloseCalled = false;
+  const notifyPrevClose = () => {
+    if (prevCloseCalled) return;
+    prevCloseCalled = true;
+    prevTransportOnClose?.();
+  };
+
+  let closed = false;
+  let resolveClosed: (() => void) | null = null;
+  const donePromise = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+  const markDone = () => {
+    if (closed) return;
+    closed = true;
+    notifyPrevClose();
+    resolveClosed?.();
+  };
+
+  const prevServerOnClose = server.onclose;
+  server.onclose = () => {
+    prevServerOnClose?.();
+    markDone();
+  };
+  const prevServerOnError = server.onerror;
+  server.onerror = (err) => {
+    prevServerOnError?.(err);
+    markDone();
+  };
+
+  transport.onclose = () => {
+    markDone();
+  };
+  transport.onerror = (err) => {
+    prevTransportOnError?.(err);
+    markDone();
+  };
+
+  if (stdinStream) {
+    stdinStream.once("end", markDone);
+    stdinStream.once("close", markDone);
+    if (stdinStream.readableEnded || stdinStream.destroyed) {
+      markDone();
+    }
+  }
+
+  const isClosed = () => closed;
+  try {
+    await server.connect(transport);
+    const connectedOnClose = transport.onclose;
+    transport.onclose = () => {
+      connectedOnClose();
+      markDone();
+    };
+    const connectedOnError = transport.onerror;
+    transport.onerror = (err) => {
+      connectedOnError(err);
+      markDone();
+    };
+    if (stdinStream && (stdinStream.readableEnded || stdinStream.destroyed)) {
+      markDone();
+    }
+    if (!isClosed()) {
+      await donePromise;
+    }
+  } finally {
+    if (stdinStream) {
+      stdinStream.off("end", markDone);
+      stdinStream.off("close", markDone);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      server.close().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, closeTimeoutMs);
+        timer.unref();
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
- * Run the stdio MCP server holding a single `WorkbenchClient` scope from before
- * `server.connect` until stdin EOF, transport close, or error (including close races).
+ * Run the stdio MCP server from before `server.connect` until stdin EOF,
+ * transport close, or error (including close races).
+ *
+ * Local targets use a deferred `WorkbenchClient` so `initialize`, static
+ * `tools/list`, and `resources/list` succeed even when the L1 host is offline
+ * (and routed `tools/call` requests return MCP `isError: true` with
+ * `HOST_NOT_RUNNING` without creating state files or implicitly launching the host).
  */
 export async function runL1McpStdio(
   options: RunL1McpStdioOptions,
 ): Promise<void> {
+  if (!options.withWorkbenchFn && options.target.kind === "local") {
+    const client = createDeferredLocalWorkbenchClient(
+      options.target.stateDir,
+      options.workbenchOptions,
+    );
+    await serveL1McpStdioWithClient(client, options);
+    return;
+  }
+
   const openScope = options.withWorkbenchFn ?? withWorkbench;
-  const closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
-  await openScope(
-    options.target,
-    async (client) => {
-      const server = createL1McpServer({ client });
-      const transport = options.transport ?? new StdioServerTransport();
-      const stdinStream: McpStdinStream | undefined =
-        options.stdin ?? (options.transport ? undefined : process.stdin);
-
-      const prevTransportOnClose = transport.onclose;
-      const prevTransportOnError = transport.onerror;
-      let prevCloseCalled = false;
-      const notifyPrevClose = () => {
-        if (prevCloseCalled) return;
-        prevCloseCalled = true;
-        prevTransportOnClose?.();
-      };
-
-      let closed = false;
-      let resolveClosed: (() => void) | null = null;
-      const donePromise = new Promise<void>((resolve) => {
-        resolveClosed = resolve;
-      });
-      const markDone = () => {
-        if (closed) return;
-        closed = true;
-        notifyPrevClose();
-        resolveClosed?.();
-      };
-
-      const prevServerOnClose = server.onclose;
-      server.onclose = () => {
-        prevServerOnClose?.();
-        markDone();
-      };
-      const prevServerOnError = server.onerror;
-      server.onerror = (err) => {
-        prevServerOnError?.(err);
-        markDone();
-      };
-
-      transport.onclose = () => {
-        markDone();
-      };
-      transport.onerror = (err) => {
-        prevTransportOnError?.(err);
-        markDone();
-      };
-
-      if (stdinStream) {
-        stdinStream.once("end", markDone);
-        stdinStream.once("close", markDone);
-        if (stdinStream.readableEnded || stdinStream.destroyed) {
-          markDone();
-        }
-      }
-
-      const isClosed = () => closed;
-      try {
-        await server.connect(transport);
-        const connectedOnClose = transport.onclose;
-        transport.onclose = () => {
-          connectedOnClose();
-          markDone();
-        };
-        const connectedOnError = transport.onerror;
-        transport.onerror = (err) => {
-          connectedOnError(err);
-          markDone();
-        };
-        if (
-          stdinStream &&
-          (stdinStream.readableEnded || stdinStream.destroyed)
-        ) {
-          markDone();
-        }
-        if (!isClosed()) {
-          await donePromise;
-        }
-      } finally {
-        if (stdinStream) {
-          stdinStream.off("end", markDone);
-          stdinStream.off("close", markDone);
-        }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          server.close().catch(() => {}),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, closeTimeoutMs);
-            timer.unref();
-          }),
-        ]);
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    },
-    options.workbenchOptions,
-  );
+  const scopeState = { started: false };
+  try {
+    await openScope(
+      options.target,
+      async (client) => {
+        scopeState.started = true;
+        await serveL1McpStdioWithClient(client, options);
+      },
+      options.workbenchOptions,
+    );
+  } catch (err) {
+    if (
+      !scopeState.started &&
+      err instanceof HostError &&
+      (err.code === "HOST_NOT_RUNNING" || err.code === "REMOTE_UNAVAILABLE")
+    ) {
+      const deferredClient = createDeferredScopedWorkbenchClient(
+        options.target,
+        openScope,
+        options.workbenchOptions,
+      );
+      await serveL1McpStdioWithClient(deferredClient, options);
+      return;
+    }
+    throw err;
+  }
 }

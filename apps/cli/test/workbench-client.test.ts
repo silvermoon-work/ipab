@@ -498,7 +498,7 @@ describe(
         ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
         expect(existsSync(absentDir)).toBe(false);
 
-        // CLI host status --json, host stop --json, fs ls --json, and mcp (stderr-only) all return HOST_NOT_RUNNING without creating stateDir
+        // CLI host status --json, host stop --json, and fs ls --json all return HOST_NOT_RUNNING without creating stateDir
         for (const sub of [
           ["host", "status", "--json"],
           ["host", "stop", "--json"],
@@ -515,18 +515,6 @@ describe(
           expect(payload.error.details?.nextCommand).toContain("--state-dir");
           expect(existsSync(absentDir)).toBe(false);
         }
-
-        // ipab mcp on absent stateDir writes ONLY to stderr, never stdout
-        const mcpCap = createCapturedIO();
-        const mcpCode = await runCli(
-          ["--state-dir", absentDir, "mcp"],
-          mcpCap.io,
-          {},
-        );
-        expect(mcpCode).toBe(1);
-        expect(mcpCap.outLines).toEqual([]);
-        expect(mcpCap.errLines.join("\n")).toContain("HOST_NOT_RUNNING");
-        expect(existsSync(absentDir)).toBe(false);
       } finally {
         await rm(root, { recursive: true, force: true });
       }

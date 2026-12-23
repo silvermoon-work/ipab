@@ -1802,6 +1802,443 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       await Promise.all([mcpClient.close(), server.close()]);
     }
   });
+
+  it("bounds initial tools/list and resources/list across >4 slow sessions, exposes fast items immediately, cancels timed-out generations, and emits list_changed for late slow items (WI26)", async () => {
+    vi.useFakeTimers();
+    try {
+      const abortedSlowIds = new Set<string>();
+      const makeHungSlowActivity = (idx: number): FakeActivityRecord => {
+        const id = `act-slow-${String(idx)}`;
+        return {
+          activityId: id,
+          sessionId: `sess-slow-${String(idx)}`,
+          appCid: `bafyapp-slow-${String(idx)}`,
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  {
+                    name: `slow_tool_${String(idx)}`,
+                    inputSchema: { type: "object" },
+                  },
+                ],
+              },
+            ],
+            resourcePages: [
+              {
+                resources: [
+                  {
+                    uri: `ui://slow-${String(idx)}/main.html`,
+                    name: `Slow ${String(idx)} UI`,
+                  },
+                ],
+              },
+            ],
+            onRawRequest: async (msg, opts) => {
+              if (msg.method === "initialize") {
+                opts?.signal?.addEventListener("abort", () => {
+                  abortedSlowIds.add(id);
+                });
+                // Intentionally ignore abort and resolve at 6s (past the 5s per-generation
+                // deadline) to verify timed-out discoveries are never published late.
+                await new Promise<void>((r) => {
+                  setTimeout(r, 6_000);
+                });
+                return {
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: { tools: {}, resources: {} },
+                    serverInfo: { name: id, version: "1.0.0" },
+                  },
+                };
+              }
+              return undefined;
+            },
+          },
+        };
+      };
+
+      const { client } = createBridgeMockClient({
+        initialActivities: [
+          {
+            activityId: "act-fast",
+            sessionId: "sess-fast",
+            appCid: "bafyapp-fast",
+            lifecycle: "running",
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    { name: "fast_tool", inputSchema: { type: "object" } },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [{ uri: "ui://fast/main.html", name: "Fast UI" }],
+                },
+              ],
+            },
+          },
+          makeHungSlowActivity(1),
+          makeHungSlowActivity(2),
+          makeHungSlowActivity(3),
+          makeHungSlowActivity(4),
+          // 5th slow session queued behind maxConcurrentDiscoveries=4; once a worker
+          // frees at t=5s it finishes in 1s (t=6s), after initial lists have returned.
+          {
+            activityId: "act-slow-5",
+            sessionId: "sess-slow-5",
+            appCid: "bafyapp-slow-5",
+            lifecycle: "running",
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    {
+                      name: "late_queued_tool",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [
+                    { uri: "ui://slow-5/main.html", name: "Slow 5 UI" },
+                  ],
+                },
+              ],
+              onRawRequest: async (msg) => {
+                if (msg.method === "initialize") {
+                  await new Promise<void>((r) => {
+                    setTimeout(r, 1_000);
+                  });
+                  return {
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      protocolVersion: "2025-03-26",
+                      capabilities: { tools: {}, resources: {} },
+                      serverInfo: { name: "act-slow-5", version: "1.0.0" },
+                    },
+                  };
+                }
+                return undefined;
+              },
+            },
+          },
+        ],
+      });
+
+      const server = createL1McpServer({
+        client: client as unknown as WorkbenchClient,
+        bridgeOptions: {
+          pollIntervalMs: 0,
+          initialSyncTimeoutMs: 5_000,
+          discoveryTimeoutMs: 5_000,
+          maxConcurrentDiscoveries: 4,
+        },
+      });
+      const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "test", version: "1.0.0" });
+
+      let toolsChangedCount = 0;
+      let resourcesChangedCount = 0;
+      mcpClient.setNotificationHandler(
+        ToolListChangedNotificationSchema,
+        () => {
+          toolsChangedCount += 1;
+        },
+      );
+      mcpClient.setNotificationHandler(
+        ResourceListChangedNotificationSchema,
+        () => {
+          resourcesChangedCount += 1;
+        },
+      );
+
+      await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+      try {
+        let toolsSettled = false;
+        let resourcesSettled = false;
+        const toolsPromise = mcpClient.listTools().then((res) => {
+          toolsSettled = true;
+          return res;
+        });
+        const resourcesPromise = mcpClient.listResources().then((res) => {
+          resourcesSettled = true;
+          return res;
+        });
+
+        await vi.advanceTimersByTimeAsync(4_900);
+        expect(toolsSettled).toBe(false);
+        expect(resourcesSettled).toBe(false);
+
+        // Total initial wait ceiling expires at 5s (not ~10s for >4 slow sessions).
+        await vi.advanceTimersByTimeAsync(100);
+        const [initialTools, initialResources] = await Promise.all([
+          toolsPromise,
+          resourcesPromise,
+        ]);
+
+        // Static tools + fast session are immediately visible in the initial snapshot.
+        expect(initialTools.tools.length).toBeGreaterThanOrEqual(22);
+        expect(
+          initialTools.tools.some((t) => t.name.endsWith("_fast_tool")),
+        ).toBe(true);
+        expect(
+          initialTools.tools.some((t) => t.name.includes("_slow_tool_")),
+        ).toBe(false);
+        expect(
+          initialTools.tools.some((t) => t.name.endsWith("_late_queued_tool")),
+        ).toBe(false);
+        expect(initialResources.resources).toHaveLength(1);
+        expect(initialResources.resources[0]!.name).toBe("Fast UI");
+
+        // All 4 timed-out slow generations had their AbortSignals actively cancelled.
+        expect(abortedSlowIds).toEqual(
+          new Set(["act-slow-1", "act-slow-2", "act-slow-3", "act-slow-4"]),
+        );
+
+        const toolsChangedAtInitialReturn = toolsChangedCount;
+        const resourcesChangedAtInitialReturn = resourcesChangedCount;
+
+        // At t=6s: act-slow-5 finishes cleanly -> emits list_changed; act-slow-1..4's
+        // late-resolving promises must NOT publish.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(toolsChangedCount).toBeGreaterThan(toolsChangedAtInitialReturn);
+        expect(resourcesChangedCount).toBeGreaterThan(
+          resourcesChangedAtInitialReturn,
+        );
+
+        const laterTools = await mcpClient.listTools();
+        const laterResources = await mcpClient.listResources();
+        expect(
+          laterTools.tools.some((t) => t.name.endsWith("_fast_tool")),
+        ).toBe(true);
+        expect(
+          laterTools.tools.some((t) => t.name.endsWith("_late_queued_tool")),
+        ).toBe(true);
+        expect(
+          laterTools.tools.some((t) => t.name.includes("_slow_tool_")),
+        ).toBe(false);
+        expect(laterResources.resources.map((r) => r.name)).toEqual(
+          expect.arrayContaining(["Fast UI", "Slow 5 UI"]),
+        );
+        expect(laterResources.resources).toHaveLength(2);
+      } finally {
+        await Promise.all([mcpClient.close(), server.close()]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("actively cancels hung notifications/initialized activityNotify at per-generation deadline, unblocking session_open and both list calls without late publication (WI26)", async () => {
+    vi.useFakeTimers();
+    try {
+      const notifySignals = new Map<string, AbortSignal | undefined>();
+      const releaseNotifies = new Map<string, () => void>();
+
+      const { client, activities, requestLog } = createBridgeMockClient({
+        initialActivities: [
+          {
+            activityId: "act-fast-peer",
+            sessionId: "sess-fast-peer",
+            appCid: "bafyapp-fast-peer",
+            lifecycle: "running",
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    { name: "peer_tool", inputSchema: { type: "object" } },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [{ uri: "ui://peer/main.html", name: "Peer UI" }],
+                },
+              ],
+            },
+          },
+          {
+            activityId: "act-notify-hang",
+            sessionId: "sess-notify-hang",
+            appCid: "bafyapp-notify-hang",
+            lifecycle: "running",
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    {
+                      name: "never_publish_notify_hang",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [{ uri: "ui://hang/main.html", name: "Hang UI" }],
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const originalNotify = client.activityNotify.getMockImplementation()!;
+      client.activityNotify.mockImplementation(
+        async (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => {
+          if (
+            input.activityId === "act-notify-hang" ||
+            input.activityId === "act-notify-open"
+          ) {
+            notifySignals.set(input.activityId, opts?.signal);
+            // Ignore abort and stay suspended until test releases after deadline.
+            await new Promise<void>((r) => {
+              releaseNotifies.set(input.activityId, r);
+            });
+            return;
+          }
+          await originalNotify(input, opts);
+        },
+      );
+
+      const server = createL1McpServer({
+        client: client as unknown as WorkbenchClient,
+        bridgeOptions: {
+          pollIntervalMs: 0,
+          initialSyncTimeoutMs: 5_000,
+          discoveryTimeoutMs: 5_000,
+        },
+      });
+      const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "test", version: "1.0.0" });
+
+      let lateToolsChanged = 0;
+      let lateResourcesChanged = 0;
+      mcpClient.setNotificationHandler(
+        ToolListChangedNotificationSchema,
+        () => {
+          lateToolsChanged += 1;
+        },
+      );
+      mcpClient.setNotificationHandler(
+        ResourceListChangedNotificationSchema,
+        () => {
+          lateResourcesChanged += 1;
+        },
+      );
+
+      await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+      try {
+        // 1. Initial tools/list & resources/list must not hang on act-notify-hang.
+        const toolsPromise = mcpClient.listTools();
+        const resourcesPromise = mcpClient.listResources();
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        const [initialTools, initialResources] = await Promise.all([
+          toolsPromise,
+          resourcesPromise,
+        ]);
+
+        expect(
+          initialTools.tools.some((t) => t.name.endsWith("_peer_tool")),
+        ).toBe(true);
+        expect(
+          initialTools.tools.some((t) =>
+            t.name.endsWith("_never_publish_notify_hang"),
+          ),
+        ).toBe(false);
+        expect(initialResources.resources.map((r) => r.name)).toEqual([
+          "Peer UI",
+        ]);
+        expect(notifySignals.get("act-notify-hang")?.aborted).toBe(true);
+
+        // Late resolution of the hung notify must NOT proceed to tools/list or publish.
+        const toolsChangedBeforeRelease = lateToolsChanged;
+        const resourcesChangedBeforeRelease = lateResourcesChanged;
+        releaseNotifies.get("act-notify-hang")?.();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(
+          requestLog.filter(
+            (r) =>
+              r.activityId === "act-notify-hang" && r.method === "tools/list",
+          ),
+        ).toHaveLength(0);
+        expect(lateToolsChanged).toBe(toolsChangedBeforeRelease);
+        expect(lateResourcesChanged).toBe(resourcesChangedBeforeRelease);
+
+        // 2. session_open on an activity whose activityNotify hangs must time out cleanly.
+        activities.set("act-notify-open", {
+          activityId: "act-notify-open",
+          sessionId: "sess-notify-open",
+          appCid: "bafyapp-notify-open",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  {
+                    name: "never_publish_open_hang",
+                    inputSchema: { type: "object" },
+                  },
+                ],
+              },
+            ],
+          },
+        });
+
+        const openPromise = mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-notify-open" },
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        const openRes = parseToolJson(await openPromise) as {
+          bridge: {
+            status: string;
+            toolCount: number;
+            resourceCount: number;
+            reason?: string;
+          };
+        };
+        expect(openRes.bridge).toEqual({
+          status: "unavailable",
+          toolCount: 0,
+          resourceCount: 0,
+          reason: "DISCOVERY_TIMEOUT",
+        });
+        expect(notifySignals.get("act-notify-open")?.aborted).toBe(true);
+
+        // Late resolution of open's hung notify must NOT publish its tool.
+        releaseNotifies.get("act-notify-open")?.();
+        await vi.advanceTimersByTimeAsync(0);
+        const afterTools = await mcpClient.listTools();
+        expect(
+          afterTools.tools.some((t) =>
+            t.name.endsWith("_never_publish_open_hang"),
+          ),
+        ).toBe(false);
+      } finally {
+        await Promise.all([mcpClient.close(), server.close()]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("l1-mcp-ui-relay executed behavior", { tags: ["unit"] }, () => {

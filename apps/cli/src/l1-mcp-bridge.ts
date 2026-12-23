@@ -31,6 +31,7 @@ import {
 import type { WorkbenchClient } from "./workbench-client.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const DEFAULT_INITIAL_SYNC_TIMEOUT_MS = 5_000;
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_DISCOVERIES = 4;
@@ -54,6 +55,7 @@ export interface McpAppBridgeRegistryOptions {
   readonly client: WorkbenchClient;
   readonly onCatalogChanged?: (diff: BridgeCatalogDiff) => void;
   readonly pollIntervalMs?: number;
+  readonly initialSyncTimeoutMs?: number;
   readonly discoveryTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly maxConcurrentDiscoveries?: number;
@@ -350,6 +352,7 @@ export class McpAppBridgeRegistry {
   private readonly onCatalogChanged:
     ((diff: BridgeCatalogDiff) => void) | undefined;
   private readonly pollIntervalMs: number;
+  private readonly initialSyncTimeoutMs: number;
   private readonly discoveryTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly maxConcurrentDiscoveries: number;
@@ -381,7 +384,10 @@ export class McpAppBridgeRegistry {
   private lastExposedResourceKeys: readonly string[] = [];
 
   private backendCapable: boolean | null = null;
-  private initialSyncPromise: Promise<void> | null = null;
+  private activeSyncAllPromise: Promise<void> | null = null;
+  private initialSyncWaitPromise: Promise<void> | null = null;
+  private initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private resolveInitialSyncWait: (() => void) | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollingActive = false;
   private closed = false;
@@ -391,6 +397,8 @@ export class McpAppBridgeRegistry {
     this.client = options.client;
     this.onCatalogChanged = options.onCatalogChanged;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.initialSyncTimeoutMs =
+      options.initialSyncTimeoutMs ?? DEFAULT_INITIAL_SYNC_TIMEOUT_MS;
     this.discoveryTimeoutMs =
       options.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
     this.requestTimeoutMs =
@@ -433,10 +441,38 @@ export class McpAppBridgeRegistry {
   }
 
   ensureInitialSync(): Promise<void> {
-    if (!this.initialSyncPromise) {
-      this.initialSyncPromise = this.syncAll().catch(() => {});
+    if (this.closed) {
+      return Promise.resolve();
     }
-    return this.initialSyncPromise;
+    if (!this.initialSyncWaitPromise) {
+      const syncPromise = this.syncAll().catch(() => {});
+      this.initialSyncWaitPromise = new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (this.initialSyncTimer !== null) {
+            clearTimeout(this.initialSyncTimer);
+            this.initialSyncTimer = null;
+          }
+          if (this.resolveInitialSyncWait === finish) {
+            this.resolveInitialSyncWait = null;
+          }
+          resolve();
+        };
+        this.resolveInitialSyncWait = finish;
+
+        if (this.initialSyncTimeoutMs <= 0) {
+          finish();
+          return;
+        }
+        const timer = setTimeout(finish, this.initialSyncTimeoutMs);
+        timer.unref();
+        this.initialSyncTimer = timer;
+        void syncPromise.finally(finish);
+      });
+    }
+    return this.initialSyncWaitPromise;
   }
 
   startPolling(): void {
@@ -467,6 +503,12 @@ export class McpAppBridgeRegistry {
   close(): void {
     this.closed = true;
     this.pollingActive = false;
+    if (this.initialSyncTimer !== null) {
+      clearTimeout(this.initialSyncTimer);
+      this.initialSyncTimer = null;
+    }
+    this.resolveInitialSyncWait?.();
+    this.resolveInitialSyncWait = null;
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -627,6 +669,20 @@ export class McpAppBridgeRegistry {
 
   async syncAll(): Promise<void> {
     if (this.closed) return;
+    if (this.activeSyncAllPromise) {
+      return this.activeSyncAllPromise;
+    }
+    const run = this.performSyncAll().finally(() => {
+      if (this.activeSyncAllPromise === run) {
+        this.activeSyncAllPromise = null;
+      }
+    });
+    this.activeSyncAllPromise = run;
+    return run;
+  }
+
+  private async performSyncAll(): Promise<void> {
+    if (this.closed) return;
     if (typeof this.client.activityList !== "function") {
       return;
     }
@@ -724,8 +780,13 @@ export class McpAppBridgeRegistry {
         this.bumpActivityStateVersion(actId);
       }
     }
+    if (prunedActivities.size > 0) {
+      this.rebuildIndexesAndNotify();
+    }
 
-    // Discover newly observed generations with bounded concurrency.
+    // Discover newly observed generations with bounded concurrency, publishing
+    // each generation as soon as it becomes ready so fast sessions are visible
+    // before slower sessions finish or initial list wait ceiling expires.
     const toDiscover: { activityId: string; sessionId: string }[] = [];
     for (const [key, item] of liveEligible) {
       if (this.generations.has(key) || this.negativeCache.has(key)) {
@@ -748,11 +809,14 @@ export class McpAppBridgeRegistry {
           }
           const epochAtStart =
             this.activityTeardownEpoch.get(item.activityId) ?? 0;
-          await this.discoverGeneration(
+          const summary = await this.discoverGeneration(
             item.activityId,
             item.sessionId,
             epochAtStart,
           );
+          if (summary.status === "ready") {
+            this.rebuildIndexesAndNotify();
+          }
         }
       };
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
@@ -842,158 +906,116 @@ export class McpAppBridgeRegistry {
     epochAtStart: number,
     controller: AbortController,
   ): Promise<BridgeOpenSummary> {
+    const deadlineController = new AbortController();
+    let timedOut = false;
+    const linked = linkAbortSignals(
+      controller.signal,
+      deadlineController.signal,
+    );
+    const deadlineMs = Date.now() + this.discoveryTimeoutMs;
+    const deadlineTimer = setTimeout(
+      () => {
+        timedOut = true;
+        deadlineController.abort();
+      },
+      Math.max(0, this.discoveryTimeoutMs),
+    );
+    deadlineTimer.unref();
+
     const isCurrentGeneration = (): boolean =>
       !this.closed &&
-      !controller.signal.aborted &&
+      !timedOut &&
+      !linked.signal.aborted &&
       (this.activityTeardownEpoch.get(activityId) ?? 0) === epochAtStart &&
       this.activeSessionByActivity.get(activityId) === sessionId;
 
-    const abortError = (): McpBridgeError =>
+    const timeoutError = (): McpBridgeError =>
       new McpBridgeError(
-        "SESSION_UNAVAILABLE",
-        `Discovery for activity "${activityId}" was cancelled because the session changed or stopped.`,
+        "DISCOVERY_TIMEOUT",
+        `MCP discovery for activity "${activityId}" exceeded ${String(this.discoveryTimeoutMs)}ms.`,
       );
 
-    const deadlineMs = Date.now() + this.discoveryTimeoutMs;
+    const abortError = (): McpBridgeError =>
+      timedOut
+        ? timeoutError()
+        : new McpBridgeError(
+            "SESSION_UNAVAILABLE",
+            `Discovery for activity "${activityId}" was cancelled because the session changed or stopped.`,
+          );
+
     const remainingMs = (): number => {
+      if (timedOut) {
+        throw timeoutError();
+      }
       const rem = deadlineMs - Date.now();
       if (rem <= 0) {
-        throw new McpBridgeError(
-          "DISCOVERY_TIMEOUT",
-          `MCP discovery for activity "${activityId}" exceeded ${String(this.discoveryTimeoutMs)}ms.`,
-        );
+        timedOut = true;
+        deadlineController.abort();
+        throw timeoutError();
       }
       return rem;
     };
 
-    const sendRpc = async (
-      method: string,
-      params?: Record<string, unknown>,
-    ): Promise<{
-      result?: unknown;
-      error?: { code: number; message: string; data?: unknown };
-    }> => {
-      if (!isCurrentGeneration()) {
-        throw abortError();
-      }
-      const rpcId = this.nextRpcId();
-      const payload = encodeJsonRpcToPayload({
-        jsonrpc: "2.0",
-        id: rpcId,
-        method,
-        ...(params !== undefined ? { params } : {}),
-      });
-      const responsePayload = await raceWithAbort(
-        this.client.activityRequest(
-          {
-            activityId,
-            expectedSessionId: sessionId,
-            payload,
-            timeoutMilliseconds: remainingMs(),
-          },
-          { signal: controller.signal },
-        ),
-        controller.signal,
-        abortError,
-      );
-      if (!isCurrentGeneration()) {
-        throw abortError();
-      }
-      const rpc = decodePayloadToJsonRpc(responsePayload, rpcId);
-      return {
-        ...(rpc.result !== undefined ? { result: rpc.result } : {}),
-        ...(rpc.error !== undefined ? { error: rpc.error } : {}),
+    try {
+      const sendRpc = async (
+        method: string,
+        params?: Record<string, unknown>,
+      ): Promise<{
+        result?: unknown;
+        error?: { code: number; message: string; data?: unknown };
+      }> => {
+        if (!isCurrentGeneration()) {
+          throw abortError();
+        }
+        const rpcId = this.nextRpcId();
+        const payload = encodeJsonRpcToPayload({
+          jsonrpc: "2.0",
+          id: rpcId,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        });
+        const responsePayload = await raceWithAbort(
+          this.client.activityRequest(
+            {
+              activityId,
+              expectedSessionId: sessionId,
+              payload,
+              timeoutMilliseconds: remainingMs(),
+            },
+            { signal: linked.signal },
+          ),
+          linked.signal,
+          abortError,
+        );
+        if (!isCurrentGeneration()) {
+          throw abortError();
+        }
+        const rpc = decodePayloadToJsonRpc(responsePayload, rpcId);
+        return {
+          ...(rpc.result !== undefined ? { result: rpc.result } : {}),
+          ...(rpc.error !== undefined ? { error: rpc.error } : {}),
+        };
       };
-    };
 
-    // 1. initialize (or read-only verification if explicitly already initialized)
-    const initResp = await sendRpc("initialize", {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: MCP_UI_EXTENSION_CAPABILITY,
-      clientInfo: { name: "ipab-mcp-bridge", version: "0.1.0" },
-    });
+      // 1. initialize (or read-only verification if explicitly already initialized)
+      const initResp = await sendRpc("initialize", {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: MCP_UI_EXTENSION_CAPABILITY,
+        clientInfo: { name: "ipab-mcp-bridge", version: "0.1.0" },
+      });
 
-    let rawTools: Tool[] = [];
-    let allRawResources: Resource[] = [];
+      let rawTools: Tool[] = [];
+      let allRawResources: Resource[] = [];
 
-    if (initResp.error) {
-      if (!isAlreadyInitializedError(initResp.error)) {
-        throw new McpBridgeError(
-          "NOT_MCP_APP",
-          initResp.error.message ||
-            "Downstream initialize returned an RPC error.",
-        );
-      }
-      // Read-only verification against an already-initialized MCP App session.
-      const toolsRes = await this.fetchPaginatedList<Tool>(
-        sendRpc,
-        "tools/list",
-        "tools",
-        (item) => {
-          const parsed = ToolSchema.safeParse(item);
-          return parsed.success
-            ? { key: parsed.data.name, value: parsed.data }
-            : null;
-        },
-      );
-      const resourcesRes = await this.fetchPaginatedList<Resource>(
-        sendRpc,
-        "resources/list",
-        "resources",
-        (item) => {
-          const parsed = ResourceSchema.safeParse(item);
-          return parsed.success
-            ? { key: parsed.data.uri, value: parsed.data }
-            : null;
-        },
-      );
-      if (!toolsRes.supported && !resourcesRes.supported) {
-        throw new McpBridgeError(
-          "NOT_MCP_APP",
-          "Downstream app reported already initialized but exposed neither tools/list nor resources/list.",
-        );
-      }
-      rawTools = toolsRes.items;
-      allRawResources = resourcesRes.items;
-    } else {
-      const parsedInit = InitializeResultSchema.safeParse(initResp.result);
-      if (!parsedInit.success) {
-        throw new McpBridgeError(
-          "NOT_MCP_APP",
-          "Downstream initialize did not return a valid MCP InitializeResult.",
-        );
-      }
-      if (
-        !SUPPORTED_PROTOCOL_VERSIONS.includes(parsedInit.data.protocolVersion)
-      ) {
-        throw new McpBridgeError(
-          "UNSUPPORTED_PROTOCOL_VERSION",
-          `Downstream initialize returned unsupported MCP protocolVersion "${parsedInit.data.protocolVersion}".`,
-        );
-      }
-      const negotiatedCaps = parsedInit.data.capabilities;
-      const hasToolsCap = negotiatedCaps.tools !== undefined;
-      const hasResourcesCap = negotiatedCaps.resources !== undefined;
-
-      // 2. notifications/initialized
-      await raceWithAbort(
-        this.client.activityNotify(
-          {
-            activityId,
-            expectedSessionId: sessionId,
-            payload: encodeJsonRpcToPayload({
-              jsonrpc: "2.0",
-              method: "notifications/initialized",
-            }),
-          },
-          { signal: controller.signal },
-        ),
-        controller.signal,
-        abortError,
-      );
-
-      // 3. Capability-driven paginated tools/list
-      if (hasToolsCap) {
+      if (initResp.error) {
+        if (!isAlreadyInitializedError(initResp.error)) {
+          throw new McpBridgeError(
+            "NOT_MCP_APP",
+            initResp.error.message ||
+              "Downstream initialize returned an RPC error.",
+          );
+        }
+        // Read-only verification against an already-initialized MCP App session.
         const toolsRes = await this.fetchPaginatedList<Tool>(
           sendRpc,
           "tools/list",
@@ -1005,11 +1027,6 @@ export class McpAppBridgeRegistry {
               : null;
           },
         );
-        rawTools = toolsRes.items;
-      }
-
-      // 4. Capability-driven paginated resources/list
-      if (hasResourcesCap) {
         const resourcesRes = await this.fetchPaginatedList<Resource>(
           sendRpc,
           "resources/list",
@@ -1021,111 +1038,186 @@ export class McpAppBridgeRegistry {
               : null;
           },
         );
+        if (!toolsRes.supported && !resourcesRes.supported) {
+          throw new McpBridgeError(
+            "NOT_MCP_APP",
+            "Downstream app reported already initialized but exposed neither tools/list nor resources/list.",
+          );
+        }
+        rawTools = toolsRes.items;
         allRawResources = resourcesRes.items;
-      }
-    }
+      } else {
+        const parsedInit = InitializeResultSchema.safeParse(initResp.result);
+        if (!parsedInit.success) {
+          throw new McpBridgeError(
+            "NOT_MCP_APP",
+            "Downstream initialize did not return a valid MCP InitializeResult.",
+          );
+        }
+        if (
+          !SUPPORTED_PROTOCOL_VERSIONS.includes(parsedInit.data.protocolVersion)
+        ) {
+          throw new McpBridgeError(
+            "UNSUPPORTED_PROTOCOL_VERSION",
+            `Downstream initialize returned unsupported MCP protocolVersion "${parsedInit.data.protocolVersion}".`,
+          );
+        }
+        const negotiatedCaps = parsedInit.data.capabilities;
+        const hasToolsCap = negotiatedCaps.tools !== undefined;
+        const hasResourcesCap = negotiatedCaps.resources !== undefined;
 
-    const rawUiResources = allRawResources.filter((r) =>
-      isValidUiResourceUri(r.uri),
-    );
+        // 2. notifications/initialized (bounded by the same per-generation deadline)
+        if (!isCurrentGeneration()) {
+          throw abortError();
+        }
+        remainingMs();
+        await raceWithAbort(
+          this.client.activityNotify(
+            {
+              activityId,
+              expectedSessionId: sessionId,
+              payload: encodeJsonRpcToPayload({
+                jsonrpc: "2.0",
+                method: "notifications/initialized",
+              }),
+            },
+            { signal: linked.signal },
+          ),
+          linked.signal,
+          abortError,
+        );
+        if (!isCurrentGeneration()) {
+          throw abortError();
+        }
 
-    if (!isCurrentGeneration()) {
-      return {
-        status: "unavailable",
-        toolCount: 0,
-        resourceCount: 0,
-        reason: "SESSION_UNAVAILABLE",
-      };
-    }
+        // 3. Capability-driven paginated tools/list
+        if (hasToolsCap) {
+          const toolsRes = await this.fetchPaginatedList<Tool>(
+            sendRpc,
+            "tools/list",
+            "tools",
+            (item) => {
+              const parsed = ToolSchema.safeParse(item);
+              return parsed.success
+                ? { key: parsed.data.name, value: parsed.data }
+                : null;
+            },
+          );
+          rawTools = toolsRes.items;
+        }
 
-    const token = generateBridgeToken();
-    const rawToExposedResource = new Map<string, string>();
-    const exposedToRawResource = new Map<string, string>();
-    const exposedResources: Resource[] = [];
-    let resourceSeq = 0;
-
-    for (const rawRes of rawUiResources) {
-      const exposedUri = buildExposedResourceUri(token, resourceSeq);
-      resourceSeq += 1;
-      rawToExposedResource.set(rawRes.uri, exposedUri);
-      exposedToRawResource.set(exposedUri, rawRes.uri);
-      exposedResources.push({
-        ...rawRes,
-        uri: exposedUri,
-      });
-    }
-
-    // Also map valid ui:// URIs referenced only by tool _meta so they are rewritten
-    // and readable via resources/read in the same generation.
-    for (const rawTool of rawTools) {
-      for (const metaUri of extractToolMetaUiUris(rawTool)) {
-        if (!rawToExposedResource.has(metaUri)) {
-          const exposedUri = buildExposedResourceUri(token, resourceSeq);
-          resourceSeq += 1;
-          rawToExposedResource.set(metaUri, exposedUri);
-          exposedToRawResource.set(exposedUri, metaUri);
+        // 4. Capability-driven paginated resources/list
+        if (hasResourcesCap) {
+          const resourcesRes = await this.fetchPaginatedList<Resource>(
+            sendRpc,
+            "resources/list",
+            "resources",
+            (item) => {
+              const parsed = ResourceSchema.safeParse(item);
+              return parsed.success
+                ? { key: parsed.data.uri, value: parsed.data }
+                : null;
+            },
+          );
+          allRawResources = resourcesRes.items;
         }
       }
-    }
 
-    const rawToExposedTool = new Map<string, string>();
-    const exposedToRawTool = new Map<string, string>();
-    const appVisibleRawToExposedTool = new Map<string, string>();
-    const exposedTools: Tool[] = [];
-
-    for (let i = 0; i < rawTools.length; i += 1) {
-      const rawTool = rawTools[i]!;
-      const exposedName = buildExposedToolName(token, i, rawTool.name);
-      rawToExposedTool.set(rawTool.name, exposedName);
-      exposedToRawTool.set(exposedName, rawTool.name);
-      if (isAppVisibleTool(rawTool)) {
-        appVisibleRawToExposedTool.set(rawTool.name, exposedName);
-      }
-      const rewritten = rewriteToolMeta(rawTool, rawToExposedResource);
-      exposedTools.push({
-        ...rewritten,
-        name: exposedName,
-      });
-    }
-
-    if (exposedTools.length === 0 && exposedResources.length === 0) {
-      throw new McpBridgeError(
-        "NO_BRIDGEABLE_CAPABILITIES",
-        `Downstream MCP App for activity "${activityId}" exposed no tools or ui:// resources.`,
+      const rawUiResources = allRawResources.filter((r) =>
+        isValidUiResourceUri(r.uri),
       );
-    }
 
-    if (!isCurrentGeneration()) {
+      if (!isCurrentGeneration()) {
+        throw abortError();
+      }
+
+      const token = generateBridgeToken();
+      const rawToExposedResource = new Map<string, string>();
+      const exposedToRawResource = new Map<string, string>();
+      const exposedResources: Resource[] = [];
+      let resourceSeq = 0;
+
+      for (const rawRes of rawUiResources) {
+        const exposedUri = buildExposedResourceUri(token, resourceSeq);
+        resourceSeq += 1;
+        rawToExposedResource.set(rawRes.uri, exposedUri);
+        exposedToRawResource.set(exposedUri, rawRes.uri);
+        exposedResources.push({
+          ...rawRes,
+          uri: exposedUri,
+        });
+      }
+
+      // Also map valid ui:// URIs referenced only by tool _meta so they are rewritten
+      // and readable via resources/read in the same generation.
+      for (const rawTool of rawTools) {
+        for (const metaUri of extractToolMetaUiUris(rawTool)) {
+          if (!rawToExposedResource.has(metaUri)) {
+            const exposedUri = buildExposedResourceUri(token, resourceSeq);
+            resourceSeq += 1;
+            rawToExposedResource.set(metaUri, exposedUri);
+            exposedToRawResource.set(exposedUri, metaUri);
+          }
+        }
+      }
+
+      const rawToExposedTool = new Map<string, string>();
+      const exposedToRawTool = new Map<string, string>();
+      const appVisibleRawToExposedTool = new Map<string, string>();
+      const exposedTools: Tool[] = [];
+
+      for (let i = 0; i < rawTools.length; i += 1) {
+        const rawTool = rawTools[i]!;
+        const exposedName = buildExposedToolName(token, i, rawTool.name);
+        rawToExposedTool.set(rawTool.name, exposedName);
+        exposedToRawTool.set(exposedName, rawTool.name);
+        if (isAppVisibleTool(rawTool)) {
+          appVisibleRawToExposedTool.set(rawTool.name, exposedName);
+        }
+        const rewritten = rewriteToolMeta(rawTool, rawToExposedResource);
+        exposedTools.push({
+          ...rewritten,
+          name: exposedName,
+        });
+      }
+
+      if (exposedTools.length === 0 && exposedResources.length === 0) {
+        throw new McpBridgeError(
+          "NO_BRIDGEABLE_CAPABILITIES",
+          `Downstream MCP App for activity "${activityId}" exposed no tools or ui:// resources.`,
+        );
+      }
+
+      if (!isCurrentGeneration()) {
+        throw abortError();
+      }
+
+      const key = generationKey(activityId, sessionId);
+      this.generations.set(key, {
+        key,
+        activityId,
+        sessionId,
+        token,
+        tools: exposedTools,
+        resources: exposedResources,
+        exposedToRawTool,
+        rawToExposedTool,
+        appVisibleRawToExposedTool,
+        exposedToRawResource,
+        rawToExposedResource,
+        abortController: new AbortController(),
+      });
+      this.negativeCache.delete(key);
+
       return {
-        status: "unavailable",
-        toolCount: 0,
-        resourceCount: 0,
-        reason: "SESSION_UNAVAILABLE",
+        status: "ready",
+        toolCount: exposedTools.length,
+        resourceCount: exposedResources.length,
       };
+    } finally {
+      clearTimeout(deadlineTimer);
+      linked.dispose();
     }
-
-    const key = generationKey(activityId, sessionId);
-    this.generations.set(key, {
-      key,
-      activityId,
-      sessionId,
-      token,
-      tools: exposedTools,
-      resources: exposedResources,
-      exposedToRawTool,
-      rawToExposedTool,
-      appVisibleRawToExposedTool,
-      exposedToRawResource,
-      rawToExposedResource,
-      abortController: new AbortController(),
-    });
-    this.negativeCache.delete(key);
-
-    return {
-      status: "ready",
-      toolCount: exposedTools.length,
-      resourceCount: exposedResources.length,
-    };
   }
 
   private async fetchPaginatedList<T>(

@@ -4,6 +4,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   unlink,
   writeFile,
@@ -305,6 +306,83 @@ describe("local-trust store & ACL hardening", { tags: ["unit"] }, () => {
     await expect(
       readLocalTrustHotPrivate(stateDir, failingDeps),
     ).rejects.toThrow(/ACL drift detected/);
+  });
+
+  it("allows only one concurrent Windows initializer and preserves the winner's keys (WI20)", async () => {
+    const stateDir = await makeTempDir();
+    const { deps } = makeWinStubDeps();
+    let stateEnsureCalls = 0;
+    const racingDeps: LocalTrustStoreDeps = {
+      ...deps,
+      ensureSecureDir: async (p) => {
+        const resolved = path.resolve(p);
+        if (resolved === path.resolve(stateDir)) {
+          stateEnsureCalls += 1;
+          await mkdir(resolved, { recursive: true });
+          // Yield so both callers pass the lstat pre-check and race on mkdir(dirPath).
+          await new Promise((r) => setTimeout(r, 20));
+          return resolved;
+        }
+        return resolved;
+      },
+    };
+
+    const results = await Promise.allSettled([
+      initLocalTrustStore(stateDir, racingDeps),
+      initLocalTrustStore(stateDir, racingDeps),
+    ]);
+
+    expect(stateEnsureCalls).toBe(2);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      code: "LOCAL_TRUST_ALREADY_EXISTS",
+    });
+
+    const winner = (
+      fulfilled[0] as PromiseFulfilledResult<{
+        rootKeyId: string;
+        hotKeyId: string;
+      }>
+    ).value;
+    const pub = await readLocalTrustPublicRoot(stateDir, deps);
+    expect(pub.rootKeyId).toBe(winner.rootKeyId);
+    const rootPriv = await readLocalTrustRootPrivate(stateDir, pub, deps);
+    expect(rootPriv.keyId).toBe(winner.rootKeyId);
+    const hotPriv = await readLocalTrustHotPrivate(stateDir, deps);
+    expect(hotPriv.keyId).toBe(winner.hotKeyId);
+  });
+
+  it("does not delete a concurrently created root.private.jwk.json marker when O_EXCL fails with EEXIST (WI20)", async () => {
+    const stateDir = await makeTempDir();
+    const { deps } = makeWinStubDeps();
+    const dir = localTrustDirPath(stateDir);
+    const rootPrivatePath = path.join(dir, ROOT_PRIVATE_FILENAME);
+    const markerContent = '{"marker":"other-initializer"}\n';
+
+    const racingDeps: LocalTrustStoreDeps = {
+      ...deps,
+      ensureSecureDir: async (p) => {
+        const resolved = path.resolve(p);
+        await mkdir(resolved, { recursive: true });
+        if (resolved === dir) {
+          // Simulate another writer creating root.private.jwk.json right before O_EXCL open.
+          await writeFile(rootPrivatePath, markerContent, "utf8");
+        }
+        return resolved;
+      },
+    };
+
+    await expect(
+      initLocalTrustStore(stateDir, racingDeps),
+    ).rejects.toMatchObject({
+      code: "LOCAL_TRUST_ALREADY_EXISTS",
+    });
+
+    // The pre-existing marker file must NOT be unlinked by failed cleanup.
+    expect(await readFile(rootPrivatePath, "utf8")).toBe(markerContent);
   });
 
   it("enforces exclusive decision lock and monotonic counter high-water mark", async () => {
@@ -913,6 +991,81 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
       "LOCAL_TRUST_VERDICT_CONFLICT",
     );
   });
+
+  it.each([["enroll"], ["approve", "my-app"], ["revoke", "my-app"]])(
+    "preserves HOST_NOT_RUNNING and suggests same --state-dir, --trust-root, and --init-trust for trust %s (human & --json) (WI21)",
+    async (...subArgs) => {
+      const stateDir = await makeTempDir();
+      const absStateDir = path.resolve(stateDir);
+      const expectedTrustRoot = path.join(
+        localTrustDirPath(absStateDir),
+        ROOT_PUBLIC_FILENAME,
+      );
+      const { deps } = makeWinStubDeps();
+
+      const stoppedWorkbench = <T>(
+        _target: unknown,
+        mode: WorkbenchMode,
+      ): Promise<T> => {
+        expect(mode).toBe("existing");
+        return Promise.reject<T>(
+          new HostError(
+            `L1 host is not running for state directory "${absStateDir}". Start it with "ipab host run".`,
+            1,
+            "HOST_NOT_RUNNING",
+            "state",
+            { targetKind: "local", stateDir: absStateDir },
+          ),
+        );
+      };
+
+      // Human output
+      const humanIo = createMemoryIO();
+      const humanCode = await runCli(
+        ["--state-dir", stateDir, "trust", ...subArgs],
+        humanIo.io,
+        {},
+        { withWorkbench: stoppedWorkbench, localTrustStoreDeps: deps },
+      );
+      expect(humanCode).toBe(1);
+      const humanErr = humanIo.stderr.join("\n");
+      expect(humanErr).toContain(absStateDir);
+      expect(humanErr).toContain("--trust-root");
+      expect(humanErr).toContain(expectedTrustRoot);
+      expect(humanErr).toContain("--init-trust");
+
+      // JSON output
+      const jsonIo = createMemoryIO();
+      const jsonCode = await runCli(
+        ["--state-dir", stateDir, "trust", ...subArgs, "--json"],
+        jsonIo.io,
+        {},
+        { withWorkbench: stoppedWorkbench, localTrustStoreDeps: deps },
+      );
+      expect(jsonCode).toBe(1);
+      const parsed = JSON.parse(jsonIo.stdout.join("")) as {
+        error: {
+          code: string;
+          message: string;
+          details?: {
+            stateDir?: string;
+            trustRoot?: string;
+            nextCommand?: string;
+          };
+        };
+      };
+      expect(parsed.error.code).toBe("HOST_NOT_RUNNING");
+      expect(parsed.error.message).toContain(absStateDir);
+      expect(parsed.error.message).toContain("--trust-root");
+      expect(parsed.error.message).toContain(expectedTrustRoot);
+      expect(parsed.error.message).toContain("--init-trust");
+      expect(parsed.error.details?.stateDir).toBe(absStateDir);
+      expect(parsed.error.details?.trustRoot).toBe(expectedTrustRoot);
+      expect(parsed.error.details?.nextCommand).toContain("--state-dir");
+      expect(parsed.error.details?.nextCommand).toContain("--trust-root");
+      expect(parsed.error.details?.nextCommand).toContain("--init-trust");
+    },
+  );
 
   it("covers crypto validation edge cases and error branches", () => {
     const kp = generateEd25519Keypair();

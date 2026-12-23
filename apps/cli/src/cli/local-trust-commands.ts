@@ -79,14 +79,28 @@ async function resolveAppCid(
 async function fetchVerifiedHostAndAuthority(
   client: WorkbenchClient,
   expectedRootKeyId: string,
+  stateDir: string,
+  trustRootPath: string,
+  deps: LocalTrustStoreDeps,
 ): Promise<{ readonly deviceId: string; readonly authority: Authority }> {
   const status = await client.hostStatus();
   if (status.trustUnavailable) {
+    const absStateDir = path.resolve(stateDir);
+    const nextCommand = formatNextHostRunCommand(
+      absStateDir,
+      trustRootPath,
+      deps.platform,
+    );
     throw new HostError(
-      'Host is running without L0 Trust enabled (trust.unavailable). Start the host with "ipab host run --trust-root <PATH> --init-trust" first.',
+      `Host is running without L0 Trust enabled (trust.unavailable). Restart the host with trust enabled using the same --state-dir: ${nextCommand}`,
       1,
       "TRUST_UNAVAILABLE",
       "state",
+      {
+        stateDir: absStateDir,
+        trustRoot: trustRootPath,
+        nextCommand,
+      },
     );
   }
   if (typeof status.deviceId !== "string" || !status.deviceId.trim()) {
@@ -281,6 +295,9 @@ export async function runTrustEnroll(
   const { deviceId, authority } = await fetchVerifiedHostAndAuthority(
     client,
     localRoot.rootKeyId,
+    stateDir,
+    localRoot.trustRootPath,
+    deps,
   );
 
   if (authority.roster !== null) {
@@ -362,6 +379,9 @@ export async function runTrustDecision(
       const { deviceId, authority } = await fetchVerifiedHostAndAuthority(
         client,
         localRoot.rootKeyId,
+        stateDir,
+        localRoot.trustRootPath,
+        deps,
       );
       const roster = verifyInstalledRoster(
         authority,

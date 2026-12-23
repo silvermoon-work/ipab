@@ -158,13 +158,21 @@ describe(
               changed: false,
             });
 
-            // 5. Import a real App bundle and bind it under /ipab/apps/echo
+            // 5. Import TWO distinct real App bundles and bind the first under /ipab/apps/echo
             const echoCid = await buildAndImportAppBundle(
               workDir,
               "echo",
               ECHO_APP_SCRIPT,
               host,
             );
+            const echoTwoCid = await buildAndImportAppBundle(
+              workDir,
+              "echo-two",
+              `${ECHO_APP_SCRIPT}\n// app-two-variant\n`,
+              host,
+            );
+            expect(echoTwoCid).not.toBe(echoCid);
+
             const appSetIo = createMemoryIO();
             const appSetCode = await runCli(
               ["--state-dir", stateDir, "app", "set", "echo", echoCid],
@@ -184,7 +192,7 @@ describe(
               }),
             ).rejects.toThrow();
 
-            // 6. Approve by App name ("echo")
+            // 6. Approve App 1 by registered name ("echo") -> counter 1
             const approveIo = createMemoryIO();
             const approveCode = await runCli(
               ["--state-dir", stateDir, "trust", "approve", "echo", "--json"],
@@ -200,7 +208,30 @@ describe(
               trusted: true,
             });
 
-            // Real App execution now succeeds!
+            // Approve App 2 by raw CID -> cross-App monotonic counter 2
+            const approve2Io = createMemoryIO();
+            const approve2Code = await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "trust",
+                "approve",
+                echoTwoCid,
+                "--json",
+              ],
+              approve2Io.io,
+              {},
+            );
+            expect(approve2Code).toBe(0);
+            expect(JSON.parse(approve2Io.stdout.join(""))).toMatchObject({
+              appCid: echoTwoCid,
+              action: "approve",
+              counter: "2",
+              epoch: "1",
+              trusted: true,
+            });
+
+            // Real App execution now succeeds; keep activity RUNNING to verify live revocation!
             const act = await ipc.activityOpen({
               appCid: echoCid,
               targetId: "/docs/echo.md",
@@ -216,9 +247,11 @@ describe(
             expect(Buffer.from(reply.data, "base64url").toString("utf8")).toBe(
               "echo:hello-trust",
             );
-            await ipc.activitySuspend(act.activityId);
+            const runningInspect = await ipc.activityInspect(act.activityId);
+            expect(runningInspect.activity.lifecycle).toBe("active");
+            expect(runningInspect.activity.processState).toBe("running");
 
-            // 7. Revoke by raw CID
+            // 7. Revoke App 1 while activity is running -> counter 3 & real-time trust.changed kill-switch
             const revokeIo = createMemoryIO();
             const revokeCode = await runCli(
               ["--state-dir", stateDir, "trust", "revoke", echoCid, "--json"],
@@ -229,10 +262,30 @@ describe(
             expect(JSON.parse(revokeIo.stdout.join(""))).toMatchObject({
               appCid: echoCid,
               action: "revoke",
-              counter: "2",
+              counter: "3",
               epoch: "1",
               trusted: false,
             });
+
+            // Wait for real-time trust.changed SSE to interrupt the running activity
+            const deadline = Date.now() + 5_000;
+            let interrupted = false;
+            while (Date.now() < deadline) {
+              const cur = await ipc.activityInspect(act.activityId);
+              if (
+                cur.activity.lifecycle === "blocked_trust" &&
+                cur.activity.processState === "exited"
+              ) {
+                interrupted = true;
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            expect(interrupted).toBe(true);
+
+            // App 2 must remain trusted and unaffected
+            const app2Eval = await ipc.trustEvaluate({ appCid: echoTwoCid });
+            expect(app2Eval.trusted).toBe(true);
 
             const afterRevoke = await ipc.trustEvaluate({ appCid: echoCid });
             expect(afterRevoke.trusted).toBe(false);
@@ -244,7 +297,7 @@ describe(
               }),
             ).rejects.toThrow();
 
-            // 8. Re-approve by raw CID (counter increments to 3)
+            // 8. Re-approve App 1 by raw CID (counter increments to 4) and verify reopening works
             const reapproveIo = createMemoryIO();
             const reapproveCode = await runCli(
               ["--state-dir", stateDir, "trust", "approve", echoCid, "--json"],
@@ -255,10 +308,28 @@ describe(
             expect(JSON.parse(reapproveIo.stdout.join(""))).toMatchObject({
               appCid: echoCid,
               action: "approve",
-              counter: "3",
+              counter: "4",
               epoch: "1",
               trusted: true,
             });
+
+            const act2 = await ipc.activityOpen({
+              appCid: echoCid,
+              targetId: "/docs/echo.md",
+              participantId: "e2e-3",
+            });
+            expect(act2.disposition).toBe("resumed");
+            expect(act2.activityId).toBe(act.activityId);
+            const reply2 = await ipc.activityRequest({
+              activityId: act2.activityId,
+              payload: {
+                data: Buffer.from("hello-again", "utf8").toString("base64url"),
+              },
+            });
+            expect(Buffer.from(reply2.data, "base64url").toString("utf8")).toBe(
+              "echo:hello-again",
+            );
+            await ipc.activitySuspend(act2.activityId);
           } finally {
             await host.stop();
           }

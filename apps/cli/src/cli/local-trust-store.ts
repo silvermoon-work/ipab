@@ -356,16 +356,33 @@ async function writeExclusiveProtectedFile(
   content: string,
   posixMode: number,
   deps: LocalTrustStoreDeps,
-  options: { readonly readOnlyOnWindows?: boolean } = {},
+  options: {
+    readonly readOnlyOnWindows?: boolean;
+    readonly onCreated?: () => void;
+  } = {},
 ): Promise<void> {
   const platform = getPlatform(deps);
   const env = deps.env ?? process.env;
 
   if (platform === "win32") {
-    const createFh = await open(
-      filePath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-    );
+    let createFh;
+    try {
+      createFh = await open(
+        filePath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      );
+    } catch (err) {
+      if (getErrnoCode(err) === "EEXIST") {
+        throw new HostError(
+          `Local trust file ${path.basename(filePath)} already exists at ${filePath}. Refusing to overwrite existing local trust state.`,
+          1,
+          "LOCAL_TRUST_ALREADY_EXISTS",
+          "state",
+        );
+      }
+      throw err;
+    }
+    options.onCreated?.();
     await createFh.close();
 
     if (deps.protectWindowsFileAcl) {
@@ -412,7 +429,21 @@ async function writeExclusiveProtectedFile(
     fsConstants.O_NOFOLLOW;
   const initialMode =
     posixMode === POSIX_PUBLIC_ROOT_MODE ? POSIX_PRIVATE_FILE_MODE : posixMode;
-  const fh = await open(filePath, openFlags, initialMode);
+  let fh;
+  try {
+    fh = await open(filePath, openFlags, initialMode);
+  } catch (err) {
+    if (getErrnoCode(err) === "EEXIST") {
+      throw new HostError(
+        `Local trust file ${path.basename(filePath)} already exists at ${filePath}. Refusing to overwrite existing local trust state.`,
+        1,
+        "LOCAL_TRUST_ALREADY_EXISTS",
+        "state",
+      );
+    }
+    throw err;
+  }
+  options.onCreated?.();
   try {
     const st = await fh.stat();
     const euid = getPosixEuid(deps);
@@ -621,6 +652,24 @@ export async function initLocalTrustStore(
   let createdDir = false;
 
   try {
+    try {
+      await mkdir(
+        dirPath,
+        platform === "win32" ? undefined : { mode: POSIX_DIR_MODE },
+      );
+    } catch (err) {
+      if (getErrnoCode(err) === "EEXIST") {
+        throw new HostError(
+          `Local trust directory already exists at ${dirPath}. Refusing to overwrite or rotate existing local trust keys.`,
+          1,
+          "LOCAL_TRUST_ALREADY_EXISTS",
+          "state",
+        );
+      }
+      throw err;
+    }
+    createdDir = true;
+
     if (platform === "win32") {
       await ensure(dirPath, {
         platform: "win32",
@@ -628,22 +677,7 @@ export async function initLocalTrustStore(
           ? { verifyWindowsAcl: deps.verifyWindowsDirAcl }
           : {}),
       });
-      createdDir = true;
     } else {
-      try {
-        await mkdir(dirPath, { mode: POSIX_DIR_MODE });
-      } catch (err) {
-        if (getErrnoCode(err) === "EEXIST") {
-          throw new HostError(
-            `Local trust directory already exists at ${dirPath}. Refusing to overwrite or rotate existing local trust keys.`,
-            1,
-            "LOCAL_TRUST_ALREADY_EXISTS",
-            "state",
-          );
-        }
-        throw err;
-      }
-      createdDir = true;
       await chmod(dirPath, POSIX_DIR_MODE);
       await verifyExistingLocalTrustDir(dirPath, deps);
     }
@@ -655,30 +689,42 @@ export async function initLocalTrustStore(
     const hotPrivatePath = path.join(dirPath, HOT_PRIVATE_FILENAME);
     const rootPublicPath = path.join(dirPath, ROOT_PUBLIC_FILENAME);
 
-    createdFiles.push(rootPrivatePath);
     await writeExclusiveProtectedFile(
       rootPrivatePath,
       `${JSON.stringify(rootPair.privateJwk, null, 2)}\n`,
       POSIX_PRIVATE_FILE_MODE,
       deps,
+      {
+        onCreated: () => {
+          createdFiles.push(rootPrivatePath);
+        },
+      },
     );
 
-    createdFiles.push(hotPrivatePath);
     await writeExclusiveProtectedFile(
       hotPrivatePath,
       `${JSON.stringify(hotPair.privateJwk, null, 2)}\n`,
       POSIX_PRIVATE_FILE_MODE,
       deps,
+      {
+        onCreated: () => {
+          createdFiles.push(hotPrivatePath);
+        },
+      },
     );
 
     // Publish root.jwk.json LAST as the readiness marker.
-    createdFiles.push(rootPublicPath);
     await writeExclusiveProtectedFile(
       rootPublicPath,
       `${JSON.stringify(rootPair.publicJwk, null, 2)}\n`,
       POSIX_PUBLIC_ROOT_MODE,
       deps,
-      { readOnlyOnWindows: true },
+      {
+        readOnlyOnWindows: true,
+        onCreated: () => {
+          createdFiles.push(rootPublicPath);
+        },
+      },
     );
 
     return {
@@ -963,16 +1009,24 @@ export async function writeCounterHighWaterMark(
 
   const tmpName = `${COUNTERS_FILENAME}.${String(process.pid)}.${randomBytes(6).toString("hex")}.tmp`;
   const tmpPath = path.join(dirPath, tmpName);
+  const createdTmpFiles: string[] = [];
   try {
     await writeExclusiveProtectedFile(
       tmpPath,
       `${JSON.stringify(updated, null, 2)}\n`,
       POSIX_PRIVATE_FILE_MODE,
       deps,
+      {
+        onCreated: () => {
+          createdTmpFiles.push(tmpPath);
+        },
+      },
     );
     await rename(tmpPath, countersPath);
   } catch (err) {
-    await unlink(tmpPath).catch(() => undefined);
+    for (const f of createdTmpFiles) {
+      await unlink(f).catch(() => undefined);
+    }
     throw err;
   }
 }

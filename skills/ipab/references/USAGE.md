@@ -267,18 +267,35 @@ ipab trust apply ./approve-app.jws --json
 ## MCP 控制桥（`ipab mcp`）
 
 运行 `ipab mcp` 启动基于本地 L1 IPC 的 stdio MCP 控制壳（不支持 `--json`）。
-`ipab mcp` 默认暴露全部 **18 个工具**（16 个 L1 控制工具 + 2 个 L0
-内容只读工具 `fs_ls`、`fs_stat`）：
+`ipab mcp` 默认暴露全部 **21 个静态工具**（16 个 L1 控制工具 + 5 个 L0
+内容/应用工具 `app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`），并在运行中
+的 Host 声明 `capabilities.activityExpectedSessionId: true` 时自动发现并桥接活跃
+MCP App 会话的工具与 `ui://` Resource：
 
 - **stdio 客户端接入与退出**：在 MCP 客户端中以命令
   `ipab --state-dir /path/to/state mcp`（或设置环境变量 `IPAB_STATE_DIR` 后运行
   `ipab mcp`）接入；stdout 专用于 MCP JSON-RPC 帧流。客户端断开并关闭
-  `stdin`（EOF）后，`ipab mcp` 会自动关闭传输、释放按需启动的 L1 资源并以退出码
-  `0` 退出，无需强杀。
+  `stdin`（EOF）后，`ipab mcp` 会自动关闭传输、停止后台轮询、释放按需启动的 L1
+  资源并以退出码 `0` 退出，无需强杀。
+- **动态 MCP App 桥接（Tools & UI Resources）**：
+  - `session_open` 启动或复用交互式 App 后，`ipab mcp` 通过 L1 ABI 自动对运行
+    中的 MCP App 执行 `initialize` / `tools/list` / `resources/list` 发现，并在
+    返回结果中附带 `bridge` 摘要字段（`supported`、`status`、`toolCount`、
+    `resourceCount`、`reason`）。
+  - 动态工具按会话代次绑定为 `ipab_<token>_<seq>_<shortName>`（`<= 64` 字符），
+    `ui://` Resource 映射为 `ui://ipab-<token>/<seq>/index.html`，工具元数据中的
+    `_meta.ui.resourceUri` 与 `_meta["ui/resourceUri"]` 会同步改写。HTML UI
+    Resource 通过受限 `srcdoc` 沙箱中继回调，仅允许放行同会话代次已映射的工具与
+    资源。
+  - 会话挂起、强杀或异常退出时立即撤下对应工具与资源，并推送
+    `notifications/tools/list_changed` 与
+    `notifications/resources/list_changed`；调用已失效代次的旧工具/资源将返回
+    `SESSION_UNAVAILABLE`。若连接的旧版 Host/Gateway 未声明
+    `activityExpectedSessionId`，动态桥接优雅降级为跳过并保留静态工具正常可用。
 
 | 工具名                 | 作用域 | 关键参数                                                                           | 说明                                                             |
 | ---------------------- | ------ | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `host_status`          | L1     | 无                                                                                 | 查询 L1 宿主壳与 L0 Watchdog 状态                                |
+| `host_status`          | L1     | 无                                                                                 | 查询 L1 宿主壳、能力声明与 L0 Watchdog 状态                      |
 | `service_list`         | L1     | 无                                                                                 | 列出已注册常驻服务及运行态                                       |
 | `service_inspect`      | L1     | `serviceId`                                                                        | 查看单个常驻服务详情与 grant                                     |
 | `service_authorize`    | L1     | `serviceId`                                                                        | 为服务签发绑定当前 Trust 的新 grant                              |
@@ -286,16 +303,19 @@ ipab trust apply ./approve-app.jws --json
 | `service_stop`         | L1     | `serviceId`                                                                        | 通过 5s `session.stop` 停止服务                                  |
 | `session_list`         | L1     | 无                                                                                 | 列出交互式活动与活跃租约                                         |
 | `session_inspect`      | L1     | `activityId`                                                                       | 查看单个活动详情                                                 |
-| `session_open`         | L1     | `appCid`, 可选 `targetId`/`singleton`/`forceNew`/`participantId`/`argv`            | 打开或复用交互式活动会话                                         |
-| `session_suspend`      | L1     | `activityId`                                                                       | 通过 L0 `session.stop` 挂起活动                                  |
-| `session_kill`         | L1     | `activityId`                                                                       | 通过 L0 `session.kill` 强杀活动                                  |
+| `session_open`         | L1     | `appCid`, 可选 `targetId`/`singleton`/`forceNew`/`participantId`/`argv`            | 打开或复用交互式活动会话，并返回 `bridge` 发现摘要               |
+| `session_suspend`      | L1     | `activityId`                                                                       | 通过 L0 `session.stop` 挂起活动并立即撤下动态桥接                |
+| `session_kill`         | L1     | `activityId`                                                                       | 通过 L0 `session.kill` 强杀活动并立即撤下动态桥接                |
 | `session_note_get`     | L1     | `activityId`                                                                       | 读取活动当前版本 Handoff Note                                    |
 | `session_note_set`     | L1     | `activityId`, `expectedVersion`, `text`（可 `null`）, `operationId`, 可选 `author` | 版本 CAS 原子更新或清空 Handoff Note                             |
 | `session_note_history` | L1     | `activityId`                                                                       | 读取追加式 Handoff Note 历史                                     |
 | `trust_inspect`        | L1     | 无                                                                                 | 查看 L0 Trust 权威状态                                           |
 | `trust_evaluate`       | L1     | `appCid`, 可选 `deviceId`                                                          | 评估本机对 `appCid` 的 L0 Trust 裁决                             |
+| `app_list`             | L0     | 无                                                                                 | 列出 `/ipab/apps` 下已注册的应用及 CID                           |
 | `fs_ls`                | L0     | 可选 `target`（目录路径）/`all`/`recursive`                                        | 列出内容树目录条目（须传目录路径；单文件或 Bundle 用 `fs_stat`） |
 | `fs_stat`              | L0     | 可选 `target`                                                                      | 查看单个文件、目录、Bundle 或 CID 元数据                         |
+| `fs_set`               | L0     | `path`, `source`（本地路径或已有 CID）, 可选 `expect`/`replace`/`expectedHead`     | 将本地文件/目录/`.car` 或 CID 绑定到内容树路径（支持 CAS）       |
+| `fs_get`               | L0     | `target`, `outputPath`                                                             | 将内容树路径或 CID 导出到本地文件或目录                          |
 
 ## 常见错误码与恢复指引
 

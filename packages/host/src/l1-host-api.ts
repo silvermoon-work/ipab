@@ -241,17 +241,28 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         guardWork(() => deps.activityManager.suspend(activityId)),
       kill: (activityId) =>
         guardWork(() => deps.activityManager.kill(activityId)),
-      request: (input) =>
+      request: (input, ctx) =>
         guardWork(() =>
           deps.activityManager.request(
             input.activityId,
             input.payload,
             input.timeoutMilliseconds,
+            {
+              signal: ctx.signal,
+              ...(input.expectedSessionId !== undefined
+                ? { expectedSessionId: input.expectedSessionId }
+                : {}),
+            },
           ),
         ),
-      notify: (input) =>
+      notify: (input, ctx) =>
         guardWork(async () => {
-          await deps.activityManager.notify(input.activityId, input.payload);
+          await deps.activityManager.notify(input.activityId, input.payload, {
+            signal: ctx.signal,
+            ...(input.expectedSessionId !== undefined
+              ? { expectedSessionId: input.expectedSessionId }
+              : {}),
+          });
           return {};
         }),
       logs: (input) =>

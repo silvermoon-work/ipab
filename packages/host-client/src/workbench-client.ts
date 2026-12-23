@@ -158,11 +158,16 @@ export interface WorkbenchClient {
       activityId: string;
       payload: Payload;
       timeoutMilliseconds?: number;
+      expectedSessionId?: string;
     },
     opts?: L1IpcCallOptions,
   ): Promise<Payload>;
   activityNotify(
-    input: { activityId: string; payload: Payload },
+    input: {
+      activityId: string;
+      payload: Payload;
+      expectedSessionId?: string;
+    },
     opts?: L1IpcCallOptions,
   ): Promise<Record<string, never>>;
   activityLogs(

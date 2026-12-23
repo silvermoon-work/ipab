@@ -153,11 +153,11 @@ class StrictSseAbiParser {
 }
 
 describe(
-  "Phase C Host API real ipab-kernel@0.3.0 E2E (content, streams, Range, SSE, MCP 18 tools, config isolation)",
+  "Phase C Host API real ipab-kernel@0.3.0 E2E (content, streams, Range, SSE, MCP 21 tools, config isolation)",
   { tags: ["release-e2e"] },
   () => {
     it(
-      "executes real L0/L1 snapshot, pinned pagination, dual-condition CAS & 409 conflicts, >3 MiB File/CAR streams, Range, independent SSE, and MCP 18 tools",
+      "executes real L0/L1 snapshot, pinned pagination, dual-condition CAS & 409 conflicts, >3 MiB File/CAR streams, Range, independent SSE, and MCP 21 tools",
       { timeout: 90_000 },
       async () => {
         const root = await mkdtemp(path.join(tmpdir(), "ipab-phase-c-e2e-"));
@@ -511,7 +511,7 @@ describe(
             wbA.openEvents({ topics: "", sessions: "*" }),
           ).rejects.toMatchObject({ httpStatus: 400 });
 
-          // 6. MCP server exposes all 18 tools on a single WorkbenchClient
+          // 6. MCP server exposes all 21 static tools on a single WorkbenchClient
           const mcpServer = createL1McpServer({ client: wbA });
           const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
           const mcpClient = new Client({ name: "e2e-mcp", version: "1.0.0" });
@@ -521,7 +521,7 @@ describe(
           ]);
           try {
             const { tools } = await mcpClient.listTools();
-            expect(tools).toHaveLength(18);
+            expect(tools).toHaveLength(21);
             const stRes = await mcpClient.callTool({
               name: "host_status",
               arguments: {},

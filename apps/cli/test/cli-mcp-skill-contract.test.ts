@@ -321,7 +321,7 @@ function extractIpabInvocations(markdown: string): ExtractedIpabInvocation[] {
 }
 
 function extractMcpToolNames(markdown: string): string[] {
-  const pattern = /\b(?:host|service|session|trust|fs)_[a-z][a-z0-9_]*\b/gu;
+  const pattern = /\b(?:host|service|session|trust|app|fs)_[a-z][a-z0-9_]*\b/gu;
   const found = new Set<string>();
   for (const match of markdown.matchAll(pattern)) {
     found.add(match[0]);
@@ -333,15 +333,18 @@ describe(
   "Tier 1B static contract: CLI spec, in-process MCP tools/list, and skills/ipab docs",
   { tags: ["unit"] },
   () => {
-    it("unconditionally exposes all 18 tools via real in-process MCP tools/list", async () => {
+    it("unconditionally exposes all 21 static tools via real in-process MCP tools/list", async () => {
       const tools = await listServerTools();
 
-      expect(tools).toHaveLength(18);
+      expect(tools).toHaveLength(21);
 
       const toolNames = new Set(tools.map((t) => t.name));
       expect(toolNames.has("host_status")).toBe(true);
+      expect(toolNames.has("app_list")).toBe(true);
       expect(toolNames.has("fs_ls")).toBe(true);
       expect(toolNames.has("fs_stat")).toBe(true);
+      expect(toolNames.has("fs_set")).toBe(true);
+      expect(toolNames.has("fs_get")).toBe(true);
 
       for (const tool of tools) {
         expect(tool.inputSchema.type).toBe("object");

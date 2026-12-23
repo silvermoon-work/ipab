@@ -6,8 +6,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { isPidAlive } from "../harness/process-ownership.mjs";
 
-const EXPECTED_18_TOOLS = [
+const EXPECTED_21_TOOLS = [
+  "app_list",
+  "fs_get",
   "fs_ls",
+  "fs_set",
   "fs_stat",
   "host_status",
   "service_authorize",
@@ -105,17 +108,17 @@ export async function run(ctx) {
       `Dirty stdout or transport errors during MCP connect: ${transportErrors.map(String).join("; ")}`,
     );
 
-    // 2. tools/list returns all 18 expected tools
+    // 2. tools/list returns all 21 expected static tools
     const listed = await client.listTools(undefined, {
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
     const toolNames = listed.tools.map((t) => t.name).sort();
     assert.equal(
       toolNames.length,
-      18,
-      `Expected 18 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`,
+      21,
+      `Expected 21 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`,
     );
-    assert.deepEqual(toolNames, EXPECTED_18_TOOLS);
+    assert.deepEqual(toolNames, EXPECTED_21_TOOLS);
 
     const callTool = (name, args = {}) =>
       client.callTool(
@@ -152,6 +155,31 @@ export async function run(ctx) {
     });
     const fsStatData = parseToolJsonText(fsStatRes, "fs_stat");
     assert.equal(fsStatData.kind, "file");
+
+    const fsSetRes = await callTool("fs_set", {
+      path: "/mcp-seed/via-mcp.txt",
+      source: seedFile,
+    });
+    const fsSetData = parseToolJsonText(fsSetRes, "fs_set");
+    assert.ok(
+      typeof fsSetData.cid === "string" && fsSetData.cid.length > 0,
+      "fs_set must return a non-empty cid",
+    );
+
+    const fetchedPath = path.join(ctx.workDir, "via-mcp-fetched.txt");
+    const fsGetRes = await callTool("fs_get", {
+      target: "/mcp-seed/via-mcp.txt",
+      output: fetchedPath,
+    });
+    const fsGetData = parseToolJsonText(fsGetRes, "fs_get");
+    assert.equal(fsGetData.cid, fsSetData.cid);
+
+    const appListRes = await callTool("app_list");
+    const appListData = parseToolJsonText(appListRes, "app_list");
+    assert.ok(
+      Array.isArray(appListData.apps),
+      "app_list.apps must be an array",
+    );
 
     // 5. service_list & session_list
     const svcListRes = await callTool("service_list");

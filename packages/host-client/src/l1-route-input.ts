@@ -289,27 +289,47 @@ export function parseActivitiesHeartbeatBody(body: Record<string, unknown>): {
   };
 }
 
+function parseOptionalExpectedSessionId(
+  body: Record<string, unknown>,
+): string | undefined {
+  const val = optStr(body, "expectedSessionId");
+  if (val !== undefined && !val.trim()) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Field "expectedSessionId" must be a nonempty string when provided.',
+      400,
+    );
+  }
+  return val;
+}
+
 export function parseActivitiesRequestBody(body: Record<string, unknown>): {
   activityId: string;
   payload: Payload;
   timeoutMilliseconds?: number;
+  expectedSessionId?: string;
 } {
+  const expectedSessionId = parseOptionalExpectedSessionId(body);
   return {
     activityId: reqStr(body, "activityId"),
     payload: body.payload as Payload,
     ...(typeof body.timeoutMilliseconds === "number"
       ? { timeoutMilliseconds: body.timeoutMilliseconds }
       : {}),
+    ...(expectedSessionId !== undefined ? { expectedSessionId } : {}),
   };
 }
 
 export function parseActivitiesNotifyBody(body: Record<string, unknown>): {
   activityId: string;
   payload: Payload;
+  expectedSessionId?: string;
 } {
+  const expectedSessionId = parseOptionalExpectedSessionId(body);
   return {
     activityId: reqStr(body, "activityId"),
     payload: body.payload as Payload,
+    ...(expectedSessionId !== undefined ? { expectedSessionId } : {}),
   };
 }
 

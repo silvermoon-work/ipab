@@ -372,6 +372,7 @@ export class L1IpcClient {
       activityId: string;
       payload: Payload;
       timeoutMilliseconds?: number;
+      expectedSessionId?: string;
     },
     opts?: L1IpcCallOptions,
   ): Promise<Payload> {
@@ -379,7 +380,11 @@ export class L1IpcClient {
   }
 
   activityNotify(
-    input: { activityId: string; payload: Payload },
+    input: {
+      activityId: string;
+      payload: Payload;
+      expectedSessionId?: string;
+    },
     opts?: L1IpcCallOptions,
   ): Promise<Record<string, never>> {
     return this.requestJson("POST", "/v1/activities/notify", input, opts);

@@ -481,6 +481,9 @@ export class L1Host {
         reason: "INITIALIZING",
         listening: false,
       },
+      capabilities: {
+        activityExpectedSessionId: true,
+      },
     };
   }
 

@@ -31,9 +31,12 @@ L1 宿主壳** 双层架构：
 - **全局选项**：`--state-dir PATH`（或环境变量 `IPAB_STATE_DIR`）、
   `--remote NAME`（与 `--state-dir` 互斥，指向已配置远端工作台）、`--json`
   （`fs cat` 与 `mcp` 除外）、`-h/--help`、`-V/--version`。
-- **MCP 控制壳（`ipab mcp`）**：默认暴露全部 **18 个工具**（16 个 L1 控制工具
-  `host_status`、`service_*`、`session_*`、`trust_*` + 2 个 L0 内容只读工具
-  `fs_ls`、`fs_stat`）；客户端关闭 `stdin`（EOF）后自动清理并退出。
+- **MCP 控制壳（`ipab mcp`）**：默认暴露全部 **21 个静态工具**（16 个 L1 控制
+  工具 `host_status`、`service_*`、`session_*`、`trust_*` + 5 个 L0 内容/应用工
+  具 `app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`），并在 Host 具备
+  `activityExpectedSessionId` 能力时自动桥接运行中 MCP App 的动态工具与
+  `ui://` Resource（含 `list_changed` 变更通知）；客户端关闭 `stdin`（EOF）后自
+  动清理并退出。
 - **常见错误恢复**：
   - `TRUST_DENIED`：先用 `ipab trust evaluate APP_CID --json` 核查裁决，通过
     `ipab trust apply` 安装决策并按需执行 `ipab service authorize SERVICE_ID`。

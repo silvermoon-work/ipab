@@ -1,8 +1,27 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+  type CallToolResult,
+  type Tool,
+} from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { fsLs, fsStat, parseKernelTarget } from "./kernel-content.js";
+import {
+  appList,
+  fsGet,
+  fsLs,
+  fsSet,
+  fsStat,
+  parseKernelTarget,
+} from "./kernel-content.js";
+import {
+  McpAppBridgeRegistry,
+  type McpAppBridgeRegistryOptions,
+} from "./l1-mcp-bridge.js";
 import {
   withWorkbench,
   type WorkbenchClient,
@@ -12,179 +31,375 @@ import {
 
 export interface CreateL1McpServerOptions {
   readonly client: WorkbenchClient;
+  readonly bridgeOptions?: Omit<
+    McpAppBridgeRegistryOptions,
+    "client" | "onCatalogChanged"
+  >;
 }
 
-function jsonToolResult(data: unknown): {
-  content: [{ type: "text"; text: string }];
-} {
+function jsonToolResult(data: unknown): CallToolResult {
+  const isRecord =
+    typeof data === "object" && data !== null && !Array.isArray(data);
   return {
     content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    ...(isRecord ? { structuredContent: data as Record<string, unknown> } : {}),
   };
 }
 
+function extractErrorCode(err: unknown): string {
+  if (err instanceof z.ZodError) {
+    return "VALIDATION_ERROR";
+  }
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string" &&
+    (err as { code: string }).code.length > 0
+  ) {
+    return (err as { code: string }).code;
+  }
+  return "TOOL_EXECUTION_ERROR";
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof z.ZodError) {
+    return err.issues
+      .map((issue) =>
+        issue.path.length > 0
+          ? `${issue.path.join(".")}: ${issue.message}`
+          : issue.message,
+      )
+      .join("; ");
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  const firstLine = raw.split(/\r?\n/u, 1)[0] ?? "Tool execution failed.";
+  return firstLine.slice(0, 500);
+}
+
+function errorToolResult(err: unknown): CallToolResult {
+  const body = {
+    error: {
+      code: extractErrorCode(err),
+      message: extractErrorMessage(err),
+    },
+  };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(body) }],
+    structuredContent: body,
+  };
+}
+
+interface StaticToolDefinition<TSchema extends z.ZodType> {
+  readonly spec: Tool;
+  readonly schema: TSchema;
+  readonly handler: (args: z.infer<TSchema>) => Promise<CallToolResult>;
+}
+
+const emptyObjectSchema = z.object({}).strict();
+const emptyInputSchema: Tool["inputSchema"] = {
+  type: "object",
+  properties: {},
+  additionalProperties: false,
+};
+
 /**
  * Create the 0.3.0 MCP control shell backed exclusively by a single `WorkbenchClient`
- * (all 18 tools unconditionally registered, zero raw KernelClient escape hatch).
+ * (21 static L0/L1 tools unconditionally registered + dynamic MCP App tool/UI Resource
+ * bridge for running interactive activities, zero raw KernelClient escape hatch).
  */
-export function createL1McpServer(
-  options: CreateL1McpServerOptions,
-): McpServer {
+export function createL1McpServer(options: CreateL1McpServerOptions): Server {
   const { client } = options;
-  const server = new McpServer({
-    name: "ipab-l1-host",
-    version: "0.3.0",
+  const server = new Server(
+    {
+      name: "ipab-l1-host",
+      version: "0.3.0",
+    },
+    {
+      capabilities: {
+        tools: { listChanged: true },
+        resources: { listChanged: true },
+      },
+    },
+  );
+
+  const bridge = new McpAppBridgeRegistry({
+    ...options.bridgeOptions,
+    client,
+    onCatalogChanged: ({ toolsChanged, resourcesChanged }) => {
+      if (!server.transport) return;
+      if (toolsChanged) {
+        void server.sendToolListChanged().catch(() => {});
+      }
+      if (resourcesChanged) {
+        void server.sendResourceListChanged().catch(() => {});
+      }
+    },
   });
 
-  server.registerTool(
-    "host_status",
+  const staticTools: StaticToolDefinition<z.ZodType>[] = [];
+  const staticToolMap = new Map<string, StaticToolDefinition<z.ZodType>>();
+
+  function defineStaticTool<TSchema extends z.ZodType>(
+    spec: Tool,
+    schema: TSchema,
+    handler: (args: z.infer<TSchema>) => Promise<CallToolResult>,
+  ): void {
+    const def: StaticToolDefinition<z.ZodType> = {
+      spec,
+      schema,
+      handler: handler as (args: unknown) => Promise<CallToolResult>,
+    };
+    staticTools.push(def);
+    staticToolMap.set(spec.name, def);
+  }
+
+  defineStaticTool(
     {
+      name: "host_status",
       description: "Inspect L1 host shell and L0 kernel watchdog status.",
+      inputSchema: emptyInputSchema,
     },
+    emptyObjectSchema,
     async () => jsonToolResult(await client.hostStatus()),
   );
 
-  server.registerTool(
-    "service_list",
+  defineStaticTool(
     {
+      name: "service_list",
       description:
         "List registered resident services and their runtime states.",
+      inputSchema: emptyInputSchema,
     },
+    emptyObjectSchema,
     async () => jsonToolResult(await client.serviceList()),
   );
 
-  server.registerTool(
-    "service_inspect",
+  defineStaticTool(
     {
+      name: "service_inspect",
       description: "Inspect a single registered resident service.",
-      inputSchema: { serviceId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { serviceId: { type: "string", minLength: 1 } },
+        required: ["serviceId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ serviceId: z.string().min(1) }).strict(),
     async ({ serviceId }) =>
       jsonToolResult(await client.serviceInspect(serviceId)),
   );
 
-  server.registerTool(
-    "service_authorize",
+  defineStaticTool(
     {
+      name: "service_authorize",
       description:
         "Explicitly authorize a registered resident service by issuing a fresh launch_grant locked to current L0 trust epoch/barrier.",
-      inputSchema: { serviceId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { serviceId: { type: "string", minLength: 1 } },
+        required: ["serviceId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ serviceId: z.string().min(1) }).strict(),
     async ({ serviceId }) =>
       jsonToolResult(await client.serviceAuthorize(serviceId)),
   );
 
-  server.registerTool(
-    "service_start",
+  defineStaticTool(
     {
+      name: "service_start",
       description:
         "Start a registered resident service (enforces dual-gate trust).",
-      inputSchema: { serviceId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { serviceId: { type: "string", minLength: 1 } },
+        required: ["serviceId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ serviceId: z.string().min(1) }).strict(),
     async ({ serviceId }) =>
       jsonToolResult(await client.serviceStart(serviceId)),
   );
 
-  server.registerTool(
-    "service_stop",
+  defineStaticTool(
     {
+      name: "service_stop",
       description:
         "Stop a resident service via the single 5s L0 session.stop window.",
-      inputSchema: { serviceId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { serviceId: { type: "string", minLength: 1 } },
+        required: ["serviceId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ serviceId: z.string().min(1) }).strict(),
     async ({ serviceId }) =>
       jsonToolResult(await client.serviceStop(serviceId)),
   );
 
-  server.registerTool(
-    "session_list",
+  defineStaticTool(
     {
+      name: "session_list",
       description: "List interactive activities and their active attachments.",
+      inputSchema: emptyInputSchema,
     },
+    emptyObjectSchema,
     async () => jsonToolResult(await client.activityList()),
   );
 
-  server.registerTool(
-    "session_inspect",
+  defineStaticTool(
     {
+      name: "session_inspect",
       description: "Inspect an interactive activity by activityId.",
-      inputSchema: { activityId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { activityId: { type: "string", minLength: 1 } },
+        required: ["activityId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ activityId: z.string().min(1) }).strict(),
     async ({ activityId }) =>
       jsonToolResult(await client.activityInspect(activityId)),
   );
 
-  server.registerTool(
-    "session_open",
+  defineStaticTool(
     {
-      description: "Open or reuse an interactive activity session.",
+      name: "session_open",
+      description:
+        "Open or reuse an interactive activity session and discover any bridged MCP App tools and ui:// resources.",
       inputSchema: {
+        type: "object",
+        properties: {
+          appCid: { type: "string", minLength: 1 },
+          targetId: { type: ["string", "null"] },
+          singleton: { type: "boolean" },
+          forceNew: { type: "boolean" },
+          participantId: { type: "string" },
+          argv: { type: "array", items: { type: "string" } },
+        },
+        required: ["appCid"],
+        additionalProperties: false,
+      },
+    },
+    z
+      .object({
         appCid: z.string().min(1),
         targetId: z.string().nullable().optional(),
         singleton: z.boolean().optional(),
         forceNew: z.boolean().optional(),
         participantId: z.string().optional(),
         argv: z.array(z.string()).optional(),
+      })
+      .strict(),
+    async (args) => {
+      const opened = await client.activityOpen({
+        appCid: args.appCid,
+        ...(args.targetId !== undefined ? { targetId: args.targetId } : {}),
+        ...(args.singleton !== undefined ? { singleton: args.singleton } : {}),
+        ...(args.forceNew !== undefined ? { forceNew: args.forceNew } : {}),
+        ...(args.participantId !== undefined
+          ? { participantId: args.participantId }
+          : {}),
+        ...(args.argv !== undefined ? { argv: args.argv } : {}),
+      });
+      const bridgeSummary = await bridge.syncActivityAfterOpen(
+        opened.activityId,
+        opened.sessionId,
+      );
+      return jsonToolResult({
+        ...opened,
+        bridge: bridgeSummary,
+      });
+    },
+  );
+
+  defineStaticTool(
+    {
+      name: "session_suspend",
+      description: "Suspend an interactive activity via L0 session.stop.",
+      inputSchema: {
+        type: "object",
+        properties: { activityId: { type: "string", minLength: 1 } },
+        required: ["activityId"],
+        additionalProperties: false,
       },
     },
-    async (args) =>
-      jsonToolResult(
-        await client.activityOpen({
-          appCid: args.appCid,
-          ...(args.targetId !== undefined ? { targetId: args.targetId } : {}),
-          ...(args.singleton !== undefined
-            ? { singleton: args.singleton }
-            : {}),
-          ...(args.forceNew !== undefined ? { forceNew: args.forceNew } : {}),
-          ...(args.participantId !== undefined
-            ? { participantId: args.participantId }
-            : {}),
-          ...(args.argv !== undefined ? { argv: args.argv } : {}),
-        }),
-      ),
-  );
-
-  server.registerTool(
-    "session_suspend",
-    {
-      description: "Suspend an interactive activity via L0 session.stop.",
-      inputSchema: { activityId: z.string().min(1) },
+    z.object({ activityId: z.string().min(1) }).strict(),
+    async ({ activityId }) => {
+      const result = await client.activitySuspend(activityId);
+      bridge.teardownActivity(activityId);
+      return jsonToolResult(result);
     },
-    async ({ activityId }) =>
-      jsonToolResult(await client.activitySuspend(activityId)),
   );
 
-  server.registerTool(
-    "session_kill",
+  defineStaticTool(
     {
+      name: "session_kill",
       description: "Force-kill an interactive activity via L0 session.kill.",
-      inputSchema: { activityId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { activityId: { type: "string", minLength: 1 } },
+        required: ["activityId"],
+        additionalProperties: false,
+      },
     },
-    async ({ activityId }) =>
-      jsonToolResult(await client.activityKill(activityId)),
+    z.object({ activityId: z.string().min(1) }).strict(),
+    async ({ activityId }) => {
+      const result = await client.activityKill(activityId);
+      bridge.teardownActivity(activityId);
+      return jsonToolResult(result);
+    },
   );
 
-  server.registerTool(
-    "session_note_get",
+  defineStaticTool(
     {
+      name: "session_note_get",
       description: "Read the current versioned handoff note for an activity.",
-      inputSchema: { activityId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { activityId: { type: "string", minLength: 1 } },
+        required: ["activityId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ activityId: z.string().min(1) }).strict(),
     async ({ activityId }) => jsonToolResult(await client.noteGet(activityId)),
   );
 
-  server.registerTool(
-    "session_note_set",
+  defineStaticTool(
     {
+      name: "session_note_set",
       description:
         "Atomically update or clear (text=null) an activity handoff note with version CAS and operationId idempotency.",
       inputSchema: {
+        type: "object",
+        properties: {
+          activityId: { type: "string", minLength: 1 },
+          expectedVersion: { type: "integer", minimum: 0 },
+          text: { type: ["string", "null"] },
+          operationId: { type: "string", minLength: 1 },
+          author: { type: "string" },
+        },
+        required: ["activityId", "expectedVersion", "text", "operationId"],
+        additionalProperties: false,
+      },
+    },
+    z
+      .object({
         activityId: z.string().min(1),
         expectedVersion: z.number().int().min(0),
         text: z.string().nullable(),
         operationId: z.string().min(1),
         author: z.string().optional(),
-      },
-    },
+      })
+      .strict(),
     async (args) =>
       jsonToolResult(
         await client.noteSet({
@@ -197,34 +412,53 @@ export function createL1McpServer(
       ),
   );
 
-  server.registerTool(
-    "session_note_history",
+  defineStaticTool(
     {
+      name: "session_note_history",
       description: "Read the append-only handoff note history for an activity.",
-      inputSchema: { activityId: z.string().min(1) },
+      inputSchema: {
+        type: "object",
+        properties: { activityId: { type: "string", minLength: 1 } },
+        required: ["activityId"],
+        additionalProperties: false,
+      },
     },
+    z.object({ activityId: z.string().min(1) }).strict(),
     async ({ activityId }) =>
       jsonToolResult(await client.noteHistory(activityId)),
   );
 
-  server.registerTool(
-    "trust_inspect",
+  defineStaticTool(
     {
+      name: "trust_inspect",
       description: "Inspect the L0 trust authority state.",
+      inputSchema: emptyInputSchema,
     },
+    emptyObjectSchema,
     async () => jsonToolResult(await client.trustInspect()),
   );
 
-  server.registerTool(
-    "trust_evaluate",
+  defineStaticTool(
     {
+      name: "trust_evaluate",
       description:
         "Evaluate L0 trust verdict for an appCid on the local device.",
       inputSchema: {
-        appCid: z.string().min(1),
-        deviceId: z.string().optional(),
+        type: "object",
+        properties: {
+          appCid: { type: "string", minLength: 1 },
+          deviceId: { type: "string" },
+        },
+        required: ["appCid"],
+        additionalProperties: false,
       },
     },
+    z
+      .object({
+        appCid: z.string().min(1),
+        deviceId: z.string().optional(),
+      })
+      .strict(),
     async ({ appCid, deviceId }) =>
       jsonToolResult(
         await client.trustEvaluate({
@@ -234,22 +468,46 @@ export function createL1McpServer(
       ),
   );
 
-  server.registerTool(
-    "fs_ls",
+  defineStaticTool(
     {
+      name: "app_list",
+      description:
+        "List registered App Bundles under /ipab/apps/ in the IPAB content tree.",
+      inputSchema: emptyInputSchema,
+    },
+    emptyObjectSchema,
+    async () => {
+      const apps = await appList(client);
+      return jsonToolResult({ apps });
+    },
+  );
+
+  defineStaticTool(
+    {
+      name: "fs_ls",
       description:
         "List entries in a directory path (or ipfs:// CID directory) in the local IPAB content tree. Requires a directory target (default: /); use fs_stat to inspect a single file or Bundle.",
       inputSchema: {
-        target: z
-          .string()
-          .optional()
-          .describe(
-            "Directory path (e.g. /docs) or ipfs://<cid>[/<subpath>] directory target (default: /). Must be a directory, not a file.",
-          ),
-        all: z.boolean().optional(),
-        recursive: z.boolean().optional(),
+        type: "object",
+        properties: {
+          target: {
+            type: "string",
+            description:
+              "Directory path (e.g. /docs) or ipfs://<cid>[/<subpath>] directory target (default: /). Must be a directory, not a file.",
+          },
+          all: { type: "boolean" },
+          recursive: { type: "boolean" },
+        },
+        additionalProperties: false,
       },
     },
+    z
+      .object({
+        target: z.string().optional(),
+        all: z.boolean().optional(),
+        recursive: z.boolean().optional(),
+      })
+      .strict(),
     async ({ target, all, recursive }) => {
       const parsedTarget = parseKernelTarget(target, {
         allowRoot: true,
@@ -263,20 +521,24 @@ export function createL1McpServer(
     },
   );
 
-  server.registerTool(
-    "fs_stat",
+  defineStaticTool(
     {
+      name: "fs_stat",
       description:
         "Inspect metadata of a file, directory, Bundle, or CID in the IPAB content tree.",
       inputSchema: {
-        target: z
-          .string()
-          .optional()
-          .describe(
-            "Tree path (/path) or ipfs://<cid>[/<subpath>] (default: /).",
-          ),
+        type: "object",
+        properties: {
+          target: {
+            type: "string",
+            description:
+              "Tree path (/path) or ipfs://<cid>[/<subpath>] (default: /).",
+          },
+        },
+        additionalProperties: false,
       },
     },
+    z.object({ target: z.string().optional() }).strict(),
     async ({ target }) => {
       const parsedTarget = parseKernelTarget(target, {
         allowRoot: true,
@@ -286,6 +548,153 @@ export function createL1McpServer(
       return jsonToolResult(stat);
     },
   );
+
+  defineStaticTool(
+    {
+      name: "fs_set",
+      description:
+        "Bind a CID or import a local file/directory/CAR into a path in the IPAB content tree with optimistic locking.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            minLength: 1,
+            description:
+              "Destination path in the IPAB content tree (e.g. /docs/note.md).",
+          },
+          source: {
+            type: "string",
+            minLength: 1,
+            description:
+              "CID (bafy.../Qm...), ipfs://<cid>, or local file/directory/CAR path to import and bind.",
+          },
+          expect: {
+            type: "string",
+            minLength: 1,
+            description:
+              'Optimistic lock precondition: "absent", "any", or expected current CID (takes precedence over replace).',
+          },
+          replace: {
+            type: "boolean",
+            description:
+              'When expect is omitted, true maps to expect="any" and false/omitted maps to expect="absent".',
+          },
+        },
+        required: ["path", "source"],
+        additionalProperties: false,
+      },
+    },
+    z
+      .object({
+        path: z.string().min(1),
+        source: z.string().min(1),
+        expect: z.string().min(1).optional(),
+        replace: z.boolean().optional(),
+      })
+      .strict(),
+    async (args) => {
+      const setOpts: { replace?: boolean; expect?: string } = {};
+      if (args.expect !== undefined) {
+        if (args.expect === "any") {
+          setOpts.replace = true;
+        } else if (args.expect !== "absent") {
+          setOpts.expect = args.expect;
+        }
+      } else if (args.replace) {
+        setOpts.replace = true;
+      }
+      const result = await fsSet(client, args.path, args.source, setOpts);
+      return jsonToolResult(result);
+    },
+  );
+
+  defineStaticTool(
+    {
+      name: "fs_get",
+      description:
+        "Download/materialize a file, directory, or Bundle from the IPAB content tree to a new local path (never overwrites existing paths).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          target: {
+            type: "string",
+            minLength: 1,
+            description: "Tree path (/path) or ipfs://<cid>[/<subpath>].",
+          },
+          output: {
+            type: "string",
+            minLength: 1,
+            description:
+              "Explicit new local destination file or directory path (fails with DESTINATION_EXISTS if already present).",
+          },
+        },
+        required: ["target", "output"],
+        additionalProperties: false,
+      },
+    },
+    z
+      .object({
+        target: z.string().min(1),
+        output: z.string().min(1),
+      })
+      .strict(),
+    async ({ target, output }) => {
+      const parsedTarget = parseKernelTarget(target, {
+        allowRoot: true,
+        allowEmpty: false,
+      });
+      const result = await fsGet(client, parsedTarget, { output });
+      return jsonToolResult(result);
+    },
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    await bridge.ensureInitialSync();
+    return {
+      tools: [...staticTools.map((t) => t.spec), ...bridge.listTools()],
+    };
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const { name, arguments: rawArgs } = request.params;
+    const staticDef = staticToolMap.get(name);
+    if (staticDef) {
+      try {
+        const parsed = staticDef.schema.parse(rawArgs ?? {});
+        return await staticDef.handler(parsed);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    }
+    return await bridge.callBridgedTool(name, rawArgs, extra.signal);
+  });
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    await bridge.ensureInitialSync();
+    return {
+      resources: [...bridge.listResources()],
+    };
+  });
+
+  server.setRequestHandler(
+    ReadResourceRequestSchema,
+    async (request, extra) => {
+      return await bridge.readBridgedResource(request.params.uri, extra.signal);
+    },
+  );
+
+  const origConnect = server.connect.bind(server);
+  server.connect = async (transport: Transport): Promise<void> => {
+    await origConnect(transport);
+    bridge.startPolling();
+  };
+
+  const origClose = server.close.bind(server);
+  server.close = async (): Promise<void> => {
+    bridge.close();
+    await origClose();
+  };
 
   return server;
 }
@@ -345,13 +754,13 @@ export async function runL1McpStdio(
         resolveClosed?.();
       };
 
-      const prevServerOnClose = server.server.onclose;
-      server.server.onclose = () => {
+      const prevServerOnClose = server.onclose;
+      server.onclose = () => {
         prevServerOnClose?.();
         markDone();
       };
-      const prevServerOnError = server.server.onerror;
-      server.server.onerror = (err) => {
+      const prevServerOnError = server.onerror;
+      server.onerror = (err) => {
         prevServerOnError?.(err);
         markDone();
       };

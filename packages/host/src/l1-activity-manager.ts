@@ -865,7 +865,7 @@ export class L1ActivityManager {
     activityId: string,
     payload: Payload,
     timeoutMilliseconds = 30_000,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; expectedSessionId?: string } = {},
   ): Promise<Payload> {
     this.requireActivity(activityId);
     const run = this.findActiveRun(activityId);
@@ -875,6 +875,16 @@ export class L1ActivityManager {
         `Activity "${activityId}" has no running session.`,
       );
     }
+    if (
+      options.expectedSessionId !== undefined &&
+      run.sessionId !== options.expectedSessionId
+    ) {
+      throw new ActivityManagerError(
+        "SESSION_NOT_RUNNING",
+        `Activity "${activityId}" active session "${run.sessionId}" does not match expected session "${options.expectedSessionId}".`,
+      );
+    }
+    const targetSessionId = run.sessionId;
 
     this.store.updateActivity(activityId, {
       operationState: "busy",
@@ -883,7 +893,7 @@ export class L1ActivityManager {
     try {
       const res = await this.client.session.request(
         {
-          sessionId: run.sessionId,
+          sessionId: targetSessionId,
           payload,
           timeoutMilliseconds,
         },
@@ -905,7 +915,7 @@ export class L1ActivityManager {
   async notify(
     activityId: string,
     payload: Payload,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; expectedSessionId?: string } = {},
   ): Promise<void> {
     this.requireActivity(activityId);
     const run = this.findActiveRun(activityId);
@@ -915,8 +925,18 @@ export class L1ActivityManager {
         `Activity "${activityId}" has no running session.`,
       );
     }
+    if (
+      options.expectedSessionId !== undefined &&
+      run.sessionId !== options.expectedSessionId
+    ) {
+      throw new ActivityManagerError(
+        "SESSION_NOT_RUNNING",
+        `Activity "${activityId}" active session "${run.sessionId}" does not match expected session "${options.expectedSessionId}".`,
+      );
+    }
+    const targetSessionId = run.sessionId;
     await this.client.session.notify(
-      { sessionId: run.sessionId, payload },
+      { sessionId: targetSessionId, payload },
       callOpts(options.signal),
     );
     this.store.updateActivity(activityId, {

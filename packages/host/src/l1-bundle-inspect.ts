@@ -1,13 +1,44 @@
 import {
+  bundleLimits,
+  ContentBundleError,
   encodeSchema,
   parseBundleManifest,
   parseBundleType,
+  type ContentBundleErrorCode,
 } from "@ipab/bundle";
 import type { Entry, Inspection, Node, Page } from "@ipab/host-client";
-import type { KernelClient } from "@ipab/kernel-client";
+import { KernelApiError, type KernelClient } from "@ipab/kernel-client";
 
-const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_TYPE_BYTES = 1024 * 1024;
+const DOWNGRADABLE_KERNEL_ERROR_CODES: ReadonlySet<string> = new Set([
+  "content.notFound",
+  "content.wrongKind",
+  "content.invalidGraph",
+  "content.incomplete",
+]);
+
+const DOWNGRADABLE_BUNDLE_ERROR_CODES: ReadonlySet<ContentBundleErrorCode> =
+  new Set([
+    "MANIFEST_INVALID",
+    "PATH_INVALID",
+    "REFERENCE_INVALID",
+    "SCHEMA_INVALID",
+    "CONTENT_INVALID",
+    "LIMIT_EXCEEDED",
+  ]);
+
+function isDowngradableKernelError(cause: unknown): boolean {
+  return (
+    cause instanceof KernelApiError &&
+    DOWNGRADABLE_KERNEL_ERROR_CODES.has(cause.code)
+  );
+}
+
+function isDowngradableBundleError(cause: unknown): boolean {
+  return (
+    cause instanceof ContentBundleError &&
+    DOWNGRADABLE_BUNDLE_ERROR_CODES.has(cause.code)
+  );
+}
 
 function isFileOrRawBlock(node: Node): node is
   | { readonly kind: "file"; readonly size: string }
@@ -98,14 +129,14 @@ export async function reconcileRawLeafBundleInspection(
       client,
       inspection.cid,
       ".bundle.yaml",
-      MAX_MANIFEST_BYTES,
+      bundleLimits.manifestBytes,
       signal,
     );
     if (!manifestFile) return inspection;
 
     const manifest = parseBundleManifest(
       manifestFile.bytes,
-      MAX_MANIFEST_BYTES,
+      bundleLimits.manifestBytes,
     );
 
     const entryInspection = await client.content.inspect(
@@ -126,13 +157,21 @@ export async function reconcileRawLeafBundleInspection(
       client,
       inspection.cid,
       manifest.type,
-      MAX_TYPE_BYTES,
+      bundleLimits.manifestBytes,
       signal,
     );
     if (!typeFile) return inspection;
 
-    const bundleType = parseBundleType(typeFile.bytes, MAX_TYPE_BYTES);
-    const schema = await encodeSchema(bundleType);
+    const bundleType = parseBundleType(
+      typeFile.bytes,
+      bundleLimits.manifestBytes,
+    );
+    const schema = await encodeSchema(bundleType, {
+      nodes: bundleLimits.nodes,
+      depth: bundleLimits.validationDepth,
+      jsonDepth: bundleLimits.jsonDepth,
+      schemaBytes: bundleLimits.schemaBytes,
+    });
 
     return {
       rootCid: inspection.rootCid,
@@ -152,8 +191,13 @@ export async function reconcileRawLeafBundleInspection(
       },
     };
   } catch (cause) {
-    if (signal.aborted) throw cause;
-    return inspection;
+    if (
+      !signal.aborted &&
+      (isDowngradableKernelError(cause) || isDowngradableBundleError(cause))
+    ) {
+      return inspection;
+    }
+    throw cause;
   }
 }
 
@@ -178,24 +222,28 @@ export async function reconcileRawLeafBundleList(
       entries.push(entry);
       continue;
     }
+    let childInspection: Inspection;
     try {
-      const childInspection = await client.content.inspect(
+      childInspection = await client.content.inspect(
         { target: { root: entry.cid, path: "/" } },
         { signal },
       );
-      const reconciled = await reconcileRawLeafBundleInspection(
-        client,
-        childInspection,
-        signal,
-      );
-      if (reconciled.node.kind === "bundle") {
-        changed = true;
-        entries.push({ ...entry, kind: "bundle" });
-      } else {
-        entries.push(entry);
-      }
     } catch (cause) {
-      if (signal.aborted) throw cause;
+      if (!signal.aborted && isDowngradableKernelError(cause)) {
+        entries.push(entry);
+        continue;
+      }
+      throw cause;
+    }
+    const reconciled = await reconcileRawLeafBundleInspection(
+      client,
+      childInspection,
+      signal,
+    );
+    if (reconciled.node.kind === "bundle") {
+      changed = true;
+      entries.push({ ...entry, kind: "bundle" });
+    } else {
       entries.push(entry);
     }
   }

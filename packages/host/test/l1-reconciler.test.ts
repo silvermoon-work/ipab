@@ -841,6 +841,25 @@ describe(
         expect(store.getRun(pendingRun.runId)?.sessionId).toBe("sess-marker");
         expect(store.getRun(pendingRun.runId)?.status).toBe("running");
 
+        // Defense-in-depth (#44): activity run in stopping(shutdown) must not revert to running
+        store.updateRun(pendingRun.runId, {
+          status: "stopping",
+          stopIntent: "shutdown",
+        });
+        sweepReconciler.applyEvent({
+          id: "boot-x:71",
+          event: "session.stateChanged",
+          data: {
+            sessionId: "sess-marker",
+            appCid: "bafym",
+            argv: ["--ipab-run-id=run-by-marker", "--ipab-activity-id=act-m"],
+            startedAt: "2026-12-20T00:02:00.000Z",
+            state: { kind: "running" },
+          },
+        });
+        expect(store.getRun(pendingRun.runId)?.status).toBe("stopping");
+        expect(store.getRun(pendingRun.runId)?.stopIntent).toBe("shutdown");
+
         // Tie-break equal runGeneration by startedAt and tolerate session.notFound on dedup kill
         const tie1 = store.createRunIntent({
           runId: "tie-1",

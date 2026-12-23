@@ -187,11 +187,19 @@ function applyProcessStateToRun(
   proc: Process,
 ): RunRecord {
   const preserveBlockedTrust = run.status === "blocked_trust";
+  const preserveStoppingShutdown =
+    run.ownerKind === "activity" &&
+    run.status === "stopping" &&
+    run.stopIntent === "shutdown";
   if (proc.state.kind === "running") {
     return store.updateRun(run.runId, {
       kernelBoot: boot,
       sessionId: proc.sessionId,
-      status: preserveBlockedTrust ? "blocked_trust" : "running",
+      status: preserveBlockedTrust
+        ? "blocked_trust"
+        : preserveStoppingShutdown
+          ? "stopping"
+          : "running",
       startedAt: proc.startedAt,
     });
   }

@@ -40,6 +40,8 @@ import { L1WebHost, type L1WebHostOptions } from "./l1-web-host.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
 export const DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS = 2_000;
+export const DEFAULT_BOOT_RECONCILE_MAX_ATTEMPTS = 3;
+export const DEFAULT_BOOT_RECONCILE_RETRY_DELAY_MS = 250;
 
 export interface L1HostOptions {
   readonly stateDir: string;
@@ -51,6 +53,8 @@ export interface L1HostOptions {
   readonly verifyDirectory?: boolean;
   readonly maintenanceIntervalMs?: number;
   readonly initialTrustProbeTimeoutMs?: number;
+  readonly bootReconcileMaxAttempts?: number;
+  readonly bootReconcileRetryDelayMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
   readonly endpointDeps?: DeriveL1EndpointDeps;
   readonly gatewayOptions?: GatewayLifecycleOptions;
@@ -116,6 +120,40 @@ async function awaitWithAbortSignal<T>(
       abortSignal.removeEventListener("abort", onAbort);
     }
   }
+}
+
+async function sleepWithAbortSignal(
+  ms: number,
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  if (abortSignal?.aborted) {
+    throw abortSignal.reason instanceof Error
+      ? abortSignal.reason
+      : new Error("Aborted");
+  }
+  if (ms <= 0) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    timer.unref();
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(
+        abortSignal?.reason instanceof Error
+          ? abortSignal.reason
+          : new Error("Aborted"),
+      );
+    };
+    const cleanup = () => {
+      abortSignal?.removeEventListener("abort", onAbort);
+    };
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -276,7 +314,7 @@ export class L1Host {
           },
           onShutdownFence: async () => {
             this.clearMaintenanceTimer();
-            if (store.getWorkspace()) {
+            if (this.started && store.getWorkspace()) {
               store.updateWorkspaceState({ shutdownFence: true });
             }
             await this.options.watchdogOptions?.callbacks?.onShutdownFence?.();
@@ -309,7 +347,6 @@ export class L1Host {
         client,
         deviceId: info.deviceId,
       });
-      this.serviceManager = serviceManager;
 
       const eventLog = new L1ActivityEventLog({ store });
       this.eventLog = eventLog;
@@ -329,7 +366,6 @@ export class L1Host {
           }
         },
       });
-      this.activityManager = activityManager;
 
       const webHost = new L1WebHost({
         ...this.options.webHostOptions,
@@ -341,8 +377,12 @@ export class L1Host {
       this.webHost = webHost;
 
       // Seal orphaned interactive activities from any previous Host boot BEFORE
-      // L1Reconciler starts so they are sealed as `host_restarted` rather than `exited`.
-      await activityManager.reconcileBoot(signal ? { signal } : {});
+      // L1Reconciler starts so they are sealed as `host_restarted` rather than `exited`,
+      // and never re-adopted if stopping fails.
+      await this.reconcileActivityBoot(activityManager, signal);
+
+      this.serviceManager = serviceManager;
+      this.activityManager = activityManager;
 
       const reconciler = new L1Reconciler({
         store,
@@ -715,13 +755,57 @@ export class L1Host {
     }
   }
 
+  private async reconcileActivityBoot(
+    activityManager: L1ActivityManager,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const maxAttempts = Math.max(
+      1,
+      Math.floor(
+        this.options.bootReconcileMaxAttempts ??
+          DEFAULT_BOOT_RECONCILE_MAX_ATTEMPTS,
+      ),
+    );
+    const retryDelayMs = Math.max(
+      0,
+      Math.floor(
+        this.options.bootReconcileRetryDelayMs ??
+          DEFAULT_BOOT_RECONCILE_RETRY_DELAY_MS,
+      ),
+    );
+
+    let lastFailed: string[] = [];
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("Aborted");
+      }
+      const result = await activityManager.reconcileBoot(
+        signal ? { signal } : {},
+      );
+      if (result.failedActivityIds.length === 0) {
+        return;
+      }
+      lastFailed = result.failedActivityIds;
+      if (attempt < maxAttempts) {
+        await sleepWithAbortSignal(retryDelayMs, signal);
+      }
+    }
+
+    throw new Error(
+      `Failed to stop orphaned activities during Host boot reconciliation after ${String(maxAttempts)} attempt(s): ${lastFailed.join(", ")}`,
+    );
+  }
+
   private async performStop(): Promise<void> {
+    const wasStarted = this.started;
     this.started = false;
     this.clearMaintenanceTimer();
     // Keep the Node event loop alive until orderly teardown completes and waitForStop() resolves.
     const shutdownKeepAlive = setInterval(() => {}, 60_000);
     try {
-      if (this.store?.getWorkspace()) {
+      if (wasStarted && this.store?.getWorkspace()) {
         this.store.updateWorkspaceState({ shutdownFence: true });
       }
       const safeRun = async (fn: () => Promise<void>): Promise<void> => {

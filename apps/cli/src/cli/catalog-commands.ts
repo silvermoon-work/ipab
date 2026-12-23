@@ -96,6 +96,9 @@ export async function runCatalogCommand(
       }),
     );
     emit(result, `Removed ${result.path} (head: ${result.headCid})`);
+    if (result.warning) {
+      ctx.io.err(`Warning: ${result.warning}`);
+    }
     return 0;
   }
 

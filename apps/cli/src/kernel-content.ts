@@ -182,6 +182,14 @@ export interface KernelFsRmResult {
   readonly cursor: string;
 }
 
+export interface KernelAppRmResult extends KernelFsRmResult {
+  readonly removedCid: string | null;
+  readonly bindingCheckStatus: "checked" | "unknown";
+  readonly bindingCheckError: string | null;
+  readonly referencedByBindings: readonly string[] | null;
+  readonly warning: string | null;
+}
+
 export interface KernelAppSummary {
   readonly name: string;
   readonly path: string;
@@ -1684,9 +1692,80 @@ export async function appRm(
     readonly expect?: string;
     readonly expectedHead?: string | null;
   } = {},
-): Promise<KernelFsRmResult> {
+): Promise<KernelAppRmResult> {
   const safeName = assertCatalogSegment(name, "App name");
-  return fsRm(client, `${KERNEL_APPS_PATH}/${safeName}`, options);
+  const appPath = `${KERNEL_APPS_PATH}/${safeName}`;
+  const rmResult = await fsRm(client, appPath, options);
+
+  // Mutation is committed from this point onward; never discard the receipt if
+  // post-commit reference inspection fails.
+  let removedCid: string;
+  try {
+    const removedStat = await fsStat(
+      client,
+      { root: rmResult.previousHead, path: appPath },
+      options,
+    );
+    removedCid = removedStat.cid;
+  } catch (cause) {
+    const bindingCheckError =
+      cause instanceof Error ? cause.message : String(cause);
+    return {
+      ...rmResult,
+      removedCid: null,
+      bindingCheckStatus: "unknown",
+      bindingCheckError,
+      referencedByBindings: null,
+      warning: `Removed ${rmResult.path} (head: ${rmResult.headCid}), but default binding reference status is unknown because inspecting previous head ${rmResult.previousHead} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list".`,
+    };
+  }
+
+  let bindingEntries: readonly KernelFsListEntry[];
+  try {
+    const listing = await fsLs(
+      client,
+      { root: rmResult.headCid, path: KERNEL_BINDINGS_PATH },
+      options,
+    );
+    bindingEntries = listing.entries;
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      bindingEntries = [];
+    } else {
+      const bindingCheckError =
+        cause instanceof Error ? cause.message : String(cause);
+      return {
+        ...rmResult,
+        removedCid,
+        bindingCheckStatus: "unknown",
+        bindingCheckError,
+        referencedByBindings: null,
+        warning: `Removed ${rmResult.path} (CID ${removedCid}, head: ${rmResult.headCid}), but default binding reference status is unknown because listing ${KERNEL_BINDINGS_PATH} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list".`,
+      };
+    }
+  }
+
+  const referencedByBindings = [
+    ...new Set(
+      bindingEntries
+        .filter((entry) => entry.cid === removedCid)
+        .map((entry) => entry.name),
+    ),
+  ].sort();
+
+  const warning =
+    referencedByBindings.length > 0
+      ? `App CID ${removedCid} is still referenced by ${referencedByBindings.length} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`
+      : null;
+
+  return {
+    ...rmResult,
+    removedCid,
+    bindingCheckStatus: "checked",
+    bindingCheckError: null,
+    referencedByBindings,
+    warning,
+  };
 }
 
 export async function bindingList(

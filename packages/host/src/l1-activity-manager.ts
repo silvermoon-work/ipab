@@ -502,7 +502,21 @@ export class L1ActivityManager {
         disposition: "created",
       };
     } catch (err) {
-      this.store.releaseInstanceClaim(instanceKey);
+      // Roll back the brand-new activity and its launch metadata unless a
+      // kernel session or start_unknown run was already recorded.
+      const hasLiveOrUnknownRun = this.store
+        .listRunsByOwner("activity", activityId)
+        .some(
+          (r) =>
+            r.sessionId !== null ||
+            r.status === "running" ||
+            r.status === "start_unknown",
+        );
+      if (hasLiveOrUnknownRun) {
+        this.store.releaseInstanceClaim(instanceKey);
+      } else {
+        this.store.deleteActivity(activityId);
+      }
       throw err;
     }
   }

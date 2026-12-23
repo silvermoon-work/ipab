@@ -739,5 +739,145 @@ describe(
         store.close();
       }
     });
+
+    it("rolls back newly created activity and launch metadata on deterministic startup failure", async () => {
+      const store = new L1Store(":memory:");
+      try {
+        // 1. session.invalidProgram (HTTP 422) on new open leaves no orphan activity, run, grant, or claim
+        const invalidProgramError = new KernelApiError({
+          code: "session.invalidProgram",
+          message: "App bundle has no valid executable entrypoint",
+          httpStatus: 422,
+          detail: null,
+        });
+        const mock = createMockActivityKernel();
+        mock.client.session.start = vi
+          .fn()
+          .mockRejectedValue(invalidProgramError);
+
+        const mgr = new L1ActivityManager({
+          store,
+          client: mock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+
+        await expect(
+          mgr.open({
+            appCid: "bafyinvalid",
+            singleton: true,
+            participantId: "p-1",
+          }),
+        ).rejects.toMatchObject({
+          code: "session.invalidProgram",
+          httpStatus: 422,
+        });
+
+        expect(mgr.list()).toEqual([]);
+        expect(store.listActivities()).toEqual([]);
+        expect(store.listActiveLaunchGrants()).toEqual([]);
+        expect(
+          store.getInstanceClaim(
+            computeInstanceKey({
+              workspaceHash: "ws1",
+              mode: "singleton",
+              stableAppIdentity: "bafyinvalid",
+            }),
+          ),
+        ).toBeNull();
+
+        // 2. Concurrent coalesced opens both reject and leave no orphan records
+        const [r1, r2] = await Promise.allSettled([
+          mgr.open({
+            appCid: "bafyinvalid",
+            singleton: true,
+            participantId: "p-a",
+          }),
+          mgr.open({
+            appCid: "bafyinvalid",
+            singleton: true,
+            participantId: "p-b",
+          }),
+        ]);
+        expect(r1.status).toBe("rejected");
+        expect(r2.status).toBe("rejected");
+        expect(mgr.list()).toEqual([]);
+        expect(store.listActivities()).toEqual([]);
+        expect(store.listActiveLaunchGrants()).toEqual([]);
+
+        // 3. Subsequent open succeeds cleanly once kernel accepts the program
+        const okMock = createMockActivityKernel();
+        const okMgr = new L1ActivityManager({
+          store,
+          client: okMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+        const opened = await okMgr.open({
+          appCid: "bafyinvalid",
+          singleton: true,
+          participantId: "p-ok",
+        });
+        expect(opened.disposition).toBe("created");
+        expect(opened.sessionId).toBeTruthy();
+        expect(okMgr.list()).toHaveLength(1);
+
+        // 4. Trust revocation between evaluateTrustForGrant and verifyLaunchGates rolls back cleanly
+        const raceMock = createMockActivityKernel();
+        let evalCount = 0;
+        raceMock.client.trust.evaluate = vi.fn(() => {
+          evalCount += 1;
+          return Promise.resolve(
+            evalCount === 1
+              ? { trusted: true, epoch: "1", barrier: "bar-1" }
+              : { trusted: false, epoch: "1", barrier: "bar-1" },
+          );
+        });
+        const raceMgr = new L1ActivityManager({
+          store,
+          client: raceMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+        await expect(
+          raceMgr.open({
+            appCid: "bafyrace",
+            forceNew: true,
+            participantId: "p-race",
+          }),
+        ).rejects.toMatchObject({ code: "TRUST_DENIED" });
+        expect(
+          store.listActivities().filter((a) => a.appCid === "bafyrace"),
+        ).toEqual([]);
+        expect(store.listActiveLaunchGrants("bafyrace")).toEqual([]);
+
+        // 5. Resuming an existing stopped activity that fails with session.invalidProgram preserves the existing activity
+        await okMgr.suspend(opened.activityId);
+        expect(okMgr.inspect(opened.activityId).activity.lifecycle).toBe(
+          "stopped",
+        );
+        const failResumeMock = createMockActivityKernel();
+        failResumeMock.client.session.start = vi
+          .fn()
+          .mockRejectedValue(invalidProgramError);
+        const failResumeMgr = new L1ActivityManager({
+          store,
+          client: failResumeMock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+        await expect(
+          failResumeMgr.open({
+            appCid: "bafyinvalid",
+            singleton: true,
+            participantId: "p-resume",
+          }),
+        ).rejects.toMatchObject({ code: "session.invalidProgram" });
+        expect(store.getActivity(opened.activityId)?.lifecycle).toBe("stopped");
+        expect(okMgr.list()).toHaveLength(1);
+      } finally {
+        store.close();
+      }
+    });
   },
 );

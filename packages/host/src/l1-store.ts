@@ -1106,6 +1106,30 @@ export class L1Store {
     });
   }
 
+  deleteActivity(activityId: string): boolean {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          "DELETE FROM run WHERE owner_kind = 'activity' AND owner_id = ?",
+        )
+        .run(activityId);
+      this.db
+        .prepare(
+          "DELETE FROM launch_grant WHERE owner_kind = 'activity' AND owner_id = ?",
+        )
+        .run(activityId);
+      this.db
+        .prepare(
+          "DELETE FROM instance_claim WHERE owner_kind = 'activity' AND owner_id = ?",
+        )
+        .run(activityId);
+      const res = this.db
+        .prepare("DELETE FROM activity WHERE activity_id = ?")
+        .run(activityId);
+      return Number(res.changes) > 0;
+    });
+  }
+
   upsertAttachment(input: {
     attachmentId?: string;
     activityId: string;

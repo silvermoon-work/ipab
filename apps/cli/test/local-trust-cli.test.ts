@@ -468,7 +468,7 @@ describe("local-trust store & ACL hardening", { tags: ["unit"] }, () => {
 
       await chmod(hotPrivatePath, 0o644);
       await expect(readLocalTrustHotPrivate(stateDir)).rejects.toMatchObject({
-        code: "LOCAL_TRUST_PERMISSION_ERROR",
+        code: "LOCAL_TRUST_INSECURE_FILE",
       });
     },
   );

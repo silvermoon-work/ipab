@@ -102,12 +102,35 @@ function Protect-IpabSecureFile {
   Assert-IpabSecureFile $targetPath
 }
 
+function Protect-IpabSecureDirectory {
+  param([string]$targetPath)
+  if (-not [System.IO.Directory]::Exists($targetPath)) { throw "DIR_MISSING" }
+  $attrs = [System.IO.File]::GetAttributes($targetPath)
+  if (($attrs -band [System.IO.FileAttributes]::Directory) -eq 0) { throw "NOT_DIRECTORY" }
+  if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "SYMLINK_REJECTED" }
+  $currentSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $sec = New-Object System.Security.AccessControl.DirectorySecurity
+  $sec.SetOwner($currentSidObj)
+  $sec.SetAccessRuleProtection($true, $false)
+  $bothInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $currentSidObj,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    $bothInherit,
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+  )
+  $sec.AddAccessRule($rule)
+  [System.IO.Directory]::SetAccessControl($targetPath, $sec)
+}
+
 try {
   $raw = [Console]::In.ReadToEnd()
   $req = $raw | ConvertFrom-Json
   switch ([string]$req.op) {
     'protect' { Protect-IpabSecureFile ([string]$req.filePath) }
     'verify' { Assert-IpabSecureFile ([string]$req.filePath) }
+    'protect-dir' { Protect-IpabSecureDirectory ([string]$req.filePath) }
     default { throw "UNKNOWN_OP" }
   }
   [Console]::Out.WriteLine((@{ ok = $true } | ConvertTo-Json -Compress))
@@ -124,6 +147,7 @@ export interface LocalTrustStoreDeps {
     dirPath: string,
     deps?: SecureDirectoryDeps,
   ) => Promise<string>;
+  readonly protectWindowsDirAcl?: (dirPath: string) => Promise<void>;
   readonly verifyWindowsDirAcl?: (dirPath: string) => Promise<void>;
   readonly protectWindowsFileAcl?: (filePath: string) => Promise<void>;
   readonly verifyWindowsFileAcl?: (filePath: string) => Promise<void>;
@@ -161,10 +185,14 @@ function getErrnoCode(err: unknown): string | undefined {
 }
 
 async function runWindowsFileAclOp(
-  op: "protect" | "verify",
+  op: "protect" | "verify" | "protect-dir",
   filePath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
+  const errorCode =
+    op === "protect-dir"
+      ? "LOCAL_TRUST_INSECURE_DIR"
+      : "LOCAL_TRUST_INSECURE_FILE";
   const psExe = resolveWindowsSystemExecutable(
     "WindowsPowerShell\\v1.0\\powershell.exe",
     env,
@@ -200,9 +228,9 @@ async function runWindowsFileAclOp(
       child.kill();
       rejectPromise(
         new HostError(
-          `Timed out while verifying Windows ACL for local trust file.`,
+          `Timed out while verifying Windows ACL for local trust ${op === "protect-dir" ? "directory" : "file"}.`,
           1,
-          "LOCAL_TRUST_INSECURE_FILE",
+          errorCode,
           "state",
         ),
       );
@@ -226,7 +254,7 @@ async function runWindowsFileAclOp(
         new HostError(
           `Failed to run Windows ACL helper: ${err.message}`,
           1,
-          "LOCAL_TRUST_INSECURE_FILE",
+          errorCode,
           "state",
         ),
       );
@@ -244,9 +272,9 @@ async function runWindowsFileAclOp(
         }
         rejectPromise(
           new HostError(
-            `Local trust file failed Windows ACL check (${parsed.error ?? "ACL_ERROR"}).`,
+            `Local trust ${op === "protect-dir" ? "directory" : "file"} failed Windows ACL check (${parsed.error ?? "ACL_ERROR"}).`,
             1,
-            "LOCAL_TRUST_INSECURE_FILE",
+            errorCode,
             "state",
           ),
         );
@@ -255,7 +283,7 @@ async function runWindowsFileAclOp(
           new HostError(
             `Windows ACL helper exited unexpectedly (code=${String(code)}).`,
             1,
-            "LOCAL_TRUST_INSECURE_FILE",
+            errorCode,
             "state",
           ),
         );
@@ -671,6 +699,11 @@ export async function initLocalTrustStore(
     createdDir = true;
 
     if (platform === "win32") {
+      if (deps.protectWindowsDirAcl) {
+        await deps.protectWindowsDirAcl(dirPath);
+      } else if (!deps.ensureSecureDir && !deps.verifyWindowsDirAcl) {
+        await runWindowsFileAclOp("protect-dir", dirPath, deps.env);
+      }
       await ensure(dirPath, {
         platform: "win32",
         ...(deps.verifyWindowsDirAcl

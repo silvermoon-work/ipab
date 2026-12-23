@@ -2606,7 +2606,10 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
 
     // identity.ts updateRemoteRosterWatermark & writeLocalVerifiedProjection error/monotonic branches
     const emptyAliasDir = join(dir, "empty-alias");
-    await mkdir(emptyAliasDir, { recursive: true });
+    await mkdir(emptyAliasDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      await chmod(emptyAliasDir, 0o700);
+    }
     await expect(
       writeLocalVerifiedProjection({
         alias: "empty-alias",
@@ -2914,7 +2917,10 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
 
     // identity.ts loadGatewayIdentity, initGatewayIdentity, rotateGatewayIdentity, checkOpenSsl3 branches
     const emptyIdDir = join(dir, "empty-id");
-    await mkdir(emptyIdDir, { recursive: true });
+    await mkdir(emptyIdDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      await chmod(emptyIdDir, 0o700);
+    }
     await expect(
       loadGatewayIdentity({
         alias: "missing-alias",

@@ -1246,142 +1246,150 @@ function createSimulatedChild() {
 }
 
 test("STAB-31: execIpab retains exit outcome and arms single bounded drain when exit precedes timeout/abort without close, while preserving normal output", async () => {
-  // 1) Exit(0) before timeout with no close: retains exitCode=0, collects output
-  //    arriving before drain expires, and resolves with timedOut=true.
-  {
-    const child = createSimulatedChild();
-    const startedAt = Date.now();
-    const promise = execIpab(["host", "status", "--json"], {
-      timeoutMs: 80,
-      exitCloseDrainMs: 80,
-      spawnFn: () => child,
-    });
-    child.stdout.write("normal-before-exit\n");
-    child.exitCode = 0;
-    child.emit("exit", 0, null);
-    child.stdout.write("normal-after-exit\n");
+  // Simulated EventEmitter children have no OS handles, and execIpab unrefs its
+  // internal timers; keep a ref'd handle alive during this unit test so Node 22's
+  // event loop does not exit prematurely before unref'd drain timers fire.
+  const keepAlive = setInterval(() => {}, 1_000);
+  try {
+    // 1) Exit(0) before timeout with no close: retains exitCode=0, collects output
+    //    arriving before drain expires, and resolves with timedOut=true.
+    {
+      const child = createSimulatedChild();
+      const startedAt = Date.now();
+      const promise = execIpab(["host", "status", "--json"], {
+        timeoutMs: 80,
+        exitCloseDrainMs: 80,
+        spawnFn: () => child,
+      });
+      child.stdout.write("normal-before-exit\n");
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.stdout.write("normal-after-exit\n");
 
-    const res = await promise;
-    const elapsedMs = Date.now() - startedAt;
-    assert.equal(res.exitCode, 0);
-    assert.equal(res.signal, null);
-    assert.equal(res.timedOut, true);
-    assert.equal(res.stdout, "normal-before-exit\nnormal-after-exit\n");
-    assert.equal(child.killCalls.length, 0);
-    assert.ok(
-      elapsedMs < 600,
-      `Expected bounded drain to settle promptly, elapsed=${String(elapsedMs)}ms`,
-    );
-  }
-
-  // 2) Exact rejection repro: exit(0), then timeout at 60ms, then abort at 100ms,
-  //    with no close ever emitted — must reject with AbortError on the single
-  //    bounded drain rather than hanging indefinitely.
-  {
-    const child = createSimulatedChild();
-    const ac = new AbortController();
-    const startedAt = Date.now();
-    const promise = execIpab(["host", "stop", "--json"], {
-      timeoutMs: 60,
-      exitCloseDrainMs: 120,
-      signal: ac.signal,
-      spawnFn: () => child,
-    });
-    child.exitCode = 0;
-    child.emit("exit", 0, null);
-    const abortTimer = setTimeout(() => ac.abort(), 100);
-    try {
-      await assert.rejects(() => promise, { name: "AbortError" });
-    } finally {
-      clearTimeout(abortTimer);
-    }
-    const elapsedMs = Date.now() - startedAt;
-    assert.ok(
-      elapsedMs < 600,
-      `Expected single bounded drain to reject with AbortError promptly, elapsed=${String(elapsedMs)}ms`,
-    );
-  }
-
-  // 3) Exit(0) before abort (no timeout) with no close: abort arms the bounded
-  //    drain and rejects with AbortError without needing close.
-  {
-    const child = createSimulatedChild();
-    const ac = new AbortController();
-    const startedAt = Date.now();
-    const promise = execIpab(["host", "stop", "--json"], {
-      timeoutMs: 10_000,
-      exitCloseDrainMs: 80,
-      signal: ac.signal,
-      spawnFn: () => child,
-    });
-    child.exitCode = 0;
-    child.emit("exit", 0, null);
-    const abortTimer = setTimeout(() => ac.abort(), 50);
-    try {
-      await assert.rejects(() => promise, { name: "AbortError" });
-    } finally {
-      clearTimeout(abortTimer);
-    }
-    const elapsedMs = Date.now() - startedAt;
-    assert.ok(
-      elapsedMs < 600,
-      `Expected abort after exit to arm bounded drain, elapsed=${String(elapsedMs)}ms`,
-    );
-  }
-
-  // 4) Normal exit followed by delayed stdout and close (no timeout/abort):
-  //    drain must NOT arm early, so normal output after exit is preserved intact.
-  {
-    const child = createSimulatedChild();
-    const promise = execIpab(["host", "status", "--json"], {
-      timeoutMs: 5_000,
-      exitCloseDrainMs: 20,
-      spawnFn: () => child,
-    });
-    child.stdout.write('{"part":1,');
-    child.exitCode = 0;
-    child.emit("exit", 0, null);
-    setTimeout(() => {
-      child.stdout.write('"part2":true}');
-      child.stdout.end();
-      child.stderr.end();
-      child.emit("close", 0, null);
-    }, 60);
-
-    const res = await promise;
-    assert.equal(res.exitCode, 0);
-    assert.equal(res.timedOut, false);
-    assert.equal(res.stdout, '{"part":1,"part2":true}');
-  }
-
-  // 5) Timeout before exit with no close: timeout kills child, subsequent exit
-  //    arms the single bounded drain and settles with retained signal outcome.
-  {
-    const child = createSimulatedChild();
-    const startedAt = Date.now();
-    const promise = execIpab(["host", "status", "--json"], {
-      timeoutMs: 60,
-      exitCloseDrainMs: 80,
-      spawnFn: () => child,
-    });
-    const exitTimer = setTimeout(() => {
-      child.signalCode = "SIGTERM";
-      child.emit("exit", null, "SIGTERM");
-    }, 100);
-    try {
       const res = await promise;
       const elapsedMs = Date.now() - startedAt;
-      assert.equal(res.exitCode, -1);
-      assert.equal(res.signal, "SIGTERM");
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.signal, null);
       assert.equal(res.timedOut, true);
-      assert.ok(child.killCalls.length >= 1);
+      assert.equal(res.stdout, "normal-before-exit\nnormal-after-exit\n");
+      assert.equal(child.killCalls.length, 0);
       assert.ok(
         elapsedMs < 600,
-        `Expected timeout-before-exit drain to settle promptly, elapsed=${String(elapsedMs)}ms`,
+        `Expected bounded drain to settle promptly, elapsed=${String(elapsedMs)}ms`,
       );
-    } finally {
-      clearTimeout(exitTimer);
     }
+
+    // 2) Exact rejection repro: exit(0), then timeout at 60ms, then abort at 100ms,
+    //    with no close ever emitted — must reject with AbortError on the single
+    //    bounded drain rather than hanging indefinitely.
+    {
+      const child = createSimulatedChild();
+      const ac = new AbortController();
+      const startedAt = Date.now();
+      const promise = execIpab(["host", "stop", "--json"], {
+        timeoutMs: 60,
+        exitCloseDrainMs: 120,
+        signal: ac.signal,
+        spawnFn: () => child,
+      });
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      const abortTimer = setTimeout(() => ac.abort(), 100);
+      try {
+        await assert.rejects(() => promise, { name: "AbortError" });
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(
+        elapsedMs < 600,
+        `Expected single bounded drain to reject with AbortError promptly, elapsed=${String(elapsedMs)}ms`,
+      );
+    }
+
+    // 3) Exit(0) before abort (no timeout) with no close: abort arms the bounded
+    //    drain and rejects with AbortError without needing close.
+    {
+      const child = createSimulatedChild();
+      const ac = new AbortController();
+      const startedAt = Date.now();
+      const promise = execIpab(["host", "stop", "--json"], {
+        timeoutMs: 10_000,
+        exitCloseDrainMs: 80,
+        signal: ac.signal,
+        spawnFn: () => child,
+      });
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      const abortTimer = setTimeout(() => ac.abort(), 50);
+      try {
+        await assert.rejects(() => promise, { name: "AbortError" });
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(
+        elapsedMs < 600,
+        `Expected abort after exit to arm bounded drain, elapsed=${String(elapsedMs)}ms`,
+      );
+    }
+
+    // 4) Normal exit followed by delayed stdout and close (no timeout/abort):
+    //    drain must NOT arm early, so normal output after exit is preserved intact.
+    {
+      const child = createSimulatedChild();
+      const promise = execIpab(["host", "status", "--json"], {
+        timeoutMs: 5_000,
+        exitCloseDrainMs: 20,
+        spawnFn: () => child,
+      });
+      child.stdout.write('{"part":1,');
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      setTimeout(() => {
+        child.stdout.write('"part2":true}');
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0, null);
+      }, 60);
+
+      const res = await promise;
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.timedOut, false);
+      assert.equal(res.stdout, '{"part":1,"part2":true}');
+    }
+
+    // 5) Timeout before exit with no close: timeout kills child, subsequent exit
+    //    arms the single bounded drain and settles with retained signal outcome.
+    {
+      const child = createSimulatedChild();
+      const startedAt = Date.now();
+      const promise = execIpab(["host", "status", "--json"], {
+        timeoutMs: 60,
+        exitCloseDrainMs: 80,
+        spawnFn: () => child,
+      });
+      const exitTimer = setTimeout(() => {
+        child.signalCode = "SIGTERM";
+        child.emit("exit", null, "SIGTERM");
+      }, 100);
+      try {
+        const res = await promise;
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(res.exitCode, -1);
+        assert.equal(res.signal, "SIGTERM");
+        assert.equal(res.timedOut, true);
+        assert.ok(child.killCalls.length >= 1);
+        assert.ok(
+          elapsedMs < 600,
+          `Expected timeout-before-exit drain to settle promptly, elapsed=${String(elapsedMs)}ms`,
+        );
+      } finally {
+        clearTimeout(exitTimer);
+      }
+    }
+  } finally {
+    clearInterval(keepAlive);
   }
 });
 

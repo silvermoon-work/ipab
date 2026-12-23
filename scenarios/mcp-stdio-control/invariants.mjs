@@ -74,7 +74,10 @@ export function invariants(observation) {
     preStop.stoppedEnabledServiceColdZeroWrite?.coldServiceListFailed,
     true,
   );
-  assert.equal(preStop.stoppedEnabledServiceColdZeroWrite?.coldMcpFailed, true);
+  assert.equal(
+    preStop.stoppedEnabledServiceColdZeroWrite?.coldMcpOfflineCleanEof,
+    true,
+  );
   assert.equal(
     preStop.stoppedEnabledServiceColdZeroWrite?.filesIdentical,
     true,

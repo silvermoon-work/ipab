@@ -246,7 +246,7 @@ describe(
           // CAS conflict on appRm leaves App and binding untouched.
           await expect(
             appRm(client, "guide-viewer", { expect: setFileRes.cid }),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
           expect(await appList(client)).toHaveLength(1);
 
           // Removing an App still referenced by a default binding warns explicitly

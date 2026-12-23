@@ -1008,11 +1008,11 @@ describe(
           ).bindingCheckError,
         ).toBe("plain-list-failure");
 
-        // 6. Pre-commit CAS conflict still fails non-zero without emitting a removal receipt
+        // 6. Pre-commit CAS conflict still fails with exit code 3 without emitting a removal receipt
         const conflictClient = makeMockWorkbenchClient();
         (
           conflictClient.content.commit as ReturnType<typeof vi.fn>
-        ).mockRejectedValue(new HostError("CAS conflict", 1, "CONFLICT"));
+        ).mockRejectedValue(new HostError("CAS conflict", 3, "CONFLICT"));
         const conflictIo = createTestIO();
         expect(
           await runCli(
@@ -1029,7 +1029,7 @@ describe(
             {},
             { workbenchClient: conflictClient },
           ),
-        ).not.toBe(0);
+        ).toBe(3);
         expect(conflictIo.out.join("")).not.toContain("Removed ");
         expect(conflictClient.content.inspect).not.toHaveBeenCalled();
         expect(conflictClient.content.list).not.toHaveBeenCalled();

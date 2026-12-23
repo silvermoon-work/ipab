@@ -13,7 +13,6 @@ import {
   type RemoteWorkbenchConnector,
   type RemoteWorkbenchDescriptor,
   type WorkbenchClient,
-  type WorkbenchMode,
 } from "@ipab/host-client";
 import {
   verifyDirectoryEnvelope,
@@ -144,6 +143,8 @@ function buildRemoteWorkbenchClient(
       callJson("POST", "/v1/activities/notify", input, opts),
     activityLogs: (input, opts) =>
       callJson("POST", "/v1/activities/logs", input, opts),
+    activityWait: (input, opts) =>
+      callJson("POST", "/v1/activities/wait", input, opts),
 
     noteGet: (activityId, opts) =>
       callJson("POST", "/v1/notes/get", { activityId }, opts),
@@ -628,7 +629,6 @@ export function createRemoteWorkbenchConnector(options?: {
   return {
     async connect<T>(
       descriptor: RemoteWorkbenchDescriptor,
-      _mode: WorkbenchMode,
       fn: (client: WorkbenchClient) => Promise<T>,
     ): Promise<T> {
       const { conn, identity, directory, target } =

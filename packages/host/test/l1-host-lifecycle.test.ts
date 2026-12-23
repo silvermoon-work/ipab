@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
   diagnoseGatewayConfig,
   GatewayLifecycle,
 } from "../src/gateway-controller.js";
+import { formatKernelPidFilename } from "../src/kernel-host.js";
 import { L1ActivityManager } from "../src/l1-activity-manager.js";
 import {
   ensureSecureDirectory,
@@ -313,8 +314,9 @@ describe(
           participantId: "p-idle",
           leaseTtlMs: 1,
         });
-        // Age lastInteractionAt past the 30m idle threshold so maintenance timer evicts it.
+        // Age detachedSince past the idle threshold so maintenance timer evicts it.
         store.updateActivity(openedIdle.activityId, {
+          detachedSince: "2020-01-01T00:00:00.000Z",
           lastInteractionAt: "2020-01-01T00:00:00.000Z",
         });
 
@@ -1495,6 +1497,589 @@ describe(
         sseQueue.close();
         await host.stop().catch(() => {});
         await rm(parentDir, { recursive: true, force: true });
+      }
+    });
+
+    it("retries transient session.stop failure during host.start() boot reconciliation, emits a single host_restarted terminal event, and leaves live services untouched", async () => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-boot-reconcile-transient-"),
+      );
+      const boot = "boot-same-transient";
+      const actId = "act-orphan-transient";
+      const actRunId = "run-act-transient";
+      const actSessionId = "sess-act-transient";
+      const actArgv = [
+        "app",
+        `--ipab-run-id=${actRunId}`,
+        `--ipab-activity-id=${actId}`,
+      ];
+      const svcId = "svc-live-transient";
+      const svcRunId = "run-svc-transient";
+      const svcSessionId = "sess-svc-transient";
+      const svcArgv = ["svc", `--ipab-run-id=${svcRunId}`];
+
+      // Seed SQLite state simulating an abrupt previous Host crash under the SAME L0 boot.
+      const seedStore = new L1Store(path.join(stateDir, "l1-host.sqlite"));
+      seedStore.bindWorkspace({
+        stateHash: computeStateHash(stateDir),
+        deviceId: "dev-boot-transient",
+        workbenchRunId: "wb-prev-1",
+        kernelBoot: boot,
+        kernelPid: 42424,
+      });
+      seedStore.updateWorkspaceState({ shutdownFence: false });
+      seedStore.createActivity({
+        activityId: actId,
+        appCid: SAMPLE_APP_CID,
+        lifecycle: "active",
+        processState: "running",
+      });
+      seedStore.createRunIntent({
+        runId: actRunId,
+        ownerKind: "activity",
+        ownerId: actId,
+        runGeneration: 1,
+        kernelBoot: boot,
+        appCid: SAMPLE_APP_CID,
+        argv: actArgv,
+        approvedEpoch: "1",
+        approvedBarrier: "b1",
+      });
+      seedStore.updateRun(actRunId, {
+        sessionId: actSessionId,
+        status: "running",
+        startedAt: "2026-01-01T00:00:00.000Z",
+      });
+      seedStore.upsertService({
+        serviceId: svcId,
+        appCid: SAMPLE_APP_CID,
+        argvTemplate: ["svc"],
+        enabled: true,
+        desired: "running",
+        restartPolicy: "on-failure",
+      });
+      seedStore.createRunIntent({
+        runId: svcRunId,
+        ownerKind: "service",
+        ownerId: svcId,
+        runGeneration: 1,
+        kernelBoot: boot,
+        appCid: SAMPLE_APP_CID,
+        argv: svcArgv,
+        approvedEpoch: "1",
+        approvedBarrier: "b1",
+      });
+      seedStore.updateRun(svcRunId, {
+        sessionId: svcSessionId,
+        status: "running",
+        startedAt: "2026-01-01T00:00:00.000Z",
+      });
+      seedStore.updateServiceRuntime(svcId, {
+        status: "running",
+      });
+      seedStore.close();
+
+      const activeProcesses = new Map<string, Process>([
+        [
+          actSessionId,
+          {
+            sessionId: actSessionId,
+            appCid: SAMPLE_APP_CID,
+            argv: actArgv,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            state: { kind: "running" },
+          },
+        ],
+        [
+          svcSessionId,
+          {
+            sessionId: svcSessionId,
+            appCid: SAMPLE_APP_CID,
+            argv: svcArgv,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            state: { kind: "running" },
+          },
+        ],
+      ]);
+
+      let actStopAttempts = 0;
+      let kernelAlive = true;
+      const killPid = vi.fn(() => {
+        kernelAlive = false;
+      });
+      const stopProcess = vi.fn(() => Promise.resolve());
+      const stoppedSessionIds: string[] = [];
+      const sseQueue = new EventBroadcaster<KernelSseEvent>();
+      const mockKernelClient = {
+        endpoint: "mock://kernel-boot-transient",
+        kernel: {
+          ping: vi.fn(() =>
+            kernelAlive
+              ? Promise.resolve({ ok: true })
+              : Promise.reject(new Error("ECONNREFUSED")),
+          ),
+          inspect: vi.fn(() =>
+            kernelAlive
+              ? Promise.resolve({
+                  headCid: "bafyhead",
+                  abiVersion: "1.0.0",
+                  implementation: {
+                    name: "ipab-kernel",
+                    version: "0.3.0-mock",
+                  },
+                  deviceId: "dev-boot-transient",
+                  cursor: `${boot}:5`,
+                })
+              : Promise.reject(new Error("ECONNREFUSED")),
+          ),
+        },
+        session: {
+          list: vi.fn(() =>
+            Promise.resolve({
+              cursor: `${boot}:5`,
+              processes: [...activeProcesses.values()],
+            }),
+          ),
+          inspect: vi.fn((input: { sessionId: string }) => {
+            const proc = activeProcesses.get(input.sessionId);
+            if (!proc) {
+              return Promise.reject(new Error(`missing ${input.sessionId}`));
+            }
+            return Promise.resolve({ cursor: `${boot}:5`, process: proc });
+          }),
+          stop: vi.fn((input: { sessionId: string }) => {
+            stoppedSessionIds.push(input.sessionId);
+            if (input.sessionId === actSessionId) {
+              actStopAttempts += 1;
+              if (actStopAttempts === 1) {
+                return Promise.reject(new Error("transient L0 stop error"));
+              }
+            }
+            const existing = activeProcesses.get(input.sessionId);
+            const exited: Process = {
+              sessionId: input.sessionId,
+              appCid: existing?.appCid ?? SAMPLE_APP_CID,
+              argv: existing?.argv ?? [],
+              startedAt: existing?.startedAt ?? "2026-01-01T00:00:00.000Z",
+              state: {
+                kind: "exited",
+                endedAt: new Date().toISOString(),
+                exit: { kind: "code", code: 0 },
+              },
+            };
+            activeProcesses.set(input.sessionId, exited);
+            return Promise.resolve({ cursor: `${boot}:6`, process: exited });
+          }),
+        },
+        trust: {
+          inspect: vi.fn().mockResolvedValue({
+            root: "root-1",
+            generation: "1",
+            epoch: "1",
+            roster: null,
+          }),
+          evaluate: vi.fn().mockResolvedValue({
+            trusted: true,
+            epoch: "1",
+            barrier: "b1",
+          }),
+        },
+        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+          sseQueue.subscribe(opts?.signal),
+        ),
+      } as unknown as KernelClient;
+
+      const host = new L1Host({
+        stateDir,
+        verifyDirectory: false,
+        maintenanceIntervalMs: 0,
+        bootReconcileMaxAttempts: 3,
+        bootReconcileRetryDelayMs: 10,
+        ...(FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {}),
+        watchdogOptions: {
+          deps: {
+            resolveBinary: () => "mock-ipab-kernel",
+            deriveEndpoint: () => "mock://kernel-boot-transient",
+            spawnProcess: () => createFakeChildProcess(),
+            createClient: () => mockKernelClient,
+            stopProcess,
+            killPid,
+            platform: "linux",
+          },
+        },
+      });
+
+      try {
+        await host.start();
+
+        // Transient failure retried and succeeded before L1Reconciler/IPC started.
+        expect(killPid).not.toHaveBeenCalled();
+        expect(actStopAttempts).toBe(2);
+        expect(stoppedSessionIds).toEqual([actSessionId, actSessionId]);
+        expect(stoppedSessionIds).not.toContain(svcSessionId);
+
+        const store = host.getStore();
+        const actRun = store.getRun(actRunId);
+        expect(actRun?.status).toBe("exited");
+        expect(actRun?.exitAttribution).toBe("host_restarted");
+
+        // Exactly one terminal event (`host_restarted`), immediately observable via IPC wait.
+        const events = store.listActivityEventsRange(actId, 0);
+        const terminals = events.filter((e) => e.kind === "terminal");
+        expect(terminals).toHaveLength(1);
+        expect(terminals[0]?.reason).toBe("host_restarted");
+
+        const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+        const waitRes = await ipc.activityWait({
+          activityId: actId,
+          afterSeq: 0,
+          timeoutMs: 500,
+        });
+        expect(waitRes.terminated).toBe(true);
+        expect(waitRes.reason).toBe("host_restarted");
+        expect(waitRes.events).toHaveLength(1);
+        expect(waitRes.events[0]?.reason).toBe("host_restarted");
+
+        // Live service on the same L0 boot was never stopped and remains running.
+        expect(activeProcesses.get(svcSessionId)?.state.kind).toBe("running");
+        expect(store.getRun(svcRunId)?.status).toBe("running");
+        expect(store.getServiceRuntime(svcId)?.status).toBe("running");
+      } finally {
+        sseQueue.close();
+        await host.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
+
+    it("blocks host.start() when orphaned activity session.stop fails persistently, never re-adopting it or touching live services", async () => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-boot-reconcile-persistent-"),
+      );
+      const boot = "boot-same-persistent";
+      const actId = "act-orphan-persistent";
+      const actRunId = "run-act-persistent";
+      const actSessionId = "sess-act-persistent";
+      const actArgv = [
+        "app",
+        `--ipab-run-id=${actRunId}`,
+        `--ipab-activity-id=${actId}`,
+      ];
+      const svcId = "svc-live-persistent";
+      const svcRunId = "run-svc-persistent";
+      const svcSessionId = "sess-svc-persistent";
+      const svcArgv = ["svc", `--ipab-run-id=${svcRunId}`];
+
+      const seedStore = new L1Store(path.join(stateDir, "l1-host.sqlite"));
+      seedStore.bindWorkspace({
+        stateHash: computeStateHash(stateDir),
+        deviceId: "dev-boot-persistent",
+        workbenchRunId: "wb-prev-2",
+        kernelBoot: boot,
+        kernelPid: 42424,
+      });
+      seedStore.updateWorkspaceState({ shutdownFence: false });
+      seedStore.createActivity({
+        activityId: actId,
+        appCid: SAMPLE_APP_CID,
+        lifecycle: "active",
+        processState: "running",
+      });
+      seedStore.createRunIntent({
+        runId: actRunId,
+        ownerKind: "activity",
+        ownerId: actId,
+        runGeneration: 1,
+        kernelBoot: boot,
+        appCid: SAMPLE_APP_CID,
+        argv: actArgv,
+        approvedEpoch: "1",
+        approvedBarrier: "b1",
+      });
+      seedStore.updateRun(actRunId, {
+        sessionId: actSessionId,
+        status: "running",
+        startedAt: "2026-01-01T00:00:00.000Z",
+      });
+      seedStore.upsertService({
+        serviceId: svcId,
+        appCid: SAMPLE_APP_CID,
+        argvTemplate: ["svc"],
+        enabled: true,
+        desired: "running",
+        restartPolicy: "on-failure",
+      });
+      seedStore.createRunIntent({
+        runId: svcRunId,
+        ownerKind: "service",
+        ownerId: svcId,
+        runGeneration: 1,
+        kernelBoot: boot,
+        appCid: SAMPLE_APP_CID,
+        argv: svcArgv,
+        approvedEpoch: "1",
+        approvedBarrier: "b1",
+      });
+      seedStore.updateRun(svcRunId, {
+        sessionId: svcSessionId,
+        status: "running",
+        startedAt: "2026-01-01T00:00:00.000Z",
+      });
+      seedStore.updateServiceRuntime(svcId, {
+        status: "running",
+      });
+      seedStore.close();
+
+      const pidFilePath = path.join(stateDir, formatKernelPidFilename(42424));
+      await writeFile(pidFilePath, "42424\n", "utf8");
+
+      const activeProcesses = new Map<string, Process>([
+        [
+          actSessionId,
+          {
+            sessionId: actSessionId,
+            appCid: SAMPLE_APP_CID,
+            argv: actArgv,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            state: { kind: "running" },
+          },
+        ],
+        [
+          svcSessionId,
+          {
+            sessionId: svcSessionId,
+            appCid: SAMPLE_APP_CID,
+            argv: svcArgv,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            state: { kind: "running" },
+          },
+        ],
+      ]);
+
+      let kernelAlive = true;
+      let allowActivityStop = false;
+      const killPid = vi.fn(() => {
+        kernelAlive = false;
+      });
+      const stopProcess = vi.fn(() => Promise.resolve());
+      const stoppedSessionIds: string[] = [];
+      const sseQueue = new EventBroadcaster<KernelSseEvent>();
+      const mockKernelClient = {
+        endpoint: "mock://kernel-boot-persistent",
+        kernel: {
+          ping: vi.fn(() =>
+            kernelAlive
+              ? Promise.resolve({ ok: true })
+              : Promise.reject(new Error("ECONNREFUSED")),
+          ),
+          inspect: vi.fn(() =>
+            kernelAlive
+              ? Promise.resolve({
+                  headCid: "bafyhead",
+                  abiVersion: "1.0.0",
+                  implementation: {
+                    name: "ipab-kernel",
+                    version: "0.3.0-mock",
+                  },
+                  deviceId: "dev-boot-persistent",
+                  cursor: `${boot}:9`,
+                })
+              : Promise.reject(new Error("ECONNREFUSED")),
+          ),
+        },
+        session: {
+          list: vi.fn(() =>
+            Promise.resolve({
+              cursor: `${boot}:9`,
+              processes: [...activeProcesses.values()],
+            }),
+          ),
+          inspect: vi.fn((input: { sessionId: string }) => {
+            const proc = activeProcesses.get(input.sessionId);
+            if (!proc) {
+              return Promise.reject(new Error(`missing ${input.sessionId}`));
+            }
+            return Promise.resolve({ cursor: `${boot}:9`, process: proc });
+          }),
+          stop: vi.fn((input: { sessionId: string }) => {
+            stoppedSessionIds.push(input.sessionId);
+            if (input.sessionId === actSessionId && !allowActivityStop) {
+              return Promise.reject(new Error("persistent L0 stop error"));
+            }
+            const existing = activeProcesses.get(input.sessionId);
+            const exited: Process = {
+              sessionId: input.sessionId,
+              appCid: existing?.appCid ?? SAMPLE_APP_CID,
+              argv: existing?.argv ?? [],
+              startedAt: existing?.startedAt ?? "2026-01-01T00:00:00.000Z",
+              state: {
+                kind: "exited",
+                endedAt: new Date().toISOString(),
+                exit: { kind: "code", code: 0 },
+              },
+            };
+            activeProcesses.set(input.sessionId, exited);
+            return Promise.resolve({ cursor: `${boot}:10`, process: exited });
+          }),
+        },
+        trust: {
+          inspect: vi.fn().mockResolvedValue({
+            root: "root-1",
+            generation: "1",
+            epoch: "1",
+            roster: null,
+          }),
+          evaluate: vi.fn().mockResolvedValue({
+            trusted: true,
+            epoch: "1",
+            barrier: "b1",
+          }),
+        },
+        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+          sseQueue.subscribe(opts?.signal),
+        ),
+      } as unknown as KernelClient;
+
+      const host = new L1Host({
+        stateDir,
+        verifyDirectory: false,
+        maintenanceIntervalMs: 0,
+        bootReconcileMaxAttempts: 3,
+        bootReconcileRetryDelayMs: 5,
+        ...(FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {}),
+        watchdogOptions: {
+          deps: {
+            resolveBinary: () => "mock-ipab-kernel",
+            deriveEndpoint: () => "mock://kernel-boot-persistent",
+            spawnProcess: () => createFakeChildProcess(),
+            createClient: () => mockKernelClient,
+            stopProcess,
+            killPid,
+            platform: "linux",
+          },
+        },
+      });
+
+      let host2: L1Host | null = null;
+      const killPid2 = vi.fn(() => {
+        kernelAlive = false;
+      });
+      const stopProcess2 = vi.fn(() => Promise.resolve());
+
+      try {
+        await expect(host.start()).rejects.toThrow(
+          new RegExp(`Failed to stop orphaned activities.*${actId}`),
+        );
+
+        // Startup rollback must detach supervision without signaling the attached L0.
+        expect(killPid).not.toHaveBeenCalled();
+        expect(stopProcess).not.toHaveBeenCalled();
+        expect(kernelAlive).toBe(true);
+
+        // Exactly 3 bounded attempts on the stuck activity; live service never touched.
+        expect(stoppedSessionIds).toEqual([
+          actSessionId,
+          actSessionId,
+          actSessionId,
+        ]);
+        expect(stoppedSessionIds).not.toContain(svcSessionId);
+        expect(activeProcesses.get(svcSessionId)?.state.kind).toBe("running");
+
+        // Verify persisted state: PID binding & PID file preserved, run stayed stopping,
+        // activity was NOT falsely sealed, and service/crash-recovery metadata stayed intact.
+        expect((await readFile(pidFilePath, "utf8")).trim()).toBe("42424");
+        const verifyStore = new L1Store(path.join(stateDir, "l1-host.sqlite"));
+        try {
+          const ws = verifyStore.getWorkspace();
+          expect(ws?.kernelPid).toBe(42424);
+          expect(ws?.kernelBoot).toBe(boot);
+          expect(ws?.shutdownFence).toBe(false);
+          const actRun = verifyStore.getRun(actRunId);
+          expect(actRun?.status).toBe("stopping");
+          expect(actRun?.stopIntent).toBe("shutdown");
+          expect(verifyStore.getActivityTerminalEvent(actId)).toBeNull();
+          expect(verifyStore.getRun(svcRunId)?.status).toBe("running");
+          expect(verifyStore.getServiceRuntime(svcId)?.status).toBe("running");
+        } finally {
+          verifyStore.close();
+        }
+
+        // Host never started accepting IPC requests.
+        expect(() => host.getHostApi()).toThrow();
+
+        // Next Host startup once L0 stop recovers: re-attaches preserved PID 42424,
+        // stops the orphaned activity, emits a single host_restarted terminal event,
+        // and keeps the live service running uninterrupted.
+        allowActivityStop = true;
+        host2 = new L1Host({
+          stateDir,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          bootReconcileMaxAttempts: 3,
+          bootReconcileRetryDelayMs: 5,
+          ...(FAST_WIN_ENDPOINT_DEPS
+            ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+            : {}),
+          watchdogOptions: {
+            deps: {
+              resolveBinary: () => "mock-ipab-kernel",
+              deriveEndpoint: () => "mock://kernel-boot-persistent",
+              spawnProcess: () => createFakeChildProcess(),
+              createClient: () => mockKernelClient,
+              stopProcess: stopProcess2,
+              killPid: killPid2,
+              platform: "linux",
+            },
+          },
+        });
+        await host2.start();
+
+        expect(killPid2).not.toHaveBeenCalled();
+        expect(host2.getStatus().watchdog.pid).toBe(42424);
+        expect(stoppedSessionIds).toEqual([
+          actSessionId,
+          actSessionId,
+          actSessionId,
+          actSessionId,
+        ]);
+        expect(stoppedSessionIds).not.toContain(svcSessionId);
+
+        const store2 = host2.getStore();
+        expect(store2.getRun(actRunId)?.status).toBe("exited");
+        expect(store2.getRun(actRunId)?.exitAttribution).toBe("host_restarted");
+        const events = store2.listActivityEventsRange(actId, 0);
+        const terminals = events.filter((e) => e.kind === "terminal");
+        expect(terminals).toHaveLength(1);
+        expect(terminals[0]?.reason).toBe("host_restarted");
+
+        const ipc2 = new L1IpcClient({ endpoint: host2.getEndpoint() });
+        const waitRes = await ipc2.activityWait({
+          activityId: actId,
+          afterSeq: 0,
+          timeoutMs: 500,
+        });
+        expect(waitRes.terminated).toBe(true);
+        expect(waitRes.reason).toBe("host_restarted");
+        expect(waitRes.events).toHaveLength(1);
+        expect(waitRes.events[0]?.reason).toBe("host_restarted");
+
+        expect(activeProcesses.get(svcSessionId)?.state.kind).toBe("running");
+        expect(store2.getRun(svcRunId)?.status).toBe("running");
+        expect(store2.getServiceRuntime(svcId)?.status).toBe("running");
+
+        // Normal shutdown of a started Host still signals the attached L0 cleanly.
+        await host2.stop();
+        expect(killPid2).toHaveBeenCalledWith(42424, "SIGTERM");
+      } finally {
+        sseQueue.close();
+        if (host2) {
+          await host2.stop().catch(() => {});
+        }
+        await host.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
       }
     });
   },

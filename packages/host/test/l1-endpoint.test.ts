@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -12,6 +12,7 @@ import {
   ensureL1SocketDirectory,
   ensureSecureDirectory,
   getWorkbenchLockPath,
+  inspectWorkbenchLock,
   L1EndpointError,
 } from "../src/l1-endpoint.js";
 
@@ -208,6 +209,78 @@ describe(
           pid: 33333,
         });
         await lock3.release();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("inspects workbench lock read-only across missing, live, stale, malformed, and unreadable states", async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-l1-inspect-lock-"));
+      try {
+        // Missing lock file (and never creates stateDir)
+        const missingDir = path.join(root, "does-not-exist");
+        expect(await inspectWorkbenchLock(missingDir)).toEqual({
+          status: "missing",
+          lockPath: getWorkbenchLockPath(missingDir),
+        });
+
+        // Live lock
+        const liveDir = path.join(root, "live");
+        const lock = await acquireWorkbenchLock(liveDir, {
+          verifyDirectory: false,
+          workbenchRunId: "wb-live",
+          pid: 42424,
+          isProcessAlive: () => true,
+        });
+        const liveInfo = await inspectWorkbenchLock(liveDir, {
+          isProcessAlive: (pid) => pid === 42424,
+        });
+        expect(liveInfo).toMatchObject({
+          status: "live",
+          lockPath: lock.lockPath,
+          metadata: { pid: 42424, workbenchRunId: "wb-live" },
+        });
+
+        // Stale lock (dead PID) is reported read-only without deleting the lock file
+        const staleInfo = await inspectWorkbenchLock(liveDir, {
+          isProcessAlive: () => false,
+        });
+        expect(staleInfo).toMatchObject({
+          status: "stale",
+          lockPath: lock.lockPath,
+          metadata: { pid: 42424, workbenchRunId: "wb-live" },
+        });
+        await lock.release();
+
+        // Malformed lock (invalid JSON and missing/invalid fields)
+        const malformedDir = path.join(root, "malformed");
+        await mkdir(malformedDir, { recursive: true });
+        await writeFile(
+          getWorkbenchLockPath(malformedDir),
+          "{bad-json",
+          "utf8",
+        );
+        expect(await inspectWorkbenchLock(malformedDir)).toMatchObject({
+          status: "malformed",
+          lockPath: getWorkbenchLockPath(malformedDir),
+        });
+        await writeFile(
+          getWorkbenchLockPath(malformedDir),
+          JSON.stringify({ pid: -1, workbenchRunId: "", startedAt: "" }),
+          "utf8",
+        );
+        expect(await inspectWorkbenchLock(malformedDir)).toMatchObject({
+          status: "malformed",
+          lockPath: getWorkbenchLockPath(malformedDir),
+        });
+
+        // Unreadable lock (directory at lock path triggers EISDIR)
+        const unreadableDir = path.join(root, "unreadable");
+        await mkdir(getWorkbenchLockPath(unreadableDir), { recursive: true });
+        expect(await inspectWorkbenchLock(unreadableDir)).toMatchObject({
+          status: "unreadable",
+          lockPath: getWorkbenchLockPath(unreadableDir),
+        });
       } finally {
         await rm(root, { recursive: true, force: true });
       }

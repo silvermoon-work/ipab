@@ -80,7 +80,33 @@ export function getWorkbenchLockPath(stateDir: string): string {
   return path.join(resolveKernelStateDir(stateDir), L1_LOCK_FILENAME);
 }
 
-function parseLockMetadata(raw: string): WorkbenchLockMetadata | null {
+export type WorkbenchLockInspection =
+  | { readonly status: "missing"; readonly lockPath: string }
+  | {
+      readonly status: "live";
+      readonly lockPath: string;
+      readonly metadata: WorkbenchLockMetadata;
+    }
+  | {
+      readonly status: "stale";
+      readonly lockPath: string;
+      readonly metadata: WorkbenchLockMetadata;
+    }
+  | {
+      readonly status: "malformed";
+      readonly lockPath: string;
+      readonly reason: string;
+    }
+  | {
+      readonly status: "unreadable";
+      readonly lockPath: string;
+      readonly code?: string;
+      readonly reason: string;
+    };
+
+export function parseWorkbenchLockMetadata(
+  raw: string,
+): WorkbenchLockMetadata | null {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (
@@ -101,6 +127,46 @@ function parseLockMetadata(raw: string): WorkbenchLockMetadata | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Read-only diagnostic inspection of `l1-host.lock` and its owning PID liveness.
+ * Never creates, modifies, or reclaims the lock file.
+ * A `"live"` result is only a candidate signal (PID reuse or socket race is still possible),
+ * never proof that the Host IPC endpoint is healthy.
+ */
+export async function inspectWorkbenchLock(
+  stateDirInput: string,
+  options?: { readonly isProcessAlive?: (pid: number) => boolean },
+): Promise<WorkbenchLockInspection> {
+  const lockPath = getWorkbenchLockPath(stateDirInput);
+  const isProcessAlive = options?.isProcessAlive ?? defaultIsProcessAlive;
+  let raw: string;
+  try {
+    raw = await readFile(lockPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { status: "missing", lockPath };
+    }
+    return {
+      status: "unreadable",
+      lockPath,
+      ...(code ? { code } : {}),
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const metadata = parseWorkbenchLockMetadata(raw);
+  if (!metadata) {
+    return {
+      status: "malformed",
+      lockPath,
+      reason: "Lock file does not contain valid WorkbenchLockMetadata JSON.",
+    };
+  }
+  return isProcessAlive(metadata.pid)
+    ? { status: "live", lockPath, metadata }
+    : { status: "stale", lockPath, metadata };
 }
 
 /**
@@ -150,7 +216,7 @@ export async function acquireWorkbenchLock(
     let existing: WorkbenchLockMetadata | null = null;
     try {
       const raw = await readFile(lockPath, "utf8");
-      existing = parseLockMetadata(raw);
+      existing = parseWorkbenchLockMetadata(raw);
     } catch {
       // Unreadable lock file is treated as unknown owner.
     }
@@ -199,7 +265,7 @@ export async function acquireWorkbenchLock(
       released = true;
       try {
         const raw = await readFile(lockPath, "utf8");
-        const current = parseLockMetadata(raw);
+        const current = parseWorkbenchLockMetadata(raw);
         if (current && current.workbenchRunId === workbenchRunId) {
           await unlink(lockPath);
         }

@@ -134,66 +134,45 @@ describe(
     it("handles Local existing/ensure, probe errors, callback errors, and lock contention without replaying fn", async () => {
       const { client, hostStatus } = makeFakeWorkbenchClient();
       const createLocalClient = vi.fn(() => client);
-      const startHost = vi.fn().mockResolvedValue({});
-      const stopHost = vi.fn().mockResolvedValue(undefined);
-      const createLocalHost = vi.fn(() => ({
-        endpoint: "mock://started",
-        start: startHost,
-        stop: stopHost,
-      }));
 
-      // 1. existing mode when host is running
+      // 1. Local target when host is running -> probes hostStatus then runs fn
       const res1 = await withWorkbench(
         { kind: "local", stateDir: "/tmp/a" },
-        "existing",
         (c) => c.hostStatus(),
-        { createLocalClient, createLocalHost },
+        { createLocalClient },
       );
       expect(res1.deviceId).toBe("dev-1");
-      expect(createLocalHost).not.toHaveBeenCalled();
 
-      // 2. existing mode when host is stopped (ENOENT) -> HOST_NOT_RUNNING, no start
+      // 2. Local target when host is stopped (ENOENT) -> HOST_NOT_RUNNING with enriched guidance
       const enoent = Object.assign(new Error("no socket"), { code: "ENOENT" });
       hostStatus.mockRejectedValueOnce(enoent);
       await expect(
         withWorkbench(
           { kind: "local", stateDir: "/tmp/a" },
-          "existing",
           (c) => c.hostStatus(),
-          { createLocalClient, createLocalHost },
+          { createLocalClient },
         ),
-      ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING", exitCode: 1 });
-      expect(createLocalHost).not.toHaveBeenCalled();
+      ).rejects.toMatchObject({
+        code: "HOST_NOT_RUNNING",
+        exitCode: 1,
+        details: {
+          stateDir: path.resolve("/tmp/a"),
+        },
+      });
 
-      // 3. ensure mode: ENOENT probe starts local host once and stops it in finally
-      hostStatus.mockRejectedValueOnce(enoent);
+      // 3. Non-transport probe error (e.g. L1IpcError) rethrows as-is
       const fn = vi.fn().mockResolvedValue("ok");
-      expect(
-        await withWorkbench(
-          { kind: "local", stateDir: "/tmp/a" },
-          "ensure",
-          fn,
-          { createLocalClient, createLocalHost },
-        ),
-      ).toBe("ok");
-      expect(startHost).toHaveBeenCalledTimes(1);
-      expect(stopHost).toHaveBeenCalledTimes(1);
-      expect(fn).toHaveBeenCalledTimes(1);
-
-      // 4. ensure mode: non-transport probe error (e.g. L1IpcError / timeout) does NOT start host
-      startHost.mockClear();
       hostStatus.mockRejectedValueOnce(
         new L1IpcError("PROTOCOL_MISMATCH", "bad", 400),
       );
       await expect(
-        withWorkbench({ kind: "local", stateDir: "/tmp/a" }, "ensure", fn, {
+        withWorkbench({ kind: "local", stateDir: "/tmp/a" }, fn, {
           createLocalClient,
-          createLocalHost,
         }),
       ).rejects.toMatchObject({ code: "PROTOCOL_MISMATCH" });
-      expect(startHost).not.toHaveBeenCalled();
+      expect(fn).not.toHaveBeenCalled();
 
-      // 5. ensure mode: error inside fn does NOT retry or start another host
+      // 4. Error inside fn rethrows as-is without retrying
       hostStatus.mockResolvedValueOnce({
         deviceId: "dev-1",
       });
@@ -201,58 +180,33 @@ describe(
         .fn()
         .mockRejectedValue(new L1IpcError("TRUST_DENIED", "no", 403));
       await expect(
-        withWorkbench({ kind: "local", stateDir: "/tmp/a" }, "ensure", boomFn, {
+        withWorkbench({ kind: "local", stateDir: "/tmp/a" }, boomFn, {
           createLocalClient,
-          createLocalHost,
         }),
       ).rejects.toMatchObject({ code: "TRUST_DENIED" });
       expect(boomFn).toHaveBeenCalledTimes(1);
-      expect(startHost).not.toHaveBeenCalled();
-
-      // 6. ensure mode: lock contention during start re-probes same Local once without replaying fn
-      hostStatus
-        .mockRejectedValueOnce(enoent)
-        .mockResolvedValueOnce({ deviceId: "dev-1" });
-      startHost.mockRejectedValueOnce(
-        Object.assign(new Error("lock held"), { code: "WORKBENCH_LOCKED" }),
-      );
-      const onceFn = vi.fn().mockResolvedValue("from-peer");
-      expect(
-        await withWorkbench(
-          { kind: "local", stateDir: "/tmp/a" },
-          "ensure",
-          onceFn,
-          { createLocalClient, createLocalHost },
-        ),
-      ).toBe("from-peer");
-      expect(onceFn).toHaveBeenCalledTimes(1);
     });
 
     it("rejects unknown and unavailable Remote targets with zero local factory calls (even on ENOENT)", async () => {
       const createLocalClient = vi.fn();
-      const createLocalHost = vi.fn();
 
       // Unknown remote (default empty resolver)
       await expect(
         withWorkbench(
           { kind: "remote", name: "missing" },
-          "ensure",
           () => Promise.resolve("never"),
-          { createLocalClient, createLocalHost },
+          { createLocalClient },
         ),
       ).rejects.toMatchObject({ code: "REMOTE_UNKNOWN", exitCode: 1 });
       expect(createLocalClient).not.toHaveBeenCalled();
-      expect(createLocalHost).not.toHaveBeenCalled();
 
       // Known remote with default disabled connector -> REMOTE_UNAVAILABLE
       await expect(
         withWorkbench(
           { kind: "remote", name: "lab" },
-          "ensure",
           () => Promise.resolve("never"),
           {
             createLocalClient,
-            createLocalHost,
             remoteResolver: {
               resolve: (n) => (n === "lab" ? { name: n } : null),
             },
@@ -260,17 +214,14 @@ describe(
         ),
       ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE", exitCode: 1 });
       expect(createLocalClient).not.toHaveBeenCalled();
-      expect(createLocalHost).not.toHaveBeenCalled();
 
       // Known remote whose connector throws ENOENT -> STILL REMOTE_UNAVAILABLE, zero local fallback
       await expect(
         withWorkbench(
           { kind: "remote", name: "lab" },
-          "ensure",
           () => Promise.resolve("never"),
           {
             createLocalClient,
-            createLocalHost,
             remoteResolver: {
               resolve: (n) => (n === "lab" ? { name: n } : null),
             },
@@ -284,7 +235,6 @@ describe(
         ),
       ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE", exitCode: 1 });
       expect(createLocalClient).not.toHaveBeenCalled();
-      expect(createLocalHost).not.toHaveBeenCalled();
     });
 
     it("enforces LOCAL_ONLY, REMOTE_UNKNOWN, MCP stderr-only failure, and single workbench scope for open/exec", async () => {
@@ -314,13 +264,12 @@ describe(
         // Remote unknown for service list --json
         const capRemote = createCapturedIO();
         const createLocalClient = vi.fn();
-        const createLocalHost = vi.fn();
         expect(
           await runCli(
             ["--remote", "missing", "service", "list", "--json"],
             capRemote.io,
             process.env,
-            { workbenchOptions: { createLocalClient, createLocalHost } },
+            { workbenchOptions: { createLocalClient } },
           ),
         ).toBe(1);
         expect(
@@ -328,13 +277,12 @@ describe(
             .error.code,
         ).toBe("REMOTE_UNKNOWN");
         expect(createLocalClient).not.toHaveBeenCalled();
-        expect(createLocalHost).not.toHaveBeenCalled();
 
         // Remote unknown for mcp: stderr only, stdout completely empty
         const capMcp = createCapturedIO();
         expect(
           await runCli(["--remote", "missing", "mcp"], capMcp.io, process.env, {
-            workbenchOptions: { createLocalClient, createLocalHost },
+            workbenchOptions: { createLocalClient },
           }),
         ).toBe(1);
         expect(capMcp.outLines).toEqual([]);
@@ -344,11 +292,8 @@ describe(
         const { client, contentInspect, activityOpen } =
           makeFakeWorkbenchClient();
         const withWorkbenchSpy = vi.fn(
-          <T>(
-            _t: unknown,
-            _m: unknown,
-            fn: (c: WorkbenchClient) => Promise<T>,
-          ) => fn(client),
+          <T>(_t: unknown, fn: (c: WorkbenchClient) => Promise<T>) =>
+            fn(client),
         );
 
         const capExec = createCapturedIO();
@@ -456,6 +401,7 @@ describe(
         activityRequest: vi.fn().mockResolvedValue({}),
         activityNotify: vi.fn().mockResolvedValue({}),
         activityLogs: vi.fn().mockResolvedValue({}),
+        activityWait: vi.fn().mockResolvedValue({}),
         noteGet: vi.fn().mockResolvedValue({}),
         noteSet: vi.fn().mockResolvedValue({}),
         noteHistory: vi.fn().mockResolvedValue({ entries: [] }),
@@ -541,34 +487,46 @@ describe(
       expect(openEventsSpy).toHaveBeenCalledTimes(1);
     });
 
-    it("returns HOST_NOT_RUNNING without creating directory when stateDir does not exist in existing mode (ISS-021)", async () => {
+    it("returns HOST_NOT_RUNNING without creating directory when stateDir does not exist (ISS-021)", async () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-wb-absent-"));
       const absentDir = path.join(root, "never-created");
       try {
         await expect(
-          withWorkbench(
-            { kind: "local", stateDir: absentDir },
-            "existing",
-            (c) => c.hostStatus(),
+          withWorkbench({ kind: "local", stateDir: absentDir }, (c) =>
+            c.hostStatus(),
           ),
         ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
         expect(existsSync(absentDir)).toBe(false);
 
-        // CLI host status --json and host stop --json both return HOST_NOT_RUNNING
-        for (const sub of ["status", "stop"]) {
+        // CLI host status --json, host stop --json, fs ls --json, and mcp (stderr-only) all return HOST_NOT_RUNNING without creating stateDir
+        for (const sub of [
+          ["host", "status", "--json"],
+          ["host", "stop", "--json"],
+          ["fs", "ls", "/", "--json"],
+        ]) {
           const { io, outLines } = createCapturedIO();
-          const code = await runCli(
-            ["--state-dir", absentDir, "host", sub, "--json"],
-            io,
-            {},
-          );
+          const code = await runCli(["--state-dir", absentDir, ...sub], io, {});
           expect(code).toBe(1);
           const payload = JSON.parse(outLines.join("")) as {
-            error: { code: string };
+            error: { code: string; details?: { nextCommand?: string } };
           };
           expect(payload.error.code).toBe("HOST_NOT_RUNNING");
+          expect(payload.error.details?.nextCommand).toContain("host run");
+          expect(payload.error.details?.nextCommand).toContain("--state-dir");
           expect(existsSync(absentDir)).toBe(false);
         }
+
+        // ipab mcp on absent stateDir writes ONLY to stderr, never stdout
+        const mcpCap = createCapturedIO();
+        const mcpCode = await runCli(
+          ["--state-dir", absentDir, "mcp"],
+          mcpCap.io,
+          {},
+        );
+        expect(mcpCode).toBe(1);
+        expect(mcpCap.outLines).toEqual([]);
+        expect(mcpCap.errLines.join("\n")).toContain("HOST_NOT_RUNNING");
+        expect(existsSync(absentDir)).toBe(false);
       } finally {
         await rm(root, { recursive: true, force: true });
       }

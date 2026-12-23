@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -43,6 +43,7 @@ function makeStubClient(
     activityRequest: noop,
     activityNotify: noop,
     activityLogs: noop,
+    activityWait: noop,
     noteGet: noop,
     noteSet: noop,
     noteHistory: noop,
@@ -171,7 +172,7 @@ describe(
 
     it("handles remote targets without touching local state", async () => {
       await expect(
-        withWorkbench({ kind: "remote", name: "lab" }, "ensure", () =>
+        withWorkbench({ kind: "remote", name: "lab" }, () =>
           Promise.resolve(1),
         ),
       ).rejects.toMatchObject({ code: "REMOTE_UNKNOWN" });
@@ -179,7 +180,6 @@ describe(
       await expect(
         withWorkbench(
           { kind: "remote", name: "lab" },
-          "ensure",
           () => Promise.resolve(1),
           {
             remoteResolver: { resolve: (name) => ({ name }) },
@@ -190,7 +190,6 @@ describe(
       await expect(
         withWorkbench(
           { kind: "remote", name: "lab" },
-          "ensure",
           () => Promise.resolve(1),
           {
             remoteResolver: { resolve: (name) => ({ name }) },
@@ -203,7 +202,6 @@ describe(
 
       const ok = await withWorkbench(
         { kind: "remote", name: "lab" },
-        "existing",
         async (c) => {
           await c.hostStatus();
           return "connected";
@@ -211,149 +209,113 @@ describe(
         {
           remoteResolver: { resolve: (name) => ({ name }) },
           remoteConnector: {
-            connect: (_d, _m, fn) => fn(makeStubClient()),
+            connect: (_d, fn) => fn(makeStubClient()),
           },
         },
       );
       expect(ok).toBe("connected");
     });
 
-    it("handles local existing and ensure modes with explicit createLocalHost injection", async () => {
+    it("connects to an existing local host with eager hostStatus probe and never creates missing stateDir", async () => {
       const missingDir = path.join(tmpdir(), `ipab-hc-missing-${Date.now()}`);
+      const fn = vi.fn(() => Promise.resolve(1));
       await expect(
-        withWorkbench({ kind: "local", stateDir: missingDir }, "existing", () =>
-          Promise.resolve(1),
-        ),
+        withWorkbench({ kind: "local", stateDir: missingDir }, fn),
       ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
+      expect(fn).not.toHaveBeenCalled();
 
-      // existing mode: transport error -> HOST_NOT_RUNNING; business error -> rethrow
+      // eager probe transport error -> HOST_NOT_RUNNING without invoking fn
+      const fnOnEnoent = vi.fn(() => Promise.resolve(1));
       await expect(
-        withWorkbench(
-          { kind: "local", stateDir: missingDir },
-          "existing",
-          (c) => c.hostStatus(),
-          {
-            createLocalClient: () =>
-              makeStubClient({
-                hostStatus: () =>
-                  Promise.reject(
-                    Object.assign(new Error("no sock"), { code: "ENOENT" }),
-                  ),
-              }),
-          },
-        ),
+        withWorkbench({ kind: "local", stateDir: missingDir }, fnOnEnoent, {
+          createLocalClient: () =>
+            makeStubClient({
+              hostStatus: () =>
+                Promise.reject(
+                  Object.assign(new Error("no sock"), { code: "ENOENT" }),
+                ),
+            }),
+        }),
       ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
+      expect(fnOnEnoent).not.toHaveBeenCalled();
 
+      // eager probe business error -> rethrows directly without invoking fn
+      const fnOnDenied = vi.fn(() => Promise.resolve(1));
       await expect(
-        withWorkbench(
-          { kind: "local", stateDir: missingDir },
-          "existing",
-          (c) => c.hostStatus(),
-          {
-            createLocalClient: () =>
-              makeStubClient({
-                hostStatus: () =>
-                  Promise.reject(new L1IpcError("DENIED", "no", 403)),
-              }),
-          },
-        ),
+        withWorkbench({ kind: "local", stateDir: missingDir }, fnOnDenied, {
+          createLocalClient: () =>
+            makeStubClient({
+              hostStatus: () =>
+                Promise.reject(new L1IpcError("DENIED", "no", 403)),
+            }),
+        }),
       ).rejects.toMatchObject({ code: "DENIED" });
+      expect(fnOnDenied).not.toHaveBeenCalled();
 
-      // ensure mode: existing host reused
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-hc-wb-"));
       try {
-        const createLocalHost = vi.fn();
+        // existing host reused after eager hostStatus probe
+        const probeSignals: Array<AbortSignal | undefined> = [];
         const res = await withWorkbench(
           { kind: "local", stateDir: dir },
-          "ensure",
           () => Promise.resolve("reused"),
           {
-            createLocalClient: () => makeStubClient(),
-            createLocalHost,
+            probeTimeoutMs: 500,
+            createLocalClient: () =>
+              makeStubClient({
+                hostStatus: (opts) => {
+                  probeSignals.push(opts?.signal);
+                  return Promise.resolve({} as never);
+                },
+              }),
           },
         );
         expect(res).toBe("reused");
-        expect(createLocalHost).not.toHaveBeenCalled();
+        expect(probeSignals).toHaveLength(1);
+        expect(probeSignals[0]).toBeInstanceOf(AbortSignal);
 
-        // ensure mode: non-transport probe error rethrows directly
+        // business ENOENT inside fn() after probe succeeds must NOT be misclassified as HOST_NOT_RUNNING (#35)
+        const missingFile = path.join(dir, "definitely-missing.txt");
         await expect(
           withWorkbench(
             { kind: "local", stateDir: dir },
-            "ensure",
-            () => Promise.resolve("x"),
+            async () => readFile(missingFile, "utf8"),
             {
               createLocalClient: () =>
                 makeStubClient({
-                  hostStatus: () =>
-                    Promise.reject(new L1IpcError("BAD", "boom", 500)),
+                  hostStatus: () => Promise.resolve({} as never),
                 }),
             },
           ),
-        ).rejects.toMatchObject({ code: "BAD" });
+        ).rejects.toMatchObject({ code: "ENOENT" });
 
-        // ensure mode: no running host and NO createLocalHost -> HOST_NOT_RUNNING
+        // mid-callback transport error inside fn() after probe succeeds propagates verbatim without HOST_NOT_RUNNING remap
+        let calls = 0;
         await expect(
           withWorkbench(
             { kind: "local", stateDir: dir },
-            "ensure",
-            () => Promise.resolve("x"),
+            (c) => c.hostStatus(),
             {
               createLocalClient: () =>
                 makeStubClient({
-                  hostStatus: () =>
-                    Promise.reject(
+                  hostStatus: () => {
+                    calls += 1;
+                    if (calls === 1) {
+                      return Promise.resolve({} as never);
+                    }
+                    return Promise.reject(
                       Object.assign(new Error("refused"), {
                         code: "ECONNREFUSED",
                       }),
-                    ),
+                    );
+                  },
                 }),
             },
           ),
-        ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
+        ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+        expect(calls).toBe(2);
 
-        // ensure mode: starts injected createLocalHost with env/endpointDeps/verifyDirectory and stops in finally
-        const start = vi.fn().mockResolvedValue(undefined);
-        const stop = vi.fn().mockResolvedValue(undefined);
-        const startedEndpoints: string[] = [];
-        const startedRes = await withWorkbench(
-          { kind: "local", stateDir: dir },
-          "ensure",
-          () => Promise.resolve("started"),
-          {
-            env: { TEST_ENV: "1" },
-            endpointDeps: {
-              platform: "linux",
-              canonicalize: () => "/tmp/ipab-wb-state",
-              geteuid: () => 1000,
-              pathExists: () => false,
-            },
-            verifyDirectory: false,
-            probeTimeoutMs: 500,
-            createLocalClient: (spec) => {
-              if ("endpoint" in spec) {
-                startedEndpoints.push(spec.endpoint);
-                return makeStubClient();
-              }
-              return makeStubClient({
-                hostStatus: () =>
-                  Promise.reject(
-                    Object.assign(new Error("gone"), { code: "ENOENT" }),
-                  ),
-              });
-            },
-            createLocalHost: (opts) => {
-              expect(opts.env).toEqual({ TEST_ENV: "1" });
-              expect(opts.verifyDirectory).toBe(false);
-              return { endpoint: "/tmp/h.sock", start, stop };
-            },
-          },
-        );
-        expect(startedRes).toBe("started");
-        expect(startedEndpoints).toEqual(["/tmp/h.sock"]);
-        expect(start).toHaveBeenCalledTimes(1);
-        expect(stop).toHaveBeenCalledTimes(1);
-
-        // existing mode with real default client constructor on un-listened real endpoint -> HOST_NOT_RUNNING
+        // real default client constructor on un-listened real endpoint -> HOST_NOT_RUNNING
         const winDeadEndpointDeps =
           process.platform === "win32"
             ? {
@@ -365,7 +327,6 @@ describe(
         await expect(
           withWorkbench(
             { kind: "local", stateDir: dir },
-            "existing",
             (c) => c.hostStatus(),
             winDeadEndpointDeps
               ? { endpointDeps: winDeadEndpointDeps }
@@ -373,140 +334,10 @@ describe(
           ),
         ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
 
-        // ensure mode: lock contention re-probes and reuses concurrent host
-        let probeCount = 0;
-        const lockRes = await withWorkbench(
-          { kind: "local", stateDir: dir },
-          "ensure",
-          () => Promise.resolve("lock-reused"),
-          {
-            createLocalClient: () =>
-              makeStubClient({
-                hostStatus: () => {
-                  probeCount++;
-                  if (probeCount === 1) {
-                    return Promise.reject(
-                      Object.assign(new Error("gone"), { code: "ENOENT" }),
-                    );
-                  }
-                  return Promise.resolve({} as never);
-                },
-              }),
-            createLocalHost: () => ({
-              endpoint: "/tmp/h.sock",
-              start: () =>
-                Promise.reject(
-                  Object.assign(new Error("locked"), {
-                    code: "WORKBENCH_LOCKED",
-                  }),
-                ),
-              stop: vi.fn().mockResolvedValue(undefined),
-            }),
-          },
-        );
-        expect(lockRes).toBe("lock-reused");
-
-        // ensure mode: lock contention re-probe failure rethrows original startErr
-        await expect(
-          withWorkbench(
-            { kind: "local", stateDir: dir },
-            "ensure",
-            () => Promise.resolve("never"),
-            {
-              createLocalClient: () =>
-                makeStubClient({
-                  hostStatus: () =>
-                    Promise.reject(
-                      Object.assign(new Error("gone"), { code: "ENOENT" }),
-                    ),
-                }),
-              createLocalHost: () => ({
-                endpoint: "/tmp/h.sock",
-                start: () => Promise.reject(new Error("lock held by peer")),
-                stop: vi.fn().mockResolvedValue(undefined),
-              }),
-            },
-          ),
-        ).rejects.toThrow(/lock held by peer/);
-
-        // ensure mode: EEXIST lock contention + non-object start error
-        await expect(
-          withWorkbench(
-            { kind: "local", stateDir: dir },
-            "ensure",
-            () => Promise.resolve("never"),
-            {
-              createLocalClient: () =>
-                makeStubClient({
-                  hostStatus: () =>
-                    Promise.reject(
-                      Object.assign(new Error("gone"), { code: "ENOENT" }),
-                    ),
-                }),
-              createLocalHost: () => ({
-                endpoint: "/tmp/h.sock",
-                start: () =>
-                  Promise.reject(
-                    Object.assign(new Error("exists"), { code: "EEXIST" }),
-                  ),
-                stop: vi.fn().mockResolvedValue(undefined),
-              }),
-            },
-          ),
-        ).rejects.toThrow(/exists/);
-
-        await expect(
-          withWorkbench(
-            { kind: "local", stateDir: dir },
-            "ensure",
-            () => Promise.resolve("never"),
-            {
-              createLocalClient: () =>
-                makeStubClient({
-                  hostStatus: () =>
-                    Promise.reject(
-                      Object.assign(new Error("gone"), { code: "ENOENT" }),
-                    ),
-                }),
-              createLocalHost: () => ({
-                endpoint: "/tmp/h.sock",
-                start: () =>
-                  // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-                  Promise.reject("raw-string-error"),
-                stop: vi.fn().mockResolvedValue(undefined),
-              }),
-            },
-          ),
-        ).rejects.toBe("raw-string-error");
-
-        // ensure mode: non-lock start error rethrows
-        await expect(
-          withWorkbench(
-            { kind: "local", stateDir: dir },
-            "ensure",
-            () => Promise.resolve("never"),
-            {
-              createLocalClient: () =>
-                makeStubClient({
-                  hostStatus: () =>
-                    Promise.reject(
-                      Object.assign(new Error("gone"), { code: "ENOENT" }),
-                    ),
-                }),
-              createLocalHost: () => ({
-                endpoint: "/tmp/h.sock",
-                start: () => Promise.reject(new Error("startup boom")),
-                stop: vi.fn().mockResolvedValue(undefined),
-              }),
-            },
-          ),
-        ).rejects.toThrow(/startup boom/);
-
         // remote mode: non-Error thrown by remoteConnector wraps String(err)
         await expect(
           withWorkbench(
             { kind: "remote", name: "test-remote" },
-            "existing",
             () => Promise.resolve("never"),
             {
               remoteResolver: {
@@ -524,31 +355,25 @@ describe(
           ),
         ).rejects.toThrow(/non-error-remote-failure/);
 
-        // existing mode without createLocalClient on missing stateDir throws HOST_NOT_RUNNING
-        const missingDir = path.join(dir, "does-not-exist-state");
+        // missing stateDir without createLocalClient throws HOST_NOT_RUNNING
+        const absentStateDir = path.join(dir, "does-not-exist-state");
         await expect(
           withWorkbench(
-            { kind: "local", stateDir: missingDir },
-            "existing",
+            { kind: "local", stateDir: absentStateDir },
             () => Promise.resolve("never"),
-            {
-              env: {},
-              verifyDirectory: false,
-            },
+            { env: {} },
           ),
-        ).rejects.toThrow(/not running|HOST_NOT_RUNNING/i);
+        ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
 
-        // ensure mode with explicit env, verifyDirectory: false, and custom endpointDeps
+        // explicit env and endpointDeps pass through
         const okClient = makeStubClient({
           hostStatus: () => Promise.resolve({ running: true } as never),
         });
         const ensured = await withWorkbench(
           { kind: "local", stateDir: dir },
-          "ensure",
           () => Promise.resolve("ok-with-opts"),
           {
             env: { IPAB_STATE_DIR: dir },
-            verifyDirectory: false,
             endpointDeps: {},
             createLocalClient: () => okClient,
           },

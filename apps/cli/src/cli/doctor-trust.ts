@@ -1,6 +1,10 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import type { DoctorCheck } from "@ipab/host";
+import {
+  inspectWorkbenchLock,
+  type DoctorCheck,
+  type WorkbenchLockInspection,
+} from "@ipab/host";
 import {
   HostError,
   L1IpcError,
@@ -36,6 +40,9 @@ export interface DoctorTrustCheckOptions {
   readonly probeTimeoutMs?: number;
   readonly localTrustDeps?: LocalTrustStoreDeps;
   readonly createLocalClient?: WorkbenchConnectionOptions["createLocalClient"];
+  readonly inspectLock?: (
+    stateDir: string,
+  ) => Promise<WorkbenchLockInspection> | WorkbenchLockInspection;
 }
 
 type LocalTrustState =
@@ -190,11 +197,26 @@ async function probeHostTrust(
   stateDir: string,
   timeoutMs: number,
   createLocalClient?: WorkbenchConnectionOptions["createLocalClient"],
+  inspectLock?: (
+    stateDir: string,
+  ) => Promise<WorkbenchLockInspection> | WorkbenchLockInspection,
 ): Promise<HostTrustProbe> {
+  if (inspectLock || !createLocalClient) {
+    const lockState = await (inspectLock ?? inspectWorkbenchLock)(stateDir);
+    if (lockState.status === "missing" || lockState.status === "stale") {
+      return { kind: "host-not-running" };
+    }
+    if (lockState.status === "malformed" || lockState.status === "unreadable") {
+      return {
+        kind: "probe-error",
+        reason: `workbench.lock is ${lockState.status}: ${lockState.reason}`,
+      };
+    }
+  }
+
   try {
     return await withWorkbench(
       { kind: "local", stateDir },
-      "existing",
       async (client) => {
         let status: Awaited<ReturnType<WorkbenchClient["hostStatus"]>>;
         try {
@@ -286,7 +308,10 @@ async function probeHostTrust(
           authority,
         } as const;
       },
-      createLocalClient ? { createLocalClient } : {},
+      {
+        probeTimeoutMs: timeoutMs,
+        ...(createLocalClient ? { createLocalClient } : {}),
+      },
     );
   } catch (err) {
     if (
@@ -295,9 +320,15 @@ async function probeHostTrust(
     ) {
       return { kind: "host-not-running" };
     }
+    if (isAbortOrTimeoutError(err)) {
+      return {
+        kind: "probe-error",
+        reason: "L1 host status probe timed out",
+      };
+    }
     return {
       kind: "probe-error",
-      reason: "L1 host trust probe failed unexpectedly",
+      reason: "L1 host status probe failed",
     };
   }
 }
@@ -469,7 +500,12 @@ export async function checkDoctorTrust(
 
   const [localTrust, hostProbe] = await Promise.all([
     inspectLocalTrustState(absStateDir, localTrustDeps),
-    probeHostTrust(absStateDir, timeoutMs, opts.createLocalClient),
+    probeHostTrust(
+      absStateDir,
+      timeoutMs,
+      opts.createLocalClient,
+      opts.inspectLock,
+    ),
   ]);
 
   const initCmd = formatTrustInitCommand(absStateDir, platform);

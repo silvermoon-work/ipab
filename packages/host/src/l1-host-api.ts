@@ -20,6 +20,10 @@ import {
   openKernelEventStream,
 } from "./kernel-event-source.js";
 import {
+  ActivityEventLogError,
+  type L1ActivityEventLog,
+} from "./l1-activity-event-log.js";
+import {
   ActivityManagerError,
   type L1ActivityManager,
 } from "./l1-activity-manager.js";
@@ -32,6 +36,7 @@ import {
   type L1ServiceManager,
 } from "./l1-service-manager.js";
 import { L1StoreError } from "./l1-store.js";
+import { WebHostError, type L1WebHost } from "./l1-web-host.js";
 
 const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   note_conflict: 409,
@@ -45,11 +50,17 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   TRUST_UNAVAILABLE: 503,
   RECONCILING: 503,
   INVALID_INPUT: 400,
+  INVALID_CURSOR: 400,
+  PAYLOAD_TOO_LARGE: 413,
   ACTIVITY_NOT_FOUND: 404,
   ATTACHMENT_NOT_FOUND: 404,
   SINGLETON_FORCE_NEW_REJECTED: 409,
   ACTIVITY_NOT_RUNNING: 409,
   SESSION_NOT_RUNNING: 409,
+  BROWSER_ONLY_ATTACH: 400,
+  WEB_HOST_BIND_FAILED: 503,
+  WEB_HOST_STOPPED: 503,
+  WEB_HOST_NOT_STARTED: 503,
   NOT_FOUND: 404,
   CONFLICT: 409,
   VERSION_CONFLICT: 409,
@@ -72,7 +83,8 @@ export function mapDomainError(err: unknown): never {
   if (
     err instanceof HandoffNoteError ||
     err instanceof ServiceManagerError ||
-    err instanceof ActivityManagerError
+    err instanceof ActivityManagerError ||
+    err instanceof ActivityEventLogError
   ) {
     const status = DOMAIN_ERROR_STATUS[err.code] ?? 400;
     throw new HostApiError(
@@ -82,7 +94,7 @@ export function mapDomainError(err: unknown): never {
       err.details ? { ...err.details } : undefined,
     );
   }
-  if (err instanceof L1StoreError) {
+  if (err instanceof L1StoreError || err instanceof WebHostError) {
     throw new HostApiError(
       err.code,
       err.message,
@@ -104,6 +116,8 @@ export interface L1HostApiDeps {
   readonly getDeviceId: () => string;
   readonly serviceManager: L1ServiceManager;
   readonly activityManager: L1ActivityManager;
+  readonly eventLog?: L1ActivityEventLog;
+  readonly webHost?: L1WebHost;
   readonly handoffNote: L1HandoffNoteService;
   readonly onTrustMutationStart?: () => void;
   readonly onTrustMutated?: () => void | Promise<void>;
@@ -216,27 +230,57 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
 
     activities: {
       open: (input, ctx) =>
-        guardWork(() =>
-          deps.activityManager.open({ ...input, signal: ctx.signal }),
-        ),
+        guardWork(async () => {
+          const webHost = ctx.source === "local" ? deps.webHost : undefined;
+          if (webHost !== undefined) {
+            await webHost.ensureStarted();
+          }
+          const opened = await deps.activityManager.open({
+            ...input,
+            signal: ctx.signal,
+          });
+          if (webHost !== undefined) {
+            const view = deps.activityManager.inspect(opened.activityId);
+            if (view.activeRun) {
+              return {
+                ...opened,
+                webUrl: webHost.issueUrl(
+                  opened.activityId,
+                  view.activeRun.runId,
+                ),
+              };
+            }
+          }
+          return opened;
+        }),
       list: () =>
         guardWork(() => ({ activities: deps.activityManager.list() })),
       inspect: (activityId) =>
         guardWork(() => deps.activityManager.inspect(activityId)),
-      attach: (input) =>
-        guardWork(() =>
-          deps.activityManager.attach(
-            input.activityId,
-            input.participantId,
-            input.leaseTtlMs,
-          ),
-        ),
-      heartbeat: (input) =>
-        guardWork(() =>
-          deps.activityManager.heartbeat(input.attachmentId, input.leaseTtlMs),
-        ),
-      detach: (attachmentId) =>
-        guardWork(() => deps.activityManager.detach(attachmentId)),
+      attach: () =>
+        guardWork(() => {
+          throw new HostApiError(
+            "BROWSER_ONLY_ATTACH",
+            "Activity attach is managed exclusively by the local browser Web Host. Open the activity's webUrl in a browser instead.",
+            400,
+          );
+        }),
+      heartbeat: () =>
+        guardWork(() => {
+          throw new HostApiError(
+            "BROWSER_ONLY_ATTACH",
+            "Activity heartbeat is managed exclusively by the local browser Web Host.",
+            400,
+          );
+        }),
+      detach: () =>
+        guardWork(() => {
+          throw new HostApiError(
+            "BROWSER_ONLY_ATTACH",
+            "Activity detach is managed exclusively by the local browser Web Host. Close the browser tab instead.",
+            400,
+          );
+        }),
       suspend: (activityId) =>
         guardWork(() => deps.activityManager.suspend(activityId)),
       kill: (activityId) =>
@@ -272,6 +316,17 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
           }),
         ),
+      wait: (input, ctx) =>
+        guardWork(() => {
+          if (!deps.eventLog) {
+            throw new HostApiError(
+              "INTERNAL_ERROR",
+              "Activity event log is not configured on this host.",
+              500,
+            );
+          }
+          return deps.eventLog.wait(input, ctx.signal);
+        }),
     },
 
     notes: {

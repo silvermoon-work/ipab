@@ -23,7 +23,7 @@ export async function runFsCommand(
         allowRoot: true,
         allowEmpty: true,
       });
-      const result = await withWorkbench("ensure", (client) =>
+      const result = await withWorkbench((client) =>
         fsLs(client, target, {
           all: Boolean(parsed.options.all),
           recursive: Boolean(parsed.options.recursive),
@@ -46,9 +46,7 @@ export async function runFsCommand(
         allowRoot: true,
         allowEmpty: true,
       });
-      const result = await withWorkbench("ensure", (client) =>
-        fsStat(client, target),
-      );
+      const result = await withWorkbench((client) => fsStat(client, target));
       const lines = [
         `Path: ${result.path}`,
         `CID: ${result.cid}`,
@@ -84,7 +82,7 @@ export async function runFsCommand(
         typeof parsed.options.bytes === "string"
           ? Number(parsed.options.bytes)
           : undefined;
-      const result = await withWorkbench("ensure", (client) =>
+      const result = await withWorkbench((client) =>
         fsCat(client, target, {
           entry,
           ...(offset !== undefined ? { offset } : {}),
@@ -115,7 +113,7 @@ export async function runFsCommand(
         typeof parsed.options.output === "string"
           ? parsed.options.output
           : undefined;
-      const result = await withWorkbench("ensure", (client) =>
+      const result = await withWorkbench((client) =>
         fsGet(client, target, {
           ...(output !== undefined ? { output } : {}),
         }),
@@ -136,7 +134,7 @@ export async function runFsCommand(
         typeof parsed.options["expected-head"] === "string"
           ? parsed.options["expected-head"]
           : undefined;
-      const result = await withWorkbench("ensure", (client) =>
+      const result = await withWorkbench((client) =>
         fsSet(client, first!, second!, {
           replace: Boolean(parsed.options.replace),
           ...(expect !== undefined ? { expect } : {}),
@@ -156,7 +154,7 @@ export async function runFsCommand(
         typeof parsed.options["expected-head"] === "string"
           ? parsed.options["expected-head"]
           : undefined;
-      const result = await withWorkbench("ensure", (client) =>
+      const result = await withWorkbench((client) =>
         fsRm(client, first!, {
           ...(expect !== undefined ? { expect } : {}),
           ...(expectedHead !== undefined ? { expectedHead } : {}),

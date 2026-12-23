@@ -200,19 +200,39 @@ export async function run(ctx) {
     "host service-spec content must describe `host run`",
   );
 
-  // 3. Run `ipab doctor --json` on the clean state directory
+  // 3. Run `ipab doctor --json` on the clean uninitialized state directory.
+  //    Trust is not yet initialized, so doctor must report ready=false (exit 1)
+  //    with trust.status="missing" while all non-trust checks remain ok.
   const doctorRes = await ctx.execIpab(["doctor", "--json"]);
   assert.equal(
     doctorRes.exitCode,
-    0,
-    `ipab doctor failed: ${doctorRes.stderr || doctorRes.stdout}`,
+    1,
+    `ipab doctor on uninitialized state-dir must exit 1: ${doctorRes.stderr || doctorRes.stdout}`,
   );
   const doctor = parseJsonStdout(doctorRes, "doctor");
   assert.equal(
     doctor.ready,
-    true,
-    `doctor must report ready=true: ${doctorRes.stdout}`,
+    false,
+    `doctor on uninitialized state-dir must report ready=false: ${doctorRes.stdout}`,
   );
+  assert.ok(
+    Array.isArray(doctor.checks),
+    `doctor must return checks array: ${doctorRes.stdout}`,
+  );
+  const trustCheck = doctor.checks.find((check) => check.id === "trust");
+  assert.equal(
+    trustCheck?.status,
+    "missing",
+    `doctor trust check must be missing on clean state-dir: ${doctorRes.stdout}`,
+  );
+  for (const check of doctor.checks) {
+    if (check.id === "trust") continue;
+    assert.equal(
+      check.status,
+      "ok",
+      `non-trust doctor check "${String(check.id)}" must be ok: ${doctorRes.stdout}`,
+    );
+  }
 
   // 4. First launch of L1 Host & verify `host status`
   const { child: hostChild, startedStatus } = await startHostRun(ctx);
@@ -289,6 +309,31 @@ export async function run(ctx) {
     `fs cat /onboarding/welcome --entry failed: ${catRes.stderr || catRes.stdout}`,
   );
   assert.equal(catRes.stdout, expectedReadme);
+
+  // Collect pre-stop business evidence while Host is running
+  const lsRes = await ctx.execIpab(["fs", "ls", "/", "--recursive", "--json"]);
+  const inspectRes = await ctx.execIpab([
+    "bundle",
+    "inspect",
+    "/onboarding/welcome",
+    "--json",
+  ]);
+  ctx.state.preStopObservation = {
+    lsExitCode: lsRes.exitCode,
+    entries:
+      lsRes.exitCode === 0
+        ? parseJsonStdout(lsRes, "pre-stop fs ls").entries
+        : [],
+    statExitCode: statRes.exitCode,
+    stat: statJson,
+    catExitCode: catRes.exitCode,
+    entryContent: catRes.stdout,
+    inspectExitCode: inspectRes.exitCode,
+    inspect:
+      inspectRes.exitCode === 0
+        ? parseJsonStdout(inspectRes, "pre-stop welcome inspect")
+        : null,
+  };
 
   // 6. Clean `host stop` & verify zero residual host/kernel processes
   const stopRes = await ctx.execIpab(["host", "stop", "--json"]);

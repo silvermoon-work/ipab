@@ -491,5 +491,60 @@ describe(
         await rm(dir, { recursive: true, force: true });
       }
     });
+
+    it("migrates legacy run table CHECK constraint to allow user_suspend stop_intent (Bug #42)", async () => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-store-run-mig-"));
+      const dbPath = path.join(dir, "legacy-run.sqlite");
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE run (
+          run_id TEXT PRIMARY KEY,
+          owner_kind TEXT NOT NULL CHECK (owner_kind IN ('service', 'activity')),
+          owner_id TEXT NOT NULL,
+          run_generation INTEGER NOT NULL CHECK (run_generation >= 0),
+          app_cid TEXT NOT NULL,
+          argv_json TEXT NOT NULL,
+          grant_id TEXT,
+          approved_epoch TEXT NOT NULL,
+          approved_barrier TEXT NOT NULL,
+          kernel_boot TEXT,
+          session_id TEXT,
+          status TEXT NOT NULL
+            CHECK (status IN ('intent', 'starting', 'running', 'stopping', 'exited', 'lost', 'start_unknown', 'blocked_trust')),
+          stop_intent TEXT NOT NULL DEFAULT 'none'
+            CHECK (stop_intent IN ('none', 'user_stop', 'trust_revoke', 'shutdown', 'reconcile_dedup', 'evict')),
+          exit_kind TEXT,
+          exit_code INTEGER,
+          exit_signal INTEGER,
+          exit_attribution TEXT,
+          started_at TEXT,
+          ended_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO run (
+          run_id, owner_kind, owner_id, run_generation, app_cid, argv_json,
+          approved_epoch, approved_barrier, status, stop_intent, created_at, updated_at
+        ) VALUES (
+          'run-legacy-1', 'activity', 'act-legacy-1', 1, 'bafylegacy', '[]',
+          'e1', 'b1', 'running', 'none', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z'
+        );
+      `);
+      legacyDb.close();
+
+      const store = new L1Store(dbPath);
+      try {
+        const existing = store.getRun("run-legacy-1");
+        expect(existing?.stopIntent).toBe("none");
+        const updated = store.updateRun("run-legacy-1", {
+          stopIntent: "user_suspend",
+        });
+        expect(updated.stopIntent).toBe("user_suspend");
+      } finally {
+        store.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   },
 );

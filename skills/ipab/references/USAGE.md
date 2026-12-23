@@ -114,9 +114,15 @@ ipab config unset bundle.outputDir --json
   `ipab-kernel` 按需拉起，空闲未运行时 `kernel-daemon` 检查项会报告为
   `ok`（`ipab-kernel is idle`）；仅当端点管道探测异常或协议不兼容时才报告
   `warning`。
-- `host run` 在前台启动 L1 宿主壳，仅监听本地 UDS / Windows Named Pipe（零
-  TCP）。支持 `--init-trust`、`--trust-root`、`--node-bin`、`--lease-ttl-ms`、
+- `host run` 在前台启动 L1 宿主壳，控制面仅监听本地 UDS / Windows Named Pipe，
+  并默认在本机回环 `127.0.0.1:0` 启动独立 MCP Apps Web Host（`L1WebHost`）。
+  支持 `--init-trust`、`--trust-root`、`--node-bin`、`--lease-ttl-ms`、
   `--max-bg-activities`、`--bg-idle-ttl-ms`、`--maintenance-interval-ms`。
+  所有本地工作台命令（`fs`、`bundle inspect/import`、`app`、`binding`、
+  `service`、`session`、`open`、`exec`、`trust` 及 `mcp`）均为纯连接模式，不会
+  隐式拉起临时宿主机；宿主未运行时快速失败并返回 `HOST_NOT_RUNNING` 及可执行的
+  `nextCommand`（离线命令 `bundle build`、`bundle assemble --no-import`、
+  `config`、`doctor`、`host service-spec`、`trust init` 不依赖运行中宿主）。
 - `host stop` 异步触发优雅停机（立即返回 `{ "stopping": true }`）；如需确认
   宿主与底层 `ipab-kernel` 已彻底退出，可随后执行 `ipab host status --json`
   验证返回 `HOST_NOT_RUNNING`。
@@ -150,14 +156,12 @@ ipab service remove indexer --json
 ## 交互式会话与 Handoff Note（`open` / `exec` / `session`）
 
 ```sh
-ipab open /docs/guide --app md-editor --participant cli --lease-ttl-ms 30000 --json
-ipab exec md-editor --singleton --force-new -- --mode=read
+ipab open /docs/guide --app md-editor --no-browser --json
+ipab exec md-editor --singleton --no-browser -- --mode=read
 
 ipab session list --json
 ipab session inspect <ACTIVITY_ID> --json
-ipab session attach <ACTIVITY_ID> --participant cli --lease-ttl-ms 30000 --json
-ipab session heartbeat <ATTACHMENT_ID> --lease-ttl-ms 45000 --json
-ipab session detach <ATTACHMENT_ID> --json
+ipab session wait <ACTIVITY_ID> --after-seq 0 --timeout 30000 --json
 ipab session request <ACTIVITY_ID> "ping" --timeout 10000 --json
 ipab session notify <ACTIVITY_ID> "hello" --base64url --json
 ipab session logs <ACTIVITY_ID> --offset 0 --limit 100 --json
@@ -170,8 +174,15 @@ ipab session note set <ACTIVITY_ID> --clear --expected-version 1 --operation-id 
 ipab session note history <ACTIVITY_ID> --json
 ```
 
+- `ipab open` / `exec` 在本机模式下会返回 `webUrl`（含 `#v1.<hmac>` 能力片段，
+  请勿泄露到公共日志或外部通道），并在未指定 `--no-browser` 且未设置
+  `IPAB_NO_BROWSER=1` 时自动唤起系统浏览器。
+- `ipab session wait <ACTIVITY_ID> --after-seq <N> --timeout <ms> --json`
+  以游标方式长轮询活动事件（浏览器提交的事件、宿主状态变更及终态事件）；每次循环
+  更新 `--after-seq` 为 `nextSeq`，收到 `terminated: true` 时结束循环。
 - `session suspend` 走 L0 `session.stop` 统一 5 秒优雅退出窗口；`session kill`
-  走 `session.kill` 强制终止。
+  走 `session.kill` 强制终止。进入终态的 `activityId` 不可恢复，重新 `open` 会
+  分配新的 `activityId`。
 - `session note set` 使用 `--expected-version` 进行版本 CAS 校验，配合
   `--operation-id` 保证幂等重试。
 
@@ -277,9 +288,12 @@ MCP App 会话的工具与 `ui://` Resource：
 
 - **stdio 客户端接入与退出**：在 MCP 客户端中以命令
   `ipab --state-dir /path/to/state mcp`（或设置环境变量 `IPAB_STATE_DIR` 后运行
-  `ipab mcp`）接入；stdout 专用于 MCP JSON-RPC 帧流。客户端断开并关闭
-  `stdin`（EOF）后，`ipab mcp` 会自动关闭传输、停止后台轮询、释放按需启动的 L1
-  资源并以退出码 `0` 退出，无需强杀。
+  `ipab mcp`）接入；stdout 专用于 MCP JSON-RPC 帧流。`ipab mcp` 仅连接已运行的
+  L1 宿主（或显式 `--remote` Gateway），不会隐式拉起临时宿主机；若目标
+  `--state-dir` 未运行宿主，启动即快速失败并仅在 `stderr` 输出
+  `HOST_NOT_RUNNING` 与启动命令（保持 `stdout` 零污染）。多个并发 `ipab mcp`
+  客户端可无锁竞争地共享同一运行中宿主；客户端断开并关闭 `stdin`（EOF）后，
+  `ipab mcp` 会自动关闭传输、停止后台轮询并以退出码 `0` 退出，不会停止常驻宿主。
 - **动态 MCP App 桥接（Tools & UI Resources）**：
   - `session_open` 启动或复用交互式 App 后，`ipab mcp` 通过 L1 ABI 自动对运行
     中的 MCP App 执行 `initialize` / `tools/list` / `resources/list` 发现，并在

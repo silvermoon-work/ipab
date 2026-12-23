@@ -12,6 +12,7 @@ import {
   type GatewayLifecycleOptions,
 } from "./gateway-controller.js";
 import { GatewayMembershipSource } from "./gateway-membership.js";
+import { L1ActivityEventLog } from "./l1-activity-event-log.js";
 import {
   L1ActivityManager,
   type L1ActivityManagerOptions,
@@ -35,9 +36,12 @@ import {
   type L1TrustMonitorOptions,
 } from "./l1-trust-monitor.js";
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
+import { L1WebHost, type L1WebHostOptions } from "./l1-web-host.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
 export const DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS = 2_000;
+export const DEFAULT_BOOT_RECONCILE_MAX_ATTEMPTS = 3;
+export const DEFAULT_BOOT_RECONCILE_RETRY_DELAY_MS = 250;
 
 export interface L1HostOptions {
   readonly stateDir: string;
@@ -49,6 +53,8 @@ export interface L1HostOptions {
   readonly verifyDirectory?: boolean;
   readonly maintenanceIntervalMs?: number;
   readonly initialTrustProbeTimeoutMs?: number;
+  readonly bootReconcileMaxAttempts?: number;
+  readonly bootReconcileRetryDelayMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
   readonly endpointDeps?: DeriveL1EndpointDeps;
   readonly gatewayOptions?: GatewayLifecycleOptions;
@@ -63,6 +69,17 @@ export interface L1HostOptions {
   >;
   readonly trustMonitorOptions?: Partial<
     Pick<L1TrustMonitorOptions, "fullSweepIntervalMs" | "reconnectDelayMs">
+  >;
+  readonly webHostOptions?: Partial<
+    Pick<
+      L1WebHostOptions,
+      | "reconnectGraceMs"
+      | "heartbeatIntervalMs"
+      | "rpcTimeoutMs"
+      | "maxConcurrentRpcPerTab"
+      | "maxRequestBodyBytes"
+      | "bindHost"
+    >
   >;
 }
 
@@ -105,6 +122,40 @@ async function awaitWithAbortSignal<T>(
   }
 }
 
+async function sleepWithAbortSignal(
+  ms: number,
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  if (abortSignal?.aborted) {
+    throw abortSignal.reason instanceof Error
+      ? abortSignal.reason
+      : new Error("Aborted");
+  }
+  if (ms <= 0) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    timer.unref();
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(
+        abortSignal?.reason instanceof Error
+          ? abortSignal.reason
+          : new Error("Aborted"),
+      );
+    };
+    const cleanup = () => {
+      abortSignal?.removeEventListener("abort", onAbort);
+    };
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Unified L1 host shell composition root aggregating:
  * - Workbench lock & independent L1 SQLite store
@@ -129,6 +180,8 @@ export class L1Host {
   private trustMonitor: L1TrustMonitor | null = null;
   private serviceManager: L1ServiceManager | null = null;
   private activityManager: L1ActivityManager | null = null;
+  private eventLog: L1ActivityEventLog | null = null;
+  private webHost: L1WebHost | null = null;
   private handoffNote: L1HandoffNoteService | null = null;
   private membershipSource: GatewayMembershipSource | null = null;
   private gatewayLifecycle: GatewayLifecycle | null = null;
@@ -179,6 +232,10 @@ export class L1Host {
       throw new Error("L1Host has not been started.");
     }
     return this.hostApi;
+  }
+
+  getWebHost(): L1WebHost | null {
+    return this.webHost;
   }
 
   waitForGatewayInit(): Promise<void> {
@@ -257,7 +314,7 @@ export class L1Host {
           },
           onShutdownFence: async () => {
             this.clearMaintenanceTimer();
-            if (store.getWorkspace()) {
+            if (this.started && store.getWorkspace()) {
               store.updateWorkspaceState({ shutdownFence: true });
             }
             await this.options.watchdogOptions?.callbacks?.onShutdownFence?.();
@@ -290,7 +347,11 @@ export class L1Host {
         client,
         deviceId: info.deviceId,
       });
-      this.serviceManager = serviceManager;
+
+      const eventLog = new L1ActivityEventLog({ store });
+      this.eventLog = eventLog;
+
+      let webHostRef: L1WebHost | null = null;
 
       const activityManager = new L1ActivityManager({
         ...this.options.activityOptions,
@@ -298,7 +359,31 @@ export class L1Host {
         client,
         workspaceHash: endpointInfo.stateHash,
         deviceId: info.deviceId,
+        hasBrowserAttachment: (activityId) =>
+          webHostRef?.hasBrowserAttachment(activityId) ?? false,
+        onActivityEvent: (ev) => {
+          eventLog.notifyEvent(ev);
+          if (ev.kind === "terminal" && ev.reason) {
+            webHostRef?.onActivityTerminated(ev.activityId, ev.reason);
+          }
+        },
       });
+
+      const webHost = new L1WebHost({
+        ...this.options.webHostOptions,
+        store,
+        activityManager,
+        eventLog,
+      });
+      webHostRef = webHost;
+      this.webHost = webHost;
+
+      // Seal orphaned interactive activities from any previous Host boot BEFORE
+      // L1Reconciler starts so they are sealed as `host_restarted` rather than `exited`,
+      // and never re-adopted if stopping fails.
+      await this.reconcileActivityBoot(activityManager, signal);
+
+      this.serviceManager = serviceManager;
       this.activityManager = activityManager;
 
       const reconciler = new L1Reconciler({
@@ -334,6 +419,9 @@ export class L1Host {
         onTrustChanged: () => {
           membershipSource.invalidate();
           void gatewayLifecycleRef?.refreshMembership();
+        },
+        onActivityTrustRevoked: (activityId) => {
+          activityManager.finishActivity(activityId, "trust_revoked");
         },
       });
       this.trustMonitor = trustMonitor;
@@ -390,6 +478,8 @@ export class L1Host {
         getDeviceId: () => this.kernelInfo!.deviceId,
         serviceManager,
         activityManager,
+        eventLog,
+        webHost,
         handoffNote,
         onTrustMutationStart: () => {
           gatewayLifecycleRef?.beginTrustMutationBarrier();
@@ -667,13 +757,57 @@ export class L1Host {
     }
   }
 
+  private async reconcileActivityBoot(
+    activityManager: L1ActivityManager,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const maxAttempts = Math.max(
+      1,
+      Math.floor(
+        this.options.bootReconcileMaxAttempts ??
+          DEFAULT_BOOT_RECONCILE_MAX_ATTEMPTS,
+      ),
+    );
+    const retryDelayMs = Math.max(
+      0,
+      Math.floor(
+        this.options.bootReconcileRetryDelayMs ??
+          DEFAULT_BOOT_RECONCILE_RETRY_DELAY_MS,
+      ),
+    );
+
+    let lastFailed: string[] = [];
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("Aborted");
+      }
+      const result = await activityManager.reconcileBoot(
+        signal ? { signal } : {},
+      );
+      if (result.failedActivityIds.length === 0) {
+        return;
+      }
+      lastFailed = result.failedActivityIds;
+      if (attempt < maxAttempts) {
+        await sleepWithAbortSignal(retryDelayMs, signal);
+      }
+    }
+
+    throw new Error(
+      `Failed to stop orphaned activities during Host boot reconciliation after ${String(maxAttempts)} attempt(s): ${lastFailed.join(", ")}`,
+    );
+  }
+
   private async performStop(): Promise<void> {
+    const wasStarted = this.started;
     this.started = false;
     this.clearMaintenanceTimer();
     // Keep the Node event loop alive until orderly teardown completes and waitForStop() resolves.
     const shutdownKeepAlive = setInterval(() => {}, 60_000);
     try {
-      if (this.store?.getWorkspace()) {
+      if (wasStarted && this.store?.getWorkspace()) {
         this.store.updateWorkspaceState({ shutdownFence: true });
       }
       const safeRun = async (fn: () => Promise<void>): Promise<void> => {
@@ -683,6 +817,25 @@ export class L1Host {
           // Ignore individual teardown errors so every subsystem still cleans up.
         }
       };
+      if (this.activityManager) {
+        const target = this.activityManager;
+        this.activityManager = null;
+        await safeRun(() => target.shutdownAll());
+        // Yield briefly so woken long-poll waiters can flush their terminal response
+        // before Gateway and IPC servers drain active connections.
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      }
+      if (this.eventLog) {
+        this.eventLog.dispose();
+        this.eventLog = null;
+      }
+      if (this.webHost) {
+        const target = this.webHost;
+        this.webHost = null;
+        await safeRun(() => target.stop());
+      }
       if (this.gatewayLifecycle) {
         const target = this.gatewayLifecycle;
         this.gatewayLifecycle = null;
@@ -715,11 +868,6 @@ export class L1Host {
         this.serviceManager = null;
         await safeRun(() => target.shutdownAll());
       }
-      if (this.activityManager) {
-        const target = this.activityManager;
-        this.activityManager = null;
-        await safeRun(() => target.shutdownAll());
-      }
       if (this.trustMonitor) {
         const target = this.trustMonitor;
         this.trustMonitor = null;
@@ -733,7 +881,9 @@ export class L1Host {
       if (this.watchdog) {
         const target = this.watchdog;
         this.watchdog = null;
-        await safeRun(() => target.stop());
+        await safeRun(() =>
+          target.stop(wasStarted ? {} : { detachAttached: true }),
+        );
       }
       if (this.store) {
         this.store.close();

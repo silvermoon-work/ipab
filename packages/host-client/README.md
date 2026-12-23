@@ -12,6 +12,8 @@ utilities for IPAB L1 hosts.
   `WorkbenchClient` facade (`createL1WorkbenchClient`, `withWorkbench`),
   endpoint derivation (`deriveL1Endpoint`, `ensureSecureDirectory`), and
   configuration helpers (`readConfig`, `writeConfig`, `diagnoseUserConfig`).
-- `withWorkbench(..., "ensure")` requires an explicit `createLocalHost` factory
-  when no host is currently listening, decoupling client code from host
-  implementations.
+- `withWorkbench(target, fn, options)` is strictly connect-only: it connects to
+  an already-running local L1 host (UDS / Windows Named Pipe) or explicit remote
+  mTLS Gateway, eagerly probes `hostStatus()`, and throws
+  `HostError("HOST_NOT_RUNNING")` when no local host is listening (never
+  implicitly spawning a temporary host).

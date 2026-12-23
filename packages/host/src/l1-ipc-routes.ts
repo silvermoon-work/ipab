@@ -12,6 +12,7 @@ import type {
 import {
   parseActivitiesNotifyBody,
   parseActivitiesRequestBody,
+  parseActivitiesWaitBody,
   type HostApi,
   type HostCallContext,
 } from "@ipab/host-client";
@@ -445,6 +446,11 @@ const ROUTE_TABLE: Readonly<
         },
         ctx,
       ),
+    ),
+  },
+  "/v1/activities/wait": {
+    POST: jsonPostRoute(false, (body, hostApi, ctx) =>
+      hostApi.activities.wait(parseActivitiesWaitBody(body), ctx),
     ),
   },
 

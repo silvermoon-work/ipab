@@ -10,6 +10,7 @@ import {
   parseActivitiesNotifyBody,
   parseActivitiesOpenBody,
   parseActivitiesRequestBody,
+  parseActivitiesWaitBody,
   parseContentCommitBody,
   parseContentInspectBody,
   parseContentListBody,
@@ -286,6 +287,12 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
   "POST /v1/activities/logs": jsonPost((body, hostApi, ctx) =>
     hostApi.activities.logs(
       wrapInputParse(() => parseActivitiesLogsBody(body)),
+      ctx,
+    ),
+  ),
+  "POST /v1/activities/wait": jsonPost((body, hostApi, ctx) =>
+    hostApi.activities.wait(
+      wrapInputParse(() => parseActivitiesWaitBody(body)),
       ctx,
     ),
   ),

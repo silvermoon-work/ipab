@@ -726,7 +726,6 @@ export async function runL1McpStdio(
   const closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
   await openScope(
     options.target,
-    "ensure",
     async (client) => {
       const server = createL1McpServer({ client });
       const transport = options.transport ?? new StdioServerTransport();

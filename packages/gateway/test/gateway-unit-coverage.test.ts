@@ -582,10 +582,8 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       credentialsDir: dir,
       remotesPath,
     });
-    const statusRes = await connector.connect(
-      { name: "srv-alias" },
-      "existing",
-      (client) => client.hostStatus(),
+    const statusRes = await connector.connect({ name: "srv-alias" }, (client) =>
+      client.hostStatus(),
     );
     expect(statusRes.deviceId).toBe("dev-srv");
 
@@ -2271,10 +2269,8 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       env: customEnv,
       nowMs: Date.now(),
     });
-    const res = await connectorEnv.connect(
-      { name: "srv-env" },
-      "existing",
-      (c) => c.hostStatus(),
+    const res = await connectorEnv.connect({ name: "srv-env" }, (c) =>
+      c.hostStatus(),
     );
     expect(res.deviceId).toBe("dev-1");
 

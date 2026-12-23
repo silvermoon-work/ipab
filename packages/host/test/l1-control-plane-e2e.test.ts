@@ -150,7 +150,7 @@ describe(
           const actInspect = await client.activityInspect("act-e2e-1");
           expect(actInspect.activity.activityId).toBe("act-e2e-1");
 
-          // ISS-013: attaching to a stopped/absent activity rejects with 409 ACTIVITY_NOT_RUNNING
+          // Public attach/heartbeat/detach are browser-only (managed by Web Host)
           await expect(
             client.activityAttach({
               activityId: "act-e2e-1",
@@ -158,14 +158,27 @@ describe(
               leaseTtlMs: 30_000,
             }),
           ).rejects.toMatchObject({
-            code: "ACTIVITY_NOT_RUNNING",
-            statusCode: 409,
+            code: "BROWSER_ONLY_ATTACH",
+            statusCode: 400,
+          });
+          await expect(
+            client.activityHeartbeat({
+              attachmentId: "att-1",
+              leaseTtlMs: 30_000,
+            }),
+          ).rejects.toMatchObject({
+            code: "BROWSER_ONLY_ATTACH",
+            statusCode: 400,
+          });
+          await expect(client.activityDetach("att-1")).rejects.toMatchObject({
+            code: "BROWSER_ONLY_ATTACH",
+            statusCode: 400,
           });
           expect(
             (await client.activityInspect("act-e2e-1")).activity.lifecycle,
           ).toBe("stopped");
 
-          // Transition act-e2e-1 to a running state with an active run to exercise attach/heartbeat/detach
+          // Transition act-e2e-1 to a running state with an active run to exercise suspend/kill
           const seedRun = host.getStore().createRunIntent({
             ownerKind: "activity",
             ownerId: "act-e2e-1",
@@ -181,23 +194,6 @@ describe(
             processState: "running",
           });
 
-          const att = await client.activityAttach({
-            activityId: "act-e2e-1",
-            participantId: "e2e-user",
-            leaseTtlMs: 30_000,
-          });
-          await client.activityHeartbeat({
-            attachmentId: att.attachmentId,
-            leaseTtlMs: 30_000,
-          });
-          // Also exercise attach & heartbeat with default leaseTtlMs
-          const att2 = await client.activityAttach({
-            activityId: "act-e2e-1",
-            participantId: "e2e-user-2",
-          });
-          await client.activityHeartbeat({ attachmentId: att2.attachmentId });
-          await client.activityDetach(att.attachmentId);
-          await client.activityDetach(att2.attachmentId);
           await client.activitySuspend("act-e2e-1");
           await client.activityKill("act-e2e-1");
 

@@ -391,10 +391,7 @@ describe(
 
       const code1 = await runGatewayCommand({
         ...baseCtx,
-        withWorkbench: (
-          _mode: unknown,
-          fn: (client: never) => Promise<unknown>,
-        ) =>
+        withWorkbench: (fn: (client: never) => Promise<unknown>) =>
           fn({
             hostStatus: () =>
               Promise.resolve({
@@ -412,10 +409,7 @@ describe(
 
       const code2 = await runGatewayCommand({
         ...baseCtx,
-        withWorkbench: (
-          _mode: unknown,
-          fn: (client: never) => Promise<unknown>,
-        ) =>
+        withWorkbench: (fn: (client: never) => Promise<unknown>) =>
           fn({
             hostStatus: () =>
               Promise.resolve({
@@ -474,10 +468,7 @@ describe(
           first: token,
           second: undefined,
           third: undefined,
-          withWorkbench: (
-            _mode: unknown,
-            fn: (client: never) => Promise<unknown>,
-          ) =>
+          withWorkbench: (fn: (client: never) => Promise<unknown>) =>
             fn({
               trustApply: (input: unknown) => {
                 calls.push(input);
@@ -720,7 +711,6 @@ describe(
         await expect(
           withWorkbench(
             { kind: "remote", name: "nopin" },
-            "existing",
             () => {
               cbCalls += 1;
               return Promise.resolve("never");
@@ -781,7 +771,6 @@ describe(
         await expect(
           withWorkbench(
             { kind: "remote", name: "pinned" },
-            "existing",
             () => {
               cbCalls += 1;
               return Promise.resolve("never");
@@ -805,7 +794,6 @@ describe(
         expect(testOk.exitCode).toBe(0);
         const wbRes = await withWorkbench(
           { kind: "remote", name: "pinned" },
-          "existing",
           (client) => {
             cbCalls += 1;
             return client.hostStatus();
@@ -836,7 +824,6 @@ describe(
         await expect(
           withWorkbench(
             { kind: "remote", name: "pinned" },
-            "existing",
             () => {
               cbCalls += 1;
               return Promise.resolve("never");

@@ -234,6 +234,16 @@ describe(
           activityLogs: vi.fn().mockResolvedValue({
             data: Buffer.from("log", "utf8").toString("base64url"),
             next: "1",
+          }),
+          activityWait: vi.fn().mockResolvedValue({
+            activityId: "act-1",
+            events: [],
+            nextSeq: 0,
+            snapshotTail: 0,
+            hasMore: false,
+            timedOut: true,
+            terminated: false,
+            reason: null,
             truncated: false,
           }),
           noteSet: vi.fn().mockResolvedValue({
@@ -767,11 +777,10 @@ describe(
           });
         }
 
-        // workbench-client: non-Error remote rejection, Error matching /lock/i, non-object start error
+        // workbench-client: non-Error remote rejection and local transport failure
         await expect(
           withWorkbench(
             { kind: "remote", name: "lab" },
-            "ensure",
             () => Promise.resolve("x"),
             {
               remoteResolver: { resolve: (name) => ({ name }) },
@@ -786,7 +795,6 @@ describe(
         await expect(
           withWorkbench(
             { kind: "local", stateDir: dir },
-            "ensure",
             () => Promise.resolve("x"),
             {
               createLocalClient: () =>
@@ -796,15 +804,9 @@ describe(
                       Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
                     ),
                 }) as never,
-              createLocalHost: () => ({
-                endpoint: "mock",
-                // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-                start: () => Promise.reject("non-object-error"),
-                stop: () => Promise.resolve(),
-              }),
             },
           ),
-        ).rejects.toBe("non-object-error");
+        ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
 
         // processIO non-TTY helpers
         await processIO.outBytes?.(new Uint8Array(0));

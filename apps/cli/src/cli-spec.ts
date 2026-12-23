@@ -805,7 +805,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     path: "session attach",
     usage:
       "ipab session attach ACTIVITY_ID [--participant ID] [--lease-ttl-ms N]",
-    summary: "Attach a participant lease to an activity",
+    summary:
+      "Deprecated: attachment is managed exclusively by the Web Host browser connection (returns BROWSER_ONLY_ATTACH)",
     booleans: [],
     values: ["participant", "lease-ttl-ms"],
     repeatableValues: [],
@@ -816,7 +817,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "session heartbeat": {
     path: "session heartbeat",
     usage: "ipab session heartbeat ATTACHMENT_ID [--lease-ttl-ms N]",
-    summary: "Renew an active participant attachment lease",
+    summary:
+      "Deprecated: attachment heartbeat is managed exclusively by the Web Host browser connection (returns BROWSER_ONLY_ATTACH)",
     booleans: [],
     values: ["lease-ttl-ms"],
     repeatableValues: [],
@@ -827,7 +829,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "session detach": {
     path: "session detach",
     usage: "ipab session detach ATTACHMENT_ID",
-    summary: "Release a participant lease by attachmentId",
+    summary:
+      "Deprecated: detachment is managed exclusively by the Web Host browser connection (returns BROWSER_ONLY_ATTACH)",
     booleans: [],
     values: [],
     repeatableValues: [],
@@ -898,6 +901,25 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     examples: ["ipab session logs act-1 --json"],
   },
+  "session wait": {
+    path: "session wait",
+    usage: "ipab session wait ACTIVITY_ID [--after-seq N] [--timeout N]",
+    summary:
+      "Long-poll durable activity events (message, context, terminal) after a cursor",
+    booleans: [],
+    values: ["after-seq", "timeout"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    options: [
+      "--after-seq N  Return events with seq > N (non-negative safe integer, default: 0)",
+      "--timeout N    Max wait time in milliseconds (0..2147483647, default: 30000; 0 = immediate)",
+    ],
+    examples: [
+      "ipab session wait act-1 --json",
+      "ipab session wait act-1 --after-seq 3 --timeout 60000 --json",
+    ],
+  },
   "session note get": {
     path: "session note get",
     usage: "ipab session note get ACTIVITY_ID",
@@ -940,27 +962,44 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   open: {
     path: "open",
     usage:
-      "ipab open TARGET [--app APP] [--force-new] [--singleton] [--participant ID] [--lease-ttl-ms N]",
+      "ipab open TARGET [--app APP] [--force-new] [--singleton] [--no-browser] [--participant ID] [--lease-ttl-ms N]",
     summary:
       "Open content with its bound or specified App via L1 ActivityManager",
-    booleans: ["force-new", "singleton"],
+    booleans: ["force-new", "singleton", "no-browser"],
     values: ["app", "participant", "lease-ttl-ms"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
-    examples: ["ipab open /docs/guide --app md-editor"],
+    options: [
+      "--app APP          Explicit App name or CID to open TARGET with",
+      "--force-new        Force launching a new activity instead of reusing",
+      "--singleton        Reuse an existing singleton activity if present",
+      "--no-browser       Do not auto-launch the system browser for webUrl",
+    ],
+    examples: [
+      "ipab open /docs/guide --app md-editor",
+      "ipab open /docs/guide --no-browser --json",
+    ],
   },
   exec: {
     path: "exec",
     usage:
-      "ipab exec APP [--force-new] [--singleton] [--participant ID] [--lease-ttl-ms N] [-- ARGS...]",
+      "ipab exec APP [--force-new] [--singleton] [--no-browser] [--participant ID] [--lease-ttl-ms N] [-- ARGS...]",
     summary: "Execute an App directly via L1 ActivityManager",
-    booleans: ["force-new", "singleton"],
+    booleans: ["force-new", "singleton", "no-browser"],
     values: ["participant", "lease-ttl-ms"],
     repeatableValues: [],
     positionalRange: [1, 256],
     acceptsJson: true,
-    examples: ["ipab exec md-editor -- --mode=read"],
+    options: [
+      "--force-new        Force launching a new activity instead of reusing",
+      "--singleton        Reuse an existing singleton activity if present",
+      "--no-browser       Do not auto-launch the system browser for webUrl",
+    ],
+    examples: [
+      "ipab exec md-editor -- --mode=read",
+      "ipab exec md-editor --no-browser --json",
+    ],
   },
 
   // ---- trust ----

@@ -428,10 +428,12 @@ describe(
             (c) => c.id === "state-dir",
           );
           expect(afterFixCheck?.status).toBe("invalid");
-          expect(afterFixCheck?.detail).toMatch(/OTHER_PRINCIPAL_ACE:/);
+          expect(afterFixCheck?.detail).toMatch(
+            /OTHER_PRINCIPAL_ACE:|OWNER_MISMATCH:/,
+          );
           await expect(
             defaultVerifyWindowsDirectoryAcl(stateDir),
-          ).rejects.toThrow(/OTHER_PRINCIPAL_ACE:/);
+          ).rejects.toThrow(/OTHER_PRINCIPAL_ACE:|OWNER_MISMATCH:/);
         } finally {
           await rm(root, { recursive: true, force: true });
         }

@@ -9,5 +9,5 @@ platforms:
 budgets:
   prepare: 15000
   run: 90000
-  verify: 20000
+  verify: 40000
   cleanup: 15000

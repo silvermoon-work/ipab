@@ -12,6 +12,7 @@ import {
   McpError,
   ReadResourceResultSchema,
   ResourceSchema,
+  SUPPORTED_PROTOCOL_VERSIONS,
   ToolSchema,
   type CallToolResult,
   type ReadResourceResult,
@@ -214,6 +215,17 @@ function generationKey(activityId: string, sessionId: string): string {
   return `${activityId}::${sessionId}`;
 }
 
+function parseGenerationKey(key: string): {
+  readonly activityId: string;
+  readonly sessionId: string;
+} {
+  const sep = key.indexOf("::");
+  return {
+    activityId: sep >= 0 ? key.slice(0, sep) : "",
+    sessionId: sep >= 0 ? key.slice(sep + 2) : "",
+  };
+}
+
 export function generateBridgeToken(): string {
   // 96 bits of entropy -> 24 lowercase hex characters.
   return randomBytes(12).toString("hex");
@@ -350,6 +362,7 @@ export class McpAppBridgeRegistry {
   >();
   private readonly discoveryControllers = new Map<string, AbortController>();
   private readonly activityTeardownEpoch = new Map<string, number>();
+  private readonly activityStateVersion = new Map<string, number>();
   private readonly activeSessionByActivity = new Map<string, string>();
 
   private exposedToolIndex = new Map<
@@ -388,6 +401,12 @@ export class McpAppBridgeRegistry {
 
   private isClosed(): boolean {
     return this.closed;
+  }
+
+  private bumpActivityStateVersion(activityId: string): number {
+    const next = (this.activityStateVersion.get(activityId) ?? 0) + 1;
+    this.activityStateVersion.set(activityId, next);
+    return next;
   }
 
   private nextRpcId(): number {
@@ -461,6 +480,7 @@ export class McpAppBridgeRegistry {
     }
     this.generations.clear();
     this.negativeCache.clear();
+    this.activityStateVersion.clear();
     this.activeSessionByActivity.clear();
     this.exposedToolIndex.clear();
     this.exposedResourceIndex.clear();
@@ -483,6 +503,7 @@ export class McpAppBridgeRegistry {
   }
 
   teardownActivity(activityId: string): void {
+    this.bumpActivityStateVersion(activityId);
     const nextEpoch = (this.activityTeardownEpoch.get(activityId) ?? 0) + 1;
     this.activityTeardownEpoch.set(activityId, nextEpoch);
     this.activeSessionByActivity.delete(activityId);
@@ -512,6 +533,7 @@ export class McpAppBridgeRegistry {
   }
 
   private teardownGeneration(key: string): void {
+    const { activityId, sessionId } = parseGenerationKey(key);
     const discController = this.discoveryControllers.get(key);
     if (discController) {
       discController.abort();
@@ -529,6 +551,17 @@ export class McpAppBridgeRegistry {
         this.activeSessionByActivity.delete(existing.activityId);
       }
       removed = true;
+    } else if (
+      discController &&
+      activityId &&
+      this.activeSessionByActivity.get(activityId) === sessionId
+    ) {
+      this.activeSessionByActivity.delete(activityId);
+    }
+    if ((discController || existing) && activityId) {
+      this.bumpActivityStateVersion(activityId);
+      const nextEpoch = (this.activityTeardownEpoch.get(activityId) ?? 0) + 1;
+      this.activityTeardownEpoch.set(activityId, nextEpoch);
     }
     this.negativeCache.delete(key);
     if (removed) {
@@ -560,6 +593,7 @@ export class McpAppBridgeRegistry {
 
     // Switch active generation for this activity and cancel/prune any prior generation.
     const targetKey = generationKey(activityId, sessionId);
+    this.bumpActivityStateVersion(activityId);
     this.activeSessionByActivity.set(activityId, sessionId);
     const prefix = `${activityId}::`;
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
@@ -601,10 +635,10 @@ export class McpAppBridgeRegistry {
       return;
     }
 
-    // Snapshot teardown epochs and active sessions before issuing activityList so a
-    // concurrent suspend/kill or newer session_open cannot be overwritten by a stale list.
-    const epochsBefore = new Map(this.activityTeardownEpoch);
-    const activeSessionBefore = new Map(this.activeSessionByActivity);
+    // Snapshot per-activity state versions before issuing activityList so a
+    // concurrent suspend/kill, newer session_open, or newer syncAll cannot be
+    // overwritten or pruned by a stale activityList response.
+    const versionsBefore = new Map(this.activityStateVersion);
     let listed: { activities: ActivityView[] };
     try {
       listed = await this.client.activityList();
@@ -613,6 +647,12 @@ export class McpAppBridgeRegistry {
     }
     if (this.isClosed()) return;
 
+    const updatedByThisSync = new Set<string>();
+    const isModifiedConcurrently = (actId: string): boolean =>
+      !updatedByThisSync.has(actId) &&
+      (this.activityStateVersion.get(actId) ?? 0) !==
+        (versionsBefore.get(actId) ?? 0);
+
     const liveEligible = new Map<
       string,
       { readonly activityId: string; readonly sessionId: string }
@@ -620,20 +660,15 @@ export class McpAppBridgeRegistry {
     for (const view of listed.activities) {
       if (!isEligibleRunningActivity(view)) continue;
       const actId = view.activity.activityId;
-      if (
-        (this.activityTeardownEpoch.get(actId) ?? 0) !==
-        (epochsBefore.get(actId) ?? 0)
-      ) {
-        continue;
-      }
-      const currentActive = this.activeSessionByActivity.get(actId);
-      const prevActive = activeSessionBefore.get(actId);
-      if (currentActive !== prevActive && currentActive !== undefined) {
-        // A newer explicit open updated this activity while activityList was in flight.
+      if (isModifiedConcurrently(actId)) {
         continue;
       }
       const sessId = view.activeRun.sessionId;
-      this.activeSessionByActivity.set(actId, sessId);
+      if (this.activeSessionByActivity.get(actId) !== sessId) {
+        this.bumpActivityStateVersion(actId);
+        this.activeSessionByActivity.set(actId, sessId);
+        updatedByThisSync.add(actId);
+      }
       const key = generationKey(actId, sessId);
       liveEligible.set(key, {
         activityId: actId,
@@ -641,41 +676,52 @@ export class McpAppBridgeRegistry {
       });
     }
 
-    // Prune generations and in-flight discoveries that are no longer running.
+    // Prune generations and in-flight discoveries that are no longer running,
+    // skipping any activity whose state version changed while activityList was in flight.
+    const prunedActivities = new Set<string>();
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (!liveEligible.has(key)) {
-        const sep = key.indexOf("::");
-        const actId = sep >= 0 ? key.slice(0, sep) : "";
-        const sessId = sep >= 0 ? key.slice(sep + 2) : "";
+        const { activityId: actId, sessionId: sessId } =
+          parseGenerationKey(key);
+        if (isModifiedConcurrently(actId)) {
+          continue;
+        }
+        controller.abort();
+        this.discoveryControllers.delete(key);
         if (this.activeSessionByActivity.get(actId) === sessId) {
           this.activeSessionByActivity.delete(actId);
         }
-        if (
-          this.activeSessionByActivity.get(actId) === undefined ||
-          this.activeSessionByActivity.get(actId) !== sessId
-        ) {
-          controller.abort();
-          this.discoveryControllers.delete(key);
-        }
+        prunedActivities.add(actId);
       }
     }
     for (const [key, gen] of [...this.generations.entries()]) {
       if (!liveEligible.has(key)) {
-        const currentActive = this.activeSessionByActivity.get(gen.activityId);
-        const prevActive = activeSessionBefore.get(gen.activityId);
-        if (currentActive !== prevActive && currentActive === gen.sessionId) {
+        if (isModifiedConcurrently(gen.activityId)) {
           continue;
         }
         gen.abortController.abort();
         this.generations.delete(key);
-        if (currentActive === gen.sessionId) {
+        if (
+          this.activeSessionByActivity.get(gen.activityId) === gen.sessionId
+        ) {
           this.activeSessionByActivity.delete(gen.activityId);
         }
+        prunedActivities.add(gen.activityId);
       }
     }
     for (const key of [...this.negativeCache.keys()]) {
       if (!liveEligible.has(key)) {
+        const { activityId: actId } = parseGenerationKey(key);
+        if (isModifiedConcurrently(actId)) {
+          continue;
+        }
         this.negativeCache.delete(key);
+        prunedActivities.add(actId);
+      }
+    }
+    for (const actId of prunedActivities) {
+      if (!updatedByThisSync.has(actId)) {
+        this.bumpActivityStateVersion(actId);
       }
     }
 
@@ -695,6 +741,11 @@ export class McpAppBridgeRegistry {
         while (queue.length > 0 && !this.closed) {
           const item = queue.shift();
           if (!item) break;
+          if (
+            this.activeSessionByActivity.get(item.activityId) !== item.sessionId
+          ) {
+            continue;
+          }
           const epochAtStart =
             this.activityTeardownEpoch.get(item.activityId) ?? 0;
           await this.discoverGeneration(
@@ -912,6 +963,14 @@ export class McpAppBridgeRegistry {
           "Downstream initialize did not return a valid MCP InitializeResult.",
         );
       }
+      if (
+        !SUPPORTED_PROTOCOL_VERSIONS.includes(parsedInit.data.protocolVersion)
+      ) {
+        throw new McpBridgeError(
+          "UNSUPPORTED_PROTOCOL_VERSION",
+          `Downstream initialize returned unsupported MCP protocolVersion "${parsedInit.data.protocolVersion}".`,
+        );
+      }
       const negotiatedCaps = parsedInit.data.capabilities;
       const hasToolsCap = negotiatedCaps.tools !== undefined;
       const hasResourcesCap = negotiatedCaps.resources !== undefined;
@@ -1027,6 +1086,13 @@ export class McpAppBridgeRegistry {
         ...rewritten,
         name: exposedName,
       });
+    }
+
+    if (exposedTools.length === 0 && exposedResources.length === 0) {
+      throw new McpBridgeError(
+        "NO_BRIDGEABLE_CAPABILITIES",
+        `Downstream MCP App for activity "${activityId}" exposed no tools or ui:// resources.`,
+      );
     }
 
     if (!isCurrentGeneration()) {

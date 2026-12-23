@@ -11,6 +11,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
 import { createL1McpServer } from "../src/l1-mcp.js";
+import { McpAppBridgeRegistry } from "../src/l1-mcp-bridge.js";
 import {
   MAX_ABI_UTF8_BYTES,
   McpBridgeError,
@@ -35,7 +36,8 @@ interface FakeAppBehavior {
   initializeError?: boolean;
   readonly initializeErrorCode?: number;
   readonly initializeErrorMessage?: string;
-  readonly capabilities?: Record<string, unknown>;
+  protocolVersion?: string;
+  capabilities?: Record<string, unknown>;
   readonly onRawRequest?: (
     msg: {
       id: string | number;
@@ -47,7 +49,7 @@ interface FakeAppBehavior {
     | Promise<Record<string, unknown> | undefined>
     | Record<string, unknown>
     | undefined;
-  readonly toolPages?: readonly {
+  toolPages?: readonly {
     readonly tools: readonly Record<string, unknown>[];
     readonly nextCursor?: string;
   }[];
@@ -287,7 +289,7 @@ function createBridgeMockClient(options?: {
               jsonrpc: "2.0",
               id: msg.id,
               result: {
-                protocolVersion: "2025-03-26",
+                protocolVersion: rec.app.protocolVersion ?? "2025-03-26",
                 capabilities: rec.app.capabilities ?? {
                   tools: {},
                   resources: {},
@@ -1371,6 +1373,431 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       expect(parseToolJson(res)).toMatchObject({
         error: { code: "SESSION_UNAVAILABLE" },
       });
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
+
+  it("aborts in-flight resources/read on teardown and prevents stale discovery commits on generation replacement", async () => {
+    let releaseRead!: () => void;
+    let readStarted!: () => void;
+    const readStartedPromise = new Promise<void>((r) => {
+      readStarted = r;
+    });
+    let observedReadAbort = false;
+
+    const { client: readClient } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-read-race",
+          sessionId: "sess-rr-1",
+          appCid: "bafyapp-rr",
+          lifecycle: "running",
+          app: {
+            resourcePages: [
+              {
+                resources: [
+                  {
+                    uri: "ui://rr/view.html",
+                    name: "Slow View",
+                    mimeType: "text/html;profile=mcp-app",
+                  },
+                ],
+              },
+            ],
+            onRawRequest: async (msg, opts) => {
+              if (msg.method === "resources/read") {
+                opts?.signal?.addEventListener("abort", () => {
+                  observedReadAbort = true;
+                });
+                readStarted();
+                await new Promise<void>((r) => {
+                  releaseRead = r;
+                });
+                return {
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    contents: [
+                      {
+                        uri: "ui://rr/view.html",
+                        mimeType: "text/html;profile=mcp-app",
+                        text: "<html>stale</html>",
+                      },
+                    ],
+                  },
+                };
+              }
+              return undefined;
+            },
+          },
+        },
+      ],
+    });
+
+    const server = createL1McpServer({
+      client: readClient as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      const { resources } = await mcpClient.listResources();
+      expect(resources).toHaveLength(1);
+      const inFlightRead = mcpClient.readResource({ uri: resources[0]!.uri });
+      await readStartedPromise;
+
+      await mcpClient.callTool({
+        name: "session_suspend",
+        arguments: { activityId: "act-read-race" },
+      });
+
+      releaseRead();
+      await expect(inFlightRead).rejects.toThrow(/SESSION_UNAVAILABLE/u);
+      expect(observedReadAbort).toBe(true);
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+
+    // Generation replacement during in-flight discovery: old generation must be aborted and never commit.
+    let oldInitStarted!: () => void;
+    const oldInitStartedPromise = new Promise<void>((r) => {
+      oldInitStarted = r;
+    });
+    let releaseOldInit!: () => void;
+    let oldDiscoveryAborted = false;
+
+    const { client: genClient, activities } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-gen",
+          sessionId: "sess-old",
+          appCid: "bafyapp-gen",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  { name: "stale_tool", inputSchema: { type: "object" } },
+                ],
+              },
+            ],
+            onRawRequest: async (msg, opts) => {
+              if (msg.method === "initialize") {
+                opts?.signal?.addEventListener("abort", () => {
+                  oldDiscoveryAborted = true;
+                });
+                oldInitStarted();
+                await new Promise<void>((r) => {
+                  releaseOldInit = r;
+                });
+                return {
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: { tools: {} },
+                    serverInfo: { name: "old", version: "1.0.0" },
+                  },
+                };
+              }
+              return undefined;
+            },
+          },
+        },
+      ],
+    });
+
+    const registry = new McpAppBridgeRegistry({
+      client: genClient as unknown as WorkbenchClient,
+      pollIntervalMs: 0,
+    });
+    try {
+      const oldSyncPromise = registry.syncAll();
+      await oldInitStartedPromise;
+
+      // Replace act-gen with a newer session generation while sess-old initialize is in flight.
+      activities.set("act-gen", {
+        activityId: "act-gen",
+        sessionId: "sess-new",
+        appCid: "bafyapp-gen",
+        lifecycle: "running",
+        app: {
+          toolPages: [
+            {
+              tools: [{ name: "fresh_tool", inputSchema: { type: "object" } }],
+            },
+          ],
+        },
+      });
+      const newSummary = await registry.syncActivityAfterOpen(
+        "act-gen",
+        "sess-new",
+      );
+      expect(newSummary).toMatchObject({ status: "ready", toolCount: 1 });
+      expect(oldDiscoveryAborted).toBe(true);
+
+      // Even after the stale initialize resolves, stale_tool must never overwrite fresh_tool.
+      releaseOldInit();
+      await oldSyncPromise;
+      const listedTools = registry.listTools();
+      expect(listedTools.some((t) => t.name.endsWith("_fresh_tool"))).toBe(
+        true,
+      );
+      expect(listedTools.some((t) => t.name.endsWith("_stale_tool"))).toBe(
+        false,
+      );
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("protects an in-flight session_open discovery from being pruned when a stale empty activityList resolves mid-initialize (WI23)", async () => {
+    let listCalled!: () => void;
+    const listCalledPromise = new Promise<void>((r) => {
+      listCalled = r;
+    });
+    let releaseList!: () => void;
+    let initStarted!: () => void;
+    const initStartedPromise = new Promise<void>((r) => {
+      initStarted = r;
+    });
+    let releaseInit!: () => void;
+    let initAborted = false;
+
+    const { client, activities } = createBridgeMockClient({
+      initialActivities: [],
+    });
+
+    client.activityList.mockImplementationOnce(async () => {
+      listCalled();
+      await new Promise<void>((r) => {
+        releaseList = r;
+      });
+      return { activities: [] };
+    });
+
+    const registry = new McpAppBridgeRegistry({
+      client: client as unknown as WorkbenchClient,
+      pollIntervalMs: 0,
+    });
+
+    try {
+      // 1. Start syncAll() and suspend its activityList call.
+      const staleSyncPromise = registry.syncAll();
+      await listCalledPromise;
+
+      // 2. Open A/new while activityList is still in flight; suspend A/new's initialize.
+      activities.set("act-a", {
+        activityId: "act-a",
+        sessionId: "sess-new",
+        appCid: "bafyapp-a",
+        lifecycle: "running",
+        app: {
+          toolPages: [
+            {
+              tools: [{ name: "ping_new", inputSchema: { type: "object" } }],
+            },
+          ],
+          onRawRequest: async (msg, opts) => {
+            if (msg.method === "initialize") {
+              opts?.signal?.addEventListener("abort", () => {
+                initAborted = true;
+              });
+              initStarted();
+              await new Promise<void>((r) => {
+                releaseInit = r;
+              });
+              return {
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "app-a", version: "1.0.0" },
+                },
+              };
+            }
+            return undefined;
+          },
+        },
+      });
+
+      const openPromise = registry.syncActivityAfterOpen("act-a", "sess-new");
+      await initStartedPromise;
+
+      // 3. Stale empty activityList resolves while A/new initialize is still in flight.
+      releaseList();
+      await staleSyncPromise;
+      expect(initAborted).toBe(false);
+
+      // 4. Release A/new initialize -> must commit cleanly as ready (not SESSION_UNAVAILABLE).
+      releaseInit();
+      const summary = await openPromise;
+      expect(summary).toEqual({
+        status: "ready",
+        toolCount: 1,
+        resourceCount: 0,
+      });
+
+      const tools = registry.listTools();
+      expect(tools).toHaveLength(1);
+      expect(tools[0]!.name.endsWith("_ping_new")).toBe(true);
+      const callRes = await registry.callBridgedTool(tools[0]!.name, {});
+      expect(callRes.isError).toBeFalsy();
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("rejects unsupported negotiated protocolVersion before sending notifications/initialized or publishing tools (WI24)", async () => {
+    const { client, requestLog, notifyLog } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-bad-ver",
+          sessionId: "sess-bv-1",
+          appCid: "bafyapp-bad-ver",
+          lifecycle: "running",
+          app: {
+            protocolVersion: "unsupported",
+            capabilities: { tools: {} },
+            toolPages: [
+              {
+                tools: [
+                  {
+                    name: "should_not_publish",
+                    inputSchema: { type: "object" },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    const server = createL1McpServer({
+      client: client as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      const { tools } = await mcpClient.listTools();
+      expect(tools.some((t) => t.name.endsWith("_should_not_publish"))).toBe(
+        false,
+      );
+
+      const openRaw = await mcpClient.callTool({
+        name: "session_open",
+        arguments: { appCid: "bafyapp-bad-ver" },
+      });
+      expect(openRaw.isError).toBeFalsy();
+      const openRes = parseToolJson(openRaw) as {
+        bridge: {
+          status: string;
+          toolCount: number;
+          resourceCount: number;
+          reason?: string;
+        };
+      };
+      expect(openRes.bridge).toEqual({
+        status: "unavailable",
+        toolCount: 0,
+        resourceCount: 0,
+        reason: "UNSUPPORTED_PROTOCOL_VERSION",
+      });
+
+      // Must NOT have sent notifications/initialized or tools/list to the unsupported-version app.
+      expect(
+        notifyLog.filter((n) => n.activityId === "act-bad-ver"),
+      ).toHaveLength(0);
+      expect(
+        requestLog.filter(
+          (r) => r.activityId === "act-bad-ver" && r.method === "tools/list",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
+
+  it("returns unavailable with reason for empty capabilities and allows explicit retry once capabilities appear (WI25)", async () => {
+    const { client, activities } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-empty-caps",
+          sessionId: "sess-ec-1",
+          appCid: "bafyapp-empty-caps",
+          lifecycle: "running",
+          app: {
+            capabilities: {},
+            toolPages: [],
+            resourcePages: [],
+          },
+        },
+      ],
+    });
+
+    const server = createL1McpServer({
+      client: client as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      // First discovery with capabilities: {} must NOT positive-cache ready 0/0.
+      const openFirst = parseToolJson(
+        await mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-empty-caps" },
+        }),
+      ) as {
+        bridge: {
+          status: string;
+          toolCount: number;
+          resourceCount: number;
+          reason?: string;
+        };
+      };
+      expect(openFirst.bridge).toEqual({
+        status: "unavailable",
+        toolCount: 0,
+        resourceCount: 0,
+        reason: "NO_BRIDGEABLE_CAPABILITIES",
+      });
+
+      // App subsequently registers a tool; explicit session_open retry must succeed.
+      const rec = activities.get("act-empty-caps")!;
+      rec.app.capabilities = { tools: {} };
+      rec.app.toolPages = [
+        { tools: [{ name: "late_tool", inputSchema: { type: "object" } }] },
+      ];
+
+      const openRetry = parseToolJson(
+        await mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-empty-caps" },
+        }),
+      ) as {
+        bridge: {
+          status: string;
+          toolCount: number;
+          resourceCount: number;
+          reason?: string;
+        };
+      };
+      expect(openRetry.bridge).toEqual({
+        status: "ready",
+        toolCount: 1,
+        resourceCount: 0,
+      });
+
+      const { tools } = await mcpClient.listTools();
+      expect(tools.some((t) => t.name.endsWith("_late_tool"))).toBe(true);
     } finally {
       await Promise.all([mcpClient.close(), server.close()]);
     }

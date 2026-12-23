@@ -6,8 +6,13 @@ import {
   type ActivityView,
 } from "@ipab/host-client";
 import {
+  CallToolResultSchema,
   ErrorCode,
+  InitializeResultSchema,
   McpError,
+  ReadResourceResultSchema,
+  ResourceSchema,
+  ToolSchema,
   type CallToolResult,
   type ReadResourceResult,
   type Resource,
@@ -62,8 +67,147 @@ interface BridgedGeneration {
   readonly resources: readonly Resource[];
   readonly exposedToRawTool: ReadonlyMap<string, string>;
   readonly rawToExposedTool: ReadonlyMap<string, string>;
+  readonly appVisibleRawToExposedTool: ReadonlyMap<string, string>;
   readonly exposedToRawResource: ReadonlyMap<string, string>;
   readonly rawToExposedResource: ReadonlyMap<string, string>;
+  readonly abortController: AbortController;
+}
+
+const MCP_UI_EXTENSION_CAPABILITY = {
+  extensions: {
+    "io.modelcontextprotocol/ui": {
+      mimeTypes: ["text/html;profile=mcp-app", "text/html"],
+    },
+  },
+} as const;
+
+function isValidUiResourceUri(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith("ui://") &&
+    value.length > "ui://".length
+  );
+}
+
+function extractToolMetaUiUris(rawTool: Tool): readonly string[] {
+  const rawMeta = rawTool._meta;
+  if (!rawMeta || typeof rawMeta !== "object") {
+    return [];
+  }
+  const uris: string[] = [];
+  const legacy = rawMeta["ui/resourceUri"];
+  if (isValidUiResourceUri(legacy)) {
+    uris.push(legacy);
+  }
+  const rawUi = rawMeta.ui;
+  if (rawUi && typeof rawUi === "object" && !Array.isArray(rawUi)) {
+    const modern = (rawUi as Record<string, unknown>).resourceUri;
+    if (isValidUiResourceUri(modern) && !uris.includes(modern)) {
+      uris.push(modern);
+    }
+  }
+  return uris;
+}
+
+function isAppVisibleTool(rawTool: Tool): boolean {
+  const rawMeta = rawTool._meta;
+  if (!rawMeta || typeof rawMeta !== "object") {
+    return true;
+  }
+  const rawUi = rawMeta.ui;
+  if (!rawUi || typeof rawUi !== "object" || Array.isArray(rawUi)) {
+    return true;
+  }
+  const visibility = (rawUi as Record<string, unknown>).visibility;
+  if (!Array.isArray(visibility)) {
+    return true;
+  }
+  return visibility.includes("app");
+}
+
+function isAlreadyInitializedError(error: {
+  readonly code: number;
+  readonly message: string;
+  readonly data?: unknown;
+}): boolean {
+  if (error.code === -32601) {
+    return false;
+  }
+  const pattern = /\balready\s+initialized\b/iu;
+  if (pattern.test(error.message)) {
+    return true;
+  }
+  if (typeof error.data === "string" && pattern.test(error.data)) {
+    return true;
+  }
+  if (
+    typeof error.data === "object" &&
+    error.data !== null &&
+    !Array.isArray(error.data)
+  ) {
+    const rec = error.data as Record<string, unknown>;
+    if (
+      rec.code === "ALREADY_INITIALIZED" ||
+      (typeof rec.message === "string" && pattern.test(rec.message))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  createAbortError: () => Error,
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    throw createAbortError();
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    promise.catch(() => {});
+  }
+}
+
+function linkAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { readonly signal: AbortSignal; readonly dispose: () => void } {
+  if (!secondary) {
+    return { signal: primary, dispose: () => {} };
+  }
+  const controller = new AbortController();
+  const abort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return { signal: controller.signal, dispose: () => {} };
+  }
+  primary.addEventListener("abort", abort, { once: true });
+  secondary.addEventListener("abort", abort, { once: true });
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      primary.removeEventListener("abort", abort);
+      secondary.removeEventListener("abort", abort);
+    },
+  };
 }
 
 function generationKey(activityId: string, sessionId: string): string {
@@ -204,7 +348,9 @@ export class McpAppBridgeRegistry {
     string,
     Promise<BridgeOpenSummary>
   >();
+  private readonly discoveryControllers = new Map<string, AbortController>();
   private readonly activityTeardownEpoch = new Map<string, number>();
+  private readonly activeSessionByActivity = new Map<string, string>();
 
   private exposedToolIndex = new Map<
     string,
@@ -306,6 +452,18 @@ export class McpAppBridgeRegistry {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    for (const controller of this.discoveryControllers.values()) {
+      controller.abort();
+    }
+    this.discoveryControllers.clear();
+    for (const gen of this.generations.values()) {
+      gen.abortController.abort();
+    }
+    this.generations.clear();
+    this.negativeCache.clear();
+    this.activeSessionByActivity.clear();
+    this.exposedToolIndex.clear();
+    this.exposedResourceIndex.clear();
   }
 
   listTools(): readonly Tool[] {
@@ -327,10 +485,18 @@ export class McpAppBridgeRegistry {
   teardownActivity(activityId: string): void {
     const nextEpoch = (this.activityTeardownEpoch.get(activityId) ?? 0) + 1;
     this.activityTeardownEpoch.set(activityId, nextEpoch);
+    this.activeSessionByActivity.delete(activityId);
     const prefix = `${activityId}::`;
-    let removed = false;
-    for (const key of [...this.generations.keys()]) {
+    for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (key.startsWith(prefix)) {
+        controller.abort();
+        this.discoveryControllers.delete(key);
+      }
+    }
+    let removed = false;
+    for (const [key, gen] of [...this.generations.entries()]) {
+      if (key.startsWith(prefix)) {
+        gen.abortController.abort();
         this.generations.delete(key);
         removed = true;
       }
@@ -346,7 +512,24 @@ export class McpAppBridgeRegistry {
   }
 
   private teardownGeneration(key: string): void {
-    const removed = this.generations.delete(key);
+    const discController = this.discoveryControllers.get(key);
+    if (discController) {
+      discController.abort();
+      this.discoveryControllers.delete(key);
+    }
+    const existing = this.generations.get(key);
+    let removed = false;
+    if (existing) {
+      existing.abortController.abort();
+      this.generations.delete(key);
+      if (
+        this.activeSessionByActivity.get(existing.activityId) ===
+        existing.sessionId
+      ) {
+        this.activeSessionByActivity.delete(existing.activityId);
+      }
+      removed = true;
+    }
     this.negativeCache.delete(key);
     if (removed) {
       this.rebuildIndexesAndNotify();
@@ -375,16 +558,24 @@ export class McpAppBridgeRegistry {
       };
     }
 
-    // Remove any previous generation for this activity before discovering the new one.
+    // Switch active generation for this activity and cancel/prune any prior generation.
     const targetKey = generationKey(activityId, sessionId);
+    this.activeSessionByActivity.set(activityId, sessionId);
     const prefix = `${activityId}::`;
-    for (const key of [...this.generations.keys()]) {
+    for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (key.startsWith(prefix) && key !== targetKey) {
+        controller.abort();
+        this.discoveryControllers.delete(key);
+      }
+    }
+    for (const [key, gen] of [...this.generations.entries()]) {
+      if (key.startsWith(prefix) && key !== targetKey) {
+        gen.abortController.abort();
         this.generations.delete(key);
       }
     }
     for (const key of [...this.negativeCache.keys()]) {
-      if (key.startsWith(prefix) && key !== targetKey) {
+      if (key.startsWith(prefix)) {
         this.negativeCache.delete(key);
       }
     }
@@ -394,6 +585,7 @@ export class McpAppBridgeRegistry {
       activityId,
       sessionId,
       epochBefore,
+      { forceRetry: true },
     );
     this.rebuildIndexesAndNotify();
     return summary;
@@ -409,9 +601,10 @@ export class McpAppBridgeRegistry {
       return;
     }
 
-    // Snapshot teardown epochs before issuing activityList so a concurrent
-    // suspend/kill cannot be resurrected by a stale list response.
+    // Snapshot teardown epochs and active sessions before issuing activityList so a
+    // concurrent suspend/kill or newer session_open cannot be overwritten by a stale list.
     const epochsBefore = new Map(this.activityTeardownEpoch);
+    const activeSessionBefore = new Map(this.activeSessionByActivity);
     let listed: { activities: ActivityView[] };
     try {
       listed = await this.client.activityList();
@@ -433,17 +626,51 @@ export class McpAppBridgeRegistry {
       ) {
         continue;
       }
-      const key = generationKey(actId, view.activeRun.sessionId);
+      const currentActive = this.activeSessionByActivity.get(actId);
+      const prevActive = activeSessionBefore.get(actId);
+      if (currentActive !== prevActive && currentActive !== undefined) {
+        // A newer explicit open updated this activity while activityList was in flight.
+        continue;
+      }
+      const sessId = view.activeRun.sessionId;
+      this.activeSessionByActivity.set(actId, sessId);
+      const key = generationKey(actId, sessId);
       liveEligible.set(key, {
         activityId: actId,
-        sessionId: view.activeRun.sessionId,
+        sessionId: sessId,
       });
     }
 
-    // Prune generations that are no longer running.
-    for (const key of [...this.generations.keys()]) {
+    // Prune generations and in-flight discoveries that are no longer running.
+    for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (!liveEligible.has(key)) {
+        const sep = key.indexOf("::");
+        const actId = sep >= 0 ? key.slice(0, sep) : "";
+        const sessId = sep >= 0 ? key.slice(sep + 2) : "";
+        if (this.activeSessionByActivity.get(actId) === sessId) {
+          this.activeSessionByActivity.delete(actId);
+        }
+        if (
+          this.activeSessionByActivity.get(actId) === undefined ||
+          this.activeSessionByActivity.get(actId) !== sessId
+        ) {
+          controller.abort();
+          this.discoveryControllers.delete(key);
+        }
+      }
+    }
+    for (const [key, gen] of [...this.generations.entries()]) {
+      if (!liveEligible.has(key)) {
+        const currentActive = this.activeSessionByActivity.get(gen.activityId);
+        const prevActive = activeSessionBefore.get(gen.activityId);
+        if (currentActive !== prevActive && currentActive === gen.sessionId) {
+          continue;
+        }
+        gen.abortController.abort();
         this.generations.delete(key);
+        if (currentActive === gen.sessionId) {
+          this.activeSessionByActivity.delete(gen.activityId);
+        }
       }
     }
     for (const key of [...this.negativeCache.keys()]) {
@@ -487,6 +714,7 @@ export class McpAppBridgeRegistry {
     activityId: string,
     sessionId: string,
     epochAtStart: number,
+    options?: { readonly forceRetry?: boolean },
   ): Promise<BridgeOpenSummary> {
     const key = generationKey(activityId, sessionId);
     const existing = this.generations.get(key);
@@ -497,21 +725,33 @@ export class McpAppBridgeRegistry {
         resourceCount: existing.resources.length,
       });
     }
-    const cachedReason = this.negativeCache.get(key);
-    if (cachedReason !== undefined) {
-      return Promise.resolve({
-        status: "unavailable",
-        toolCount: 0,
-        resourceCount: 0,
-        reason: cachedReason,
-      });
+    if (!options?.forceRetry) {
+      const cachedReason = this.negativeCache.get(key);
+      if (cachedReason !== undefined) {
+        return Promise.resolve({
+          status: "unavailable",
+          toolCount: 0,
+          resourceCount: 0,
+          reason: cachedReason,
+        });
+      }
+    } else {
+      this.negativeCache.delete(key);
     }
     const inFlight = this.inFlightDiscoveries.get(key);
     if (inFlight) {
       return inFlight;
     }
 
-    const run = this.performDiscovery(activityId, sessionId, epochAtStart)
+    const controller = new AbortController();
+    this.discoveryControllers.set(key, controller);
+
+    const run = this.performDiscovery(
+      activityId,
+      sessionId,
+      epochAtStart,
+      controller,
+    )
       .catch((err): BridgeOpenSummary => {
         const reason =
           err instanceof McpBridgeError
@@ -519,10 +759,12 @@ export class McpAppBridgeRegistry {
             : isSessionUnavailableError(err)
               ? "SESSION_UNAVAILABLE"
               : "NOT_MCP_APP";
-        if (
+        const stillCurrent =
           !this.closed &&
-          (this.activityTeardownEpoch.get(activityId) ?? 0) === epochAtStart
-        ) {
+          !controller.signal.aborted &&
+          (this.activityTeardownEpoch.get(activityId) ?? 0) === epochAtStart &&
+          this.activeSessionByActivity.get(activityId) === sessionId;
+        if (stillCurrent && reason !== "SESSION_UNAVAILABLE") {
           this.negativeCache.set(key, reason);
         }
         return {
@@ -534,6 +776,9 @@ export class McpAppBridgeRegistry {
       })
       .finally(() => {
         this.inFlightDiscoveries.delete(key);
+        if (this.discoveryControllers.get(key) === controller) {
+          this.discoveryControllers.delete(key);
+        }
       });
 
     this.inFlightDiscoveries.set(key, run);
@@ -544,7 +789,20 @@ export class McpAppBridgeRegistry {
     activityId: string,
     sessionId: string,
     epochAtStart: number,
+    controller: AbortController,
   ): Promise<BridgeOpenSummary> {
+    const isCurrentGeneration = (): boolean =>
+      !this.closed &&
+      !controller.signal.aborted &&
+      (this.activityTeardownEpoch.get(activityId) ?? 0) === epochAtStart &&
+      this.activeSessionByActivity.get(activityId) === sessionId;
+
+    const abortError = (): McpBridgeError =>
+      new McpBridgeError(
+        "SESSION_UNAVAILABLE",
+        `Discovery for activity "${activityId}" was cancelled because the session changed or stopped.`,
+      );
+
     const deadlineMs = Date.now() + this.discoveryTimeoutMs;
     const remainingMs = (): number => {
       const rem = deadlineMs - Date.now();
@@ -562,88 +820,157 @@ export class McpAppBridgeRegistry {
       params?: Record<string, unknown>,
     ): Promise<{
       result?: unknown;
-      error?: { code: number; message: string };
+      error?: { code: number; message: string; data?: unknown };
     }> => {
+      if (!isCurrentGeneration()) {
+        throw abortError();
+      }
+      const rpcId = this.nextRpcId();
       const payload = encodeJsonRpcToPayload({
         jsonrpc: "2.0",
-        id: this.nextRpcId(),
+        id: rpcId,
         method,
         ...(params !== undefined ? { params } : {}),
       });
-      const responsePayload = await this.client.activityRequest({
-        activityId,
-        expectedSessionId: sessionId,
-        payload,
-        timeoutMilliseconds: remainingMs(),
-      });
-      const rpc = decodePayloadToJsonRpc(responsePayload);
+      const responsePayload = await raceWithAbort(
+        this.client.activityRequest(
+          {
+            activityId,
+            expectedSessionId: sessionId,
+            payload,
+            timeoutMilliseconds: remainingMs(),
+          },
+          { signal: controller.signal },
+        ),
+        controller.signal,
+        abortError,
+      );
+      if (!isCurrentGeneration()) {
+        throw abortError();
+      }
+      const rpc = decodePayloadToJsonRpc(responsePayload, rpcId);
       return {
         ...(rpc.result !== undefined ? { result: rpc.result } : {}),
         ...(rpc.error !== undefined ? { error: rpc.error } : {}),
       };
     };
 
-    // 1. initialize
+    // 1. initialize (or read-only verification if explicitly already initialized)
     const initResp = await sendRpc("initialize", {
       protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
+      capabilities: MCP_UI_EXTENSION_CAPABILITY,
       clientInfo: { name: "ipab-mcp-bridge", version: "0.1.0" },
     });
-    if (
-      initResp.error ||
-      typeof initResp.result !== "object" ||
-      initResp.result === null
-    ) {
-      throw new McpBridgeError(
-        "NOT_MCP_APP",
-        initResp.error?.message ??
-          "Downstream initialize did not return a valid MCP result.",
+
+    let rawTools: Tool[] = [];
+    let allRawResources: Resource[] = [];
+
+    if (initResp.error) {
+      if (!isAlreadyInitializedError(initResp.error)) {
+        throw new McpBridgeError(
+          "NOT_MCP_APP",
+          initResp.error.message ||
+            "Downstream initialize returned an RPC error.",
+        );
+      }
+      // Read-only verification against an already-initialized MCP App session.
+      const toolsRes = await this.fetchPaginatedList<Tool>(
+        sendRpc,
+        "tools/list",
+        "tools",
+        (item) => {
+          const parsed = ToolSchema.safeParse(item);
+          return parsed.success
+            ? { key: parsed.data.name, value: parsed.data }
+            : null;
+        },
       );
+      const resourcesRes = await this.fetchPaginatedList<Resource>(
+        sendRpc,
+        "resources/list",
+        "resources",
+        (item) => {
+          const parsed = ResourceSchema.safeParse(item);
+          return parsed.success
+            ? { key: parsed.data.uri, value: parsed.data }
+            : null;
+        },
+      );
+      if (!toolsRes.supported && !resourcesRes.supported) {
+        throw new McpBridgeError(
+          "NOT_MCP_APP",
+          "Downstream app reported already initialized but exposed neither tools/list nor resources/list.",
+        );
+      }
+      rawTools = toolsRes.items;
+      allRawResources = resourcesRes.items;
+    } else {
+      const parsedInit = InitializeResultSchema.safeParse(initResp.result);
+      if (!parsedInit.success) {
+        throw new McpBridgeError(
+          "NOT_MCP_APP",
+          "Downstream initialize did not return a valid MCP InitializeResult.",
+        );
+      }
+      const negotiatedCaps = parsedInit.data.capabilities;
+      const hasToolsCap = negotiatedCaps.tools !== undefined;
+      const hasResourcesCap = negotiatedCaps.resources !== undefined;
+
+      // 2. notifications/initialized
+      await raceWithAbort(
+        this.client.activityNotify(
+          {
+            activityId,
+            expectedSessionId: sessionId,
+            payload: encodeJsonRpcToPayload({
+              jsonrpc: "2.0",
+              method: "notifications/initialized",
+            }),
+          },
+          { signal: controller.signal },
+        ),
+        controller.signal,
+        abortError,
+      );
+
+      // 3. Capability-driven paginated tools/list
+      if (hasToolsCap) {
+        const toolsRes = await this.fetchPaginatedList<Tool>(
+          sendRpc,
+          "tools/list",
+          "tools",
+          (item) => {
+            const parsed = ToolSchema.safeParse(item);
+            return parsed.success
+              ? { key: parsed.data.name, value: parsed.data }
+              : null;
+          },
+        );
+        rawTools = toolsRes.items;
+      }
+
+      // 4. Capability-driven paginated resources/list
+      if (hasResourcesCap) {
+        const resourcesRes = await this.fetchPaginatedList<Resource>(
+          sendRpc,
+          "resources/list",
+          "resources",
+          (item) => {
+            const parsed = ResourceSchema.safeParse(item);
+            return parsed.success
+              ? { key: parsed.data.uri, value: parsed.data }
+              : null;
+          },
+        );
+        allRawResources = resourcesRes.items;
+      }
     }
 
-    // 2. notifications/initialized
-    await this.client.activityNotify({
-      activityId,
-      expectedSessionId: sessionId,
-      payload: encodeJsonRpcToPayload({
-        jsonrpc: "2.0",
-        method: "notifications/initialized",
-      }),
-    });
-
-    // 3. Paginated tools/list
-    const rawTools = await this.fetchPaginatedList<Tool>(
-      sendRpc,
-      "tools/list",
-      "tools",
-      (item) =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as { name?: unknown }).name === "string"
-          ? (item as { name: string }).name
-          : null,
-    );
-
-    // 4. Paginated resources/list (filter to ui:// resources)
-    const allRawResources = await this.fetchPaginatedList<Resource>(
-      sendRpc,
-      "resources/list",
-      "resources",
-      (item) =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as { uri?: unknown }).uri === "string"
-          ? (item as { uri: string }).uri
-          : null,
-    );
     const rawUiResources = allRawResources.filter((r) =>
-      r.uri.startsWith("ui://"),
+      isValidUiResourceUri(r.uri),
     );
 
-    if (
-      this.closed ||
-      (this.activityTeardownEpoch.get(activityId) ?? 0) !== epochAtStart
-    ) {
+    if (!isCurrentGeneration()) {
       return {
         status: "unavailable",
         toolCount: 0,
@@ -656,10 +983,11 @@ export class McpAppBridgeRegistry {
     const rawToExposedResource = new Map<string, string>();
     const exposedToRawResource = new Map<string, string>();
     const exposedResources: Resource[] = [];
+    let resourceSeq = 0;
 
-    for (let i = 0; i < rawUiResources.length; i += 1) {
-      const rawRes = rawUiResources[i]!;
-      const exposedUri = buildExposedResourceUri(token, i);
+    for (const rawRes of rawUiResources) {
+      const exposedUri = buildExposedResourceUri(token, resourceSeq);
+      resourceSeq += 1;
       rawToExposedResource.set(rawRes.uri, exposedUri);
       exposedToRawResource.set(exposedUri, rawRes.uri);
       exposedResources.push({
@@ -668,8 +996,22 @@ export class McpAppBridgeRegistry {
       });
     }
 
+    // Also map valid ui:// URIs referenced only by tool _meta so they are rewritten
+    // and readable via resources/read in the same generation.
+    for (const rawTool of rawTools) {
+      for (const metaUri of extractToolMetaUiUris(rawTool)) {
+        if (!rawToExposedResource.has(metaUri)) {
+          const exposedUri = buildExposedResourceUri(token, resourceSeq);
+          resourceSeq += 1;
+          rawToExposedResource.set(metaUri, exposedUri);
+          exposedToRawResource.set(exposedUri, metaUri);
+        }
+      }
+    }
+
     const rawToExposedTool = new Map<string, string>();
     const exposedToRawTool = new Map<string, string>();
+    const appVisibleRawToExposedTool = new Map<string, string>();
     const exposedTools: Tool[] = [];
 
     for (let i = 0; i < rawTools.length; i += 1) {
@@ -677,11 +1019,23 @@ export class McpAppBridgeRegistry {
       const exposedName = buildExposedToolName(token, i, rawTool.name);
       rawToExposedTool.set(rawTool.name, exposedName);
       exposedToRawTool.set(exposedName, rawTool.name);
+      if (isAppVisibleTool(rawTool)) {
+        appVisibleRawToExposedTool.set(rawTool.name, exposedName);
+      }
       const rewritten = rewriteToolMeta(rawTool, rawToExposedResource);
       exposedTools.push({
         ...rewritten,
         name: exposedName,
       });
+    }
+
+    if (!isCurrentGeneration()) {
+      return {
+        status: "unavailable",
+        toolCount: 0,
+        resourceCount: 0,
+        reason: "SESSION_UNAVAILABLE",
+      };
     }
 
     const key = generationKey(activityId, sessionId);
@@ -694,8 +1048,10 @@ export class McpAppBridgeRegistry {
       resources: exposedResources,
       exposedToRawTool,
       rawToExposedTool,
+      appVisibleRawToExposedTool,
       exposedToRawResource,
       rawToExposedResource,
+      abortController: new AbortController(),
     });
     this.negativeCache.delete(key);
 
@@ -712,12 +1068,14 @@ export class McpAppBridgeRegistry {
       params?: Record<string, unknown>,
     ) => Promise<{
       result?: unknown;
-      error?: { code: number; message: string };
+      error?: { code: number; message: string; data?: unknown };
     }>,
     method: string,
     arrayField: string,
-    extractKey: (item: unknown) => string | null,
-  ): Promise<T[]> {
+    parseItem: (
+      item: unknown,
+    ) => { readonly key: string; readonly value: T } | null,
+  ): Promise<{ readonly items: T[]; readonly supported: boolean }> {
     const items: T[] = [];
     const seenKeys = new Set<string>();
     const seenCursors = new Set<string>();
@@ -731,7 +1089,7 @@ export class McpAppBridgeRegistry {
       if (resp.error) {
         // Method not found (-32601) means the app simply does not expose this capability.
         if (resp.error.code === -32601 && page === 0) {
-          return [];
+          return { items: [], supported: false };
         }
         throw new McpBridgeError(
           "DOWNSTREAM_RPC_ERROR",
@@ -739,7 +1097,11 @@ export class McpAppBridgeRegistry {
           resp.error.code,
         );
       }
-      if (typeof resp.result !== "object" || resp.result === null) {
+      if (
+        typeof resp.result !== "object" ||
+        resp.result === null ||
+        Array.isArray(resp.result)
+      ) {
         throw new McpBridgeError(
           "DOWNSTREAM_PROTOCOL_ERROR",
           `Downstream ${method} returned a non-object result.`,
@@ -754,21 +1116,21 @@ export class McpAppBridgeRegistry {
         );
       }
       for (const entry of pageItems) {
-        const entryKey = extractKey(entry);
-        if (!entryKey) {
+        const parsed = parseItem(entry);
+        if (!parsed) {
           throw new McpBridgeError(
             "DOWNSTREAM_PROTOCOL_ERROR",
             `Downstream ${method} returned an invalid item.`,
           );
         }
-        if (seenKeys.has(entryKey)) {
+        if (seenKeys.has(parsed.key)) {
           throw new McpBridgeError(
             "DOWNSTREAM_PROTOCOL_ERROR",
-            `Downstream ${method} returned duplicate entry "${entryKey}".`,
+            `Downstream ${method} returned duplicate entry "${parsed.key}".`,
           );
         }
-        seenKeys.add(entryKey);
-        items.push(entry as T);
+        seenKeys.add(parsed.key);
+        items.push(parsed.value);
       }
 
       const nextCursor = record.nextCursor;
@@ -777,7 +1139,7 @@ export class McpAppBridgeRegistry {
         nextCursor === null ||
         nextCursor === ""
       ) {
-        return items;
+        return { items, supported: true };
       }
       if (typeof nextCursor !== "string") {
         throw new McpBridgeError(
@@ -819,15 +1181,16 @@ export class McpAppBridgeRegistry {
       for (const [exposedName, rawToolName] of gen.exposedToRawTool) {
         nextToolIndex.set(exposedName, { generation: gen, rawToolName });
       }
+      const listedMimeByUri = new Map<string, string | undefined>();
       for (const res of gen.resources) {
-        const rawResourceUri = gen.exposedToRawResource.get(res.uri);
-        if (rawResourceUri !== undefined) {
-          nextResourceIndex.set(res.uri, {
-            generation: gen,
-            rawResourceUri,
-            mimeType: res.mimeType,
-          });
-        }
+        listedMimeByUri.set(res.uri, res.mimeType);
+      }
+      for (const [exposedUri, rawResourceUri] of gen.exposedToRawResource) {
+        nextResourceIndex.set(exposedUri, {
+          generation: gen,
+          rawResourceUri,
+          mimeType: listedMimeByUri.get(exposedUri),
+        });
       }
     }
 
@@ -850,12 +1213,23 @@ export class McpAppBridgeRegistry {
     }
   }
 
+  private isGenerationLive(generation: BridgedGeneration): boolean {
+    return (
+      !this.closed &&
+      !generation.abortController.signal.aborted &&
+      this.generations.get(generation.key) === generation &&
+      this.activeSessionByActivity.get(generation.activityId) ===
+        generation.sessionId
+    );
+  }
+
   async callBridgedTool(
     exposedName: string,
     args: Record<string, unknown> | undefined,
+    callerSignal?: AbortSignal,
   ): Promise<CallToolResult> {
     const target = this.exposedToolIndex.get(exposedName);
-    if (!target) {
+    if (!target || !this.isGenerationLive(target.generation)) {
       return makeToolError(
         "SESSION_UNAVAILABLE",
         `Bridged tool "${exposedName}" is no longer available (session ended or unknown).`,
@@ -863,11 +1237,12 @@ export class McpAppBridgeRegistry {
     }
 
     const { generation, rawToolName } = target;
+    const rpcId = this.nextRpcId();
     let payload;
     try {
       payload = encodeJsonRpcToPayload({
         jsonrpc: "2.0",
-        id: this.nextRpcId(),
+        id: rpcId,
         method: "tools/call",
         params: {
           name: rawToolName,
@@ -881,14 +1256,35 @@ export class McpAppBridgeRegistry {
       return makeToolError("BRIDGE_ENCODE_ERROR", sanitizeErrorMessage(err));
     }
 
+    const linked = linkAbortSignals(
+      generation.abortController.signal,
+      callerSignal,
+    );
     try {
-      const responsePayload = await this.client.activityRequest({
-        activityId: generation.activityId,
-        expectedSessionId: generation.sessionId,
-        payload,
-        timeoutMilliseconds: this.requestTimeoutMs,
-      });
-      const rpc = decodePayloadToJsonRpc(responsePayload);
+      const responsePayload = await raceWithAbort(
+        this.client.activityRequest(
+          {
+            activityId: generation.activityId,
+            expectedSessionId: generation.sessionId,
+            payload,
+            timeoutMilliseconds: this.requestTimeoutMs,
+          },
+          { signal: linked.signal },
+        ),
+        linked.signal,
+        () =>
+          new McpBridgeError(
+            "SESSION_UNAVAILABLE",
+            `App session for "${exposedName}" ended or request was cancelled.`,
+          ),
+      );
+      if (!this.isGenerationLive(generation) || linked.signal.aborted) {
+        return makeToolError(
+          "SESSION_UNAVAILABLE",
+          `App session for "${exposedName}" is no longer running.`,
+        );
+      }
+      const rpc = decodePayloadToJsonRpc(responsePayload, rpcId);
       if (rpc.error) {
         return makeToolError(
           "DOWNSTREAM_RPC_ERROR",
@@ -898,14 +1294,22 @@ export class McpAppBridgeRegistry {
       if (
         typeof rpc.result !== "object" ||
         rpc.result === null ||
-        Array.isArray(rpc.result)
+        Array.isArray(rpc.result) ||
+        !Array.isArray((rpc.result as { content?: unknown }).content)
       ) {
         return makeToolError(
           "DOWNSTREAM_PROTOCOL_ERROR",
-          "Downstream tools/call returned an invalid result object.",
+          "Downstream tools/call returned a result missing a valid content array.",
         );
       }
-      return rpc.result as CallToolResult;
+      const parsedResult = CallToolResultSchema.safeParse(rpc.result);
+      if (!parsedResult.success) {
+        return makeToolError(
+          "DOWNSTREAM_PROTOCOL_ERROR",
+          "Downstream tools/call returned a result that does not match MCP CallToolResult schema.",
+        );
+      }
+      return parsedResult.data;
     } catch (err) {
       if (isSessionUnavailableError(err)) {
         this.teardownGeneration(generation.key);
@@ -918,12 +1322,17 @@ export class McpAppBridgeRegistry {
         return makeToolError(err.code, err.message);
       }
       return makeToolError("BRIDGE_CALL_FAILED", sanitizeErrorMessage(err));
+    } finally {
+      linked.dispose();
     }
   }
 
-  async readBridgedResource(exposedUri: string): Promise<ReadResourceResult> {
+  async readBridgedResource(
+    exposedUri: string,
+    callerSignal?: AbortSignal,
+  ): Promise<ReadResourceResult> {
     const target = this.exposedResourceIndex.get(exposedUri);
-    if (!target) {
+    if (!target || !this.isGenerationLive(target.generation)) {
       throw new McpError(
         -32002,
         `SESSION_UNAVAILABLE: Bridged resource "${exposedUri}" is no longer available.`,
@@ -931,11 +1340,12 @@ export class McpAppBridgeRegistry {
     }
 
     const { generation, rawResourceUri, mimeType } = target;
+    const rpcId = this.nextRpcId();
     let payload;
     try {
       payload = encodeJsonRpcToPayload({
         jsonrpc: "2.0",
-        id: this.nextRpcId(),
+        id: rpcId,
         method: "resources/read",
         params: { uri: rawResourceUri },
       });
@@ -948,14 +1358,35 @@ export class McpAppBridgeRegistry {
       );
     }
 
+    const linked = linkAbortSignals(
+      generation.abortController.signal,
+      callerSignal,
+    );
     try {
-      const responsePayload = await this.client.activityRequest({
-        activityId: generation.activityId,
-        expectedSessionId: generation.sessionId,
-        payload,
-        timeoutMilliseconds: this.requestTimeoutMs,
-      });
-      const rpc = decodePayloadToJsonRpc(responsePayload);
+      const responsePayload = await raceWithAbort(
+        this.client.activityRequest(
+          {
+            activityId: generation.activityId,
+            expectedSessionId: generation.sessionId,
+            payload,
+            timeoutMilliseconds: this.requestTimeoutMs,
+          },
+          { signal: linked.signal },
+        ),
+        linked.signal,
+        () =>
+          new McpError(
+            -32002,
+            `SESSION_UNAVAILABLE: App session for "${exposedUri}" ended or request was cancelled.`,
+          ),
+      );
+      if (!this.isGenerationLive(generation) || linked.signal.aborted) {
+        throw new McpError(
+          -32002,
+          `SESSION_UNAVAILABLE: App session for "${exposedUri}" is no longer running.`,
+        );
+      }
+      const rpc = decodePayloadToJsonRpc(responsePayload, rpcId);
       if (rpc.error) {
         throw new McpError(
           rpc.error.code === -32002 ? -32002 : ErrorCode.InternalError,
@@ -963,18 +1394,15 @@ export class McpAppBridgeRegistry {
             "Downstream resources/read returned an RPC error.",
         );
       }
-      if (
-        typeof rpc.result !== "object" ||
-        rpc.result === null ||
-        !Array.isArray((rpc.result as { contents?: unknown }).contents)
-      ) {
+      const parsedResult = ReadResourceResultSchema.safeParse(rpc.result);
+      if (!parsedResult.success) {
         throw new McpError(
           ErrorCode.InternalError,
-          "Downstream resources/read returned an invalid contents array.",
+          "DOWNSTREAM_PROTOCOL_ERROR: Downstream resources/read returned a result that does not match MCP ReadResourceResult schema.",
         );
       }
 
-      const rawResult = rpc.result as ReadResourceResult;
+      const rawResult = parsedResult.data;
       const rewrittenContents = rawResult.contents.map((item) => {
         const effectiveMime = item.mimeType ?? mimeType;
         const rewrittenUri =
@@ -989,7 +1417,7 @@ export class McpAppBridgeRegistry {
             uri: rewrittenUri,
             text: wrapHtmlWithUiRelay({
               originalHtml: item.text,
-              rawToExposedTool: generation.rawToExposedTool,
+              rawToExposedTool: generation.appVisibleRawToExposedTool,
               rawToExposedResource: generation.rawToExposedResource,
             }),
           };
@@ -1022,6 +1450,8 @@ export class McpAppBridgeRegistry {
         );
       }
       throw new McpError(ErrorCode.InternalError, sanitizeErrorMessage(err));
+    } finally {
+      linked.dispose();
     }
   }
 }

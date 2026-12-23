@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import vm from "node:vm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
@@ -31,7 +32,21 @@ function parseToolJson(result: unknown): unknown {
 }
 
 interface FakeAppBehavior {
-  readonly initializeError?: boolean;
+  initializeError?: boolean;
+  readonly initializeErrorCode?: number;
+  readonly initializeErrorMessage?: string;
+  readonly capabilities?: Record<string, unknown>;
+  readonly onRawRequest?: (
+    msg: {
+      id: string | number;
+      method: string;
+      params?: Record<string, unknown>;
+    },
+    opts?: { signal?: AbortSignal },
+  ) =>
+    | Promise<Record<string, unknown> | undefined>
+    | Record<string, unknown>
+    | undefined;
   readonly toolPages?: readonly {
     readonly tools: readonly Record<string, unknown>[];
     readonly nextCursor?: string;
@@ -201,146 +216,163 @@ function createBridgeMockClient(options?: {
         activity: { activityId, lifecycle: "stopped" },
       });
     }),
-    activityRequest: vi
-      .fn()
-      .mockImplementation(
-        (input: {
+    activityRequest: vi.fn().mockImplementation(
+      async (
+        input: {
           activityId: string;
           payload: { data: string };
           expectedSessionId?: string;
-        }) => {
-          const rec = activities.get(input.activityId);
-          if (!rec || rec.lifecycle !== "running" || !rec.sessionId) {
-            const err = new Error("Session is not running");
-            Object.assign(err, {
-              code: "SESSION_NOT_RUNNING",
-              httpStatus: 409,
-            });
-            return Promise.reject(err);
-          }
-          if (
-            input.expectedSessionId !== undefined &&
-            rec.sessionId !== input.expectedSessionId
-          ) {
-            const err = new Error("Session generation mismatch");
-            Object.assign(err, {
-              code: "SESSION_NOT_RUNNING",
-              httpStatus: 409,
-            });
-            return Promise.reject(err);
-          }
-
-          const msg = JSON.parse(
-            Buffer.from(input.payload.data, "base64url").toString("utf8"),
-          ) as {
-            id: string | number;
-            method: string;
-            params?: Record<string, unknown>;
-          };
-          requestLog.push({
-            activityId: input.activityId,
-            expectedSessionId: input.expectedSessionId,
-            method: msg.method,
-            params: msg.params,
+        },
+        opts?: { signal?: AbortSignal },
+      ) => {
+        const rec = activities.get(input.activityId);
+        if (!rec || rec.lifecycle !== "running" || !rec.sessionId) {
+          const err = new Error("Session is not running");
+          Object.assign(err, {
+            code: "SESSION_NOT_RUNNING",
+            httpStatus: 409,
           });
+          throw err;
+        }
+        if (
+          input.expectedSessionId !== undefined &&
+          rec.sessionId !== input.expectedSessionId
+        ) {
+          const err = new Error("Session generation mismatch");
+          Object.assign(err, {
+            code: "SESSION_NOT_RUNNING",
+            httpStatus: 409,
+          });
+          throw err;
+        }
 
-          let responseObj: Record<string, unknown>;
-          if (msg.method === "initialize") {
-            if (rec.app.initializeError) {
-              responseObj = {
-                jsonrpc: "2.0",
-                id: msg.id,
-                error: { code: -32601, message: "Method not found" },
-              };
-            } else {
-              responseObj = {
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  protocolVersion: "2025-03-26",
-                  capabilities: { tools: {}, resources: {} },
-                  serverInfo: { name: "fake-app", version: "1.0.0" },
-                },
-              };
-            }
-          } else if (msg.method === "tools/list") {
-            const pages = rec.app.toolPages ?? [{ tools: [] }];
-            const cursor = msg.params?.cursor as string | undefined;
-            const idx = cursor ? Number(cursor) : 0;
-            const page = pages[idx] ?? { tools: [] };
+        const msg = JSON.parse(
+          Buffer.from(input.payload.data, "base64url").toString("utf8"),
+        ) as {
+          id: string | number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        requestLog.push({
+          activityId: input.activityId,
+          expectedSessionId: input.expectedSessionId,
+          method: msg.method,
+          params: msg.params,
+        });
+
+        if (rec.app.onRawRequest) {
+          const custom = await rec.app.onRawRequest(msg, opts);
+          if (custom !== undefined) {
+            return {
+              data: Buffer.from(JSON.stringify(custom), "utf8").toString(
+                "base64url",
+              ),
+            };
+          }
+        }
+
+        let responseObj: Record<string, unknown>;
+        if (msg.method === "initialize") {
+          if (rec.app.initializeError) {
             responseObj = {
               jsonrpc: "2.0",
               id: msg.id,
-              result: {
-                tools: page.tools,
-                ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+              error: {
+                code: rec.app.initializeErrorCode ?? -32601,
+                message: rec.app.initializeErrorMessage ?? "Method not found",
               },
             };
-          } else if (msg.method === "resources/list") {
-            const pages = rec.app.resourcePages ?? [{ resources: [] }];
-            const cursor = msg.params?.cursor as string | undefined;
-            const idx = cursor ? Number(cursor) : 0;
-            const page = pages[idx] ?? { resources: [] };
-            responseObj = {
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: {
-                resources: page.resources,
-                ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-              },
-            };
-          } else if (msg.method === "tools/call") {
-            const toolName =
-              typeof msg.params?.name === "string" ? msg.params.name : "";
-            const toolArgs = (msg.params?.arguments ?? {}) as Record<
-              string,
-              unknown
-            >;
-            const result = rec.app.onToolCall
-              ? rec.app.onToolCall(toolName, toolArgs)
-              : {
-                  content: [
-                    {
-                      type: "text",
-                      text: JSON.stringify({
-                        from: rec.activityId,
-                        tool: toolName,
-                        args: toolArgs,
-                      }),
-                    },
-                  ],
-                };
-            responseObj = { jsonrpc: "2.0", id: msg.id, result };
-          } else if (msg.method === "resources/read") {
-            const uri =
-              typeof msg.params?.uri === "string" ? msg.params.uri : "";
-            const result = rec.app.onResourceRead
-              ? rec.app.onResourceRead(uri)
-              : {
-                  contents: [
-                    {
-                      uri,
-                      mimeType: "text/html;profile=mcp-app",
-                      text: `<html><body><h1>${rec.activityId}</h1></body></html>`,
-                    },
-                  ],
-                };
-            responseObj = { jsonrpc: "2.0", id: msg.id, result };
           } else {
             responseObj = {
               jsonrpc: "2.0",
               id: msg.id,
-              error: { code: -32601, message: `Unknown method ${msg.method}` },
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: rec.app.capabilities ?? {
+                  tools: {},
+                  resources: {},
+                },
+                serverInfo: { name: "fake-app", version: "1.0.0" },
+              },
             };
           }
+        } else if (msg.method === "tools/list") {
+          const pages = rec.app.toolPages ?? [{ tools: [] }];
+          const cursor = msg.params?.cursor as string | undefined;
+          const idx = cursor ? Number(cursor) : 0;
+          const page = pages[idx] ?? { tools: [] };
+          responseObj = {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              tools: page.tools,
+              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+            },
+          };
+        } else if (msg.method === "resources/list") {
+          const pages = rec.app.resourcePages ?? [{ resources: [] }];
+          const cursor = msg.params?.cursor as string | undefined;
+          const idx = cursor ? Number(cursor) : 0;
+          const page = pages[idx] ?? { resources: [] };
+          responseObj = {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              resources: page.resources,
+              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+            },
+          };
+        } else if (msg.method === "tools/call") {
+          const toolName =
+            typeof msg.params?.name === "string" ? msg.params.name : "";
+          const toolArgs = (msg.params?.arguments ?? {}) as Record<
+            string,
+            unknown
+          >;
+          const result = rec.app.onToolCall
+            ? rec.app.onToolCall(toolName, toolArgs)
+            : {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      from: rec.activityId,
+                      tool: toolName,
+                      args: toolArgs,
+                    }),
+                  },
+                ],
+              };
+          responseObj = { jsonrpc: "2.0", id: msg.id, result };
+        } else if (msg.method === "resources/read") {
+          const uri = typeof msg.params?.uri === "string" ? msg.params.uri : "";
+          const result = rec.app.onResourceRead
+            ? rec.app.onResourceRead(uri)
+            : {
+                contents: [
+                  {
+                    uri,
+                    mimeType: "text/html;profile=mcp-app",
+                    text: `<html><body><h1>${rec.activityId}</h1></body></html>`,
+                  },
+                ],
+              };
+          responseObj = { jsonrpc: "2.0", id: msg.id, result };
+        } else {
+          responseObj = {
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32601, message: `Unknown method ${msg.method}` },
+          };
+        }
 
-          return Promise.resolve({
-            data: Buffer.from(JSON.stringify(responseObj), "utf8").toString(
-              "base64url",
-            ),
-          });
-        },
-      ),
+        return Promise.resolve({
+          data: Buffer.from(JSON.stringify(responseObj), "utf8").toString(
+            "base64url",
+          ),
+        });
+      },
+    ),
     activityNotify: vi
       .fn()
       .mockImplementation(
@@ -936,5 +968,603 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       await Promise.all([mcpClient.close(), server.close()]);
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("recovers already-initialized apps via read-only discovery and allows explicit session_open retry on the same generation", async () => {
+    const { client, activities, requestLog, notifyLog } =
+      createBridgeMockClient({
+        initialActivities: [
+          {
+            activityId: "act-already-init",
+            sessionId: "sess-ai-1",
+            appCid: "bafyapp-already-init",
+            lifecycle: "running",
+            app: {
+              initializeError: true,
+              initializeErrorCode: -32600,
+              initializeErrorMessage: "Server already initialized",
+              toolPages: [
+                {
+                  tools: [
+                    {
+                      name: "read_board",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+          {
+            activityId: "act-retry",
+            sessionId: "sess-rt-1",
+            appCid: "bafyapp-retry",
+            lifecycle: "running",
+            app: {
+              initializeError: true,
+              initializeErrorCode: -32000,
+              initializeErrorMessage: "Temporary startup error",
+              capabilities: { tools: {} },
+              toolPages: [
+                {
+                  tools: [
+                    {
+                      name: "recovered_tool",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+    const server = createL1McpServer({
+      client: client as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      const { tools } = await mcpClient.listTools();
+      // Already-initialized app was discovered read-only without notifications/initialized
+      expect(tools.some((t) => t.name.endsWith("_read_board"))).toBe(true);
+      expect(notifyLog.some((n) => n.activityId === "act-already-init")).toBe(
+        false,
+      );
+      // act-retry initially failed and was negatively cached
+      expect(tools.some((t) => t.name.endsWith("_recovered_tool"))).toBe(false);
+
+      // Now act-retry becomes ready in the SAME generation; explicit session_open forces retry
+      activities.get("act-retry")!.app.initializeError = false;
+      const openRes = parseToolJson(
+        await mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-retry" },
+        }),
+      ) as { bridge: { status: string; toolCount: number } };
+      expect(openRes.bridge).toMatchObject({ status: "ready", toolCount: 1 });
+
+      // Because act-retry declared only capabilities.tools (no resources), resources/list was skipped
+      expect(
+        requestLog.some(
+          (r) => r.activityId === "act-retry" && r.method === "resources/list",
+        ),
+      ).toBe(false);
+
+      const { tools: afterTools } = await mcpClient.listTools();
+      expect(afterTools.some((t) => t.name.endsWith("_recovered_tool"))).toBe(
+        true,
+      );
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
+
+  it("maps tool _meta-only ui:// URIs in the same generation and excludes model-only tools from the UI relay", async () => {
+    const { client } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-meta",
+          sessionId: "sess-meta-1",
+          appCid: "bafyapp-meta",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  {
+                    name: "open_view",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      ui: {
+                        resourceUri: "ui://hidden/view.html",
+                        visibility: ["model", "app"],
+                      },
+                    },
+                  },
+                  {
+                    name: "secret_model_tool",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      ui: { visibility: ["model"] },
+                    },
+                  },
+                ],
+              },
+            ],
+            // resources/list does NOT include ui://hidden/view.html
+            resourcePages: [{ resources: [] }],
+            onResourceRead: (uri) => ({
+              contents: [
+                {
+                  uri,
+                  mimeType: "text/html;profile=mcp-app",
+                  text: "<html><body>Meta-only UI</body></html>",
+                },
+              ],
+            }),
+          },
+        },
+      ],
+    });
+
+    const server = createL1McpServer({
+      client: client as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      const { tools } = await mcpClient.listTools();
+      const openViewTool = tools.find((t) => t.name.endsWith("_open_view"))!;
+      const modelOnlyTool = tools.find((t) =>
+        t.name.endsWith("_secret_model_tool"),
+      )!;
+      expect(openViewTool).toBeDefined();
+      expect(modelOnlyTool).toBeDefined();
+
+      const exposedMetaUri = (
+        openViewTool._meta as { ui: { resourceUri: string } }
+      ).ui.resourceUri;
+      expect(exposedMetaUri).toMatch(
+        /^ui:\/\/ipab-[0-9a-f]{24}\/\d+\/index\.html$/,
+      );
+
+      // Reading the _meta-only URI must succeed (not -32002)
+      const readRes = await mcpClient.readResource({ uri: exposedMetaUri });
+      const htmlText = (readRes.contents[0] as { text: string }).text;
+      const configMatch =
+        /<script id="ipab-relay-config" type="application\/json">([\s\S]*?)<\/script>/u.exec(
+          htmlText,
+        );
+      expect(configMatch).not.toBeNull();
+      const cfg = JSON.parse(configMatch![1]!) as {
+        rawToExposedTool: Record<string, string>;
+      };
+      expect(cfg.rawToExposedTool["open_view"]).toBe(openViewTool.name);
+      expect(cfg.rawToExposedTool["secret_model_tool"]).toBeUndefined();
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
+
+  it("rejects mismatched JSON-RPC response IDs/schemas and isolates malformed downstream tool definitions", async () => {
+    // Codec-level JSON-RPC 2.0 validation
+    const encodeRaw = (obj: unknown) => ({
+      data: Buffer.from(JSON.stringify(obj), "utf8").toString("base64url"),
+    });
+    expect(() =>
+      decodePayloadToJsonRpc(
+        encodeRaw({ jsonrpc: "1.0", id: 1, result: {} }),
+        1,
+      ),
+    ).toThrow(McpBridgeError);
+    expect(() =>
+      decodePayloadToJsonRpc(
+        encodeRaw({ jsonrpc: "2.0", id: 99, result: {} }),
+        1,
+      ),
+    ).toThrow(McpBridgeError);
+    expect(() =>
+      decodePayloadToJsonRpc(
+        encodeRaw({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {},
+          error: { code: -32000, message: "both" },
+        }),
+        1,
+      ),
+    ).toThrow(McpBridgeError);
+    expect(() =>
+      decodePayloadToJsonRpc(
+        encodeRaw({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: "bad", message: 1 },
+        }),
+        1,
+      ),
+    ).toThrow(McpBridgeError);
+
+    // Bridge-level isolation: one app has invalid tool schema, another has mismatched call ID, one is healthy
+    const { client } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-bad-schema",
+          sessionId: "sess-bs-1",
+          appCid: "bafyapp-bad-schema",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                // Missing required inputSchema: { type: "object" }
+                tools: [{ name: "broken_tool", inputSchema: "not-an-object" }],
+              },
+            ],
+          },
+        },
+        {
+          activityId: "act-wrong-id",
+          sessionId: "sess-wid-1",
+          appCid: "bafyapp-wrong-id",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  { name: "flaky", inputSchema: { type: "object" } },
+                  { name: "bad_result", inputSchema: { type: "object" } },
+                ],
+              },
+            ],
+            onRawRequest: (msg) => {
+              const callName = (msg.params as { name?: string } | undefined)
+                ?.name;
+              if (msg.method === "tools/call" && callName === "flaky") {
+                return {
+                  jsonrpc: "2.0",
+                  id: "wrong-id-999",
+                  result: { content: [{ type: "text", text: "stale" }] },
+                };
+              }
+              if (msg.method === "tools/call" && callName === "bad_result") {
+                return {
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { notContent: true },
+                };
+              }
+              return undefined;
+            },
+          },
+        },
+        {
+          activityId: "act-healthy",
+          sessionId: "sess-ok-1",
+          appCid: "bafyapp-healthy",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              { tools: [{ name: "ok_tool", inputSchema: { type: "object" } }] },
+            ],
+          },
+        },
+      ],
+    });
+
+    const server = createL1McpServer({
+      client: client as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      const { tools } = await mcpClient.listTools();
+      // Healthy app and valid-schema app remain listed; malformed app was isolated
+      expect(tools.some((t) => t.name.endsWith("_ok_tool"))).toBe(true);
+      expect(tools.some((t) => t.name.endsWith("_broken_tool"))).toBe(false);
+
+      const flakyTool = tools.find((t) => t.name.endsWith("_flaky"))!;
+      const flakyRes = await mcpClient.callTool({
+        name: flakyTool.name,
+        arguments: {},
+      });
+      expect(flakyRes.isError).toBe(true);
+      expect(parseToolJson(flakyRes)).toMatchObject({
+        error: { code: "DOWNSTREAM_PROTOCOL_ERROR" },
+      });
+
+      const badResultTool = tools.find((t) => t.name.endsWith("_bad_result"))!;
+      const badRes = await mcpClient.callTool({
+        name: badResultTool.name,
+        arguments: {},
+      });
+      expect(badRes.isError).toBe(true);
+      expect(parseToolJson(badRes)).toMatchObject({
+        error: { code: "DOWNSTREAM_PROTOCOL_ERROR" },
+      });
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
+
+  it("aborts in-flight call/read and prevents stale discovery commits across teardown or generation change", async () => {
+    let releaseCall!: () => void;
+    let callStarted!: () => void;
+    const callStartedPromise = new Promise<void>((r) => {
+      callStarted = r;
+    });
+    let observedAbort = false;
+
+    const { client } = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId: "act-race",
+          sessionId: "sess-race-1",
+          appCid: "bafyapp-race",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [{ name: "slow_op", inputSchema: { type: "object" } }],
+              },
+            ],
+            onRawRequest: async (msg, opts) => {
+              if (msg.method === "tools/call") {
+                opts?.signal?.addEventListener("abort", () => {
+                  observedAbort = true;
+                });
+                callStarted();
+                await new Promise<void>((r) => {
+                  releaseCall = r;
+                });
+                return {
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    content: [{ type: "text", text: "stale-success" }],
+                  },
+                };
+              }
+              return undefined;
+            },
+          },
+        },
+      ],
+    });
+
+    const server = createL1McpServer({
+      client: client as unknown as WorkbenchClient,
+    });
+    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+
+    try {
+      const { tools } = await mcpClient.listTools();
+      const slowTool = tools.find((t) => t.name.endsWith("_slow_op"))!;
+
+      // Start in-flight call
+      const inFlightCall = mcpClient.callTool({
+        name: slowTool.name,
+        arguments: {},
+      });
+      await callStartedPromise;
+
+      // Suspend the activity while call is in flight
+      await mcpClient.callTool({
+        name: "session_suspend",
+        arguments: { activityId: "act-race" },
+      });
+
+      // Even if the mock resolves later, the bridge must have aborted and returned SESSION_UNAVAILABLE
+      releaseCall();
+      const res = await inFlightCall;
+      expect(observedAbort).toBe(true);
+      expect(res.isError).toBe(true);
+      expect(parseToolJson(res)).toMatchObject({
+        error: { code: "SESSION_UNAVAILABLE" },
+      });
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
+});
+
+describe("l1-mcp-ui-relay executed behavior", { tags: ["unit"] }, () => {
+  it("enforces directional allowlists, correlates pending IDs, filters unknown/model-only tools, and restores resources/read response URIs", () => {
+    const wrapped = wrapHtmlWithUiRelay({
+      originalHtml: "<!doctype html><html><body>App</body></html>",
+      rawToExposedTool: new Map([["save", "ipab_tok1_0_save"]]),
+      rawToExposedResource: new Map([
+        ["ui://app/panel.html", "ui://ipab-tok1/0/index.html"],
+      ]),
+    });
+
+    const configMatch =
+      /<script id="ipab-relay-config" type="application\/json">([\s\S]*?)<\/script>/u.exec(
+        wrapped,
+      );
+    const scriptMatch =
+      /<script>\s*(\(function\(\)\{[\s\S]*?\}\)\(\);)\s*<\/script>/u.exec(
+        wrapped,
+      );
+    expect(configMatch).not.toBeNull();
+    expect(scriptMatch).not.toBeNull();
+
+    const parentReceived: unknown[] = [];
+    const childReceived: unknown[] = [];
+    const listeners = new Map<string, ((ev: unknown) => void)[]>();
+
+    const childWindow = {
+      postMessage: (msg: unknown) => {
+        childReceived.push(msg);
+      },
+    };
+    const parentWindow = {
+      postMessage: (msg: unknown) => {
+        parentReceived.push(msg);
+      },
+    };
+    const iframeEl = {
+      srcdoc: "",
+      contentWindow: childWindow,
+    };
+    const configEl = {
+      textContent: configMatch![1]!,
+    };
+
+    const sandboxWindow = {
+      parent: parentWindow,
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const arr = listeners.get(type) ?? [];
+        arr.push(fn);
+        listeners.set(type, arr);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const arr = listeners.get(type) ?? [];
+        listeners.set(
+          type,
+          arr.filter((x) => x !== fn),
+        );
+      },
+    };
+
+    const sandbox = {
+      window: sandboxWindow,
+      document: {
+        getElementById: (id: string) => {
+          if (id === "ipab-relay-config") return configEl;
+          if (id === "ipab-app-frame") return iframeEl;
+          return null;
+        },
+      },
+    };
+
+    vm.runInNewContext(scriptMatch![1]!, sandbox);
+    expect(iframeEl.srcdoc).toContain("App");
+
+    const dispatchMessage = (source: unknown, data: unknown) => {
+      for (const fn of listeners.get("message") ?? []) {
+        fn({ source, data });
+      }
+    };
+
+    // 1. Child -> Parent allowlisted tools/call rewrites tool name
+    dispatchMessage(childWindow, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "save", arguments: { a: 1 } },
+    });
+    expect(parentReceived).toHaveLength(1);
+    expect(parentReceived[0]).toEqual({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "ipab_tok1_0_save", arguments: { a: 1 } },
+    });
+
+    // 2. Child -> Parent unknown / model-only tool is blocked and returns -32602 to child
+    dispatchMessage(childWindow, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "secret_model_tool", arguments: {} },
+    });
+    expect(parentReceived).toHaveLength(1);
+    expect(childReceived).toHaveLength(1);
+    expect(childReceived[0]).toMatchObject({
+      jsonrpc: "2.0",
+      id: 11,
+      error: { code: -32601 },
+    });
+
+    // 3. Child -> Parent non-allowlisted method is blocked with -32601
+    dispatchMessage(childWindow, {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "sampling/createMessage",
+      params: {},
+    });
+    expect(parentReceived).toHaveLength(1);
+    expect(childReceived).toHaveLength(2);
+    expect(childReceived[1]).toMatchObject({
+      jsonrpc: "2.0",
+      id: 12,
+      error: { code: -32601 },
+    });
+
+    // 4. Child -> Parent resources/read rewrites URI and parent response restores contents[].uri by id
+    dispatchMessage(childWindow, {
+      jsonrpc: "2.0",
+      id: "r1",
+      method: "resources/read",
+      params: { uri: "ui://app/panel.html" },
+    });
+    expect(parentReceived).toHaveLength(2);
+    expect(parentReceived[1]).toEqual({
+      jsonrpc: "2.0",
+      id: "r1",
+      method: "resources/read",
+      params: { uri: "ui://ipab-tok1/0/index.html" },
+    });
+
+    dispatchMessage(parentWindow, {
+      jsonrpc: "2.0",
+      id: "r1",
+      result: {
+        contents: [
+          {
+            uri: "ui://ipab-tok1/0/index.html",
+            mimeType: "text/html",
+            text: "ok",
+          },
+        ],
+      },
+    });
+    expect(childReceived).toHaveLength(3);
+    expect(childReceived[2]).toEqual({
+      jsonrpc: "2.0",
+      id: "r1",
+      result: {
+        contents: [
+          {
+            uri: "ui://app/panel.html",
+            mimeType: "text/html",
+            text: "ok",
+          },
+        ],
+      },
+    });
+
+    // 5. Uncorrelated parent response ID is dropped
+    dispatchMessage(parentWindow, {
+      jsonrpc: "2.0",
+      id: "unknown-id",
+      result: { ok: true },
+    });
+    expect(childReceived).toHaveLength(3);
+
+    // 6. Parent -> Child allowlisted notification forwarded; non-allowlisted method dropped
+    dispatchMessage(parentWindow, {
+      jsonrpc: "2.0",
+      method: "ui/notifications/host-context-changed",
+      params: { theme: "dark" },
+    });
+    expect(childReceived).toHaveLength(4);
+    dispatchMessage(parentWindow, {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "evil/method",
+      params: {},
+    });
+    expect(childReceived).toHaveLength(4);
   });
 });

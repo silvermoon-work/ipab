@@ -656,7 +656,7 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
     };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: rawArgs } = request.params;
     const staticDef = staticToolMap.get(name);
     if (staticDef) {
@@ -667,7 +667,7 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
         return errorToolResult(err);
       }
     }
-    return await bridge.callBridgedTool(name, rawArgs);
+    return await bridge.callBridgedTool(name, rawArgs, extra.signal);
   });
 
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
@@ -677,9 +677,12 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
     };
   });
 
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    return await bridge.readBridgedResource(request.params.uri);
-  });
+  server.setRequestHandler(
+    ReadResourceRequestSchema,
+    async (request, extra) => {
+      return await bridge.readBridgedResource(request.params.uri, extra.signal);
+    },
+  );
 
   const origConnect = server.connect.bind(server);
   server.connect = async (transport: Transport): Promise<void> => {

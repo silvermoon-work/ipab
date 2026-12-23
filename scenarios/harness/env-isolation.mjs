@@ -128,7 +128,9 @@ export function execIpab(
     const stderrChunks = [];
     let timedOut = false;
     let aborted = false;
+    let settled = false;
     let killTimer = null;
+    let exitCloseTimer = null;
 
     const killChildWithFallback = () => {
       try {
@@ -178,17 +180,15 @@ export function execIpab(
     const cleanupListeners = () => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (exitCloseTimer) clearTimeout(exitCloseTimer);
       if (signal) {
         signal.removeEventListener("abort", onAbort);
       }
     };
 
-    child.once("error", (err) => {
-      cleanupListeners();
-      reject(aborted ? toAbortError(signal) : err);
-    });
-
-    child.once("close", (exitCode, closeSignal) => {
+    const finish = (exitCode, closeSignal) => {
+      if (settled) return;
+      settled = true;
       cleanupListeners();
       if (aborted) {
         reject(toAbortError(signal));
@@ -205,6 +205,33 @@ export function execIpab(
         timedOut,
         durationMs: Date.now() - startedAt,
       });
+    };
+
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(aborted ? toAbortError(signal) : err);
+    });
+
+    child.once("exit", (exitCode, exitSignal) => {
+      if (settled || (!timedOut && !aborted)) return;
+      // On Windows, inherited stdio handles can delay or prevent `close` after
+      // forced termination. Bound post-exit drain so timeout/abort never hangs.
+      exitCloseTimer = setTimeout(() => {
+        try {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {
+          // Ignore stream teardown errors.
+        }
+        finish(exitCode, exitSignal);
+      }, 500);
+      exitCloseTimer.unref();
+    });
+
+    child.once("close", (exitCode, closeSignal) => {
+      finish(exitCode, closeSignal);
     });
 
     if (stdin !== undefined) {
@@ -638,13 +665,16 @@ export async function runTrackedScenarioCleanup({
 
   try {
     if (owner) {
-      result = await owner.cleanup({ timeoutMs: primaryBudgetMs });
+      result = await owner.cleanup({ timeoutMs: primaryBudgetMs, signal });
     } else if (
       createdRootDir &&
       typeof createFallbackOwnership === "function"
     ) {
       const fallbackOwnership = createFallbackOwnership(createdRootDir);
-      result = await fallbackOwnership.cleanup({ timeoutMs: primaryBudgetMs });
+      result = await fallbackOwnership.cleanup({
+        timeoutMs: primaryBudgetMs,
+        signal,
+      });
     }
   } catch (err) {
     primaryError = err instanceof Error ? err : new Error(String(err));

@@ -1007,3 +1007,190 @@ test("blocking 3b: invariants phase binds AbortSignal to ctx.execIpab so post-ti
   );
   await assert.rejects(() => access(rootDir), /ENOENT/);
 });
+
+test("STAB-31: skips redundant host stop spawn when host status confirms HOST_NOT_RUNNING and no live lock PID exists", async () => {
+  const rootDir = await makeTempRoot("stab31-skip-stop-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const calls = [];
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: async (args, opts) => {
+      calls.push({ args: [...args], timeoutMs: opts?.timeoutMs });
+      return {
+        args: [...args],
+        exitCode: 1,
+        signal: null,
+        stdout: "",
+        stderr: JSON.stringify({ error: { code: "HOST_NOT_RUNNING" } }),
+        timedOut: false,
+        durationMs: 1,
+      };
+    },
+  });
+
+  try {
+    const result = await ownership.cleanup({ timeoutMs: 5_000 });
+    assert.equal(result.ok, true);
+    assert.equal(result.hostStopAttempted, false);
+    assert.equal(result.removedRootDir, true);
+    assert.equal(
+      calls.length,
+      1,
+      `Expected only host status to run, got: ${JSON.stringify(calls)}`,
+    );
+    assert.ok(calls[0].args.includes("status"));
+    assert.ok(
+      calls[0].timeoutMs <= 1_500,
+      `Expected status timeout bounded to <=30% of 5000ms budget, got ${String(calls[0].timeoutMs)}`,
+    );
+    await assert.rejects(() => access(rootDir), /ENOENT/);
+  } finally {
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("STAB-31: propagates cleanup AbortSignal through runTrackedScenarioCleanup into owner.cleanup", async () => {
+  const rootDir = await makeTempRoot("stab31-signal-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  let observedSignal = null;
+  let abortedInExec = false;
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: async (_args, opts) => {
+      observedSignal = opts?.signal ?? null;
+      await new Promise((_resolve, reject) => {
+        if (opts?.signal?.aborted) {
+          abortedInExec = true;
+          reject(new Error("aborted"));
+          return;
+        }
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            abortedInExec = true;
+            reject(new Error("aborted"));
+          },
+          { once: true },
+        );
+      });
+      return {
+        args: [],
+        exitCode: 0,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        durationMs: 0,
+      };
+    },
+  });
+
+  const tracker = createTempRootTracker();
+  tracker.onRootCreated(rootDir);
+
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        executeScenarioLifecycle({
+          scenarioId: "stab31-cleanup-signal",
+          budgets: { prepare: 5_000, run: 5_000, verify: 5_000, cleanup: 100 },
+          settleGraceMs: 2_000,
+          prepare: async () => ({ rootDir, stateDir, ownership }),
+          run: async () => {},
+          observe: async () => ({ ok: true }),
+          invariants: () => {},
+          cleanup: (ctx, { signal }) =>
+            runTrackedScenarioCleanup({
+              ctx,
+              rootTracker: tracker,
+              cleanupBudgetMs: 100,
+              signal,
+              createCleanupError: (msg, details) =>
+                new CleanupError(msg, details),
+            }),
+        }),
+      (err) => {
+        assert.ok(err instanceof ScenarioExecutionError);
+        assert.equal(err.report.failedPhase, "cleanup");
+        return true;
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(observedSignal !== null, "Expected AbortSignal passed to execFn");
+    assert.equal(
+      abortedInExec,
+      true,
+      "Expected in-flight execFn to observe abort",
+    );
+    assert.ok(
+      elapsedMs < 1_500,
+      `Expected cleanup to settle promptly after abort rather than burning full settleGraceMs, elapsed=${String(elapsedMs)}ms`,
+    );
+  } finally {
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("STAB-31: terminates multiple detached PIDs in parallel within a single grace window", async () => {
+  const rootDir = await makeTempRoot("stab31-parallel-");
+  const stateDir = path.join(rootDir, "state");
+  await mkdir(stateDir, { recursive: true });
+
+  const sleepers = [0, 1, 2].map(() => {
+    const child = spawn(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1000);"],
+      { detached: true, stdio: "ignore", windowsHide: true },
+    );
+    child.unref();
+    return child;
+  });
+  const pids = sleepers.map((c) => c.pid);
+  for (const pid of pids) {
+    assert.ok(typeof pid === "number" && isPidAlive(pid));
+  }
+
+  const ownership = createProcessOwnership({
+    stateDir,
+    rootDir,
+    execFn: makeHostNotRunningExecFn(),
+  });
+  for (const [idx, pid] of pids.entries()) {
+    ownership.trackPid(pid, `sleeper-${String(idx)}`);
+  }
+
+  try {
+    const startedAt = Date.now();
+    const result = await ownership.cleanup({ timeoutMs: 5_000 });
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result.ok, true);
+    assert.equal(result.residualPids.length, 0);
+    for (const pid of pids) {
+      assert.equal(isPidAlive(pid), false);
+    }
+    assert.ok(
+      elapsedMs < 3_000,
+      `Expected parallel termination to complete quickly, elapsed=${String(elapsedMs)}ms`,
+    );
+    await assert.rejects(() => access(rootDir), /ENOENT/);
+  } finally {
+    for (const pid of pids) {
+      if (typeof pid === "number" && isPidAlive(pid)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Ignore if already exited.
+        }
+      }
+    }
+    await rm(rootDir, { recursive: true, force: true });
+  }
+});

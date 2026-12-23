@@ -16,6 +16,7 @@ import type {
   HandoffNoteHistoryEntry,
   HandoffNoteSetResult,
   Head,
+  HostTrustApplyInput,
   Inspection,
   KernelInfo,
   L1WatchdogStatus,
@@ -28,7 +29,6 @@ import type {
   RegisterServiceInput,
   ServiceView,
   Target,
-  TrustApplyRequest,
   TrustApplyResponse,
   TrustInstallRequest,
   TrustListRequest,
@@ -36,12 +36,22 @@ import type {
   Verdict,
 } from "./host-types.js";
 
-export type HostCallSource = "local";
+export type HostCallSource = "local" | "remote";
 
-export interface HostCallContext {
-  readonly source: HostCallSource;
-  readonly signal: AbortSignal;
+export interface RemotePrincipal {
+  readonly deviceId: string;
+  readonly root: string;
+  readonly generation: bigint;
+  readonly epoch: bigint;
 }
+
+export type HostCallContext =
+  | { readonly source: "local"; readonly signal: AbortSignal }
+  | {
+      readonly source: "remote";
+      readonly principal: RemotePrincipal;
+      readonly signal: AbortSignal;
+    };
 
 export interface OpenBytes {
   readonly bytes: AsyncIterable<Uint8Array>;
@@ -202,7 +212,7 @@ export interface TrustOps {
   list(input: TrustListRequest, ctx: HostCallContext): Promise<Evidence>;
   install(input: TrustInstallRequest, ctx: HostCallContext): Promise<Authority>;
   apply(
-    input: TrustApplyRequest,
+    input: HostTrustApplyInput,
     ctx: HostCallContext,
   ): Promise<TrustApplyResponse>;
 }

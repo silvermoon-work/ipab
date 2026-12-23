@@ -43,6 +43,12 @@
     },
     "./package.json": "./package.json"
   },
+  "imports": {
+    "#gateway": {
+      "types": "./dist/internal/gateway/index.d.ts",
+      "default": "./dist/internal/gateway/index.js"
+    }
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/silvermoon-work/ipab.git",
@@ -50,7 +56,7 @@
   },
   "scripts": {
     "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml",
-    "build": "tsc --project tsconfig.build.json",
+    "build": "node scripts/build.mjs",
     "lint-package": "publint --strict",
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "test": "vitest run --root . --config ../../vitest.config.ts",
@@ -63,6 +69,7 @@
     "@ipab/kernel-client": "catalog:"
   },
   "devDependencies": {
+    "@ipab/gateway": "workspace:*",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

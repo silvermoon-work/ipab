@@ -11,6 +11,26 @@ export class HostError extends Error {
   }
 }
 
+export type RemoteErrorOutcome = "failed" | "unknown";
+
+export class RemoteError extends HostError {
+  readonly outcome: RemoteErrorOutcome;
+
+  constructor(
+    message: string,
+    code = "REMOTE_UNAVAILABLE",
+    options?: {
+      readonly exitCode?: number;
+      readonly outcome?: RemoteErrorOutcome;
+      readonly details?: Record<string, unknown>;
+    },
+  ) {
+    super(message, options?.exitCode ?? 1, code, "remote", options?.details);
+    this.name = "RemoteError";
+    this.outcome = options?.outcome ?? "failed";
+  }
+}
+
 export interface PathConflictDetailEntry {
   readonly path: string;
   readonly expectedCid: string | null;

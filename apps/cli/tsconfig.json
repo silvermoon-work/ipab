@@ -1,5 +1,12 @@
 {
   "extends": "../../tsconfig.json",
-  "compilerOptions": { "rootDir": ".", "noEmit": true },
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "paths": {
+      "#gateway-client": ["../../packages/gateway/dist/client.d.ts"],
+      "#gateway-identity": ["../../packages/gateway/dist/identity.d.ts"]
+    }
+  },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

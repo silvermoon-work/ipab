@@ -61,6 +61,7 @@ export interface L1TrustMonitorOptions {
   readonly fullSweepIntervalMs?: number;
   readonly reconnectDelayMs?: number;
   readonly onTrustUnavailableChanged?: (unavailable: boolean) => void;
+  readonly onTrustChanged?: (trigger?: TrustChangedTrigger) => void;
   readonly onScanCompleted?: (summary: TrustScanSummary) => void;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -196,6 +197,8 @@ export class L1TrustMonitor {
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly onTrustUnavailableChanged:
     ((unavailable: boolean) => void) | undefined;
+  private readonly onTrustChanged:
+    ((trigger?: TrustChangedTrigger) => void) | undefined;
   private readonly onScanCompleted:
     ((summary: TrustScanSummary) => void) | undefined;
 
@@ -217,6 +220,7 @@ export class L1TrustMonitor {
       options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
     this.sleep = options.sleep ?? defaultSleep;
     this.onTrustUnavailableChanged = options.onTrustUnavailableChanged;
+    this.onTrustChanged = options.onTrustChanged;
     this.onScanCompleted = options.onScanCompleted;
   }
 
@@ -253,6 +257,8 @@ export class L1TrustMonitor {
    * Coalesce concurrent `trust.changed` triggers into single-round serial scans.
    */
   triggerScan(trigger?: TrustChangedTrigger): Promise<TrustScanSummary> {
+    this.onTrustChanged?.(trigger);
+
     if (trigger?.revision !== undefined) {
       this.latestPendingRevision = trigger.revision;
       if (this.store.getWorkspace()) {

@@ -411,6 +411,9 @@ importers:
       '@ipab/app-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.1
+      '@ipab/gateway':
+        specifier: workspace:*
+        version: link:../../packages/gateway
       '@ipab/mcp-apps-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.3(supports-color@10.2.2)
@@ -522,6 +525,25 @@ importers:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))
 
+  packages/gateway:
+    dependencies:
+      '@ipab/host-client':
+        specifier: workspace:*
+        version: link:../host-client
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))
+
   packages/host:
     dependencies:
       '@ipab/host-client':
@@ -534,6 +556,9 @@ importers:
         specifier: 'catalog:'
         version: 0.3.0
     devDependencies:
+      '@ipab/gateway':
+        specifier: workspace:*
+        version: link:../gateway
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.6

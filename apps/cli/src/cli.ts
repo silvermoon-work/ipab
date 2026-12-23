@@ -19,6 +19,7 @@ import type { CliCommandContext } from "./cli/context.js";
 import { runDirectCommand } from "./cli/direct-commands.js";
 import { help, processIO, type IO } from "./cli/format.js";
 import { runFsCommand } from "./cli/fs-commands.js";
+import { runGatewayCommand } from "./cli/gateway-commands.js";
 import { parse, type Parsed } from "./cli/parse.js";
 import { runSessionCommand } from "./cli/session-commands.js";
 
@@ -41,6 +42,15 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "config unset",
   "doctor",
   "bundle build",
+  "gateway status",
+  "gateway identity init",
+  "gateway identity import",
+  "gateway identity rotate",
+  "gateway identity show",
+  "remote add",
+  "remote list",
+  "remote remove",
+  "remote test",
 ]);
 
 function assertLocalTarget(
@@ -159,6 +169,9 @@ async function performCli(
 
     const sessionExit = await runSessionCommand(ctx);
     if (sessionExit !== undefined) return sessionExit;
+
+    const gatewayExit = await runGatewayCommand(ctx);
+    if (gatewayExit !== undefined) return gatewayExit;
 
     throw new HostError(`Unhandled command "${parsed.path}".`);
   } catch (cause) {

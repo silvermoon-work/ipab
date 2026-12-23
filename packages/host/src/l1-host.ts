@@ -1,4 +1,4 @@
-import path from "node:path";
+import path, { join } from "node:path";
 import {
   isL1TransportUnavailableError,
   resolveKernelStateDir,
@@ -7,9 +7,11 @@ import {
 } from "@ipab/host-client";
 import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
 import {
+  createEmbeddedGatewayController,
   GatewayLifecycle,
   type GatewayLifecycleOptions,
 } from "./gateway-controller.js";
+import { GatewayMembershipSource } from "./gateway-membership.js";
 import {
   L1ActivityManager,
   type L1ActivityManagerOptions,
@@ -128,6 +130,7 @@ export class L1Host {
   private serviceManager: L1ServiceManager | null = null;
   private activityManager: L1ActivityManager | null = null;
   private handoffNote: L1HandoffNoteService | null = null;
+  private membershipSource: GatewayMembershipSource | null = null;
   private gatewayLifecycle: GatewayLifecycle | null = null;
   private gatewayInitPromise: Promise<void> | null = null;
   private hostApi: HostApi | null = null;
@@ -248,6 +251,7 @@ export class L1Host {
             this.options.watchdogOptions?.callbacks?.onHealthy?.(newInfo);
             if (this.started && !this.stopPromise) {
               this.kernelInfo = newInfo;
+              this.membershipSource?.invalidate();
               void this.handleKernelRecovered(newInfo);
             }
           },
@@ -312,11 +316,25 @@ export class L1Host {
       this.reconciler = reconciler;
       await reconciler.start();
 
+      const membershipSource = new GatewayMembershipSource({
+        getKernelClient: () => this.watchdog!.getClient(),
+        selfDeviceId: info.deviceId,
+        watermarkPath: join(this.stateDir, "gateway", "roster-watermark.json"),
+        syncCredentialsEnv: this.options.env ?? process.env,
+      });
+      this.membershipSource = membershipSource;
+
+      let gatewayLifecycleRef: GatewayLifecycle | null = null;
+
       const trustMonitor = new L1TrustMonitor({
         ...this.options.trustMonitorOptions,
         store,
         client,
         deviceId: info.deviceId,
+        onTrustChanged: () => {
+          membershipSource.invalidate();
+          void gatewayLifecycleRef?.refreshMembership();
+        },
       });
       this.trustMonitor = trustMonitor;
       const initialProbeTimeoutMs = Math.max(
@@ -360,11 +378,6 @@ export class L1Host {
       const handoffNote = new L1HandoffNoteService(store);
       this.handoffNote = handoffNote;
 
-      const gatewayLifecycle = new GatewayLifecycle(
-        this.options.gatewayOptions,
-      );
-      this.gatewayLifecycle = gatewayLifecycle;
-
       const hostApi = createL1HostApi({
         getStatus: () => this.getStatus(),
         requestShutdown: () => {
@@ -378,8 +391,35 @@ export class L1Host {
         serviceManager,
         activityManager,
         handoffNote,
+        onTrustMutationStart: () => {
+          gatewayLifecycleRef?.beginTrustMutationBarrier();
+        },
+        onTrustMutated: async () => {
+          membershipSource.invalidate();
+          if (gatewayLifecycleRef?.getStatus().listening) {
+            await gatewayLifecycleRef.endTrustMutationBarrier();
+          } else {
+            await gatewayLifecycleRef?.endTrustMutationBarrier();
+            await membershipSource.readCurrent().catch(() => {});
+          }
+        },
       });
       this.hostApi = hostApi;
+
+      const gatewayLifecycle = new GatewayLifecycle({
+        ...this.options.gatewayOptions,
+        controller:
+          this.options.gatewayOptions?.controller ??
+          createEmbeddedGatewayController({
+            stateDir: this.stateDir,
+            hostApi,
+            membership: membershipSource,
+            deviceId: info.deviceId,
+            ...(this.options.env ? { env: this.options.env } : {}),
+          }),
+      });
+      gatewayLifecycleRef = gatewayLifecycle;
+      this.gatewayLifecycle = gatewayLifecycle;
 
       const ipcServer = new L1IpcServer({
         endpoint: endpointInfo.endpoint,

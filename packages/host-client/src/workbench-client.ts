@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import type { Readable } from "node:stream";
 import type { L1HostStatusResponse, OpenBytes } from "./host-api.js";
-import { HostError, syntax } from "./host-error.js";
+import { HostError, RemoteError, syntax } from "./host-error.js";
+import { isHostFailureError } from "./host-failure.js";
 import type {
   ActivityView,
   AttachmentRecord,
@@ -21,6 +22,7 @@ import type {
   HandoffNoteHistoryEntry,
   HandoffNoteSetResult,
   Head,
+  HostTrustApplyInput,
   Inspection,
   LogWindow,
   OpenActivityInput,
@@ -30,7 +32,6 @@ import type {
   Receipt,
   RegisterServiceInput,
   ServiceView,
-  TrustApplyRequest,
   TrustApplyResponse,
   TrustInstallRequest,
   TrustListRequest,
@@ -43,7 +44,7 @@ import {
   type L1IpcCallOptions,
   type OpenEventsClientOptions,
 } from "./l1-ipc-client.js";
-import { isL1TransportUnavailableError } from "./l1-ipc-wire.js";
+import { isL1TransportUnavailableError, L1IpcError } from "./l1-ipc-wire.js";
 
 export type WorkbenchTarget =
   | { readonly kind: "local"; readonly stateDir: string }
@@ -204,7 +205,7 @@ export interface WorkbenchClient {
     opts?: L1IpcCallOptions,
   ): Promise<Authority>;
   trustApply(
-    input: TrustApplyRequest,
+    input: HostTrustApplyInput,
     opts?: L1IpcCallOptions,
   ): Promise<TrustApplyResponse>;
 
@@ -296,10 +297,18 @@ export function createL1WorkbenchClient(ipc: L1IpcClient): WorkbenchClient {
 
 export interface RemoteWorkbenchDescriptor {
   readonly name: string;
+  readonly origin?: string;
+  readonly deviceId?: string;
+  readonly identityRef?: string;
 }
 
 export interface RemoteWorkbenchResolver {
-  resolve(name: string): RemoteWorkbenchDescriptor | null;
+  resolve(
+    name: string,
+  ):
+    | RemoteWorkbenchDescriptor
+    | null
+    | Promise<RemoteWorkbenchDescriptor | null>;
 }
 
 export interface RemoteWorkbenchConnector {
@@ -342,19 +351,6 @@ const DEFAULT_REMOTE_RESOLVER: RemoteWorkbenchResolver = {
   resolve: () => null,
 };
 
-const DISABLED_REMOTE_CONNECTOR: RemoteWorkbenchConnector = {
-  connect: (descriptor) =>
-    Promise.reject(
-      new HostError(
-        `Remote workbench "${descriptor.name}" is unavailable: remote network transport is not implemented in this release. Run locally without --remote.`,
-        1,
-        "REMOTE_UNAVAILABLE",
-        "remote",
-        { targetKind: "remote", name: descriptor.name },
-      ),
-    ),
-};
-
 function isLockContentionError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const code = (err as { code?: unknown }).code;
@@ -378,29 +374,35 @@ export async function withWorkbench<T>(
 ): Promise<T> {
   if (target.kind === "remote") {
     const resolver = options.remoteResolver ?? DEFAULT_REMOTE_RESOLVER;
-    const descriptor = resolver.resolve(target.name);
+    const descriptor = await resolver.resolve(target.name);
     if (!descriptor) {
-      throw new HostError(
+      throw new RemoteError(
         `Unknown remote workbench "${target.name}". No remote workbench with this name is configured; omit --remote to target the local workbench.`,
-        1,
         "REMOTE_UNKNOWN",
-        "remote",
-        { targetKind: "remote", name: target.name },
+        { details: { targetKind: "remote", name: target.name } },
       );
     }
-    const connector = options.remoteConnector ?? DISABLED_REMOTE_CONNECTOR;
+    if (!options.remoteConnector) {
+      throw new RemoteError(
+        `Remote workbench "${descriptor.name}" is unavailable: no remote connector is configured.`,
+        "REMOTE_UNAVAILABLE",
+        { details: { targetKind: "remote", name: descriptor.name } },
+      );
+    }
     try {
-      return await connector.connect(descriptor, mode, fn);
+      return await options.remoteConnector.connect(descriptor, mode, fn);
     } catch (err) {
-      if (err instanceof HostError && err.code === "REMOTE_UNAVAILABLE") {
+      if (
+        err instanceof HostError ||
+        err instanceof L1IpcError ||
+        isHostFailureError(err)
+      ) {
         throw err;
       }
-      throw new HostError(
+      throw new RemoteError(
         `Remote workbench "${descriptor.name}" is unavailable: ${err instanceof Error ? err.message : String(err)}`,
-        1,
         "REMOTE_UNAVAILABLE",
-        "remote",
-        { targetKind: "remote", name: descriptor.name },
+        { details: { targetKind: "remote", name: descriptor.name } },
       );
     }
   }

@@ -1,6 +1,6 @@
 {
   "name": "@ipab/host",
-  "version": "0.2.0-rc.0",
+  "version": "0.3.0-rc.0",
   "private": false,
   "description": "Local L1 host runtime, L0 ipab-kernel supervisor, SQLite store, IPC server, and optional gateway boundary for IPAB.",
   "keywords": [

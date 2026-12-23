@@ -73,7 +73,10 @@ const DEFAULT_RECONCILE_INTERVAL_MS = 30_000;
 const DEFAULT_RECONNECT_DELAY_MS = 500;
 const DEFAULT_MAX_SNAPSHOT_RETRIES = 5;
 
-function argvEquals(a: readonly string[], b: readonly string[]): boolean {
+export function argvEquals(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false;

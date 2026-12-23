@@ -56,6 +56,7 @@ export type RunStatus =
 export type StopIntent =
   | "none"
   | "user_stop"
+  | "user_suspend"
   | "trust_revoke"
   | "shutdown"
   | "reconcile_dedup"
@@ -374,7 +375,7 @@ CREATE TABLE IF NOT EXISTS run (
   status TEXT NOT NULL
     CHECK (status IN ('intent', 'starting', 'running', 'stopping', 'exited', 'lost', 'start_unknown', 'blocked_trust')),
   stop_intent TEXT NOT NULL DEFAULT 'none'
-    CHECK (stop_intent IN ('none', 'user_stop', 'trust_revoke', 'shutdown', 'reconcile_dedup', 'evict')),
+    CHECK (stop_intent IN ('none', 'user_stop', 'user_suspend', 'trust_revoke', 'shutdown', 'reconcile_dedup', 'evict')),
   exit_kind TEXT,
   exit_code INTEGER,
   exit_signal INTEGER,
@@ -638,7 +639,60 @@ export class L1Store {
     this.db.exec(SCHEMA_SQL);
     this.ensureWorkspaceKernelPidColumn();
     this.ensureActivityDetachedSinceColumn();
+    this.ensureRunStopIntentConstraint();
     this.sealLegacyStoppedActivities();
+  }
+
+  private ensureRunStopIntentConstraint(): void {
+    const row = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'run';",
+      )
+      .get() as SqlRow | undefined;
+    const ddl = row ? optStr(row.sql) : null;
+    if (!ddl || ddl.includes("'user_suspend'")) {
+      return;
+    }
+    this.db.exec("PRAGMA foreign_keys = OFF;");
+    try {
+      this.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE run_migrated (
+            run_id TEXT PRIMARY KEY,
+            owner_kind TEXT NOT NULL CHECK (owner_kind IN ('service', 'activity')),
+            owner_id TEXT NOT NULL,
+            run_generation INTEGER NOT NULL CHECK (run_generation >= 0),
+            app_cid TEXT NOT NULL,
+            argv_json TEXT NOT NULL,
+            grant_id TEXT REFERENCES launch_grant(grant_id),
+            approved_epoch TEXT NOT NULL,
+            approved_barrier TEXT NOT NULL,
+            kernel_boot TEXT,
+            session_id TEXT,
+            status TEXT NOT NULL
+              CHECK (status IN ('intent', 'starting', 'running', 'stopping', 'exited', 'lost', 'start_unknown', 'blocked_trust')),
+            stop_intent TEXT NOT NULL DEFAULT 'none'
+              CHECK (stop_intent IN ('none', 'user_stop', 'user_suspend', 'trust_revoke', 'shutdown', 'reconcile_dedup', 'evict')),
+            exit_kind TEXT,
+            exit_code INTEGER,
+            exit_signal INTEGER,
+            exit_attribution TEXT,
+            started_at TEXT,
+            ended_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO run_migrated SELECT * FROM run;
+          DROP TABLE run;
+          ALTER TABLE run_migrated RENAME TO run;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_run_boot_session
+            ON run (kernel_boot, session_id)
+            WHERE kernel_boot IS NOT NULL AND session_id IS NOT NULL;
+        `);
+      });
+    } finally {
+      this.db.exec("PRAGMA foreign_keys = ON;");
+    }
   }
 
   private ensureWorkspaceKernelPidColumn(): void {

@@ -263,6 +263,7 @@ export type RunStatus =
 export type StopIntent =
   | "none"
   | "user_stop"
+  | "user_suspend"
   | "trust_revoke"
   | "shutdown"
   | "reconcile_dedup"

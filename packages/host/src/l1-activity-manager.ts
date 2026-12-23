@@ -4,9 +4,15 @@ import {
   type KernelClient,
   type LogWindow,
   type Payload,
+  type Process,
   type Verdict,
 } from "@ipab/kernel-client";
-import { launchWithIntent, waitForSessionExit } from "./l1-reconciler.js";
+import {
+  argvEquals,
+  launchWithIntent,
+  parseLaunchMarkers,
+  waitForSessionExit,
+} from "./l1-reconciler.js";
 import type {
   ActivityEventRecord,
   ActivityProcessState,
@@ -854,7 +860,7 @@ export class L1ActivityManager {
     options: { stopIntent?: StopIntent; signal?: AbortSignal } = {},
   ): Promise<ActivityView> {
     this.requireActivity(activityId);
-    const intent = options.stopIntent ?? "user_stop";
+    const intent = options.stopIntent ?? "user_suspend";
     const terminalReason: ActivityTerminalReason =
       intent === "trust_revoke"
         ? "trust_revoked"
@@ -862,7 +868,9 @@ export class L1ActivityManager {
           ? "reclaimed"
           : intent === "shutdown"
             ? "host_shutdown"
-            : "suspended";
+            : intent === "user_stop"
+              ? "killed"
+              : "suspended";
     await this.withActivityLock(activityId, async () => {
       const run = this.findActiveRun(activityId);
       if (!run) {
@@ -1070,9 +1078,11 @@ export class L1ActivityManager {
         ? "reclaimed"
         : run.stopIntent === "shutdown"
           ? "host_shutdown"
-          : run.stopIntent === "user_stop"
-            ? "killed"
-            : "exited";
+          : run.stopIntent === "user_suspend"
+            ? "suspended"
+            : run.stopIntent === "user_stop"
+              ? "killed"
+              : "exited";
 
     this.finishActivity(activity.activityId, reason, {
       processState: run.status === "lost" ? "lost" : "exited",
@@ -1085,15 +1095,49 @@ export class L1ActivityManager {
    * over from a previous Host boot with `host_restarted` and stop any orphaned
    * L0 sessions before L1Reconciler runs.
    */
-  async reconcileBoot(
-    options: { signal?: AbortSignal } = {},
-  ): Promise<{ sealedActivityIds: string[] }> {
+  async reconcileBoot(options: { signal?: AbortSignal } = {}): Promise<{
+    sealedActivityIds: string[];
+    failedActivityIds: string[];
+  }> {
     const unsealed = this.store.listActivitiesWithoutTerminalEvent();
+    if (unsealed.length === 0) {
+      return { sealedActivityIds: [], failedActivityIds: [] };
+    }
+
+    const listRes = (await this.client.session.list(
+      callOpts(options.signal),
+    )) as { processes?: Process[] } | undefined;
+    const processes = Array.isArray(listRes?.processes)
+      ? listRes.processes
+      : null;
+    const hasProcessList = processes !== null;
+    const liveBySessionId = new Map<string, Process>();
+    const liveByRunId = new Map<string, Process[]>();
+
+    if (processes) {
+      for (const proc of processes) {
+        if (proc.state.kind === "exited") continue;
+        liveBySessionId.set(proc.sessionId, proc);
+        const markers = parseLaunchMarkers(proc.argv);
+        if (markers.runId) {
+          const existing = liveByRunId.get(markers.runId);
+          if (existing) {
+            existing.push(proc);
+          } else {
+            liveByRunId.set(markers.runId, [proc]);
+          }
+        }
+      }
+    }
+
     const sealedActivityIds: string[] = [];
+    const failedActivityIds: string[] = [];
 
     for (const act of unsealed) {
       await this.withActivityLock(act.activityId, async () => {
         const runs = this.store.listRunsByOwner("activity", act.activityId);
+        let activityCleanupFailed = false;
+
         for (const run of runs) {
           const isNonTerminalRun =
             run.status === "intent" ||
@@ -1101,24 +1145,77 @@ export class L1ActivityManager {
             run.status === "running" ||
             run.status === "stopping" ||
             run.status === "start_unknown";
-          if (!isNonTerminalRun) continue;
 
+          // Discover matching live L0 sessions via persisted sessionId or
+          // exact launch markers (critical for `start_unknown` with null sessionId).
+          const targetSessionIds = new Set<string>();
           if (run.sessionId) {
-            try {
-              await this.client.session.stop(
-                { sessionId: run.sessionId },
-                callOpts(options.signal),
-              );
-            } catch {
-              // Best-effort cleanup of orphaned L0 sessions from prior boot.
+            if (!hasProcessList || liveBySessionId.has(run.sessionId)) {
+              targetSessionIds.add(run.sessionId);
             }
           }
-          this.store.updateRun(run.runId, {
-            status: "lost",
-            stopIntent: "shutdown",
-            exitAttribution: "host_restarted",
-            endedAt: this.nowIso(),
-          });
+          if (hasProcessList) {
+            const matchedProcs = liveByRunId.get(run.runId) ?? [];
+            for (const proc of matchedProcs) {
+              if (
+                proc.appCid === run.appCid &&
+                argvEquals(run.argv, proc.argv)
+              ) {
+                targetSessionIds.add(proc.sessionId);
+              }
+            }
+          }
+
+          if (!isNonTerminalRun && targetSessionIds.size === 0) {
+            continue;
+          }
+
+          let runCleanupFailed = false;
+          for (const targetSessionId of targetSessionIds) {
+            this.store.updateRun(run.runId, {
+              sessionId: run.sessionId ?? targetSessionId,
+              status: "stopping",
+              stopIntent: "shutdown",
+            });
+            try {
+              const opts = callOpts(options.signal);
+              const snap = (await this.client.session.stop(
+                { sessionId: targetSessionId },
+                opts,
+              )) as { process?: { state?: { kind?: string } } } | undefined;
+              if (snap?.process?.state?.kind !== "exited") {
+                await waitForSessionExit(
+                  this.client,
+                  targetSessionId,
+                  options.signal ? { signal: options.signal } : undefined,
+                );
+              }
+            } catch (err) {
+              if (!(
+                err instanceof KernelApiError && err.code === "session.notFound"
+              )) {
+                runCleanupFailed = true;
+                activityCleanupFailed = true;
+              }
+            }
+          }
+
+          if (
+            !runCleanupFailed &&
+            (isNonTerminalRun || targetSessionIds.size > 0)
+          ) {
+            this.store.updateRun(run.runId, {
+              status: "lost",
+              stopIntent: "shutdown",
+              exitAttribution: "host_restarted",
+              endedAt: this.nowIso(),
+            });
+          }
+        }
+
+        if (activityCleanupFailed) {
+          failedActivityIds.push(act.activityId);
+          return;
         }
 
         const event = this.finishActivity(act.activityId, "host_restarted", {
@@ -1130,7 +1227,7 @@ export class L1ActivityManager {
       });
     }
 
-    return { sealedActivityIds };
+    return { sealedActivityIds, failedActivityIds };
   }
 
   /**
@@ -1229,7 +1326,9 @@ export class L1ActivityManager {
           ? "reclaimed"
           : finalStopIntent === "shutdown"
             ? "host_shutdown"
-            : "killed"));
+            : finalStopIntent === "user_suspend"
+              ? "suspended"
+              : "killed"));
 
     this.finishActivity(activityId, resolvedReason, {
       processState: "exited",

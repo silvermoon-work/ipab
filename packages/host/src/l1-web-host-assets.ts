@@ -198,18 +198,18 @@ export const WEB_HOST_SHELL_JS = `(() => {
 
   function showStatus(heading, message, canRetry) {
     appFrame.hidden = true;
-    appFrame.removeAttribute("srcdoc");
+    appFrame.removeAttribute("src");
     statusPanel.hidden = false;
     statusHeading.textContent = heading;
     statusMessage.textContent = message;
     retryBtn.hidden = !canRetry;
   }
 
-  function showFrame(sandboxHtml) {
+  function showFrame(sandboxUrl) {
     statusPanel.hidden = true;
     frameGeneration += 1;
     appFrame.hidden = false;
-    appFrame.srcdoc = sandboxHtml;
+    appFrame.src = sandboxUrl;
   }
 
   function teardown(reason) {
@@ -362,8 +362,8 @@ export const WEB_HOST_SHELL_JS = `(() => {
       } else {
         resourceSelect.hidden = true;
       }
-      if (info.selectedResource && typeof info.selectedResource.sandboxHtml === "string") {
-        showFrame(info.selectedResource.sandboxHtml);
+      if (info.selectedResource && typeof info.selectedResource.sandboxUrl === "string") {
+        showFrame(info.selectedResource.sandboxUrl);
         if (!attachAbort) {
           void startAttachStream();
         }

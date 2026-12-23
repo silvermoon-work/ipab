@@ -940,5 +940,301 @@ describe(
         store.close();
       }
     });
+
+    it("Bug #42: suspend emits 'suspended' even when handleRunExited fires before session.stop returns, with dual waiters and replay", async () => {
+      const { L1ActivityEventLog } =
+        await import("../src/l1-activity-event-log.js");
+      const store = new L1Store(":memory:");
+      try {
+        const eventLog = new L1ActivityEventLog({ store });
+        const mock = createMockActivityKernel();
+        const mgr = new L1ActivityManager({
+          store,
+          client: mock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+          onActivityEvent: (ev) => {
+            eventLog.notifyEvent(ev);
+          },
+        });
+
+        const opened = await mgr.open({
+          appCid: "bafysuspendrace",
+          singleton: true,
+          participantId: "p-1",
+        });
+        const run = store.listRunsByOwner("activity", opened.activityId)[0]!;
+
+        // Two concurrent waiters subscribed before suspend
+        const waiter1 = eventLog.wait({
+          activityId: opened.activityId,
+          afterSeq: 0,
+          timeoutMs: 5_000,
+        });
+        const waiter2 = eventLog.wait({
+          activityId: opened.activityId,
+          afterSeq: 0,
+          timeoutMs: 5_000,
+        });
+
+        // Simulate L0 emitting exited event BEFORE session.stop RPC resolves
+        mock.client.session.stop = vi.fn(() => {
+          store.updateRun(run.runId, { status: "exited" });
+          mgr.handleRunExited(run.runId);
+          return Promise.resolve({
+            cursor: "boot-1:99",
+            process: {
+              sessionId: run.sessionId!,
+              appCid: run.appCid,
+              argv: [...run.argv],
+              startedAt: "2026-12-20T00:00:00.000Z",
+              state: {
+                kind: "exited" as const,
+                endedAt: "2026-12-20T00:01:00.000Z",
+                exit: { kind: "killed" as const },
+              },
+            },
+          });
+        });
+
+        const suspended = await mgr.suspend(opened.activityId);
+        expect(suspended.activity.lifecycle).toBe("stopped");
+        expect(store.getRun(run.runId)?.stopIntent).toBe("user_suspend");
+
+        const [w1, w2] = await Promise.all([waiter1, waiter2]);
+        expect(w1.terminated).toBe(true);
+        expect(w1.reason).toBe("suspended");
+        expect(w1.events).toHaveLength(1);
+        expect(w1.events[0]).toMatchObject({
+          kind: "terminal",
+          reason: "suspended",
+        });
+        expect(w2.terminated).toBe(true);
+        expect(w2.reason).toBe("suspended");
+        expect(w2.events).toHaveLength(1);
+
+        // Replay from old cursor (afterSeq=0) returns the exact same single suspended terminal event
+        const replay = await eventLog.wait({
+          activityId: opened.activityId,
+          afterSeq: 0,
+          timeoutMs: 1_000,
+        });
+        expect(replay.terminated).toBe(true);
+        expect(replay.reason).toBe("suspended");
+        expect(replay.events).toHaveLength(1);
+        expect(replay.events[0]?.seq).toBe(w1.events[0]?.seq);
+
+        // Contrast: kill() with exit-before-stop-return still records 'killed'
+        const openedKill = await mgr.open({
+          appCid: "bafykillrace",
+          singleton: true,
+          participantId: "p-2",
+        });
+        const killRun = store.listRunsByOwner(
+          "activity",
+          openedKill.activityId,
+        )[0]!;
+        mock.client.session.stop = vi.fn(() => {
+          store.updateRun(killRun.runId, { status: "exited" });
+          mgr.handleRunExited(killRun.runId);
+          return Promise.resolve({
+            cursor: "boot-1:100",
+            process: {
+              sessionId: killRun.sessionId!,
+              appCid: killRun.appCid,
+              argv: [...killRun.argv],
+              startedAt: "2026-12-20T00:00:00.000Z",
+              state: {
+                kind: "exited" as const,
+                endedAt: "2026-12-20T00:01:00.000Z",
+                exit: { kind: "killed" as const },
+              },
+            },
+          });
+        });
+        await mgr.kill(openedKill.activityId);
+        const killReplay = await eventLog.wait({
+          activityId: openedKill.activityId,
+          afterSeq: 0,
+          timeoutMs: 1_000,
+        });
+        expect(killReplay.reason).toBe("killed");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("Bug #43: reconcileBoot cleans up start_unknown orphan via launch markers, retries on stop error, and leaves service runs untouched", async () => {
+      const { L1Reconciler } = await import("../src/l1-reconciler.js");
+      const store = new L1Store(":memory:");
+      try {
+        store.bindWorkspace({
+          stateHash: "ws1",
+          deviceId: "dev-1",
+          workbenchRunId: "wb-1",
+          kernelBoot: "boot-1",
+        });
+
+        // Seed an unsealed activity with a start_unknown run (sessionId: null)
+        // whose launch markers match a live L0 process (lost session.start response).
+        const actId = "act-lost-start";
+        const runId = "run-lost-start";
+        const orphanArgv = [
+          `--ipab-run-id=${runId}`,
+          `--ipab-activity-id=${actId}`,
+        ];
+        store.createActivity({
+          activityId: actId,
+          appCid: "bafy-orphan-app",
+          targetId: null,
+          lifecycle: "active",
+          processState: "running",
+        });
+        store.createRunIntent({
+          runId,
+          ownerKind: "activity",
+          ownerId: actId,
+          runGeneration: 1,
+          appCid: "bafy-orphan-app",
+          argv: orphanArgv,
+          grantId: null,
+          approvedEpoch: "e1",
+          approvedBarrier: "b1",
+          kernelBoot: "boot-1",
+        });
+        store.updateRun(runId, { status: "start_unknown" });
+
+        // Also seed an unrelated live service run that reconcileBoot must NOT touch
+        const svcArgv = [
+          "--ipab-run-id",
+          "run-svc-1",
+          "--ipab-service-id",
+          "svc-1",
+        ];
+        let orphanExited = false;
+        let stopAttempt = 0;
+
+        const mock = createMockActivityKernel();
+        mock.client.session.list = vi.fn(() =>
+          Promise.resolve({
+            cursor: "boot-1:10",
+            processes: [
+              {
+                sessionId: "l0-orphan-sess",
+                appCid: "bafy-orphan-app",
+                argv: orphanArgv,
+                startedAt: "2026-12-20T00:00:00.000Z",
+                state: orphanExited
+                  ? {
+                      kind: "exited" as const,
+                      endedAt: "2026-12-20T00:01:00.000Z",
+                      exit: { kind: "killed" as const },
+                    }
+                  : { kind: "running" as const },
+              },
+              {
+                sessionId: "l0-service-sess",
+                appCid: "bafy-svc-app",
+                argv: svcArgv,
+                startedAt: "2026-12-20T00:00:00.000Z",
+                state: { kind: "running" as const },
+              },
+            ],
+          }),
+        );
+
+        mock.client.session.stop = vi.fn((req: { sessionId: string }) => {
+          stopAttempt += 1;
+          if (stopAttempt === 1) {
+            return Promise.reject(new Error("transient L0 stop error"));
+          }
+          orphanExited = true;
+          return Promise.resolve({
+            cursor: "boot-1:11",
+            process: {
+              sessionId: req.sessionId,
+              appCid: "bafy-orphan-app",
+              argv: orphanArgv,
+              startedAt: "2026-12-20T00:00:00.000Z",
+              state: {
+                kind: "exited" as const,
+                endedAt: "2026-12-20T00:01:00.000Z",
+                exit: { kind: "killed" as const },
+              },
+            },
+          });
+        });
+
+        const mgr = new L1ActivityManager({
+          store,
+          client: mock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+        });
+
+        // First attempt fails transiently: activity stays unsealed, sessionId persisted, run is stopping
+        const first = await mgr.reconcileBoot();
+        expect(first.sealedActivityIds).toEqual([]);
+        expect(first.failedActivityIds).toEqual([actId]);
+        expect(store.getActivityTerminalEvent(actId)).toBeNull();
+        expect(store.getRun(runId)).toMatchObject({
+          sessionId: "l0-orphan-sess",
+          status: "stopping",
+          stopIntent: "shutdown",
+        });
+        expect(mock.client.session.stop).toHaveBeenCalledTimes(1);
+        expect(mock.client.session.stop).toHaveBeenCalledWith(
+          { sessionId: "l0-orphan-sess" },
+          undefined,
+        );
+
+        // Retry succeeds: orphan is stopped, run marked lost, activity sealed host_restarted
+        const second = await mgr.reconcileBoot();
+        expect(second.failedActivityIds).toEqual([]);
+        expect(second.sealedActivityIds).toEqual([actId]);
+        expect(store.getRun(runId)).toMatchObject({
+          sessionId: "l0-orphan-sess",
+          status: "lost",
+          exitAttribution: "host_restarted",
+        });
+        expect(store.getActivityTerminalEvent(actId)).toMatchObject({
+          kind: "terminal",
+          reason: "host_restarted",
+        });
+        // Service session was never stopped
+        expect(mock.client.session.stop).not.toHaveBeenCalledWith(
+          { sessionId: "l0-service-sess" },
+          expect.anything(),
+        );
+
+        // Subsequent L1Reconciler snapshot does NOT revive the sealed activity's run
+        const reconcilerClient = {
+          ...mock.client,
+          kernel: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                cursor: "boot-1:11",
+                boot: "boot-1",
+                pid: 1234,
+                startedAt: "2026-12-20T00:00:00.000Z",
+              }),
+            ),
+          },
+        } as unknown as ConstructorParameters<typeof L1Reconciler>[0]["client"];
+        const reconciler = new L1Reconciler({
+          store,
+          client: reconcilerClient,
+        });
+        const summary = await reconciler.reconcileOnce();
+        expect(summary.recoveredStartUnknownIds).toEqual([]);
+        expect(store.getRun(runId)?.status).toBe("exited");
+        expect(store.getActivity(actId)?.lifecycle).toBe("stopped");
+        expect(store.getActivityTerminalEvent(actId)?.reason).toBe(
+          "host_restarted",
+        );
+      } finally {
+        store.close();
+      }
+    });
   },
 );

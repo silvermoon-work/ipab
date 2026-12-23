@@ -366,14 +366,59 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     const boot = (await bootRes.json()) as {
       status: string;
       uiResources: Array<{ uri: string; name: string }>;
-      selectedResource: { uri: string; sandboxHtml: string } | null;
+      selectedResource: { uri: string; sandboxUrl: string } | null;
     };
     expect(boot.status).toBe("ready");
     expect(boot.selectedResource?.uri).toBe("ui://demo/editor.html");
-    expect(boot.selectedResource?.sandboxHtml).toContain(
-      'http-equiv="Content-Security-Policy"',
+    expect(boot.selectedResource?.sandboxUrl).toMatch(
+      /^\/sandbox\/[A-Za-z0-9_-]+$/,
     );
-    expect(boot.selectedResource?.sandboxHtml).toContain("<h1>Hello</h1>");
+
+    // Fetch the isolated sandbox document via one-time ticket (Bug #41)
+    const sandboxUrl = `${origin}${boot.selectedResource?.sandboxUrl ?? ""}`;
+    const sandboxRes = await fetch(sandboxUrl);
+    expect(sandboxRes.status).toBe(200);
+    expect(sandboxRes.headers.get("content-type")).toBe(
+      "text/html; charset=utf-8",
+    );
+    expect(sandboxRes.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    expect(sandboxRes.headers.get("cache-control")).toBe("no-store");
+    expect(sandboxRes.headers.get("referrer-policy")).toBe("no-referrer");
+    const sandboxCsp = sandboxRes.headers.get("content-security-policy") ?? "";
+    expect(sandboxCsp).toContain(
+      "script-src 'unsafe-inline' 'unsafe-eval' blob: data:",
+    );
+    expect(sandboxCsp).toContain("style-src 'unsafe-inline' blob: data:");
+    expect(sandboxCsp).toContain("connect-src 'none'");
+    expect(sandboxCsp).toContain("frame-ancestors 'self'");
+    const sandboxBody = await sandboxRes.text();
+    expect(sandboxBody).toContain("<h1>Hello</h1>");
+    expect(sandboxBody).not.toContain('http-equiv="Content-Security-Policy"');
+
+    // Ticket is strictly one-time: second fetch must return 404
+    const replayRes = await fetch(sandboxUrl);
+    expect(replayRes.status).toBe(404);
+
+    // Ticket minted before termination is purged when activity terminates
+    const boot2Res = await fetch(`${origin}/api/a/${activityId}/bootstrap`, {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    const boot2 = (await boot2Res.json()) as {
+      selectedResource: { sandboxUrl: string } | null;
+    };
+    const purgedSandboxUrl = `${origin}${boot2.selectedResource?.sandboxUrl ?? ""}`;
+    webHost.onActivityTerminated(activityId, "killed");
+    const afterTermRes = await fetch(purgedSandboxUrl);
+    expect(afterTermRes.status).toBe(404);
+
+    // Unknown ticket returns 404
+    const unknownTicketRes = await fetch(
+      `${origin}/sandbox/nonexistent-ticket`,
+    );
+    expect(unknownTicketRes.status).toBe(404);
+
     // notifications/initialized was sent
     expect(
       notifyLog.some((n) => n.rpc.method === "notifications/initialized"),

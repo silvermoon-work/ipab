@@ -28,6 +28,8 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_RPC_PER_TAB = 16;
 const DEFAULT_MAX_REQUEST_BODY_BYTES = 131_072; // 128 KiB
+const DEFAULT_SANDBOX_TICKET_TTL_MS = 30_000;
+const MAX_SANDBOX_TICKETS = 128;
 const MAX_LIST_PAGES = 64;
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -36,7 +38,7 @@ const SHELL_CSP = [
   "script-src 'self'",
   "style-src 'self'",
   "connect-src 'self'",
-  "frame-src 'self' blob: data:",
+  "frame-src 'self'",
   "frame-ancestors 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -100,6 +102,14 @@ interface ActivityAttachState {
   readonly runId: string;
   readonly tabs: Map<string, LiveTabStream>;
   graceTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface SandboxTicketEntry {
+  readonly activityId: string;
+  readonly runId: string;
+  readonly html: string;
+  readonly csp: string;
+  readonly expiresAtMs: number;
 }
 
 function isLoopbackAddress(addr: string | undefined): boolean {
@@ -171,6 +181,8 @@ function isAlreadyInitializedError(err: {
 function buildIframeCsp(): string {
   // Default deny all external network access inside sandboxed MCP App iframe;
   // allow inline scripts/styles and data/blob media required by self-contained HTML apps.
+  // Delivered as an HTTP header on the isolated GET /sandbox/<ticket> document so the
+  // iframe does not inherit SHELL_CSP (unlike srcdoc).
   return [
     "default-src 'none'",
     "script-src 'unsafe-inline' 'unsafe-eval' blob: data:",
@@ -183,24 +195,19 @@ function buildIframeCsp(): string {
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
+    "frame-ancestors 'self'",
   ].join("; ");
 }
 
-function injectSandboxCsp(html: string): string {
-  const metaTag = `<meta http-equiv="Content-Security-Policy" content="${buildIframeCsp()}">`;
-  const headMatch = /<head(\s[^>]*)?>/i.exec(html);
-  if (headMatch) {
-    const insertAt = headMatch.index + headMatch[0].length;
-    return `${html.slice(0, insertAt)}${metaTag}${html.slice(insertAt)}`;
-  }
-  return `<!doctype html><html><head>${metaTag}</head><body>${html}</body></html>`;
-}
-
-function setSecurityHeaders(res: ServerResponse, extraCsp?: string): void {
+function setSecurityHeaders(
+  res: ServerResponse,
+  extraCsp?: string,
+  frameOptions: "DENY" | "SAMEORIGIN" = "DENY",
+): void {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-Frame-Options", frameOptions);
   if (extraCsp !== undefined) {
     res.setHeader("Content-Security-Policy", extraCsp);
   }
@@ -222,9 +229,10 @@ function sendText(
   contentType: string,
   body: string,
   csp?: string,
+  frameOptions: "DENY" | "SAMEORIGIN" = "DENY",
 ): void {
   if (res.writableEnded) return;
-  setSecurityHeaders(res, csp);
+  setSecurityHeaders(res, csp, frameOptions);
   res.statusCode = status;
   res.setHeader("Content-Type", contentType);
   res.setHeader("Content-Length", Buffer.byteLength(body, "utf8"));
@@ -291,6 +299,7 @@ export class L1WebHost {
     string,
     Promise<NegotiatedMcpRun>
   >();
+  private readonly sandboxTickets = new Map<string, SandboxTicketEntry>();
   private readonly inFlightRpcByTab = new Map<string, number>();
   private nextJsonRpcId = 1;
 
@@ -436,6 +445,11 @@ export class L1WebHost {
         this.negotiatedRuns.delete(key);
       }
     }
+    for (const [ticket, entry] of this.sandboxTickets.entries()) {
+      if (entry.activityId === activityId) {
+        this.sandboxTickets.delete(ticket);
+      }
+    }
     const state = this.attachStates.get(activityId);
     if (!state) return;
     if (state.graceTimer) {
@@ -464,6 +478,7 @@ export class L1WebHost {
       this.onActivityTerminated(activityId, "host_shutdown");
     }
     this.negotiatedRuns.clear();
+    this.sandboxTickets.clear();
     this.inFlightRpcByTab.clear();
 
     const srv = this.server;
@@ -534,6 +549,13 @@ export class L1WebHost {
             WEB_HOST_SHELL_HTML,
             SHELL_CSP,
           );
+          return;
+        }
+        const sandboxMatch = /^\/sandbox\/([A-Za-z0-9_-]{16,128})$/.exec(
+          pathname,
+        );
+        if (sandboxMatch?.[1]) {
+          this.handleSandboxDocument(res, sandboxMatch[1]);
           return;
         }
         sendJson(res, 404, { error: "Not found" });
@@ -746,6 +768,12 @@ export class L1WebHost {
         });
         return;
       }
+      const sandboxUrl = this.mintSandboxTicket(
+        auth.activityId,
+        auth.runId,
+        html.text,
+        buildIframeCsp(),
+      );
       sendJson(res, 200, {
         status: "ready",
         activityId: auth.activityId,
@@ -754,7 +782,7 @@ export class L1WebHost {
           uri: chosen.uri,
           name: chosen.name,
           mimeType: html.mimeType,
-          sandboxHtml: injectSandboxCsp(html.text),
+          sandboxUrl,
         },
       });
     } catch (err) {
@@ -1077,6 +1105,89 @@ export class L1WebHost {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private mintSandboxTicket(
+    activityId: string,
+    runId: string,
+    html: string,
+    csp: string,
+  ): string {
+    const now = Date.now();
+    for (const [key, entry] of this.sandboxTickets.entries()) {
+      if (entry.expiresAtMs <= now) {
+        this.sandboxTickets.delete(key);
+      }
+    }
+    while (this.sandboxTickets.size >= MAX_SANDBOX_TICKETS) {
+      const oldestKey = this.sandboxTickets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.sandboxTickets.delete(oldestKey);
+    }
+    const ticket = randomBytes(24).toString("base64url");
+    this.sandboxTickets.set(ticket, {
+      activityId,
+      runId,
+      html,
+      csp,
+      expiresAtMs: now + DEFAULT_SANDBOX_TICKET_TTL_MS,
+    });
+    return `/sandbox/${ticket}`;
+  }
+
+  private handleSandboxDocument(res: ServerResponse, ticket: string): void {
+    const entry = this.sandboxTickets.get(ticket);
+    if (!entry) {
+      sendText(
+        res,
+        404,
+        "text/plain; charset=utf-8",
+        "Sandbox document expired or already consumed.",
+      );
+      return;
+    }
+    // Strictly one-time ticket consumption before serving content.
+    this.sandboxTickets.delete(ticket);
+
+    if (Date.now() > entry.expiresAtMs) {
+      sendText(
+        res,
+        404,
+        "text/plain; charset=utf-8",
+        "Sandbox document expired.",
+      );
+      return;
+    }
+    const activity = this.store.getActivity(entry.activityId);
+    const latestRun = this.store.listRunsByOwner(
+      "activity",
+      entry.activityId,
+    )[0];
+    if (
+      !activity ||
+      !latestRun ||
+      latestRun.runId !== entry.runId ||
+      activity.lifecycle === "stopped" ||
+      activity.lifecycle === "blocked_trust" ||
+      this.store.getActivityTerminalEvent(entry.activityId) !== null
+    ) {
+      sendText(
+        res,
+        404,
+        "text/plain; charset=utf-8",
+        "Activity is no longer active.",
+      );
+      return;
+    }
+
+    sendText(
+      res,
+      200,
+      "text/html; charset=utf-8",
+      entry.html,
+      entry.csp,
+      "SAMEORIGIN",
+    );
   }
 
   private getOrNegotiateMcp(

@@ -1,5 +1,4 @@
 import { access, constants, lstat, mkdir, open } from "node:fs/promises";
-import { userInfo } from "node:os";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   createKernelClient,
@@ -38,35 +37,71 @@ function posixDirOpenFlags(): number {
   return constants.O_RDONLY | dirFlag | noFollowFlag;
 }
 
-function resolveWindowsRemediationUser(env: NodeJS.ProcessEnv): string {
-  const envUser = env.USERNAME?.trim();
-  if (envUser) {
-    return envUser;
-  }
-  return userInfo().username.trim() || "%USERNAME%";
+const WINDOWS_ACL_POLICY_PATTERN =
+  /\b(?:OWNER_MISSING|OWNER_MISMATCH:|EMPTY_DACL|DENY_ACE:|UNEXPECTED_ACE_TYPE:|OTHER_PRINCIPAL_ACE:|MISSING_OWNER_FULL_CONTROL)/;
+
+const WINDOWS_ACL_OWNER_PATTERN = /\b(?:OWNER_MISSING|OWNER_MISMATCH:)/;
+
+function formatPowerShellSingleQuoted(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function buildDirectWindowsAclCommand(
+  stateDir: string,
+  includeOwner: boolean,
+): string {
+  const ownerStep = includeOwner ? "$sec.SetOwner($sid); " : "";
+  const quotedPath = formatPowerShellSingleQuoted(stateDir);
+  return (
+    "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User; " +
+    "$sec = New-Object Security.AccessControl.DirectorySecurity; " +
+    ownerStep +
+    "$sec.SetAccessRuleProtection($true, $false); " +
+    "$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); " +
+    `[IO.Directory]::SetAccessControl(${quotedPath}, $sec)`
+  );
 }
 
 export function formatWindowsAclFailure(
   stateDir: string,
   err: L1EndpointError,
-  env: NodeJS.ProcessEnv = process.env,
 ): { readonly summary: string; readonly detail: string } {
+  const doctorVerifyCmd = `ipab --state-dir "${stateDir}" doctor`;
+  const doctorFixCmd = `${doctorVerifyCmd} --fix`;
+
   if (err.code === "SYMLINK_REJECTED") {
     return {
       summary: `State directory must not be a symbolic link or reparse point: ${stateDir}`,
-      detail: `${err.message}. Remove the symbolic link or reparse point and run \`ipab doctor --fix\` to create a real directory with exclusive current-user Windows ACLs.`,
+      detail: `${err.message}. Remove the symbolic link or reparse point and run \`${doctorFixCmd}\` to create a real directory with exclusive current-user Windows ACLs.`,
     };
   }
-  const user = resolveWindowsRemediationUser(env);
-  const ownerStep = err.message.includes("OWNER_MISMATCH")
-    ? `\`icacls "${stateDir}" /setowner "${user}"\`, `
-    : "";
+
+  if (err.code === "INSECURE_DIRECTORY") {
+    return {
+      summary: `State directory path is not a directory: ${stateDir}`,
+      detail: `${err.message}. Remove or relocate the existing non-directory entry and run \`${doctorFixCmd}\` to create a real directory at "${stateDir}".`,
+    };
+  }
+
+  if (!WINDOWS_ACL_POLICY_PATTERN.test(err.message)) {
+    return {
+      summary: `Could not verify Windows ACL for state directory: ${stateDir}`,
+      detail:
+        `${err.message}. Windows ACL verification did not complete; do not modify directory ACLs based on a verifier error. ` +
+        `Resolve the Windows PowerShell (\`powershell.exe\`) verification issue and re-run \`${doctorVerifyCmd}\`.`,
+    };
+  }
+
+  const psCommand = buildDirectWindowsAclCommand(
+    stateDir,
+    WINDOWS_ACL_OWNER_PATTERN.test(err.message),
+  );
   return {
     summary: `State directory failed Windows ACL verification: ${stateDir}`,
     detail:
-      `${err.message}. Windows requires the state directory to be owned by the current user with exclusive inheritable FullControl (no other principals such as SYSTEM or Administrators). ` +
-      `If this directory is empty, remove it and run \`ipab doctor --fix\` to recreate it with a compliant ACL. ` +
-      `Otherwise, run ${ownerStep}\`icacls "${stateDir}" /reset\` followed by \`icacls "${stateDir}" /inheritance:r /grant:r "${user}:(OI)(CI)F"\`.`,
+      `${err.message}. Windows requires the state directory to be owned by the current user SID with a protected DACL granting exclusive inheritable FullControl to the current user SID only (no inherited or other-principal ACEs such as SYSTEM or Administrators). ` +
+      `If this directory is empty, remove it and run \`${doctorFixCmd}\` to recreate it with a compliant ACL. ` +
+      `Otherwise, directly apply a protected current-SID-only ACL in Windows PowerShell (\`powershell.exe\`) without resetting to inherited permissions: \`${psCommand}\`, then re-verify with \`${doctorVerifyCmd}\`.`,
   };
 }
 
@@ -207,7 +242,7 @@ export async function doctorDevice(
         });
       } catch (winErr) {
         if (winErr instanceof L1EndpointError) {
-          const formatted = formatWindowsAclFailure(stateDir, winErr, env);
+          const formatted = formatWindowsAclFailure(stateDir, winErr);
           checks.push({
             id: "state-dir",
             status: "invalid",

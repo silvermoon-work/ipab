@@ -4,12 +4,13 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir, userInfo } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -188,8 +189,11 @@ describe(
       },
     );
 
-    it("formats Windows ACL failure guidance for symlink, owner mismatch, and other principal ACEs", () => {
-      const stateDir = "C:\\Users\\Alice\\.ipab-lab";
+    it("formats Windows ACL failure guidance for custom paths without icacls /reset", () => {
+      const stateDir = "C:\\Users\\O'Brien\\Custom State\\.ipab-lab";
+      const expectedVerifyCmd = `ipab --state-dir "${stateDir}" doctor`;
+      const expectedFixCmd = `ipab --state-dir "${stateDir}" doctor --fix`;
+      const escapedPsPath = "'C:\\Users\\O''Brien\\Custom State\\.ipab-lab'";
 
       const symlinkResult = formatWindowsAclFailure(
         stateDir,
@@ -197,10 +201,23 @@ describe(
           "SYMLINK_REJECTED",
           `Directory must not be a symbolic link or reparse point: ${stateDir}`,
         ),
-        { USERNAME: "Alice" },
       );
       expect(symlinkResult.summary).toMatch(/symbolic link|reparse point/i);
-      expect(symlinkResult.detail).toContain("ipab doctor --fix");
+      expect(symlinkResult.detail).toContain(expectedFixCmd);
+      expect(symlinkResult.detail).not.toContain("`ipab doctor --fix`");
+      expect(symlinkResult.detail).not.toContain("/reset");
+
+      const notDirResult = formatWindowsAclFailure(
+        stateDir,
+        new L1EndpointError(
+          "INSECURE_DIRECTORY",
+          `Path is not a directory: ${stateDir}`,
+        ),
+      );
+      expect(notDirResult.summary).toMatch(/not a directory/i);
+      expect(notDirResult.detail).toContain(expectedFixCmd);
+      expect(notDirResult.detail).not.toContain("SetAccessControl");
+      expect(notDirResult.detail).not.toContain("/reset");
 
       const ownerMismatch = formatWindowsAclFailure(
         stateDir,
@@ -208,33 +225,84 @@ describe(
           "ACL_VIOLATION",
           `Windows directory ACL check failed for ${stateDir}: OWNER_MISMATCH:S-1-5-18`,
         ),
-        { USERNAME: "Alice" },
       );
       expect(ownerMismatch.summary).toContain("Windows ACL");
+      expect(ownerMismatch.detail).not.toMatch(/icacls|\/reset/i);
+      expect(ownerMismatch.detail).toContain(expectedFixCmd);
+      expect(ownerMismatch.detail).toContain(`\`${expectedVerifyCmd}\``);
       expect(ownerMismatch.detail).toContain(
-        `icacls "${stateDir}" /setowner "Alice"`,
+        "[Security.Principal.WindowsIdentity]::GetCurrent().User",
       );
-      expect(ownerMismatch.detail).toContain(`icacls "${stateDir}" /reset`);
+      expect(ownerMismatch.detail).toContain("$sec.SetOwner($sid);");
       expect(ownerMismatch.detail).toContain(
-        `icacls "${stateDir}" /inheritance:r /grant:r "Alice:(OI)(CI)F"`,
+        "$sec.SetAccessRuleProtection($true, $false)",
+      );
+      expect(ownerMismatch.detail).toContain(
+        `[IO.Directory]::SetAccessControl(${escapedPsPath}, $sec)`,
       );
 
-      const otherPrincipal = formatWindowsAclFailure(
+      const ownerMissing = formatWindowsAclFailure(
         stateDir,
         new L1EndpointError(
           "ACL_VIOLATION",
-          `Windows directory ACL check failed for ${stateDir}: OTHER_PRINCIPAL_ACE:S-1-5-18`,
+          `Windows directory ACL check failed for ${stateDir}: OWNER_MISSING`,
         ),
-        {},
       );
-      expect(otherPrincipal.summary).toContain("Windows ACL");
-      expect(otherPrincipal.detail).not.toContain("/setowner");
-      expect(otherPrincipal.detail).toContain("OTHER_PRINCIPAL_ACE:S-1-5-18");
-      expect(otherPrincipal.detail).toContain("icacls");
+      expect(ownerMissing.detail).toContain("$sec.SetOwner($sid);");
+      expect(ownerMissing.detail).not.toMatch(/icacls|\/reset/i);
+
+      for (const token of [
+        "OTHER_PRINCIPAL_ACE:S-1-5-18",
+        "DENY_ACE:S-1-5-32-546",
+        "EMPTY_DACL",
+        "UNEXPECTED_ACE_TYPE:S-1-5-18",
+        "MISSING_OWNER_FULL_CONTROL",
+      ]) {
+        const policyFailure = formatWindowsAclFailure(
+          stateDir,
+          new L1EndpointError(
+            "ACL_VIOLATION",
+            `Windows directory ACL check failed for ${stateDir}: ${token}`,
+          ),
+        );
+        expect(policyFailure.summary).toContain("Windows ACL");
+        expect(policyFailure.detail).toContain(token);
+        expect(policyFailure.detail).not.toContain("SetOwner");
+        expect(policyFailure.detail).not.toMatch(/icacls|\/reset/i);
+        expect(policyFailure.detail).toContain(expectedFixCmd);
+        expect(policyFailure.detail).toContain(`\`${expectedVerifyCmd}\``);
+        expect(policyFailure.detail).toContain(
+          "$sec.SetAccessRuleProtection($true, $false)",
+        );
+      }
+    });
+
+    it("does not recommend ACL changes for generic Windows ACL verifier errors", () => {
+      const stateDir = "C:\\Users\\Alice\\Custom State\\.ipab-lab";
+      const expectedVerifyCmd = `ipab --state-dir "${stateDir}" doctor`;
+
+      for (const verifierMessage of [
+        `Windows directory ACL check failed for ${stateDir}: Windows ACL helper timed out after 10000ms`,
+        `Windows directory ACL check failed for ${stateDir}: Failed to spawn Windows ACL helper: ENOENT`,
+        `Windows directory ACL check failed for ${stateDir}: Windows ACL helper exited unexpectedly (code=1)`,
+        `Windows directory ACL check failed for ${stateDir}: Access to the path '${stateDir}' is denied.`,
+      ]) {
+        const result = formatWindowsAclFailure(
+          stateDir,
+          new L1EndpointError("ACL_VIOLATION", verifierMessage),
+        );
+        expect(result.summary).toContain("Could not verify Windows ACL");
+        expect(result.detail).toContain(verifierMessage);
+        expect(result.detail).toContain(expectedVerifyCmd);
+        expect(result.detail).not.toContain("SetAccessControl");
+        expect(result.detail).not.toContain("SetAccessRuleProtection");
+        expect(result.detail).not.toContain("doctor --fix");
+        expect(result.detail).not.toMatch(/icacls|\/reset/i);
+      }
     });
 
     it.skipIf(process.platform !== "win32")(
-      "rejects a manually created Windows directory with inherited ACLs and provides icacls remediation without implicit mutation",
+      "rejects a manually created Windows directory with inherited ACLs and preserves --state-dir without icacls /reset or implicit mutation",
       { timeout: WIN_ACL_TIMEOUT },
       async () => {
         const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-win-acl-"));
@@ -248,8 +316,19 @@ describe(
           expect(beforeCheck?.status).toBe("invalid");
           expect(beforeCheck?.summary).toContain("Windows ACL");
           expect(beforeCheck?.detail).toMatch(/OTHER_PRINCIPAL_ACE:/);
-          expect(beforeCheck?.detail).toContain("icacls");
-          expect(beforeCheck?.detail).toContain("ipab doctor --fix");
+          expect(beforeCheck?.detail).not.toMatch(/icacls|\/reset/i);
+          expect(beforeCheck?.detail).toContain(
+            `ipab --state-dir "${stateDir}" doctor --fix`,
+          );
+          expect(beforeCheck?.detail).toContain(
+            `\`ipab --state-dir "${stateDir}" doctor\``,
+          );
+          expect(beforeCheck?.detail).toContain(
+            "$sec.SetAccessRuleProtection($true, $false)",
+          );
+          expect(beforeCheck?.detail).toContain(
+            "[Security.Principal.WindowsIdentity]::GetCurrent().User",
+          );
           expect(doctorText(before)).toContain("NOT READY");
 
           // Existing non-compliant Windows directory must not be implicitly repaired even with fix=true.
@@ -309,30 +388,59 @@ describe(
     );
 
     it.skipIf(process.platform !== "win32")(
-      "accepts a Windows directory after applying the recommended icacls remediation",
+      "accepts a populated Windows directory after applying the emitted protected current-SID-only ACL command",
       { timeout: WIN_ACL_TIMEOUT },
       async () => {
         const root = await mkdtemp(
-          path.join(tmpdir(), "ipab-doctor-win-icacls-"),
+          path.join(tmpdir(), "ipab-doctor-win-remediate-"),
         );
         const stateDir = path.join(root, "remediated-state");
+        const sentinelFile = path.join(stateDir, "existing-data.txt");
         try {
           await mkdir(stateDir, { recursive: true });
-          const before = await doctorDevice(stateDir, process.env);
-          expect(before.ready).toBe(false);
+          await writeFile(sentinelFile, "keep-me\n", "utf8");
 
           const icaclsExe = path.join(
             process.env.SystemRoot ?? "C:\\Windows",
             "System32",
             "icacls.exe",
           );
-          const user = userInfo().username;
-          await execFileAsync(icaclsExe, [stateDir, "/reset"], {
-            windowsHide: true,
-          });
           await execFileAsync(
             icaclsExe,
-            [stateDir, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`],
+            [stateDir, "/grant", "BUILTIN\\Users:(OI)(CI)R"],
+            { windowsHide: true },
+          );
+          await execFileAsync(
+            icaclsExe,
+            [stateDir, "/deny", "BUILTIN\\Guests:(OI)(CI)R"],
+            { windowsHide: true },
+          );
+
+          const before = await doctorDevice(stateDir, process.env);
+          expect(before.ready).toBe(false);
+          const beforeDetail =
+            before.checks.find((c) => c.id === "state-dir")?.detail ?? "";
+          expect(beforeDetail).not.toMatch(/icacls|\/reset/i);
+
+          const cmdMatch = /`(\$sid = [^`]+)`/.exec(beforeDetail);
+          const remediationCmd = cmdMatch?.[1];
+          expect(remediationCmd).toBeTruthy();
+          if (!remediationCmd) {
+            throw new Error(
+              `Expected PowerShell remediation command in detail: ${beforeDetail}`,
+            );
+          }
+
+          const powershellExe = path.join(
+            process.env.SystemRoot ?? "C:\\Windows",
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+          );
+          await execFileAsync(
+            powershellExe,
+            ["-NoProfile", "-NonInteractive", "-Command", remediationCmd],
             { windowsHide: true },
           );
 
@@ -347,6 +455,9 @@ describe(
           const binaryOk =
             after.checks.find((c) => c.id === "kernel-binary")?.status === "ok";
           expect(after.ready).toBe(binaryOk);
+          await expect(readFile(sentinelFile, "utf8")).resolves.toBe(
+            "keep-me\n",
+          );
         } finally {
           await rm(root, { recursive: true, force: true });
         }

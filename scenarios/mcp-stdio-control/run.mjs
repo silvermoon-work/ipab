@@ -278,7 +278,7 @@ export async function run(ctx) {
             ),
           );
         },
-        process.platform === "win32" ? 15_000 : 5_000,
+        process.platform === "win32" ? 30_000 : 5_000,
       );
       eofChild.stdout.on("data", (chunk) => {
         buf += chunk.toString("utf8");

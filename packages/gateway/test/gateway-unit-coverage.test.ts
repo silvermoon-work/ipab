@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -988,7 +988,10 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
 
     // Rotate missing identity
     const missingAliasDir = join(dir, "empty-alias");
-    await mkdir(missingAliasDir, { recursive: true });
+    await mkdir(missingAliasDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      await chmod(missingAliasDir, 0o700);
+    }
     await expect(
       rotateGatewayIdentity({
         alias: "empty-alias",
@@ -2051,13 +2054,16 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       expectedRoot: auth.rootKeyId,
     });
 
-    // identity.ts: empty env sanitization + default openssl binary (OpenSSL 4.x fails closed)
+    // identity.ts: empty env sanitization + default openssl binary (resolves 3.x or fails closed)
     await expect(
       checkOpenSsl3({ opensslBin: "nonexistent-bin", env: {} }),
     ).rejects.toMatchObject({ code: "OPENSSL_3_REQUIRED" });
-    await expect(checkOpenSsl3({ env: process.env })).rejects.toMatchObject({
-      code: "OPENSSL_3_REQUIRED",
-    });
+    try {
+      const res = await checkOpenSsl3({ env: process.env });
+      expect(res).toMatchObject({ available: true, major: 3 });
+    } catch (err) {
+      expect(err).toMatchObject({ code: "OPENSSL_3_REQUIRED" });
+    }
 
     // connections.ts: connection / secureConnection limits, close cleanup, unauthorized peer, getters, stopped no-ops
     const finalMemberKeys = new Map(

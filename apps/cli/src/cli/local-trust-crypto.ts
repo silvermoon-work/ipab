@@ -6,7 +6,7 @@ import {
   sign,
   verify,
 } from "node:crypto";
-import { HostError } from "@ipab/host-client";
+import { HostError, type Authority } from "@ipab/host-client";
 
 export const ROSTER_JWS_TYP = "ipab-roster-v1+jws";
 export const DECISION_JWS_TYP = "ipab-decision-v1+jws";
@@ -245,13 +245,19 @@ export function signEd25519Jws(
   return `${signingInput}.${sigB64}`;
 }
 
-export function verifyEd25519Jws(
+interface ParsedEd25519JwsParts {
+  readonly header: VerifiedJwsHeader;
+  readonly headerB64: string;
+  readonly payloadB64: string;
+  readonly sigBytes: Buffer;
+}
+
+function parseEd25519JwsParts(
   token: string,
   expectedTyp: string,
   expectedKid: string,
-  publicJwk: Ed25519PublicJwk,
-  label = "JWS",
-): { readonly header: VerifiedJwsHeader; readonly payload: unknown } {
+  label: string,
+): ParsedEd25519JwsParts {
   const parts = token.split(".");
   if (
     parts.length !== 3 ||
@@ -304,28 +310,21 @@ export function verifyEd25519Jws(
     );
   }
 
-  const keyObj = createPublicKey({
-    key: { kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x },
-    format: "jwk",
-  });
-  const ok = verify(
-    null,
-    Buffer.from(`${headerB64}.${payloadB64}`, "ascii"),
-    keyObj,
+  return {
+    header: {
+      alg: "EdDSA",
+      kid: expectedKid,
+      typ: expectedTyp,
+    },
+    headerB64,
+    payloadB64,
     sigBytes,
-  );
-  if (!ok) {
-    throw new HostError(
-      `Invalid ${label}: JWS signature verification failed.`,
-      1,
-      "LOCAL_TRUST_INVALID_JWS",
-      "state",
-    );
-  }
+  };
+}
 
-  let payload: unknown;
+function parseEd25519JwsPayload(payloadB64: string, label: string): unknown {
   try {
-    payload = JSON.parse(
+    return JSON.parse(
       Buffer.from(payloadB64, "base64url").toString("utf8"),
     ) as unknown;
   } catch {
@@ -336,14 +335,51 @@ export function verifyEd25519Jws(
       "state",
     );
   }
+}
+
+export function parseEd25519JwsUnverified(
+  token: string,
+  expectedTyp: string,
+  expectedKid: string,
+  label = "JWS",
+): { readonly header: VerifiedJwsHeader; readonly payload: unknown } {
+  const parsed = parseEd25519JwsParts(token, expectedTyp, expectedKid, label);
+  return {
+    header: parsed.header,
+    payload: parseEd25519JwsPayload(parsed.payloadB64, label),
+  };
+}
+
+export function verifyEd25519Jws(
+  token: string,
+  expectedTyp: string,
+  expectedKid: string,
+  publicJwk: Ed25519PublicJwk,
+  label = "JWS",
+): { readonly header: VerifiedJwsHeader; readonly payload: unknown } {
+  const parsed = parseEd25519JwsParts(token, expectedTyp, expectedKid, label);
+  const keyObj = createPublicKey({
+    key: { kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x },
+    format: "jwk",
+  });
+  const ok = verify(
+    null,
+    Buffer.from(`${parsed.headerB64}.${parsed.payloadB64}`, "ascii"),
+    keyObj,
+    parsed.sigBytes,
+  );
+  if (!ok) {
+    throw new HostError(
+      `Invalid ${label}: JWS signature verification failed.`,
+      1,
+      "LOCAL_TRUST_INVALID_JWS",
+      "state",
+    );
+  }
 
   return {
-    header: {
-      alg: "EdDSA",
-      kid: expectedKid,
-      typ: expectedTyp,
-    },
-    payload,
+    header: parsed.header,
+    payload: parseEd25519JwsPayload(parsed.payloadB64, label),
   };
 }
 
@@ -399,6 +435,113 @@ export function parseRosterPayload(raw: unknown): RosterPayload {
     };
   });
   return { root: raw.root, generation, epoch, members };
+}
+
+export function validateAuthorityMetadata(authority: Authority): {
+  readonly root: string;
+  readonly generation: string;
+  readonly epoch: string;
+} {
+  if (
+    !isPlainRecord(authority) ||
+    typeof authority.root !== "string" ||
+    !authority.root.trim()
+  ) {
+    throw new HostError(
+      "Invalid trust authority: missing root key id.",
+      1,
+      "LOCAL_TRUST_INVALID_ROSTER",
+      "state",
+    );
+  }
+  const generation = formatU64(
+    parseU64(authority.generation, "authority generation"),
+    "authority generation",
+  );
+  const epoch = formatU64(
+    parseU64(authority.epoch, "authority epoch"),
+    "authority epoch",
+  );
+  return { root: authority.root, generation, epoch };
+}
+
+export function verifyInstalledRoster(
+  authority: Authority,
+  rootKeyId: string,
+  rootPublicJwk: Ed25519PublicJwk,
+): RosterPayload {
+  const meta = validateAuthorityMetadata(authority);
+  if (meta.root !== rootKeyId) {
+    throw new HostError(
+      "Installed trust authority root does not match expected root key id.",
+      1,
+      "LOCAL_TRUST_ROOT_MISMATCH",
+      "state",
+    );
+  }
+  if (typeof authority.roster !== "string" || !authority.roster) {
+    throw new HostError(
+      "No roster is currently installed on the running Host.",
+      1,
+      "LOCAL_TRUST_NOT_ENROLLED",
+      "state",
+    );
+  }
+  const verified = verifyEd25519Jws(
+    authority.roster,
+    ROSTER_JWS_TYP,
+    rootKeyId,
+    rootPublicJwk,
+    "installed roster",
+  );
+  const roster = parseRosterPayload(verified.payload);
+  if (
+    roster.root !== rootKeyId ||
+    roster.generation !== meta.generation ||
+    roster.epoch !== meta.epoch
+  ) {
+    throw new HostError(
+      "Installed roster payload does not match active trust authority metadata.",
+      1,
+      "LOCAL_TRUST_INVALID_ROSTER",
+      "state",
+    );
+  }
+  return roster;
+}
+
+export function parseInstalledRosterUnverified(
+  authority: Authority,
+): RosterPayload {
+  const meta = validateAuthorityMetadata(authority);
+  if (typeof authority.roster !== "string" || !authority.roster) {
+    throw new HostError(
+      "No roster is currently installed on the running Host.",
+      1,
+      "LOCAL_TRUST_NOT_ENROLLED",
+      "state",
+    );
+  }
+  const parsed = parseEd25519JwsUnverified(
+    authority.roster,
+    ROSTER_JWS_TYP,
+    meta.root,
+    "installed roster",
+  );
+  const roster = parseRosterPayload(parsed.payload);
+  if (
+    roster.root !== meta.root ||
+    roster.generation !== meta.generation ||
+    roster.epoch !== meta.epoch
+  ) {
+    throw new HostError(
+      "Installed roster payload does not match active trust authority metadata.",
+      1,
+      "LOCAL_TRUST_INVALID_ROSTER",
+      "state",
+    );
+  }
+  return roster;
 }
 
 export function parseDecisionPayload(raw: unknown): DecisionPayload {

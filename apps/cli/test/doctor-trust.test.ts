@@ -1,0 +1,684 @@
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DoctorCheck } from "@ipab/host";
+import {
+  HostError,
+  HostFailureError,
+  L1IpcError,
+  type Authority,
+  type WorkbenchClient,
+} from "@ipab/host-client";
+import { checkDoctorTrust } from "../src/cli/doctor-trust.js";
+import {
+  ROSTER_JWS_TYP,
+  formatNextHostRunCommand,
+  generateEd25519Keypair,
+  parseInstalledRosterUnverified,
+  signEd25519Jws,
+  verifyInstalledRoster,
+} from "../src/cli/local-trust-crypto.js";
+import {
+  ROOT_PUBLIC_FILENAME,
+  initLocalTrustStore,
+  localTrustDirPath,
+} from "../src/cli/local-trust-store.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "ipab-doctor-trust-"): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const OK_BASE_CHECKS: readonly DoctorCheck[] = [
+  { id: "kernel-binary", status: "ok", summary: "kernel found" },
+  { id: "state-dir", status: "ok", summary: "state-dir ready" },
+];
+
+function makeMockClient(overrides: {
+  hostStatus?: (opts?: { signal?: AbortSignal }) => Promise<{
+    deviceId: string;
+    trustUnavailable: boolean;
+  }>;
+  trustInspect?: (opts?: { signal?: AbortSignal }) => Promise<Authority>;
+}): WorkbenchClient {
+  return {
+    hostStatus:
+      overrides.hostStatus ?? (() => Promise.reject(new Error("unused"))),
+    trustInspect:
+      overrides.trustInspect ?? (() => Promise.reject(new Error("unused"))),
+    close: () => Promise.resolve(),
+  } as unknown as WorkbenchClient;
+}
+
+function makeSignedRoster(
+  root: ReturnType<typeof generateEd25519Keypair>,
+  members: Array<{
+    deviceId: string;
+    key: ReturnType<typeof generateEd25519Keypair>["publicJwk"];
+  }>,
+  generation = "1",
+  epoch = "1",
+): Authority {
+  const roster = signEd25519Jws(ROSTER_JWS_TYP, root.keyId, root.privateJwk, {
+    root: root.keyId,
+    generation,
+    epoch,
+    members,
+  });
+  return {
+    root: root.keyId,
+    generation,
+    epoch,
+    roster,
+  };
+}
+
+function makeNotRunningClientFactory(): () => WorkbenchClient {
+  return () =>
+    makeMockClient({
+      hostStatus: () => {
+        const err = new Error("connect ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        return Promise.reject(err);
+      },
+    });
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("checkDoctorTrust", () => {
+  it("skips local-trust and IPC when state-dir check is missing or not ok", async () => {
+    const stateDir = await makeTempDir();
+    const createLocalClient = vi.fn(makeNotRunningClientFactory());
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: [
+        { id: "kernel-binary", status: "ok", summary: "ok" },
+        { id: "state-dir", status: "missing", summary: "missing" },
+      ],
+      createLocalClient,
+    });
+
+    expect(check.id).toBe("trust");
+    expect(check.status).toBe("invalid");
+    expect(check.summary).toContain("state-dir");
+    expect(createLocalClient).not.toHaveBeenCalled();
+  });
+
+  it("reports missing with dual paths and never creates local-trust when uninitialized and host is not running", async () => {
+    const stateDir = path.join(await makeTempDir(), "state with space");
+    await mkdir(stateDir, { recursive: true });
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      platform: "linux",
+      createLocalClient: makeNotRunningClientFactory(),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.detail).toContain("trust init");
+    expect(check.detail).toContain("--trust-root <path-to-root.jwk.json>");
+    expect(check.detail).toContain(`'${path.resolve(stateDir)}'`);
+    await expect(stat(localTrustDirPath(stateDir))).rejects.toThrow();
+  });
+
+  it("reports missing with exact host run command when local-trust is initialized and host is not running", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "my state");
+    const initialized = await initLocalTrustStore(stateDir);
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      platform: "win32",
+      createLocalClient: makeNotRunningClientFactory(),
+    });
+
+    const expectedHostCmd = formatNextHostRunCommand(
+      path.resolve(stateDir),
+      initialized.trustRoot,
+      "win32",
+    );
+    expect(check.status).toBe("missing");
+    expect(check.summary).toContain(initialized.rootKeyId);
+    expect(check.detail).toContain(expectedHostCmd);
+    expect(check.detail).toContain("trust enroll");
+  });
+
+  it("reports invalid without leaking file contents when local-trust/root.jwk.json is corrupt", async () => {
+    const stateDir = await makeTempDir();
+    const dir = localTrustDirPath(stateDir);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const secretSentinel = "SUPER_SECRET_SENTINEL_99999";
+    await writeFile(
+      path.join(dir, ROOT_PUBLIC_FILENAME),
+      `{ invalid json "${secretSentinel}"`,
+      { encoding: "utf8", mode: 0o644 },
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: makeNotRunningClientFactory(),
+    });
+
+    expect(check.status).toBe("invalid");
+    expect(check.summary).not.toContain(secretSentinel);
+    expect(check.detail).not.toContain(secretSentinel);
+  });
+
+  it("reports invalid when local-trust directory exists without root.jwk.json", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    const initialized = await initLocalTrustStore(stateDir);
+    await chmod(initialized.trustRoot, 0o600);
+    await rm(initialized.trustRoot, { force: true });
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: makeNotRunningClientFactory(),
+    });
+
+    expect(check.status).toBe("invalid");
+    expect(check.detail).toContain("root.jwk.json is missing");
+  });
+
+  it("reports invalid when local-trust path is a regular file instead of a directory", async () => {
+    const stateDir = await makeTempDir();
+    await writeFile(localTrustDirPath(stateDir), "not a dir", "utf8");
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: makeNotRunningClientFactory(),
+    });
+
+    expect(check.status).toBe("invalid");
+  });
+
+  it("reports missing when host is running without trust authority (trust.unavailable) and local-trust is initialized", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    const initialized = await initLocalTrustStore(stateDir);
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      platform: "linux",
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-local-1",
+              trustUnavailable: true,
+            }),
+          trustInspect: () =>
+            Promise.reject(
+              new HostFailureError({
+                code: "trust.unavailable",
+                message: "trust authority unavailable",
+                httpStatus: 503,
+                detail: null,
+              }),
+            ),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.summary).toContain("without an active trust authority");
+    expect(check.detail).toContain(
+      formatNextHostRunCommand(
+        path.resolve(stateDir),
+        initialized.trustRoot,
+        "linux",
+      ),
+    );
+    expect(check.detail).toContain("dev-local-1");
+  });
+
+  it("reports missing with dual paths when host returns trust.unavailable (L1IpcError) and local-trust is absent", async () => {
+    const stateDir = await makeTempDir();
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-2", trustUnavailable: true }),
+          trustInspect: () =>
+            Promise.reject(
+              new L1IpcError("trust.unavailable", "no trust root configured"),
+            ),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.detail).toContain("trust init");
+    expect(check.detail).toContain("--trust-root <path-to-root.jwk.json>");
+    expect(check.detail).toContain("dev-2");
+  });
+
+  it("reports invalid when host returns trust.unavailable and local-trust is corrupt", async () => {
+    const stateDir = await makeTempDir();
+    await mkdir(localTrustDirPath(stateDir), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(localTrustDirPath(stateDir), ROOT_PUBLIC_FILENAME),
+      "not-json",
+      "utf8",
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-3", trustUnavailable: true }),
+          trustInspect: () =>
+            Promise.reject(
+              new HostFailureError({
+                code: "trust.unavailable",
+                message: "unavailable",
+                httpStatus: 503,
+                detail: null,
+              }),
+            ),
+        }),
+    });
+
+    expect(check.status).toBe("invalid");
+    expect(check.summary).toContain("invalid");
+  });
+
+  it("reports missing and recommends trust enroll when active authority matches local root and roster is null", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    const initialized = await initLocalTrustStore(stateDir);
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-enroll-1",
+              trustUnavailable: false,
+            }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: initialized.rootKeyId,
+              generation: "0",
+              epoch: "0",
+              roster: null,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.summary).toContain("dev-enroll-1");
+    expect(check.summary).toContain(initialized.rootKeyId);
+    expect(check.detail).toContain("trust enroll");
+  });
+
+  it("reports missing without recommending trust enroll when active authority is external and roster is null", async () => {
+    const stateDir = await makeTempDir();
+    const extRoot = generateEd25519Keypair();
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-ext-1", trustUnavailable: false }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: extRoot.keyId,
+              generation: "0",
+              epoch: "0",
+              roster: null,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.detail).not.toContain("trust enroll");
+    expect(check.detail).toContain("trust install");
+    expect(check.detail).toContain("dev-ext-1");
+  });
+
+  it("reports missing without recommending trust enroll when same-root roster exists for another device", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    await initLocalTrustStore(stateDir);
+    const { readLocalTrustPublicRoot, readLocalTrustRootPrivate } =
+      await import("../src/cli/local-trust-store.js");
+    const pub = await readLocalTrustPublicRoot(stateDir);
+    const priv = await readLocalTrustRootPrivate(stateDir, pub);
+    const otherHot = generateEd25519Keypair();
+    const roster = signEd25519Jws(
+      ROSTER_JWS_TYP,
+      pub.rootKeyId,
+      priv.privateJwk,
+      {
+        root: pub.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        members: [{ deviceId: "other-device", key: otherHot.publicJwk }],
+      },
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "this-device",
+              trustUnavailable: false,
+            }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: pub.rootKeyId,
+              generation: "1",
+              epoch: "1",
+              roster,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.detail).toContain("trust inspect");
+    expect(check.detail).toContain("trust install");
+    expect(check.detail).toContain("this-device");
+  });
+
+  it("reports ok when active authority matches local root and device is enrolled with verified signature", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    await initLocalTrustStore(stateDir);
+    const { readLocalTrustPublicRoot, readLocalTrustRootPrivate } =
+      await import("../src/cli/local-trust-store.js");
+    const pub = await readLocalTrustPublicRoot(stateDir);
+    const priv = await readLocalTrustRootPrivate(stateDir, pub);
+    const hot = generateEd25519Keypair();
+    const roster = signEd25519Jws(
+      ROSTER_JWS_TYP,
+      pub.rootKeyId,
+      priv.privateJwk,
+      {
+        root: pub.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        members: [{ deviceId: "dev-ok-1", key: hot.publicJwk }],
+      },
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-ok-1", trustUnavailable: false }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: pub.rootKeyId,
+              generation: "1",
+              epoch: "1",
+              roster,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain("dev-ok-1");
+    expect(check.summary).toContain(pub.rootKeyId);
+    expect(check.detail).toContain("verified with local-trust root");
+  });
+
+  it("reports ok for external-root multi-member enrolled roster even when local-trust is invalid", async () => {
+    const stateDir = await makeTempDir();
+    // Corrupt local-trust must NOT veto a valid active external trust domain!
+    await mkdir(localTrustDirPath(stateDir), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(localTrustDirPath(stateDir), ROOT_PUBLIC_FILENAME),
+      "corrupt-local-trust",
+      "utf8",
+    );
+
+    const extRoot = generateEd25519Keypair();
+    const hotA = generateEd25519Keypair();
+    const hotB = generateEd25519Keypair();
+    const authority = makeSignedRoster(
+      extRoot,
+      [
+        { deviceId: "peer-a", key: hotA.publicJwk },
+        { deviceId: "this-device", key: hotB.publicJwk },
+      ],
+      "42",
+      "7",
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "this-device",
+              trustUnavailable: false,
+            }),
+          trustInspect: () => Promise.resolve(authority),
+        }),
+    });
+
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain("external root");
+    expect(check.summary).toContain("this-device");
+    expect(check.detail).toContain("2 member(s)");
+  });
+
+  it("reports invalid when same-root roster has tampered Ed25519 signature without leaking JWS", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    const initialized = await initLocalTrustStore(stateDir);
+    const wrongKey = generateEd25519Keypair();
+    const hot = generateEd25519Keypair();
+    // Signed by wrongKey but claims kid = initialized.rootKeyId
+    const badRoster = signEd25519Jws(
+      ROSTER_JWS_TYP,
+      initialized.rootKeyId,
+      wrongKey.privateJwk,
+      {
+        root: initialized.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        members: [{ deviceId: "dev-1", key: hot.publicJwk }],
+      },
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-1", trustUnavailable: false }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: initialized.rootKeyId,
+              generation: "1",
+              epoch: "1",
+              roster: badRoster,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("invalid");
+    expect(check.detail).toContain("Ed25519 signature verification");
+    expect(check.detail).not.toContain(badRoster);
+  });
+
+  it("reports invalid when hostStatus reports trustUnavailable=true but trustInspect succeeds", async () => {
+    const stateDir = await makeTempDir();
+    const extRoot = generateEd25519Keypair();
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-conflict",
+              trustUnavailable: true,
+            }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: extRoot.keyId,
+              generation: "0",
+              epoch: "0",
+              roster: null,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("invalid");
+    expect(check.summary).toContain("conflicting trust status");
+  });
+
+  it("reports invalid (not host-not-running) when trustInspect disconnects, times out, or returns kernel.busy", async () => {
+    const stateDir = await makeTempDir();
+
+    // 1. Disconnect after hostStatus succeeded
+    const disconnectCheck = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-1", trustUnavailable: false }),
+          trustInspect: () => {
+            const err = new Error(
+              "ECONNREFUSED SECRET_IPC_DETAIL",
+            ) as NodeJS.ErrnoException;
+            err.code = "ECONNREFUSED";
+            return Promise.reject(err);
+          },
+        }),
+    });
+    expect(disconnectCheck.status).toBe("invalid");
+    expect(disconnectCheck.detail).toContain("disconnected");
+    expect(disconnectCheck.detail).not.toContain("SECRET_IPC_DETAIL");
+
+    // 2. Timeout during trustInspect
+    const timeoutCheck = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      probeTimeoutMs: 25,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-1", trustUnavailable: false }),
+          trustInspect: () => new Promise(() => {}),
+        }),
+    });
+    expect(timeoutCheck.status).toBe("invalid");
+    expect(timeoutCheck.detail).toContain("timed out");
+
+    // 3. kernel.busy
+    const busyCheck = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({ deviceId: "dev-1", trustUnavailable: false }),
+          trustInspect: () =>
+            Promise.reject(
+              new HostFailureError({
+                code: "kernel.busy",
+                message: "INTERNAL_SECRET_BUSY_MSG",
+                httpStatus: 503,
+                detail: null,
+              }),
+            ),
+        }),
+    });
+    expect(busyCheck.status).toBe("invalid");
+    expect(busyCheck.detail).toContain("kernel.busy");
+    expect(busyCheck.detail).not.toContain("INTERNAL_SECRET_BUSY_MSG");
+  });
+
+  it("reports invalid when hostStatus returns malformed metadata", async () => {
+    const stateDir = await makeTempDir();
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "",
+              trustUnavailable: false,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("invalid");
+    expect(check.detail).toContain("invalid device or trust status");
+  });
+});
+
+describe("shared roster helpers in local-trust-crypto", () => {
+  it("verifyInstalledRoster and parseInstalledRosterUnverified validate metadata consistency", () => {
+    const root = generateEd25519Keypair();
+    const hot = generateEd25519Keypair();
+    const authority = makeSignedRoster(
+      root,
+      [{ deviceId: "d1", key: hot.publicJwk }],
+      "3",
+      "2",
+    );
+
+    const verified = verifyInstalledRoster(
+      authority,
+      root.keyId,
+      root.publicJwk,
+    );
+    expect(verified.members[0]?.deviceId).toBe("d1");
+
+    const unverified = parseInstalledRosterUnverified(authority);
+    expect(unverified.generation).toBe("3");
+
+    // Mismatched generation must throw
+    expect(() =>
+      parseInstalledRosterUnverified({ ...authority, generation: "4" }),
+    ).toThrow(HostError);
+
+    // Non-canonical U64 must throw
+    expect(() =>
+      parseInstalledRosterUnverified({ ...authority, epoch: "01" }),
+    ).toThrow(HostError);
+  });
+});

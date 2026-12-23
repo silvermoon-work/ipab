@@ -540,13 +540,16 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   doctor: {
     path: "doctor",
     usage: "ipab doctor [--fix]",
-    summary: "Diagnose local IPAB kernel and state directory health",
+    summary:
+      "Diagnose local IPAB kernel, state directory, and trust/enroll readiness",
     booleans: ["fix"],
     values: [],
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsJson: true,
-    options: ["--fix  Create missing state directory if needed"],
+    options: [
+      "--fix  Create missing state directory if needed (never initializes trust or starts the host)",
+    ],
     examples: ["ipab doctor", "ipab doctor --fix --json"],
   },
 

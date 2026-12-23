@@ -9,10 +9,10 @@ import {
   formatNextHostRunCommand,
   formatU64,
   parseDecisionPayload,
-  parseRosterPayload,
   parseU64,
   signEd25519Jws,
   verifyEd25519Jws,
+  verifyInstalledRoster,
   type Ed25519PublicJwk,
   type RosterPayload,
 } from "./local-trust-crypto.js";
@@ -125,42 +125,6 @@ async function fetchVerifiedHostAndAuthority(
     );
   }
   return { deviceId: status.deviceId, authority };
-}
-
-function verifyInstalledRoster(
-  authority: Authority,
-  rootKeyId: string,
-  rootPublicJwk: Ed25519PublicJwk,
-): RosterPayload {
-  if (authority.roster === null) {
-    throw new HostError(
-      'No trust roster is installed yet. Run "ipab trust enroll" first.',
-      1,
-      "LOCAL_TRUST_NOT_ENROLLED",
-      "state",
-    );
-  }
-  const verified = verifyEd25519Jws(
-    authority.roster,
-    ROSTER_JWS_TYP,
-    rootKeyId,
-    rootPublicJwk,
-    "installed roster",
-  );
-  const roster = parseRosterPayload(verified.payload);
-  if (
-    roster.root !== rootKeyId ||
-    roster.generation !== authority.generation ||
-    roster.epoch !== authority.epoch
-  ) {
-    throw new HostError(
-      "Installed trust roster metadata does not match host authority.",
-      1,
-      "LOCAL_TRUST_INVALID_ROSTER",
-      "state",
-    );
-  }
-  return roster;
 }
 
 function isMatchingSingleDeviceRoster(

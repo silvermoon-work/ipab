@@ -1,5 +1,6 @@
 import path, { join } from "node:path";
 import {
+  HostError,
   isL1TransportUnavailableError,
   resolveKernelStateDir,
   type HostApi,
@@ -37,6 +38,7 @@ import {
 } from "./l1-trust-monitor.js";
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
 import { L1WebHost, type L1WebHostOptions } from "./l1-web-host.js";
+import { validateTrustRootFile } from "./trust-root.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
 export const DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS = 2_000;
@@ -249,6 +251,10 @@ export class L1Host {
     this.stopPromise = null;
     this.stopped = false;
 
+    if (this.options.trustRoot !== undefined) {
+      await validateTrustRootFile(this.options.trustRoot);
+    }
+
     const verifyDirectory = this.options.verifyDirectory ?? true;
     const lock = await acquireWorkbenchLock(this.stateDir, {
       verifyDirectory,
@@ -454,6 +460,18 @@ export class L1Host {
         // Non-fatal initial probe timeout/failure; background SSE/sweep loops will continue.
       } finally {
         clearTimeout(probeTimer);
+      }
+      if (
+        this.options.trustRoot !== undefined &&
+        trustMonitor.isTrustUnavailable()
+      ) {
+        throw new HostError(
+          `Kernel trust engine failed to initialize with --trust-root "${this.options.trustRoot}".`,
+          1,
+          "INVALID_TRUST_ROOT",
+          "startup",
+          { trustRoot: this.options.trustRoot },
+        );
       }
       trustMonitor.start({ skipInitialScan: true });
 

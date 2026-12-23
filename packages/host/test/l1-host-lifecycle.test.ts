@@ -1,9 +1,11 @@
+import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { HostError } from "@ipab/host-client";
 import {
   computeSidHash,
   computeStateHash,
@@ -26,6 +28,7 @@ import {
 import { L1Host } from "../src/l1-host.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
 import { L1Store } from "../src/l1-store.js";
+import { validateTrustRootFile } from "../src/trust-root.js";
 
 const SAMPLE_APP_CID =
   "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
@@ -2078,6 +2081,192 @@ describe(
         if (host2) {
           await host2.stop().catch(() => {});
         }
+        await host.stop().catch(() => {});
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
+
+    it("fails fast before locking or spawning ipab-kernel when --trust-root is missing or invalid (STAB-04)", async () => {
+      const parentDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-trust-root-preflight-"),
+      );
+      const stateDir = path.join(parentDir, "state");
+      const fixturesDir = path.join(parentDir, "fixtures");
+      await mkdir(fixturesDir, { recursive: true });
+
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const validJwk = publicKey.export({ format: "jwk" });
+      const privateJwk = privateKey.export({ format: "jwk" });
+
+      const validPath = path.join(fixturesDir, "valid.jwk.json");
+      const missingPath = path.join(fixturesDir, "missing.jwk.json");
+      const dirPath = path.join(fixturesDir, "subdir");
+      const badJsonPath = path.join(fixturesDir, "bad.json");
+      const privatePath = path.join(fixturesDir, "private.jwk.json");
+      const wrongCurvePath = path.join(fixturesDir, "wrong-curve.jwk.json");
+      const badXPath = path.join(fixturesDir, "bad-x.jwk.json");
+
+      await mkdir(dirPath, { recursive: true });
+      await writeFile(validPath, JSON.stringify(validJwk), "utf8");
+      await writeFile(badJsonPath, "{not-json", "utf8");
+      await writeFile(privatePath, JSON.stringify(privateJwk), "utf8");
+      await writeFile(
+        wrongCurvePath,
+        JSON.stringify({ kty: "OKP", crv: "X25519", x: validJwk.x }),
+        "utf8",
+      );
+      await writeFile(
+        badXPath,
+        JSON.stringify({ kty: "OKP", crv: "Ed25519", x: "AAAA" }),
+        "utf8",
+      );
+
+      try {
+        await expect(validateTrustRootFile(validPath)).resolves.toBeUndefined();
+
+        const invalidCases = [
+          "   ",
+          missingPath,
+          dirPath,
+          badJsonPath,
+          privatePath,
+          wrongCurvePath,
+          badXPath,
+        ];
+
+        for (const badTrustRoot of invalidCases) {
+          const spawnProcess = vi.fn(() => createFakeChildProcess());
+          const host = new L1Host({
+            stateDir,
+            trustRoot: badTrustRoot,
+            initTrust: true,
+            verifyDirectory: false,
+            maintenanceIntervalMs: 0,
+            ...(FAST_WIN_ENDPOINT_DEPS
+              ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+              : {}),
+            watchdogOptions: {
+              deps: {
+                resolveBinary: () => "mock-ipab-kernel",
+                deriveEndpoint: () => "mock://kernel-never-spawned",
+                spawnProcess,
+                createClient: () => {
+                  throw new Error("createClient should not be called");
+                },
+                stopProcess: () => Promise.resolve(),
+              },
+            },
+          });
+
+          let caught: unknown;
+          try {
+            await host.start();
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(HostError);
+          expect((caught as HostError).code).toBe("INVALID_TRUST_ROOT");
+          expect((caught as HostError).phase).toBe("startup");
+          expect(spawnProcess).not.toHaveBeenCalled();
+          expect(existsSync(stateDir)).toBe(false);
+        }
+      } finally {
+        await rm(parentDir, { recursive: true, force: true });
+      }
+    });
+
+    it("stops newly spawned ipab-kernel and clears lock/PID when kernel trust engine fails to initialize --trust-root (STAB-04)", async () => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), "ipab-l1-host-trust-root-postspawn-"),
+      );
+      const trustRootPath = path.join(stateDir, "root.jwk.json");
+      const { publicKey } = generateKeyPairSync("ed25519");
+      await writeFile(
+        trustRootPath,
+        JSON.stringify(publicKey.export({ format: "jwk" })),
+        "utf8",
+      );
+
+      const sseQueue = new EventBroadcaster<KernelSseEvent>();
+      const fakeChild = createFakeChildProcess();
+      let spawned = false;
+      const stopProcess = vi.fn(() => Promise.resolve());
+      const pidFilePath = path.join(stateDir, formatKernelPidFilename(42424));
+
+      const mockKernelClient = {
+        endpoint: "mock://kernel-trust-fail",
+        kernel: {
+          ping: vi.fn(() =>
+            spawned
+              ? Promise.resolve({ ok: true })
+              : Promise.reject(new Error("not started")),
+          ),
+          inspect: vi.fn().mockResolvedValue({
+            headCid: "bafyhead",
+            abiVersion: "1.0.0",
+            implementation: { name: "ipab-kernel", version: "0.3.1-mock" },
+            deviceId: "dev-trust-fail",
+            cursor: "boot-trust-fail:1",
+          }),
+        },
+        session: {
+          list: vi.fn().mockResolvedValue({
+            cursor: "boot-trust-fail:1",
+            processes: [],
+          }),
+        },
+        trust: {
+          inspect: vi
+            .fn()
+            .mockRejectedValue(new Error("trust engine unavailable")),
+          evaluate: vi
+            .fn()
+            .mockRejectedValue(new Error("trust engine unavailable")),
+        },
+        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+          sseQueue.subscribe(opts?.signal),
+        ),
+      } as unknown as KernelClient;
+
+      const host = new L1Host({
+        stateDir,
+        trustRoot: trustRootPath,
+        initTrust: true,
+        verifyDirectory: false,
+        maintenanceIntervalMs: 0,
+        ...(FAST_WIN_ENDPOINT_DEPS
+          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+          : {}),
+        watchdogOptions: {
+          deps: {
+            resolveBinary: () => "mock-ipab-kernel",
+            deriveEndpoint: () => "mock://kernel-trust-fail",
+            spawnProcess: () => {
+              spawned = true;
+              return fakeChild;
+            },
+            createClient: () => mockKernelClient,
+            stopProcess,
+          },
+        },
+      });
+
+      try {
+        let caught: unknown;
+        try {
+          await host.start();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(HostError);
+        expect((caught as HostError).code).toBe("INVALID_TRUST_ROOT");
+        expect(spawned).toBe(true);
+        expect(stopProcess).toHaveBeenCalledTimes(1);
+        expect(stopProcess).toHaveBeenCalledWith(fakeChild, expect.any(Object));
+        expect(existsSync(pidFilePath)).toBe(false);
+        expect(existsSync(path.join(stateDir, "workbench.lock"))).toBe(false);
+      } finally {
+        sseQueue.close();
         await host.stop().catch(() => {});
         await rm(stateDir, { recursive: true, force: true });
       }

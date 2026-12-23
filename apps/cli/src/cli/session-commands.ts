@@ -199,14 +199,21 @@ export async function runSessionCommand(
       ...(maintenanceIntervalMs !== undefined ? { maintenanceIntervalMs } : {}),
       ...(Object.keys(activityOptions).length > 0 ? { activityOptions } : {}),
     });
-    const status = await host.start();
-    emit(status, `L1 host listening on ${status.endpoint}`);
+    const startAbort = new AbortController();
+    let startCompleted = false;
     const onSignal = () => {
-      void host.stop();
+      if (!startCompleted) {
+        startAbort.abort(new Error("Host startup interrupted by signal."));
+      } else {
+        void host.stop();
+      }
     };
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     try {
+      const status = await host.start(startAbort.signal);
+      startCompleted = true;
+      emit(status, `L1 host listening on ${status.endpoint}`);
       await host.waitForStop();
     } finally {
       process.off("SIGINT", onSignal);

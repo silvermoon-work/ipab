@@ -962,13 +962,13 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   open: {
     path: "open",
     usage:
-      "ipab open TARGET [--app APP] [--force-new] [--singleton] [--no-browser] [--participant ID] [--lease-ttl-ms N]",
+      "ipab open TARGET [--app APP] [--force-new] [--singleton] [--no-browser] [--participant ID] [--lease-ttl-ms N] [-- ARGS...]",
     summary:
       "Open content with its bound or specified App via L1 ActivityManager",
     booleans: ["force-new", "singleton", "no-browser"],
     values: ["app", "participant", "lease-ttl-ms"],
     repeatableValues: [],
-    positionalRange: [1, 1],
+    positionalRange: [1, 256],
     acceptsJson: true,
     options: [
       "--app APP          Explicit App name or CID to open TARGET with",

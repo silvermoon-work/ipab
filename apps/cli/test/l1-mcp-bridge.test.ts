@@ -2477,6 +2477,473 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       vi.useRealTimers();
     }
   });
+
+  it("enforces unified <=4 discovery concurrency across mixed polling and explicit session_open, preserving same-generation dedupe, queued cancellation, explicit retry, and 2s independent polling (WI28)", async () => {
+    vi.useFakeTimers();
+    try {
+      const hangIds = ["act-hang-1", "act-hang-2", "act-hang-3", "act-hang-4"];
+      const releaseHang = new Map<string, () => void>();
+      const initCountByActivity = new Map<string, number>();
+      let inFlightInitCount = 0;
+      let maxConcurrentInitCount = 0;
+      let retryShouldFail = true;
+
+      const { client, activities } = createBridgeMockClient({
+        initialActivities: [
+          ...hangIds.map((actId, idx) => ({
+            activityId: actId,
+            sessionId: `sess-hang-${idx + 1}`,
+            appCid: `bafyapp-hang-${idx + 1}`,
+            lifecycle: "running" as const,
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    {
+                      name: `hang_tool_${idx + 1}`,
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              ],
+            },
+          })),
+          {
+            activityId: "act-queued-5",
+            sessionId: "sess-queued-5",
+            appCid: "bafyapp-queued-5",
+            lifecycle: "running",
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    { name: "queued_5_tool", inputSchema: { type: "object" } },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [
+                    { uri: "ui://queued-5/index.html", name: "Queued 5 UI" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const originalActivityRequest =
+        client.activityRequest.getMockImplementation() as (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => Promise<{
+          payload: { data: string; encoding: string };
+        }>;
+
+      client.activityRequest.mockImplementation(
+        async (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => {
+          const parsed = JSON.parse(
+            Buffer.from(input.payload.data, "base64url").toString("utf8"),
+          ) as {
+            id?: number;
+            method?: string;
+          };
+          if (parsed.method === "initialize") {
+            initCountByActivity.set(
+              input.activityId,
+              (initCountByActivity.get(input.activityId) ?? 0) + 1,
+            );
+            inFlightInitCount += 1;
+            maxConcurrentInitCount = Math.max(
+              maxConcurrentInitCount,
+              inFlightInitCount,
+            );
+            let counted = true;
+            const releaseCount = () => {
+              if (!counted) return;
+              counted = false;
+              inFlightInitCount -= 1;
+            };
+            opts?.signal?.addEventListener("abort", releaseCount, {
+              once: true,
+            });
+            try {
+              if (hangIds.includes(input.activityId)) {
+                await new Promise<void>((resolve) => {
+                  releaseHang.set(input.activityId, resolve);
+                });
+              }
+              if (input.activityId === "act-retry" && retryShouldFail) {
+                return {
+                  payload: {
+                    encoding: "base64url",
+                    data: Buffer.from(
+                      JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        error: { code: -32601, message: "not ready" },
+                      }),
+                      "utf8",
+                    ).toString("base64url"),
+                  },
+                };
+              }
+              return await originalActivityRequest(input, opts);
+            } finally {
+              releaseCount();
+            }
+          }
+          return await originalActivityRequest(input, opts);
+        },
+      );
+
+      const server = createL1McpServer({
+        client: client as unknown as WorkbenchClient,
+        bridgeOptions: {
+          pollIntervalMs: 2_000,
+          initialSyncTimeoutMs: 5_000,
+          discoveryTimeoutMs: 5_000,
+          maxConcurrentDiscoveries: 4,
+        },
+      });
+      const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "test", version: "1.0.0" });
+
+      await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+      try {
+        // Trigger initial sync: act-hang-1..4 occupy all 4 worker slots; act-queued-5 is queued.
+        const initialListPromise = mcpClient.listTools();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(inFlightInitCount).toBe(4);
+        expect(maxConcurrentInitCount).toBe(4);
+        expect(initCountByActivity.get("act-queued-5") ?? 0).toBe(0);
+
+        // Explicit session_open reusing the queued 5th activity (plus a concurrent duplicate open)
+        // must NOT bypass the 4-worker budget or emit a 5th initialize request.
+        const open5a = mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-queued-5" },
+        });
+        const open5b = mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-queued-5" },
+        });
+
+        // Also open a 6th activity that gets queued and then cancelled via session_close
+        // before any worker slot frees up.
+        activities.set("act-queued-6", {
+          activityId: "act-queued-6",
+          sessionId: "sess-queued-6",
+          appCid: "bafyapp-queued-6",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  { name: "queued_6_tool", inputSchema: { type: "object" } },
+                ],
+              },
+            ],
+          },
+        });
+        const open6 = mcpClient.callTool({
+          name: "session_open",
+          arguments: { appCid: "bafyapp-queued-6" },
+        });
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(inFlightInitCount).toBe(4);
+        expect(maxConcurrentInitCount).toBe(4);
+        expect(initCountByActivity.get("act-queued-5") ?? 0).toBe(0);
+        expect(initCountByActivity.get("act-queued-6") ?? 0).toBe(0);
+
+        // Suspending act-queued-6 while queued must cancel its queued discovery and
+        // resolve open6 immediately with SESSION_UNAVAILABLE without ever calling initialize.
+        await mcpClient.callTool({
+          name: "session_suspend",
+          arguments: { activityId: "act-queued-6" },
+        });
+        const open6Json = parseToolJson(await open6) as {
+          bridge: { status: string; reason?: string };
+        };
+        expect(open6Json.bridge).toEqual({
+          status: "unavailable",
+          toolCount: 0,
+          resourceCount: 0,
+          reason: "SESSION_UNAVAILABLE",
+        });
+        expect(initCountByActivity.get("act-queued-6") ?? 0).toBe(0);
+
+        // At t=2s, independent 2s polling must still run activityList despite 4 hung workers.
+        await vi.advanceTimersByTimeAsync(1_800);
+        expect(client.activityList).toHaveBeenCalledTimes(2);
+        expect(maxConcurrentInitCount).toBe(4);
+
+        // At t=5s, act-hang-1..4 time out and abort; a worker slot opens and picks up
+        // act-queued-5 once, resolving both open5a and open5b cleanly as ready.
+        await vi.advanceTimersByTimeAsync(3_100);
+        await initialListPromise;
+        const [res5a, res5b] = await Promise.all([open5a, open5b]);
+        expect((parseToolJson(res5a) as { bridge: unknown }).bridge).toEqual({
+          status: "ready",
+          toolCount: 1,
+          resourceCount: 1,
+        });
+        expect((parseToolJson(res5b) as { bridge: unknown }).bridge).toEqual({
+          status: "ready",
+          toolCount: 1,
+          resourceCount: 1,
+        });
+        expect(initCountByActivity.get("act-queued-5")).toBe(1);
+        expect(maxConcurrentInitCount).toBe(4);
+
+        // Release hung initialize promises late to ensure no side effects.
+        for (const id of hangIds) {
+          releaseHang.get(id)?.();
+        }
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Explicit retry via session_open still bypasses negativeCache while using the worker pool.
+        activities.set("act-retry", {
+          activityId: "act-retry",
+          sessionId: "sess-retry-1",
+          appCid: "bafyapp-retry",
+          lifecycle: "running",
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  { name: "retry_tool", inputSchema: { type: "object" } },
+                ],
+              },
+            ],
+          },
+        });
+        // Next poll picks up act-retry and caches failure.
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(initCountByActivity.get("act-retry")).toBe(1);
+        const toolsBeforeRetry = await mcpClient.listTools();
+        expect(
+          toolsBeforeRetry.tools.some((t) => t.name.endsWith("_retry_tool")),
+        ).toBe(false);
+
+        // Now allow initialize to succeed and explicitly open act-retry.
+        retryShouldFail = false;
+        const retryOpenRes = parseToolJson(
+          await mcpClient.callTool({
+            name: "session_open",
+            arguments: { appCid: "bafyapp-retry" },
+          }),
+        ) as { bridge: unknown };
+        expect(retryOpenRes.bridge).toEqual({
+          status: "ready",
+          toolCount: 1,
+          resourceCount: 0,
+        });
+        expect(initCountByActivity.get("act-retry")).toBe(2);
+        expect(maxConcurrentInitCount).toBe(4);
+      } finally {
+        await Promise.all([mcpClient.close(), server.close()]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps concurrent explicit session_open calls at <=4 in-flight discoveries and guarantees bounded open return when all slots are hung (WI28)", async () => {
+    vi.useFakeTimers();
+    try {
+      const openIds = Array.from({ length: 7 }, (_, i) => `act-open-${i + 1}`);
+      const hangIds = new Set(openIds.slice(0, 4));
+      const releaseHang = new Map<string, () => void>();
+      const initCountByActivity = new Map<string, number>();
+      let inFlightInitCount = 0;
+      let maxConcurrentInitCount = 0;
+
+      const { client } = createBridgeMockClient({
+        initialActivities: openIds.map((actId, idx) => ({
+          activityId: actId,
+          sessionId: `sess-open-${idx + 1}`,
+          appCid: `bafyapp-open-${idx + 1}`,
+          lifecycle: "running" as const,
+          app: {
+            toolPages: [
+              {
+                tools: [
+                  {
+                    name: `open_tool_${idx + 1}`,
+                    inputSchema: { type: "object" },
+                  },
+                ],
+              },
+            ],
+          },
+        })),
+      });
+
+      const originalActivityRequest =
+        client.activityRequest.getMockImplementation() as (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => Promise<{
+          payload: { data: string; encoding: string };
+        }>;
+
+      client.activityRequest.mockImplementation(
+        async (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => {
+          const parsed = JSON.parse(
+            Buffer.from(input.payload.data, "base64url").toString("utf8"),
+          ) as {
+            method?: string;
+          };
+          if (parsed.method === "initialize") {
+            initCountByActivity.set(
+              input.activityId,
+              (initCountByActivity.get(input.activityId) ?? 0) + 1,
+            );
+            inFlightInitCount += 1;
+            maxConcurrentInitCount = Math.max(
+              maxConcurrentInitCount,
+              inFlightInitCount,
+            );
+            let counted = true;
+            const releaseCount = () => {
+              if (!counted) return;
+              counted = false;
+              inFlightInitCount -= 1;
+            };
+            opts?.signal?.addEventListener("abort", releaseCount, {
+              once: true,
+            });
+            try {
+              if (hangIds.has(input.activityId)) {
+                await new Promise<void>((resolve) => {
+                  releaseHang.set(input.activityId, resolve);
+                });
+              }
+              return await originalActivityRequest(input, opts);
+            } finally {
+              releaseCount();
+            }
+          }
+          return await originalActivityRequest(input, opts);
+        },
+      );
+
+      const server = createL1McpServer({
+        client: client as unknown as WorkbenchClient,
+        bridgeOptions: {
+          pollIntervalMs: 0,
+          initialSyncTimeoutMs: 5_000,
+          discoveryTimeoutMs: 5_000,
+          maxConcurrentDiscoveries: 4,
+        },
+      });
+      const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "test", version: "1.0.0" });
+
+      await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+      try {
+        // Launch 7 concurrent explicit session_open calls (+1 duplicate for act-open-5)
+        // before any initial list sync has run.
+        const openPromises = [
+          ...openIds.map((actId, idx) =>
+            mcpClient.callTool({
+              name: "session_open",
+              arguments: { appCid: `bafyapp-open-${idx + 1}` },
+            }),
+          ),
+          mcpClient.callTool({
+            name: "session_open",
+            arguments: { appCid: "bafyapp-open-5" },
+          }),
+        ];
+
+        await vi.advanceTimersByTimeAsync(100);
+        // Peak concurrency across all concurrent session_open calls is strictly capped at 4.
+        expect(inFlightInitCount).toBe(4);
+        expect(maxConcurrentInitCount).toBe(4);
+        expect(initCountByActivity.get("act-open-5") ?? 0).toBe(0);
+        expect(initCountByActivity.get("act-open-6") ?? 0).toBe(0);
+        expect(initCountByActivity.get("act-open-7") ?? 0).toBe(0);
+
+        // At t=5s, every session_open settles within the bounded discoveryTimeoutMs ceiling.
+        await vi.advanceTimersByTimeAsync(4_900);
+        const openResults = await Promise.all(openPromises);
+        for (let i = 0; i < 4; i += 1) {
+          expect(
+            (parseToolJson(openResults[i]!) as { bridge: unknown }).bridge,
+          ).toEqual({
+            status: "unavailable",
+            toolCount: 0,
+            resourceCount: 0,
+            reason: "DISCOVERY_TIMEOUT",
+          });
+        }
+        for (let i = 4; i < openResults.length; i += 1) {
+          const b = (
+            parseToolJson(openResults[i]!) as {
+              bridge: { status: string; reason?: string };
+            }
+          ).bridge;
+          expect(["ready", "unavailable"]).toContain(b.status);
+          if (b.status === "unavailable") {
+            expect(b.reason).toBe("DISCOVERY_TIMEOUT");
+          }
+        }
+
+        // Allow queued act-open-5..7 to finish in freed worker slots and publish.
+        await vi.advanceTimersByTimeAsync(100);
+        for (const id of hangIds) {
+          releaseHang.get(id)?.();
+        }
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(maxConcurrentInitCount).toBe(4);
+        for (const id of openIds) {
+          expect(initCountByActivity.get(id)).toBe(1);
+        }
+        const toolsAfter = await mcpClient.listTools();
+        for (const idx of [5, 6, 7]) {
+          expect(
+            toolsAfter.tools.some((t) => t.name.endsWith(`_open_tool_${idx}`)),
+          ).toBe(true);
+        }
+        for (const idx of [1, 2, 3, 4]) {
+          expect(
+            toolsAfter.tools.some((t) => t.name.endsWith(`_open_tool_${idx}`)),
+          ).toBe(false);
+        }
+      } finally {
+        await Promise.all([mcpClient.close(), server.close()]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("l1-mcp-ui-relay executed behavior", { tags: ["unit"] }, () => {

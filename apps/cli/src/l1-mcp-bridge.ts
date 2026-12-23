@@ -347,6 +347,17 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+interface QueuedDiscovery {
+  readonly key: string;
+  readonly activityId: string;
+  readonly sessionId: string;
+  readonly epochAtStart: number;
+  forceRetry: boolean;
+  priority: boolean;
+  readonly promise: Promise<BridgeOpenSummary>;
+  readonly resolve: (summary: BridgeOpenSummary) => void;
+}
+
 export class McpAppBridgeRegistry {
   private readonly client: WorkbenchClient;
   private readonly onCatalogChanged:
@@ -363,10 +374,7 @@ export class McpAppBridgeRegistry {
     string,
     Promise<BridgeOpenSummary>
   >();
-  private readonly pendingDiscoveryQueue = new Map<
-    string,
-    { readonly activityId: string; readonly sessionId: string }
-  >();
+  private readonly pendingDiscoveryQueue = new Map<string, QueuedDiscovery>();
   private readonly discoveryControllers = new Map<string, AbortController>();
   private readonly activityTeardownEpoch = new Map<string, number>();
   private readonly activityStateVersion = new Map<string, number>();
@@ -388,9 +396,10 @@ export class McpAppBridgeRegistry {
   private lastExposedResourceKeys: readonly string[] = [];
 
   private backendCapable: boolean | null = null;
-  private activeSnapshotRefreshPromise: Promise<void> | null = null;
+  private activeSnapshotRefreshPromise: Promise<
+    readonly Promise<BridgeOpenSummary>[]
+  > | null = null;
   private activeDiscoveryWorkers = 0;
-  private discoveryIdleWaiters: (() => void)[] = [];
   private initialSyncWaitPromise: Promise<void> | null = null;
   private initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private resolveInitialSyncWait: (() => void) | null = null;
@@ -519,7 +528,9 @@ export class McpAppBridgeRegistry {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
-    this.pendingDiscoveryQueue.clear();
+    for (const key of [...this.pendingDiscoveryQueue.keys()]) {
+      this.cancelQueuedDiscovery(key);
+    }
     for (const controller of this.discoveryControllers.values()) {
       controller.abort();
     }
@@ -533,7 +544,6 @@ export class McpAppBridgeRegistry {
     this.activeSessionByActivity.clear();
     this.exposedToolIndex.clear();
     this.exposedResourceIndex.clear();
-    this.maybeNotifyDiscoveryIdle();
   }
 
   listTools(): readonly Tool[] {
@@ -560,7 +570,7 @@ export class McpAppBridgeRegistry {
     const prefix = `${activityId}::`;
     for (const key of [...this.pendingDiscoveryQueue.keys()]) {
       if (key.startsWith(prefix)) {
-        this.pendingDiscoveryQueue.delete(key);
+        this.cancelQueuedDiscovery(key);
       }
     }
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
@@ -585,12 +595,11 @@ export class McpAppBridgeRegistry {
     if (removed) {
       this.rebuildIndexesAndNotify();
     }
-    this.maybeNotifyDiscoveryIdle();
   }
 
   private teardownGeneration(key: string): void {
     const { activityId, sessionId } = parseGenerationKey(key);
-    const removedQueued = this.pendingDiscoveryQueue.delete(key);
+    const removedQueued = this.cancelQueuedDiscovery(key);
     const discController = this.discoveryControllers.get(key);
     if (discController) {
       discController.abort();
@@ -624,7 +633,6 @@ export class McpAppBridgeRegistry {
     if (removed) {
       this.rebuildIndexesAndNotify();
     }
-    this.maybeNotifyDiscoveryIdle();
   }
 
   async syncActivityAfterOpen(
@@ -648,15 +656,24 @@ export class McpAppBridgeRegistry {
         reason: "HOST_MISSING_EXPECTED_SESSION_ID",
       };
     }
+    if (this.isClosed()) {
+      return {
+        status: "unavailable",
+        toolCount: 0,
+        resourceCount: 0,
+        reason: "SESSION_UNAVAILABLE",
+      };
+    }
 
     // Switch active generation for this activity and cancel/prune any prior generation.
     const targetKey = generationKey(activityId, sessionId);
     this.bumpActivityStateVersion(activityId);
     this.activeSessionByActivity.set(activityId, sessionId);
     const prefix = `${activityId}::`;
+    let prunedPublished = false;
     for (const key of [...this.pendingDiscoveryQueue.keys()]) {
-      if (key.startsWith(prefix)) {
-        this.pendingDiscoveryQueue.delete(key);
+      if (key.startsWith(prefix) && key !== targetKey) {
+        this.cancelQueuedDiscovery(key);
       }
     }
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
@@ -669,6 +686,7 @@ export class McpAppBridgeRegistry {
       if (key.startsWith(prefix) && key !== targetKey) {
         gen.abortController.abort();
         this.generations.delete(key);
+        prunedPublished = true;
       }
     }
     for (const key of [...this.negativeCache.keys()]) {
@@ -676,20 +694,21 @@ export class McpAppBridgeRegistry {
         this.negativeCache.delete(key);
       }
     }
+    if (prunedPublished) {
+      this.rebuildIndexesAndNotify();
+    }
 
-    const epochBefore = this.activityTeardownEpoch.get(activityId) ?? 0;
-    const summary = await this.discoverGeneration(
-      activityId,
-      sessionId,
-      epochBefore,
-      { forceRetry: true },
-    );
+    const discoveryPromise = this.enqueueDiscovery(activityId, sessionId, {
+      forceRetry: true,
+      priority: true,
+    });
+    const summary = await this.awaitBoundedOpenDiscovery(discoveryPromise);
     this.rebuildIndexesAndNotify();
     return summary;
   }
 
-  refreshSnapshot(): Promise<void> {
-    if (this.closed) return Promise.resolve();
+  refreshSnapshot(): Promise<readonly Promise<BridgeOpenSummary>[]> {
+    if (this.closed) return Promise.resolve([]);
     if (this.activeSnapshotRefreshPromise) {
       return this.activeSnapshotRefreshPromise;
     }
@@ -704,19 +723,21 @@ export class McpAppBridgeRegistry {
 
   async syncAll(): Promise<void> {
     if (this.closed) return;
-    await this.refreshSnapshot();
-    if (this.isClosed()) return;
-    await this.waitForDiscoveryIdle();
+    const snapshotDiscoveries = await this.refreshSnapshot();
+    if (this.isClosed() || snapshotDiscoveries.length === 0) return;
+    await Promise.allSettled(snapshotDiscoveries);
   }
 
-  private async performSnapshotRefresh(): Promise<void> {
-    if (this.closed) return;
+  private async performSnapshotRefresh(): Promise<
+    readonly Promise<BridgeOpenSummary>[]
+  > {
+    if (this.closed) return [];
     if (typeof this.client.activityList !== "function") {
-      return;
+      return [];
     }
     const capable = await this.checkBackendCapability();
     if (!capable) {
-      return;
+      return [];
     }
 
     // Snapshot per-activity state versions before issuing activityList so a
@@ -727,9 +748,9 @@ export class McpAppBridgeRegistry {
     try {
       listed = await this.client.activityList();
     } catch {
-      return;
+      return [];
     }
-    if (this.isClosed()) return;
+    if (this.isClosed()) return [];
 
     const updatedByThisSync = new Set<string>();
     const isModifiedConcurrently = (actId: string): boolean =>
@@ -769,7 +790,7 @@ export class McpAppBridgeRegistry {
         if (isModifiedConcurrently(item.activityId)) {
           continue;
         }
-        this.pendingDiscoveryQueue.delete(key);
+        this.cancelQueuedDiscovery(key);
         if (
           this.activeSessionByActivity.get(item.activityId) === item.sessionId
         ) {
@@ -833,104 +854,34 @@ export class McpAppBridgeRegistry {
       this.rebuildIndexesAndNotify();
     }
 
-    // Enqueue newly observed generations into the deduplicated bounded discovery
-    // queue without blocking subsequent serial activityList snapshot refreshes.
+    // Enqueue newly observed generations into the unified deduplicated bounded
+    // discovery queue without blocking subsequent serial activityList refreshes.
+    const snapshotDiscoveries: Promise<BridgeOpenSummary>[] = [];
     for (const [key, item] of liveEligible) {
-      if (
-        this.generations.has(key) ||
-        this.negativeCache.has(key) ||
-        this.inFlightDiscoveries.has(key) ||
-        this.pendingDiscoveryQueue.has(key)
-      ) {
+      if (this.generations.has(key) || this.negativeCache.has(key)) {
         continue;
       }
-      this.pendingDiscoveryQueue.set(key, item);
+      snapshotDiscoveries.push(
+        this.enqueueDiscovery(item.activityId, item.sessionId),
+      );
     }
     this.pumpDiscoveryQueue();
+    return snapshotDiscoveries;
   }
 
-  private pumpDiscoveryQueue(): void {
-    while (
-      !this.closed &&
-      this.activeDiscoveryWorkers < this.maxConcurrentDiscoveries &&
-      this.pendingDiscoveryQueue.size > 0
-    ) {
-      this.activeDiscoveryWorkers += 1;
-      void this.runDiscoveryWorker().finally(() => {
-        this.activeDiscoveryWorkers -= 1;
-        if (!this.closed && this.pendingDiscoveryQueue.size > 0) {
-          this.pumpDiscoveryQueue();
-        }
-        this.maybeNotifyDiscoveryIdle();
-      });
-    }
-    this.maybeNotifyDiscoveryIdle();
-  }
-
-  private async runDiscoveryWorker(): Promise<void> {
-    while (!this.closed) {
-      const next = this.pendingDiscoveryQueue.entries().next();
-      if (next.done) {
-        break;
-      }
-      const [key, item] = next.value;
-      this.pendingDiscoveryQueue.delete(key);
-
-      if (
-        this.generations.has(key) ||
-        this.negativeCache.has(key) ||
-        this.activeSessionByActivity.get(item.activityId) !== item.sessionId
-      ) {
-        continue;
-      }
-
-      const epochAtStart = this.activityTeardownEpoch.get(item.activityId) ?? 0;
-      const summary = await this.discoverGeneration(
-        item.activityId,
-        item.sessionId,
-        epochAtStart,
-      );
-      if (summary.status === "ready") {
-        this.rebuildIndexesAndNotify();
-      }
-    }
-  }
-
-  private maybeNotifyDiscoveryIdle(): void {
-    if (
-      this.closed ||
-      (this.pendingDiscoveryQueue.size === 0 &&
-        this.activeDiscoveryWorkers === 0)
-    ) {
-      const waiters = this.discoveryIdleWaiters;
-      if (waiters.length > 0) {
-        this.discoveryIdleWaiters = [];
-        for (const resolve of waiters) {
-          resolve();
-        }
-      }
-    }
-  }
-
-  private waitForDiscoveryIdle(): Promise<void> {
-    if (
-      this.closed ||
-      (this.pendingDiscoveryQueue.size === 0 &&
-        this.activeDiscoveryWorkers === 0)
-    ) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      this.discoveryIdleWaiters.push(resolve);
-    });
-  }
-
-  private discoverGeneration(
+  private enqueueDiscovery(
     activityId: string,
     sessionId: string,
-    epochAtStart: number,
-    options?: { readonly forceRetry?: boolean },
+    options?: { readonly forceRetry?: boolean; readonly priority?: boolean },
   ): Promise<BridgeOpenSummary> {
+    if (this.closed) {
+      return Promise.resolve({
+        status: "unavailable",
+        toolCount: 0,
+        resourceCount: 0,
+        reason: "SESSION_UNAVAILABLE",
+      });
+    }
     const key = generationKey(activityId, sessionId);
     const existing = this.generations.get(key);
     if (existing) {
@@ -955,13 +906,188 @@ export class McpAppBridgeRegistry {
     }
     const inFlight = this.inFlightDiscoveries.get(key);
     if (inFlight) {
+      const queued = this.pendingDiscoveryQueue.get(key);
+      if (queued) {
+        if (options?.forceRetry) {
+          queued.forceRetry = true;
+        }
+        if (options?.priority) {
+          queued.priority = true;
+        }
+      }
       return inFlight;
     }
 
+    let resolve!: (summary: BridgeOpenSummary) => void;
+    const promise = new Promise<BridgeOpenSummary>((r) => {
+      resolve = r;
+    });
+    const entry: QueuedDiscovery = {
+      key,
+      activityId,
+      sessionId,
+      epochAtStart: this.activityTeardownEpoch.get(activityId) ?? 0,
+      forceRetry: options?.forceRetry === true,
+      priority: options?.priority === true,
+      promise,
+      resolve,
+    };
+    this.inFlightDiscoveries.set(key, promise);
+    this.pendingDiscoveryQueue.set(key, entry);
+    this.pumpDiscoveryQueue();
+    return promise;
+  }
+
+  private cancelQueuedDiscovery(key: string): boolean {
+    const queued = this.pendingDiscoveryQueue.get(key);
+    if (!queued) {
+      return false;
+    }
+    this.pendingDiscoveryQueue.delete(key);
+    if (this.inFlightDiscoveries.get(key) === queued.promise) {
+      this.inFlightDiscoveries.delete(key);
+    }
+    queued.resolve({
+      status: "unavailable",
+      toolCount: 0,
+      resourceCount: 0,
+      reason: "SESSION_UNAVAILABLE",
+    });
+    return true;
+  }
+
+  private takeNextQueuedDiscovery(): QueuedDiscovery | undefined {
+    let fallback: QueuedDiscovery | undefined;
+    for (const item of this.pendingDiscoveryQueue.values()) {
+      if (item.priority) {
+        this.pendingDiscoveryQueue.delete(item.key);
+        return item;
+      }
+      if (!fallback) {
+        fallback = item;
+      }
+    }
+    if (fallback) {
+      this.pendingDiscoveryQueue.delete(fallback.key);
+    }
+    return fallback;
+  }
+
+  private awaitBoundedOpenDiscovery(
+    discoveryPromise: Promise<BridgeOpenSummary>,
+  ): Promise<BridgeOpenSummary> {
+    if (this.discoveryTimeoutMs <= 0) {
+      return discoveryPromise;
+    }
+    return new Promise<BridgeOpenSummary>((resolve) => {
+      let settled = false;
+      const finish = (summary: BridgeOpenSummary) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(summary);
+      };
+      const timer = setTimeout(() => {
+        finish({
+          status: "unavailable",
+          toolCount: 0,
+          resourceCount: 0,
+          reason: "DISCOVERY_TIMEOUT",
+        });
+      }, this.discoveryTimeoutMs);
+      timer.unref();
+      void discoveryPromise.then(finish);
+    });
+  }
+
+  private pumpDiscoveryQueue(): void {
+    while (
+      !this.closed &&
+      this.activeDiscoveryWorkers < this.maxConcurrentDiscoveries &&
+      this.pendingDiscoveryQueue.size > 0
+    ) {
+      this.activeDiscoveryWorkers += 1;
+      void this.runDiscoveryWorker().finally(() => {
+        this.activeDiscoveryWorkers -= 1;
+        if (!this.closed && this.pendingDiscoveryQueue.size > 0) {
+          this.pumpDiscoveryQueue();
+        }
+      });
+    }
+  }
+
+  private async runDiscoveryWorker(): Promise<void> {
+    while (!this.closed) {
+      const item = this.takeNextQueuedDiscovery();
+      if (!item) {
+        break;
+      }
+
+      let summary: BridgeOpenSummary;
+      try {
+        const existing = this.generations.get(item.key);
+        if (existing) {
+          summary = {
+            status: "ready",
+            toolCount: existing.tools.length,
+            resourceCount: existing.resources.length,
+          };
+        } else if (
+          this.activeSessionByActivity.get(item.activityId) !==
+            item.sessionId ||
+          (this.activityTeardownEpoch.get(item.activityId) ?? 0) !==
+            item.epochAtStart
+        ) {
+          summary = {
+            status: "unavailable",
+            toolCount: 0,
+            resourceCount: 0,
+            reason: "SESSION_UNAVAILABLE",
+          };
+        } else {
+          const cachedReason = item.forceRetry
+            ? undefined
+            : this.negativeCache.get(item.key);
+          if (cachedReason !== undefined) {
+            summary = {
+              status: "unavailable",
+              toolCount: 0,
+              resourceCount: 0,
+              reason: cachedReason,
+            };
+          } else {
+            if (item.forceRetry) {
+              this.negativeCache.delete(item.key);
+            }
+            summary = await this.executeDiscovery(
+              item.activityId,
+              item.sessionId,
+              item.epochAtStart,
+            );
+            if (!this.isClosed() && summary.status === "ready") {
+              this.rebuildIndexesAndNotify();
+            }
+          }
+        }
+      } finally {
+        if (this.inFlightDiscoveries.get(item.key) === item.promise) {
+          this.inFlightDiscoveries.delete(item.key);
+        }
+      }
+      item.resolve(summary);
+    }
+  }
+
+  private executeDiscovery(
+    activityId: string,
+    sessionId: string,
+    epochAtStart: number,
+  ): Promise<BridgeOpenSummary> {
+    const key = generationKey(activityId, sessionId);
     const controller = new AbortController();
     this.discoveryControllers.set(key, controller);
 
-    const run = this.performDiscovery(
+    return this.performDiscovery(
       activityId,
       sessionId,
       epochAtStart,
@@ -990,14 +1116,10 @@ export class McpAppBridgeRegistry {
         };
       })
       .finally(() => {
-        this.inFlightDiscoveries.delete(key);
         if (this.discoveryControllers.get(key) === controller) {
           this.discoveryControllers.delete(key);
         }
       });
-
-    this.inFlightDiscoveries.set(key, run);
-    return run;
   }
 
   private async performDiscovery(

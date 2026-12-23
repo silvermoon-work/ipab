@@ -610,7 +610,7 @@ export async function run(ctx) {
       },
     );
     if (eofChild.pid !== undefined) {
-      ctx.ownership.trackPid(eofChild.pid, "ipab-mcp-eof");
+      ctx.ownership.trackChild(eofChild, "ipab-mcp-eof");
     }
     const onEofAbort = () => {
       if (eofChild.exitCode === null && eofChild.signalCode === null) {
@@ -902,6 +902,7 @@ export async function run(ctx) {
       "alice",
       "--lease-ttl-ms",
       "60000",
+      "--no-browser",
       "--json",
     ]);
     assert.equal(openRes.exitCode, 0, openRes.stderr || openRes.stdout);

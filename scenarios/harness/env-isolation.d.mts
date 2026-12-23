@@ -1,4 +1,4 @@
-import type { ChildProcess } from "node:child_process";
+import type { ChildProcess, spawn } from "node:child_process";
 
 export declare const REPO_ROOT: string;
 export declare const CLI_BIN_PATH: string;
@@ -11,6 +11,8 @@ export interface ExecIpabOptions {
   stdin?: string;
   trackChild?: (child: ChildProcess, label?: string) => void;
   signal?: AbortSignal;
+  spawnFn?: typeof spawn;
+  exitCloseDrainMs?: number;
 }
 
 export interface ExecIpabResult {

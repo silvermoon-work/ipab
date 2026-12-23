@@ -257,4 +257,58 @@ describe("ipab open webUrl & --no-browser", { tags: ["unit"] }, () => {
       ),
     ).toBe(true);
   });
+
+  it("suppresses launchSystemBrowser when IPAB_NO_BROWSER=1 without --no-browser", async () => {
+    const emitted: Array<{ data: unknown; text: string }> = [];
+    const errs: string[] = [];
+    const webUrl = "http://127.0.0.1:43210/a/act-open3#v1.deadbeef";
+    const client = {
+      activityOpen: vi.fn().mockResolvedValue({
+        disposition: "created",
+        activityId: "act-open3",
+        sessionId: "sess-3",
+        attachmentId: null,
+        webUrl,
+      }),
+      content: {
+        inspect: vi.fn().mockResolvedValue({
+          node: {
+            cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            kind: "file",
+            size: 0,
+          },
+        }),
+      },
+    } as unknown as WorkbenchClient;
+
+    const ctx = {
+      parsed: {
+        path: "open",
+        positional: ["/docs/c.md"],
+        options: {
+          app: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+        json: false,
+      },
+      env: { IPAB_NO_BROWSER: "1" },
+      target: { kind: "local" as const },
+      first: "/docs/c.md",
+      json: false,
+      io: { err: (m: string) => errs.push(m) },
+      localTrustStoreDeps: { platform: "sunos" as NodeJS.Platform },
+      withWorkbench: async (fn: (c: WorkbenchClient) => Promise<unknown>) =>
+        fn(client),
+      emit: (data: unknown, text: string) => {
+        emitted.push({ data, text });
+      },
+      syntax: (message: string) => {
+        throw new Error(message);
+      },
+    } as unknown as CliCommandContext;
+
+    const code = await runSessionCommand(ctx);
+    expect(code).toBe(0);
+    expect(emitted[0]!.text).toContain(`Web UI: ${webUrl}`);
+    expect(errs).toEqual([]);
+  });
 });

@@ -317,6 +317,7 @@ export async function run(ctx) {
       "alice",
       "--lease-ttl-ms",
       "60000",
+      "--no-browser",
       "--json",
     ]);
     assert.equal(
@@ -340,6 +341,7 @@ export async function run(ctx) {
       "bob",
       "--lease-ttl-ms",
       "60000",
+      "--no-browser",
       "--json",
     ]);
     assert.equal(

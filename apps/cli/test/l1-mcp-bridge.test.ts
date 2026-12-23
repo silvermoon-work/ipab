@@ -2239,6 +2239,244 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       vi.useRealTimers();
     }
   });
+
+  it("decouples 2s serial activityList polling from the bounded discovery queue: prunes externally exited fast activity on next tick with both list_changed notifications, preserves dedupe/concurrency, excludes it from 5s initial list, and ignores late completions (WI27)", async () => {
+    vi.useFakeTimers();
+    try {
+      const slowIds = Array.from(
+        { length: 8 },
+        (_, idx) => `act-slow-${idx + 1}`,
+      );
+      const releaseSlowInit = new Map<string, () => void>();
+      const initCountByActivity = new Map<string, number>();
+      let inFlightInitCount = 0;
+      let maxConcurrentInitCount = 0;
+
+      const { client, activities } = createBridgeMockClient({
+        initialActivities: [
+          {
+            activityId: "act-fast-a",
+            sessionId: "sess-fast-a",
+            appCid: "bafyapp-fast-a",
+            lifecycle: "running",
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    { name: "fast_a_tool", inputSchema: { type: "object" } },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [
+                    { uri: "ui://fast-a/index.html", name: "Fast A UI" },
+                  ],
+                },
+              ],
+            },
+          },
+          ...slowIds.map((actId, idx) => ({
+            activityId: actId,
+            sessionId: `sess-slow-${idx + 1}`,
+            appCid: `bafyapp-slow-${idx + 1}`,
+            lifecycle: "running" as const,
+            app: {
+              toolPages: [
+                {
+                  tools: [
+                    {
+                      name: `slow_tool_${idx + 1}`,
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              ],
+              resourcePages: [
+                {
+                  resources: [
+                    {
+                      uri: `ui://slow-${idx + 1}/index.html`,
+                      name: `Slow ${idx + 1} UI`,
+                    },
+                  ],
+                },
+              ],
+            },
+          })),
+        ],
+      });
+
+      const originalActivityRequest =
+        client.activityRequest.getMockImplementation() as (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => Promise<{
+          payload: { data: string; encoding: string };
+        }>;
+      client.activityRequest.mockImplementation(
+        async (
+          input: {
+            activityId: string;
+            expectedSessionId?: string;
+            payload: { data: string };
+          },
+          opts?: { signal?: AbortSignal },
+        ) => {
+          const parsed = JSON.parse(
+            Buffer.from(input.payload.data, "base64url").toString("utf8"),
+          ) as {
+            method?: string;
+          };
+          if (parsed.method === "initialize") {
+            initCountByActivity.set(
+              input.activityId,
+              (initCountByActivity.get(input.activityId) ?? 0) + 1,
+            );
+            inFlightInitCount += 1;
+            maxConcurrentInitCount = Math.max(
+              maxConcurrentInitCount,
+              inFlightInitCount,
+            );
+            let counted = true;
+            const releaseCount = () => {
+              if (!counted) return;
+              counted = false;
+              inFlightInitCount -= 1;
+            };
+            opts?.signal?.addEventListener("abort", releaseCount, {
+              once: true,
+            });
+            try {
+              if (slowIds.includes(input.activityId)) {
+                // Ignore abort and stay pending until test releases late after deadline.
+                await new Promise<void>((resolve) => {
+                  releaseSlowInit.set(input.activityId, resolve);
+                });
+              }
+              return await originalActivityRequest(input, opts);
+            } finally {
+              releaseCount();
+            }
+          }
+          return await originalActivityRequest(input, opts);
+        },
+      );
+
+      const server = createL1McpServer({
+        client: client as unknown as WorkbenchClient,
+        bridgeOptions: {
+          pollIntervalMs: 2_000,
+          initialSyncTimeoutMs: 5_000,
+          discoveryTimeoutMs: 5_000,
+          maxConcurrentDiscoveries: 4,
+        },
+      });
+      const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: "test", version: "1.0.0" });
+
+      let toolsChangedCount = 0;
+      let resourcesChangedCount = 0;
+      mcpClient.setNotificationHandler(
+        ToolListChangedNotificationSchema,
+        () => {
+          toolsChangedCount += 1;
+        },
+      );
+      mcpClient.setNotificationHandler(
+        ResourceListChangedNotificationSchema,
+        () => {
+          resourcesChangedCount += 1;
+        },
+      );
+
+      await Promise.all([server.connect(sTrans), mcpClient.connect(cTrans)]);
+      try {
+        // t=0: start initial tools/list & resources/list (blocks up to 5s while slow
+        // queue drains across 2 waves of 4 = 10s).
+        const toolsPromise = mcpClient.listTools();
+        const resourcesPromise = mcpClient.listResources();
+
+        // Let Fast A publish incrementally right away while wave 1 (slow 1..4) is in flight.
+        await vi.advanceTimersByTimeAsync(100);
+        expect(toolsChangedCount).toBe(1);
+        expect(resourcesChangedCount).toBe(1);
+        expect(client.activityList).toHaveBeenCalledTimes(1);
+        expect(maxConcurrentInitCount).toBeLessThanOrEqual(4);
+        expect(initCountByActivity.get("act-fast-a")).toBe(1);
+
+        // t=1s: Fast A exits externally while slow 1..4 are in flight and slow 5..8 are queued.
+        await vi.advanceTimersByTimeAsync(900);
+        activities.get("act-fast-a")!.lifecycle = "stopped";
+
+        // t=2s: 2s poll must run activityList() despite active discovery workers,
+        // immediately pruning Fast A and emitting BOTH list_changed notifications.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(client.activityList).toHaveBeenCalledTimes(2);
+        expect(toolsChangedCount).toBe(2);
+        expect(resourcesChangedCount).toBe(2);
+        // Bounded concurrency and deduplication preserved across poll ticks.
+        expect(maxConcurrentInitCount).toBeLessThanOrEqual(4);
+        for (const id of slowIds) {
+          expect(initCountByActivity.get(id) ?? 0).toBeLessThanOrEqual(1);
+        }
+
+        // t=5s: initial listTools / listResources return at the 5s ceiling and MUST NOT contain Fast A.
+        await vi.advanceTimersByTimeAsync(3_000);
+        const [initialTools, initialResources] = await Promise.all([
+          toolsPromise,
+          resourcesPromise,
+        ]);
+        expect(
+          initialTools.tools.some((t) => t.name.endsWith("_fast_a_tool")),
+        ).toBe(false);
+        expect(initialResources.resources).toEqual([]);
+        // Wave 1 (slow 1..4) timed out at 5s; wave 2 (slow 5..8) started within concurrency limit.
+        expect(maxConcurrentInitCount).toBeLessThanOrEqual(4);
+
+        // t=6s: release late-resolving wave-1 promises (and also mark slow-5 stopped
+        // so the t=6s poll aborts it in flight, then release slow-5 late).
+        activities.get("act-slow-5")!.lifecycle = "stopped";
+        await vi.advanceTimersByTimeAsync(1_000);
+        for (const id of slowIds.slice(0, 5)) {
+          releaseSlowInit.get(id)?.();
+        }
+        await vi.advanceTimersByTimeAsync(0);
+
+        // t=11s: wave 2 (slow 6..8) times out at 10s; release their late-resolving promises too.
+        await vi.advanceTimersByTimeAsync(5_000);
+        for (const id of slowIds.slice(5)) {
+          releaseSlowInit.get(id)?.();
+        }
+        await vi.advanceTimersByTimeAsync(0);
+
+        // No late resurrection and no duplicate discovery attempts for any generation.
+        expect(toolsChangedCount).toBe(2);
+        expect(resourcesChangedCount).toBe(2);
+        expect(maxConcurrentInitCount).toBeLessThanOrEqual(4);
+        for (const id of slowIds) {
+          expect(initCountByActivity.get(id)).toBe(1);
+        }
+        const finalTools = await mcpClient.listTools();
+        const finalResources = await mcpClient.listResources();
+        expect(
+          finalTools.tools.some(
+            (t) =>
+              t.name.endsWith("_fast_a_tool") || t.name.includes("_slow_tool_"),
+          ),
+        ).toBe(false);
+        expect(finalResources.resources).toEqual([]);
+      } finally {
+        await Promise.all([mcpClient.close(), server.close()]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("l1-mcp-ui-relay executed behavior", { tags: ["unit"] }, () => {

@@ -363,6 +363,10 @@ export class McpAppBridgeRegistry {
     string,
     Promise<BridgeOpenSummary>
   >();
+  private readonly pendingDiscoveryQueue = new Map<
+    string,
+    { readonly activityId: string; readonly sessionId: string }
+  >();
   private readonly discoveryControllers = new Map<string, AbortController>();
   private readonly activityTeardownEpoch = new Map<string, number>();
   private readonly activityStateVersion = new Map<string, number>();
@@ -384,7 +388,9 @@ export class McpAppBridgeRegistry {
   private lastExposedResourceKeys: readonly string[] = [];
 
   private backendCapable: boolean | null = null;
-  private activeSyncAllPromise: Promise<void> | null = null;
+  private activeSnapshotRefreshPromise: Promise<void> | null = null;
+  private activeDiscoveryWorkers = 0;
+  private discoveryIdleWaiters: (() => void)[] = [];
   private initialSyncWaitPromise: Promise<void> | null = null;
   private initialSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private resolveInitialSyncWait: (() => void) | null = null;
@@ -490,7 +496,7 @@ export class McpAppBridgeRegistry {
     const timer = setTimeout(() => {
       this.pollTimer = null;
       if (this.closed || !this.pollingActive) return;
-      void this.syncAll()
+      void this.refreshSnapshot()
         .catch(() => {})
         .finally(() => {
           this.scheduleNextPoll();
@@ -513,6 +519,7 @@ export class McpAppBridgeRegistry {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    this.pendingDiscoveryQueue.clear();
     for (const controller of this.discoveryControllers.values()) {
       controller.abort();
     }
@@ -526,6 +533,7 @@ export class McpAppBridgeRegistry {
     this.activeSessionByActivity.clear();
     this.exposedToolIndex.clear();
     this.exposedResourceIndex.clear();
+    this.maybeNotifyDiscoveryIdle();
   }
 
   listTools(): readonly Tool[] {
@@ -550,6 +558,11 @@ export class McpAppBridgeRegistry {
     this.activityTeardownEpoch.set(activityId, nextEpoch);
     this.activeSessionByActivity.delete(activityId);
     const prefix = `${activityId}::`;
+    for (const key of [...this.pendingDiscoveryQueue.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.pendingDiscoveryQueue.delete(key);
+      }
+    }
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (key.startsWith(prefix)) {
         controller.abort();
@@ -572,10 +585,12 @@ export class McpAppBridgeRegistry {
     if (removed) {
       this.rebuildIndexesAndNotify();
     }
+    this.maybeNotifyDiscoveryIdle();
   }
 
   private teardownGeneration(key: string): void {
     const { activityId, sessionId } = parseGenerationKey(key);
+    const removedQueued = this.pendingDiscoveryQueue.delete(key);
     const discController = this.discoveryControllers.get(key);
     if (discController) {
       discController.abort();
@@ -594,13 +609,13 @@ export class McpAppBridgeRegistry {
       }
       removed = true;
     } else if (
-      discController &&
+      (discController || removedQueued) &&
       activityId &&
       this.activeSessionByActivity.get(activityId) === sessionId
     ) {
       this.activeSessionByActivity.delete(activityId);
     }
-    if ((discController || existing) && activityId) {
+    if ((discController || existing || removedQueued) && activityId) {
       this.bumpActivityStateVersion(activityId);
       const nextEpoch = (this.activityTeardownEpoch.get(activityId) ?? 0) + 1;
       this.activityTeardownEpoch.set(activityId, nextEpoch);
@@ -609,6 +624,7 @@ export class McpAppBridgeRegistry {
     if (removed) {
       this.rebuildIndexesAndNotify();
     }
+    this.maybeNotifyDiscoveryIdle();
   }
 
   async syncActivityAfterOpen(
@@ -638,6 +654,11 @@ export class McpAppBridgeRegistry {
     this.bumpActivityStateVersion(activityId);
     this.activeSessionByActivity.set(activityId, sessionId);
     const prefix = `${activityId}::`;
+    for (const key of [...this.pendingDiscoveryQueue.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.pendingDiscoveryQueue.delete(key);
+      }
+    }
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (key.startsWith(prefix) && key !== targetKey) {
         controller.abort();
@@ -667,21 +688,28 @@ export class McpAppBridgeRegistry {
     return summary;
   }
 
-  async syncAll(): Promise<void> {
-    if (this.closed) return;
-    if (this.activeSyncAllPromise) {
-      return this.activeSyncAllPromise;
+  refreshSnapshot(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.activeSnapshotRefreshPromise) {
+      return this.activeSnapshotRefreshPromise;
     }
-    const run = this.performSyncAll().finally(() => {
-      if (this.activeSyncAllPromise === run) {
-        this.activeSyncAllPromise = null;
+    const run = this.performSnapshotRefresh().finally(() => {
+      if (this.activeSnapshotRefreshPromise === run) {
+        this.activeSnapshotRefreshPromise = null;
       }
     });
-    this.activeSyncAllPromise = run;
+    this.activeSnapshotRefreshPromise = run;
     return run;
   }
 
-  private async performSyncAll(): Promise<void> {
+  async syncAll(): Promise<void> {
+    if (this.closed) return;
+    await this.refreshSnapshot();
+    if (this.isClosed()) return;
+    await this.waitForDiscoveryIdle();
+  }
+
+  private async performSnapshotRefresh(): Promise<void> {
     if (this.closed) return;
     if (typeof this.client.activityList !== "function") {
       return;
@@ -692,7 +720,7 @@ export class McpAppBridgeRegistry {
     }
 
     // Snapshot per-activity state versions before issuing activityList so a
-    // concurrent suspend/kill, newer session_open, or newer syncAll cannot be
+    // concurrent suspend/kill, newer session_open, or newer refresh cannot be
     // overwritten or pruned by a stale activityList response.
     const versionsBefore = new Map(this.activityStateVersion);
     let listed: { activities: ActivityView[] };
@@ -732,9 +760,24 @@ export class McpAppBridgeRegistry {
       });
     }
 
-    // Prune generations and in-flight discoveries that are no longer running,
+    // Prune queued, in-flight, and published generations that are no longer running,
     // skipping any activity whose state version changed while activityList was in flight.
     const prunedActivities = new Set<string>();
+    const prunedActiveActivities = new Set<string>();
+    for (const [key, item] of [...this.pendingDiscoveryQueue.entries()]) {
+      if (!liveEligible.has(key)) {
+        if (isModifiedConcurrently(item.activityId)) {
+          continue;
+        }
+        this.pendingDiscoveryQueue.delete(key);
+        if (
+          this.activeSessionByActivity.get(item.activityId) === item.sessionId
+        ) {
+          this.activeSessionByActivity.delete(item.activityId);
+        }
+        prunedActivities.add(item.activityId);
+      }
+    }
     for (const [key, controller] of [...this.discoveryControllers.entries()]) {
       if (!liveEligible.has(key)) {
         const { activityId: actId, sessionId: sessId } =
@@ -748,6 +791,7 @@ export class McpAppBridgeRegistry {
           this.activeSessionByActivity.delete(actId);
         }
         prunedActivities.add(actId);
+        prunedActiveActivities.add(actId);
       }
     }
     for (const [key, gen] of [...this.generations.entries()]) {
@@ -763,6 +807,7 @@ export class McpAppBridgeRegistry {
           this.activeSessionByActivity.delete(gen.activityId);
         }
         prunedActivities.add(gen.activityId);
+        prunedActiveActivities.add(gen.activityId);
       }
     }
     for (const key of [...this.negativeCache.keys()]) {
@@ -775,6 +820,10 @@ export class McpAppBridgeRegistry {
         prunedActivities.add(actId);
       }
     }
+    for (const actId of prunedActiveActivities) {
+      const nextEpoch = (this.activityTeardownEpoch.get(actId) ?? 0) + 1;
+      this.activityTeardownEpoch.set(actId, nextEpoch);
+    }
     for (const actId of prunedActivities) {
       if (!updatedByThisSync.has(actId)) {
         this.bumpActivityStateVersion(actId);
@@ -784,45 +833,96 @@ export class McpAppBridgeRegistry {
       this.rebuildIndexesAndNotify();
     }
 
-    // Discover newly observed generations with bounded concurrency, publishing
-    // each generation as soon as it becomes ready so fast sessions are visible
-    // before slower sessions finish or initial list wait ceiling expires.
-    const toDiscover: { activityId: string; sessionId: string }[] = [];
+    // Enqueue newly observed generations into the deduplicated bounded discovery
+    // queue without blocking subsequent serial activityList snapshot refreshes.
     for (const [key, item] of liveEligible) {
-      if (this.generations.has(key) || this.negativeCache.has(key)) {
+      if (
+        this.generations.has(key) ||
+        this.negativeCache.has(key) ||
+        this.inFlightDiscoveries.has(key) ||
+        this.pendingDiscoveryQueue.has(key)
+      ) {
         continue;
       }
-      toDiscover.push(item);
+      this.pendingDiscoveryQueue.set(key, item);
     }
+    this.pumpDiscoveryQueue();
+  }
 
-    if (toDiscover.length > 0) {
-      const queue = [...toDiscover];
-      const workerCount = Math.min(this.maxConcurrentDiscoveries, queue.length);
-      const worker = async (): Promise<void> => {
-        while (queue.length > 0 && !this.closed) {
-          const item = queue.shift();
-          if (!item) break;
-          if (
-            this.activeSessionByActivity.get(item.activityId) !== item.sessionId
-          ) {
-            continue;
-          }
-          const epochAtStart =
-            this.activityTeardownEpoch.get(item.activityId) ?? 0;
-          const summary = await this.discoverGeneration(
-            item.activityId,
-            item.sessionId,
-            epochAtStart,
-          );
-          if (summary.status === "ready") {
-            this.rebuildIndexesAndNotify();
-          }
+  private pumpDiscoveryQueue(): void {
+    while (
+      !this.closed &&
+      this.activeDiscoveryWorkers < this.maxConcurrentDiscoveries &&
+      this.pendingDiscoveryQueue.size > 0
+    ) {
+      this.activeDiscoveryWorkers += 1;
+      void this.runDiscoveryWorker().finally(() => {
+        this.activeDiscoveryWorkers -= 1;
+        if (!this.closed && this.pendingDiscoveryQueue.size > 0) {
+          this.pumpDiscoveryQueue();
         }
-      };
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        this.maybeNotifyDiscoveryIdle();
+      });
     }
+    this.maybeNotifyDiscoveryIdle();
+  }
 
-    this.rebuildIndexesAndNotify();
+  private async runDiscoveryWorker(): Promise<void> {
+    while (!this.closed) {
+      const next = this.pendingDiscoveryQueue.entries().next();
+      if (next.done) {
+        break;
+      }
+      const [key, item] = next.value;
+      this.pendingDiscoveryQueue.delete(key);
+
+      if (
+        this.generations.has(key) ||
+        this.negativeCache.has(key) ||
+        this.activeSessionByActivity.get(item.activityId) !== item.sessionId
+      ) {
+        continue;
+      }
+
+      const epochAtStart = this.activityTeardownEpoch.get(item.activityId) ?? 0;
+      const summary = await this.discoverGeneration(
+        item.activityId,
+        item.sessionId,
+        epochAtStart,
+      );
+      if (summary.status === "ready") {
+        this.rebuildIndexesAndNotify();
+      }
+    }
+  }
+
+  private maybeNotifyDiscoveryIdle(): void {
+    if (
+      this.closed ||
+      (this.pendingDiscoveryQueue.size === 0 &&
+        this.activeDiscoveryWorkers === 0)
+    ) {
+      const waiters = this.discoveryIdleWaiters;
+      if (waiters.length > 0) {
+        this.discoveryIdleWaiters = [];
+        for (const resolve of waiters) {
+          resolve();
+        }
+      }
+    }
+  }
+
+  private waitForDiscoveryIdle(): Promise<void> {
+    if (
+      this.closed ||
+      (this.pendingDiscoveryQueue.size === 0 &&
+        this.activeDiscoveryWorkers === 0)
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.discoveryIdleWaiters.push(resolve);
+    });
   }
 
   private discoverGeneration(

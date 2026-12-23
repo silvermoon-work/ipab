@@ -43,6 +43,7 @@ function makeStubClient(
     activityRequest: noop,
     activityNotify: noop,
     activityLogs: noop,
+    activityWait: noop,
     noteGet: noop,
     noteSet: noop,
     noteHistory: noop,

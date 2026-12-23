@@ -318,8 +318,8 @@ describe(
               targetId: "/docs/echo.md",
               participantId: "e2e-3",
             });
-            expect(act2.disposition).toBe("resumed");
-            expect(act2.activityId).toBe(act.activityId);
+            expect(act2.disposition).toBe("created");
+            expect(act2.activityId).not.toBe(act.activityId);
             const reply2 = await ipc.activityRequest({
               activityId: act2.activityId,
               payload: {

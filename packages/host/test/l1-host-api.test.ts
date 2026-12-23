@@ -269,9 +269,16 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
     await api.activities.open({ appCid: "bafy" }, ctx);
     await api.activities.list(ctx);
     await api.activities.inspect("a1", ctx);
-    await api.activities.attach({ activityId: "a1", participantId: "p1" }, ctx);
-    await api.activities.heartbeat({ attachmentId: "att1" }, ctx);
-    await api.activities.detach("att1", ctx);
+    await expect(
+      api.activities.attach({ activityId: "a1", participantId: "p1" }, ctx),
+    ).rejects.toMatchObject({ code: "BROWSER_ONLY_ATTACH", statusCode: 400 });
+    await expect(
+      api.activities.heartbeat({ attachmentId: "att1" }, ctx),
+    ).rejects.toMatchObject({ code: "BROWSER_ONLY_ATTACH", statusCode: 400 });
+    await expect(api.activities.detach("att1", ctx)).rejects.toMatchObject({
+      code: "BROWSER_ONLY_ATTACH",
+      statusCode: 400,
+    });
     await api.activities.suspend("a1", ctx);
     await api.activities.kill("a1", ctx);
     await api.activities.request(

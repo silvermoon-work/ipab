@@ -73,7 +73,10 @@ const DEFAULT_RECONCILE_INTERVAL_MS = 30_000;
 const DEFAULT_RECONNECT_DELAY_MS = 500;
 const DEFAULT_MAX_SNAPSHOT_RETRIES = 5;
 
-function argvEquals(a: readonly string[], b: readonly string[]): boolean {
+export function argvEquals(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false;
@@ -184,11 +187,19 @@ function applyProcessStateToRun(
   proc: Process,
 ): RunRecord {
   const preserveBlockedTrust = run.status === "blocked_trust";
+  const preserveStoppingShutdown =
+    run.ownerKind === "activity" &&
+    run.status === "stopping" &&
+    run.stopIntent === "shutdown";
   if (proc.state.kind === "running") {
     return store.updateRun(run.runId, {
       kernelBoot: boot,
       sessionId: proc.sessionId,
-      status: preserveBlockedTrust ? "blocked_trust" : "running",
+      status: preserveBlockedTrust
+        ? "blocked_trust"
+        : preserveStoppingShutdown
+          ? "stopping"
+          : "running",
       startedAt: proc.startedAt,
     });
   }

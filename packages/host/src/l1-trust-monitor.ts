@@ -63,6 +63,7 @@ export interface L1TrustMonitorOptions {
   readonly onTrustUnavailableChanged?: (unavailable: boolean) => void;
   readonly onTrustChanged?: (trigger?: TrustChangedTrigger) => void;
   readonly onScanCompleted?: (summary: TrustScanSummary) => void;
+  readonly onActivityTrustRevoked?: (activityId: string, runId: string) => void;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
@@ -201,6 +202,8 @@ export class L1TrustMonitor {
     ((trigger?: TrustChangedTrigger) => void) | undefined;
   private readonly onScanCompleted:
     ((summary: TrustScanSummary) => void) | undefined;
+  private readonly onActivityTrustRevoked:
+    ((activityId: string, runId: string) => void) | undefined;
 
   private trustUnavailable = false;
   private abortController: AbortController | null = null;
@@ -222,6 +225,7 @@ export class L1TrustMonitor {
     this.onTrustUnavailableChanged = options.onTrustUnavailableChanged;
     this.onTrustChanged = options.onTrustChanged;
     this.onScanCompleted = options.onScanCompleted;
+    this.onActivityTrustRevoked = options.onActivityTrustRevoked;
   }
 
   isTrustUnavailable(): boolean {
@@ -419,22 +423,25 @@ export class L1TrustMonitor {
 
       // Immediately kill all affected sessions with zero grace period.
       for (const run of affectedRuns) {
-        if (!run.sessionId) continue;
-        try {
-          await this.client.session.kill(
-            { sessionId: run.sessionId },
-            signal ? { signal } : undefined,
-          );
-          killedSessionIds.push(run.sessionId);
-        } catch (err) {
-          if (
-            err instanceof KernelApiError &&
-            (err.code === "session.notFound" ||
-              err.code === "session.notRunning")
-          ) {
-            continue;
+        if (run.sessionId) {
+          try {
+            await this.client.session.kill(
+              { sessionId: run.sessionId },
+              signal ? { signal } : undefined,
+            );
+            killedSessionIds.push(run.sessionId);
+          } catch (err) {
+            if (!(
+              err instanceof KernelApiError &&
+              (err.code === "session.notFound" ||
+                err.code === "session.notRunning")
+            )) {
+              // Best-effort kill; reconciler/next sweep will enforce if transport failed.
+            }
           }
-          // Best-effort kill; reconciler/next sweep will enforce if transport failed.
+        }
+        if (run.ownerKind === "activity") {
+          this.onActivityTrustRevoked?.(run.ownerId, run.runId);
         }
       }
     }

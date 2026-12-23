@@ -401,6 +401,7 @@ describe(
         activityRequest: vi.fn().mockResolvedValue({}),
         activityNotify: vi.fn().mockResolvedValue({}),
         activityLogs: vi.fn().mockResolvedValue({}),
+        activityWait: vi.fn().mockResolvedValue({}),
         noteGet: vi.fn().mockResolvedValue({}),
         noteSet: vi.fn().mockResolvedValue({}),
         noteHistory: vi.fn().mockResolvedValue({ entries: [] }),

@@ -3,6 +3,8 @@ import type { Readable } from "node:stream";
 import type { L1HostStatusResponse, OpenBytes } from "./host-api.js";
 import type {
   ActivityView,
+  ActivityWaitInput,
+  ActivityWaitResult,
   AttachmentRecord,
   Authority,
   Availability,
@@ -395,6 +397,13 @@ export class L1IpcClient {
     opts?: L1IpcCallOptions,
   ): Promise<LogWindow> {
     return this.requestJson("POST", "/v1/activities/logs", input, opts);
+  }
+
+  activityWait(
+    input: ActivityWaitInput,
+    opts?: L1IpcCallOptions,
+  ): Promise<ActivityWaitResult> {
+    return this.requestJson("POST", "/v1/activities/wait", input, opts);
   }
 
   // ── Handoff Notes ──

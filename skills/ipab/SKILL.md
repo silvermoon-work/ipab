@@ -18,11 +18,28 @@ L1 宿主壳** 双层架构：
 - **L0 内容树与 Bundle（`ipab-kernel`）**：通过 `fs`、`bundle`、`app`、
   `binding` 管理单机单树内容、确定性 ABI §4.1 Content Bundle 与 Schema-to-App
   绑定；通过 `trust` 查询与评估 L0 Trust 权威裁决。
-- **L1 宿主壳（本地 UDS / Windows Named Pipe，零 TCP）**：通过 `host`、
-  `service`、`open`、`exec`、`session`（含版本 CAS `session note`）与 `mcp`
-  提供常驻服务编排、交互式无 UI 会话治理与 stdio MCP 控制桥。
+- **L1 宿主壳（本地 UDS / Windows Named Pipe 控制面 + `127.0.0.1:0` 本机 Web
+  Host）**：通过 `host`、`service`、`open`、`exec`、`session`（含 `session wait`
+  事件长轮询与版本 CAS `session note`）与 `mcp` 提供常驻服务编排、交互式 MCP
+  Apps 浏览器 UI 托管、不可恢复终态活动会话治理与 stdio MCP 控制桥。
 
 ## 核心规则
+
+- **本机 Web UI 与事件长轮询（Human-Agent 协作闭环）**：
+  - `ipab open <target> --no-browser --json`（或设置 `IPAB_NO_BROWSER=1`）可静默
+    拉起会话并返回 `activityId` 与本机
+    `webUrl`（`http://127.0.0.1:<port>/a/<activityId>#v1.<hmac>`）；
+    不带 `--no-browser` 时默认调用系统浏览器打开。远端 `--remote` 场景不签发本机
+    `webUrl`。
+  - **URL 保密原则**：`webUrl` 的 `#v1.<hmac>` 片段是本机能力令牌（Capability
+    Token），不得写入公开日志、群聊或不受信任通道。
+  - **事件长轮询循环**：Agent 使用
+    `ipab session wait <activityId> --after-seq <N> --timeout <ms> --json`
+    阻塞等
+    待来自浏览器或宿主的事件，每次推进游标 `N = result.nextSeq`；当
+    `result.terminated === true` 时立即退出循环。已进入终态（`stopped` /
+    `terminated`）的 `activityId` 永不复用或恢复，再次打开同一目标会创建全新
+    `activityId`。
 
 - **直接路径绑定与 CAS 写入**：`ipab fs set PATH SOURCE_OR_CID` 支持本地文件、
   目录、`.car` 或已有 CID；覆写已有路径须传 `--expect OLD_CID`（精确路径

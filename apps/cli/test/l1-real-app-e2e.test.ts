@@ -563,9 +563,12 @@ describe(
           expect(
             [o1.disposition, o2.disposition, o3.disposition].sort(),
           ).toEqual(["created", "reused", "reused"]);
-          expect(
-            new Set([o1.attachmentId, o2.attachmentId, o3.attachmentId]).size,
-          ).toBe(3);
+          expect(o1.attachmentId).toBeNull();
+          expect(o2.attachmentId).toBeNull();
+          expect(o3.attachmentId).toBeNull();
+          expect(o1.webUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\//);
+          expect(o2.webUrl).toBe(o1.webUrl);
+          expect(o3.webUrl).toBe(o1.webUrl);
 
           // Singleton rejects forceNew
           await expect(
@@ -576,7 +579,7 @@ describe(
             }),
           ).rejects.toMatchObject({ code: "SINGLETON_FORCE_NEW_REJECTED" });
 
-          // Suspend & resume same target -> same activityId, new sessionId, request works
+          // Suspend seals o1 as terminal; reopening same target creates a new activityId
           await client.activityNotify({
             activityId: o1.activityId,
             payload: {
@@ -593,26 +596,26 @@ describe(
           }, 3_000);
 
           await client.activitySuspend(o1.activityId);
-          const resumed = await client.activityOpen({
+          const reopened = await client.activityOpen({
             appCid: echoCid,
             targetId: "/docs/coalesce.md",
             canonicalTargetIdentity: "/docs/coalesce.md",
             participantId: "p4",
             leaseTtlMs: 60_000,
           });
-          expect(resumed.disposition).toBe("resumed");
-          expect(resumed.activityId).toBe(o1.activityId);
-          expect(resumed.sessionId).not.toBe(o1.sessionId);
-          const resumedReply = await client.activityRequest({
-            activityId: resumed.activityId,
+          expect(reopened.disposition).toBe("created");
+          expect(reopened.activityId).not.toBe(o1.activityId);
+          expect(reopened.sessionId).not.toBe(o1.sessionId);
+          const reopenedReply = await client.activityRequest({
+            activityId: reopened.activityId,
             payload: {
-              data: Buffer.from("after-resume", "utf8").toString("base64url"),
+              data: Buffer.from("after-reopen", "utf8").toString("base64url"),
             },
           });
           expect(
-            Buffer.from(resumedReply.data, "base64url").toString("utf8"),
-          ).toBe("echo:after-resume");
-          await client.activitySuspend(o1.activityId);
+            Buffer.from(reopenedReply.data, "base64url").toString("utf8"),
+          ).toBe("echo:after-reopen");
+          await client.activitySuspend(reopened.activityId);
 
           // 4. Handoff Note offline CAS, concurrent conflict, clear with history, idempotency
           const note0 = await client.noteGet(o1.activityId);
@@ -693,26 +696,23 @@ describe(
             statusCode: 409,
           });
 
-          // 5. Lease expiry + background LRU eviction (maxBackgroundActivities=2)
+          // 5. Detached background LRU eviction (maxBackgroundActivities=2)
           const lru1 = await client.activityOpen({
             appCid: echoCid,
             forceNew: true,
             participantId: "lru-1",
-            leaseTtlMs: 1_200,
           });
           await new Promise((r) => setTimeout(r, 150));
           const lru2 = await client.activityOpen({
             appCid: echoCid,
             forceNew: true,
             participantId: "lru-2",
-            leaseTtlMs: 1_200,
           });
           await new Promise((r) => setTimeout(r, 150));
           const lru3 = await client.activityOpen({
             appCid: echoCid,
             forceNew: true,
             participantId: "lru-3",
-            leaseTtlMs: 1_200,
           });
 
           await waitFor(async () => {
@@ -722,9 +722,9 @@ describe(
             return (
               v1.activity.lifecycle === "stopped" &&
               v1.activity.processState === "exited" &&
-              v2.activity.lifecycle === "idle" &&
+              v2.activity.linkState === "detached" &&
               v2.activity.processState === "running" &&
-              v3.activity.lifecycle === "idle" &&
+              v3.activity.linkState === "detached" &&
               v3.activity.processState === "running"
             );
           }, 8_000);

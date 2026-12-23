@@ -234,6 +234,16 @@ describe(
           activityLogs: vi.fn().mockResolvedValue({
             data: Buffer.from("log", "utf8").toString("base64url"),
             next: "1",
+          }),
+          activityWait: vi.fn().mockResolvedValue({
+            activityId: "act-1",
+            events: [],
+            nextSeq: 0,
+            snapshotTail: 0,
+            hasMore: false,
+            timedOut: true,
+            terminated: false,
+            reason: null,
             truncated: false,
           }),
           noteSet: vi.fn().mockResolvedValue({

@@ -337,15 +337,26 @@ export class L1KernelWatchdog {
 
   /**
    * Engage the shutdown fence, stop the supervision loop, and terminate managed L0 cleanly via OS signal.
+   * When `detachAttached` is true and L0 was attached (not spawned by this watchdog), stop supervision
+   * without signaling L0, clearing its PID file, or wiping its persisted PID binding.
    */
-  async stop(options: { timeoutMs?: number } = {}): Promise<void> {
+  async stop(
+    options: { timeoutMs?: number; detachAttached?: boolean } = {},
+  ): Promise<void> {
     if (this.state === "idle" || this.state === "stopped") {
-      this.shutdownFence = true;
+      if (!options.detachAttached) {
+        this.shutdownFence = true;
+      }
       return;
     }
-    this.shutdownFence = true;
+    const detachRequested = Boolean(options.detachAttached);
+    if (!detachRequested) {
+      this.shutdownFence = true;
+    }
     this.state = "stopping";
-    await this.options.callbacks?.onShutdownFence?.();
+    if (!detachRequested) {
+      await this.options.callbacks?.onShutdownFence?.();
+    }
 
     this.loopAbort?.abort();
     if (this.loopPromise) {
@@ -364,7 +375,12 @@ export class L1KernelWatchdog {
       DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
     let stoppedPid: number | undefined;
+    let preservedAttached = false;
     if (this.child) {
+      if (detachRequested) {
+        this.shutdownFence = true;
+        await this.options.callbacks?.onShutdownFence?.();
+      }
       const target = this.child;
       stoppedPid = target.pid;
       this.child = null;
@@ -372,6 +388,8 @@ export class L1KernelWatchdog {
         timeoutMs,
         platform: this.platform,
       });
+    } else if (detachRequested) {
+      preservedAttached = true;
     } else if (this.attachedPid !== null && this.attachedIdentity !== null) {
       stoppedPid = this.attachedPid;
       await this.stopAttachedKernel(
@@ -383,8 +401,10 @@ export class L1KernelWatchdog {
 
     this.attachedPid = null;
     this.attachedIdentity = null;
-    clearKernelPidFile(this.stateDir, stoppedPid);
-    this.options.callbacks?.onKernelPidChanged?.(null, null);
+    if (!preservedAttached) {
+      clearKernelPidFile(this.stateDir, stoppedPid);
+      this.options.callbacks?.onKernelPidChanged?.(null, null);
+    }
     this.state = "stopped";
   }
 

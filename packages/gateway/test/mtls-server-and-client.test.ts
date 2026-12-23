@@ -261,6 +261,16 @@ function createStubHostApi(options?: {
       logs: ok("activities.logs", {
         entries: [],
       } as unknown as Awaited<ReturnType<HostApi["activities"]["logs"]>>),
+      wait: ok("activities.wait", {
+        activityId: "act-1",
+        events: [],
+        nextSeq: 0,
+        snapshotTail: 0,
+        hasMore: false,
+        timedOut: true,
+        terminated: false,
+        reason: null,
+      }),
     },
     notes: {
       get: ok("notes.get", {

@@ -143,6 +143,8 @@ function buildRemoteWorkbenchClient(
       callJson("POST", "/v1/activities/notify", input, opts),
     activityLogs: (input, opts) =>
       callJson("POST", "/v1/activities/logs", input, opts),
+    activityWait: (input, opts) =>
+      callJson("POST", "/v1/activities/wait", input, opts),
 
     noteGet: (activityId, opts) =>
       callJson("POST", "/v1/notes/get", { activityId }, opts),

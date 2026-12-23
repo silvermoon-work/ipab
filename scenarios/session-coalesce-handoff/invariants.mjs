@@ -6,6 +6,11 @@ const EXPECTED_NOTE_V2 = "Handoff v2: review complete and ready for merge";
 export function invariants(observation) {
   // Zero residual host/kernel processes
   assert.equal(
+    observation.hostNotRunning,
+    true,
+    `Expected HOST_NOT_RUNNING after stop (exit=${String(observation.hostStatusExitCode)})`,
+  );
+  assert.equal(
     observation.hostStopped,
     true,
     `Expected L1 host to be cleanly stopped (exit=${String(observation.hostStatusExitCode)})`,
@@ -20,41 +25,52 @@ export function invariants(observation) {
     false,
     `Residual ipab-kernel process still alive: pid=${String(observation.kernelPid)}`,
   );
+  assert.equal(
+    observation.lockPidAlive,
+    false,
+    `Residual lock PID still alive: pid=${String(observation.lockPid)}`,
+  );
+  assert.deepEqual(
+    observation.aliveKernelPids,
+    [],
+    `Residual kernel PIDs still alive: ${JSON.stringify(observation.aliveKernelPids)}`,
+  );
 
-  // Persisted activity state
-  assert.equal(observation.listExitCode, 0, "session list must succeed");
+  const pre = observation.preStop;
   assert.ok(
-    observation.activityId && observation.activity,
+    pre,
+    "Expected pre-stop business observation collected before Host stop",
+  );
+
+  // Persisted activity state (collected pre-stop)
+  assert.equal(pre.listExitCode, 0, "session list must succeed");
+  assert.ok(
+    pre.activityId && pre.activity,
     "Expected at least one persisted activity for handoff collaboration",
   );
   assert.notEqual(
-    observation.activity.processState,
+    pre.activity.processState,
     "running",
-    `Expected activity process not to remain running, got: ${String(observation.activity.processState)}`,
+    `Expected activity process not to remain running, got: ${String(pre.activity.processState)}`,
   );
   assert.ok(
-    observation.activity.lifecycle === "suspended" ||
-      observation.activity.lifecycle === "stopped",
-    `Expected suspended or stopped activity lifecycle, got: ${String(observation.activity.lifecycle)}`,
+    pre.activity.lifecycle === "suspended" ||
+      pre.activity.lifecycle === "stopped",
+    `Expected suspended or stopped activity lifecycle, got: ${String(pre.activity.lifecycle)}`,
   );
 
   // Final Handoff Note state
-  assert.equal(observation.noteGetExitCode, 0, "session note get must succeed");
-  assert.ok(observation.note, "Observed note must be non-null");
+  assert.equal(pre.noteGetExitCode, 0, "session note get must succeed");
+  assert.ok(pre.note, "Observed note must be non-null");
   assert.ok(
-    typeof observation.note.version === "number" &&
-      observation.note.version >= 2,
-    `Expected final note version >= 2, got: ${String(observation.note.version)}`,
+    typeof pre.note.version === "number" && pre.note.version >= 2,
+    `Expected final note version >= 2, got: ${String(pre.note.version)}`,
   );
-  assert.equal(observation.note.text, EXPECTED_NOTE_V2);
+  assert.equal(pre.note.text, EXPECTED_NOTE_V2);
 
   // Append-only Handoff Note history integrity
-  assert.equal(
-    observation.noteHistoryExitCode,
-    0,
-    "session note history must succeed",
-  );
-  const entries = observation.noteHistory?.entries ?? [];
+  assert.equal(pre.noteHistoryExitCode, 0, "session note history must succeed");
+  const entries = pre.noteHistory?.entries ?? [];
   assert.ok(
     entries.length >= 2,
     `Expected at least 2 append-only history entries, got ${String(entries.length)}`,
@@ -74,6 +90,6 @@ export function invariants(observation) {
   assert.ok(v2Index > v1Index, "History must record v2 after v1");
 
   const latest = entries[entries.length - 1];
-  assert.equal(latest.version, observation.note.version);
-  assert.equal(latest.text, observation.note.text);
+  assert.equal(latest.version, pre.note.version);
+  assert.equal(latest.text, pre.note.text);
 }

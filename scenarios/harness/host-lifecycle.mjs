@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isPidAlive } from "./process-ownership.mjs";
 
@@ -13,12 +15,13 @@ export async function waitForPidExit(pid, timeoutMs = 8_000, signal) {
   return !isPidAlive(pid);
 }
 
-export async function startHostRun(ctx, extraArgs = []) {
+export async function startHostRun(ctx, extraArgs = [], options = {}) {
   ctx.signal?.throwIfAborted();
+  const stateDir = options.stateDir ?? ctx.stateDir;
   const args = [
     ctx.cliBinPath,
     "--state-dir",
-    ctx.stateDir,
+    stateDir,
     "host",
     "run",
     ...extraArgs,
@@ -30,7 +33,7 @@ export async function startHostRun(ctx, extraArgs = []) {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
-  ctx.ownership.trackChild(child, "ipab-host-run");
+  ctx.ownership.trackChild(child, options.label ?? "ipab-host-run");
 
   let stdoutBuf = "";
   let stderrBuf = "";
@@ -105,13 +108,26 @@ export async function startHostRun(ctx, extraArgs = []) {
   if (typeof startedStatus?.watchdog?.pid === "number") {
     ctx.ownership.trackPid(startedStatus.watchdog.pid, "ipab-kernel");
   }
+  if (stateDir === ctx.stateDir) {
+    if (typeof child.pid === "number") {
+      ctx.state.hostPid = child.pid;
+    }
+    if (typeof startedStatus?.watchdog?.pid === "number") {
+      ctx.state.kernelPid = startedStatus.watchdog.pid;
+    }
+  }
 
   return { child, startedStatus };
 }
 
-export async function stopHostRun(ctx, child) {
+export async function stopHostRun(ctx, child, options = {}) {
+  const stateDir = options.stateDir ?? ctx.stateDir;
+  const stopArgs =
+    stateDir === ctx.stateDir
+      ? ["host", "stop", "--json"]
+      : ["--state-dir", stateDir, "host", "stop", "--json"];
   try {
-    await ctx.execIpab(["host", "stop", "--json"], { timeoutMs: 15_000 });
+    await ctx.execIpab(stopArgs, { timeoutMs: 15_000 });
   } catch {
     // Fallback to direct signal below.
   }
@@ -131,23 +147,96 @@ export async function stopHostRun(ctx, child) {
       }
     }
   }
+  const kernelPid =
+    options.kernelPid ??
+    (stateDir === ctx.stateDir ? ctx.state.kernelPid : undefined);
+  if (typeof kernelPid === "number") {
+    await waitForPidExit(kernelPid, 8_000, ctx.signal).catch(() => false);
+  }
 }
 
 /**
- * Ensures an L1 Host is running for read-only observation queries.
- * If the Host is already running, reuses it without stopping it.
- * If the Host is stopped (the normal post-run state), starts an explicit
- * `ipab host run` for the observation window and stops it cleanly in `finally`.
+ * Post-stop read-only observation of a stopped L1 Host.
+ * Never starts or restarts a Host; independently verifies HOST_NOT_RUNNING,
+ * PID disappearance, and absence of live lock/kernel process leaks.
  */
-export async function withObservationHost(ctx, fn, extraArgs = []) {
-  const probe = await ctx.execIpab(["host", "status", "--json"]);
-  if (probe.exitCode === 0) {
-    return await fn({ hostWasRunning: true });
-  }
-  const { child } = await startHostRun(ctx, extraArgs);
+export async function observeHostStopped(ctx) {
+  const statusRes = await ctx.execIpab(["host", "status", "--json"]);
+  const combined = `${statusRes.stdout ?? ""}\n${statusRes.stderr ?? ""}`;
+  const hostNotRunning =
+    statusRes.exitCode !== 0 &&
+    (/\bHOST_NOT_RUNNING\b/.test(combined) ||
+      /L1 host is not running|host is not running/i.test(combined));
+
+  let lockFilePresent = false;
+  let lockPid = null;
   try {
-    return await fn({ hostWasRunning: false });
-  } finally {
-    await stopHostRun(ctx, child);
+    const raw = await readFile(path.join(ctx.stateDir, "l1-host.lock"), "utf8");
+    lockFilePresent = true;
+    const parsed = JSON.parse(raw);
+    if (
+      typeof parsed?.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0
+    ) {
+      lockPid = parsed.pid;
+    }
+  } catch {
+    // Lock file absent after clean stop.
   }
+
+  const aliveKernelPids = [];
+  try {
+    const entries = await readdir(ctx.stateDir);
+    for (const entry of entries) {
+      const match = /^l1-kernel-(\d+)\.pid$/.exec(entry);
+      if (!match && entry !== "l1-kernel.pid") continue;
+      let pid = null;
+      try {
+        const raw = (
+          await readFile(path.join(ctx.stateDir, entry), "utf8")
+        ).trim();
+        if (/^\d+$/.test(raw)) {
+          pid = Number.parseInt(raw, 10);
+        }
+      } catch {
+        // Ignore concurrently removed PID file.
+      }
+      if (pid === null && match) {
+        pid = Number.parseInt(match[1], 10);
+      }
+      if (pid !== null && isPidAlive(pid)) {
+        aliveKernelPids.push(pid);
+      }
+    }
+  } catch {
+    // stateDir unreadable or absent.
+  }
+
+  const hostPid =
+    typeof ctx.state.hostPid === "number" ? ctx.state.hostPid : null;
+  const kernelPid =
+    typeof ctx.state.kernelPid === "number" ? ctx.state.kernelPid : null;
+  const hostPidAlive = hostPid !== null ? isPidAlive(hostPid) : false;
+  const kernelPidAlive = kernelPid !== null ? isPidAlive(kernelPid) : false;
+  const lockPidAlive = lockPid !== null ? isPidAlive(lockPid) : false;
+
+  return {
+    hostStatusExitCode: statusRes.exitCode,
+    hostNotRunning,
+    hostStopped:
+      hostNotRunning &&
+      !hostPidAlive &&
+      !kernelPidAlive &&
+      !lockPidAlive &&
+      aliveKernelPids.length === 0,
+    hostPid,
+    hostPidAlive,
+    kernelPid,
+    kernelPidAlive,
+    lockFilePresent,
+    lockPid,
+    lockPidAlive,
+    aliveKernelPids,
+  };
 }

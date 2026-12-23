@@ -473,6 +473,48 @@ export async function run(ctx) {
     assert.equal(suspended.activity.processState, "exited");
     assert.equal(suspended.activeRun, null);
 
+    // Collect pre-stop business evidence while Host is running
+    const listPreStopRes = await ctx.execIpab(["session", "list", "--json"]);
+    const activitiesPreStop =
+      listPreStopRes.exitCode === 0
+        ? (parseJsonStdout(listPreStopRes, "pre-stop session list")
+            .activities ?? [])
+        : [];
+    const targetPreStop =
+      activitiesPreStop.find(
+        (entry) => entry.activity?.activityId === open1.activityId,
+      ) ?? null;
+    const noteGetPreStopRes = await ctx.execIpab([
+      "session",
+      "note",
+      "get",
+      open1.activityId,
+      "--json",
+    ]);
+    const noteHistPreStopRes = await ctx.execIpab([
+      "session",
+      "note",
+      "history",
+      open1.activityId,
+      "--json",
+    ]);
+    ctx.state.preStopObservation = {
+      listExitCode: listPreStopRes.exitCode,
+      activityCount: activitiesPreStop.length,
+      activityId: targetPreStop?.activity?.activityId ?? null,
+      activity: targetPreStop?.activity ?? null,
+      noteGetExitCode: noteGetPreStopRes.exitCode,
+      note:
+        noteGetPreStopRes.exitCode === 0
+          ? parseJsonStdout(noteGetPreStopRes, "pre-stop session note get")
+          : null,
+      noteHistoryExitCode: noteHistPreStopRes.exitCode,
+      noteHistory:
+        noteHistPreStopRes.exitCode === 0
+          ? parseJsonStdout(noteHistPreStopRes, "pre-stop session note history")
+          : null,
+    };
+
     // 10. Clean host stop & zero residual check
     const stopRes = await ctx.execIpab(["host", "stop", "--json"]);
     assert.equal(

@@ -425,11 +425,12 @@ export async function withWorkbench<T>(
     await client.hostStatus({
       signal: AbortSignal.timeout(probeTimeoutMs),
     });
-    return await fn(client);
   } catch (err) {
     if (isL1TransportUnavailableError(err)) {
       throw makeHostNotRunningError();
     }
     throw err;
   }
+
+  return await fn(client);
 }

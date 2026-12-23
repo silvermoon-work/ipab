@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -273,7 +273,22 @@ describe(
         expect(probeSignals).toHaveLength(1);
         expect(probeSignals[0]).toBeInstanceOf(AbortSignal);
 
-        // transport error during fn() after probe succeeds -> HOST_NOT_RUNNING
+        // business ENOENT inside fn() after probe succeeds must NOT be misclassified as HOST_NOT_RUNNING (#35)
+        const missingFile = path.join(dir, "definitely-missing.txt");
+        await expect(
+          withWorkbench(
+            { kind: "local", stateDir: dir },
+            async () => readFile(missingFile, "utf8"),
+            {
+              createLocalClient: () =>
+                makeStubClient({
+                  hostStatus: () => Promise.resolve({} as never),
+                }),
+            },
+          ),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+
+        // mid-callback transport error inside fn() after probe succeeds propagates verbatim without HOST_NOT_RUNNING remap
         let calls = 0;
         await expect(
           withWorkbench(
@@ -296,7 +311,8 @@ describe(
                 }),
             },
           ),
-        ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
+        ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+        expect(calls).toBe(2);
 
         // real default client constructor on un-listened real endpoint -> HOST_NOT_RUNNING
         const winDeadEndpointDeps =

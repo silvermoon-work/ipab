@@ -642,6 +642,25 @@ export async function run(ctx) {
       true,
     );
 
+    // Collect pre-stop business evidence while Host is running
+    const listPreStopRes = await ctx.execIpab(["service", "list", "--json"]);
+    const inspectPreStopRes = await ctx.execIpab([
+      "service",
+      "inspect",
+      SERVICE_ID,
+      "--json",
+    ]);
+    ctx.state.preStopObservation = {
+      serviceListExitCode: listPreStopRes.exitCode,
+      services:
+        listPreStopRes.exitCode === 0
+          ? (parseJsonStdout(listPreStopRes, "pre-stop service list")
+              .services ?? [])
+          : [],
+      serviceInspectExitCode: inspectPreStopRes.exitCode,
+      serviceInspectOutput: `${inspectPreStopRes.stdout}\n${inspectPreStopRes.stderr}`,
+    };
+
     // 10. Clean host stop & zero residual processes
     const hostStopRes = await ctx.execIpab(["host", "stop", "--json"]);
     assert.equal(

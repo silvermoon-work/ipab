@@ -290,6 +290,31 @@ export async function run(ctx) {
   );
   assert.equal(catRes.stdout, expectedReadme);
 
+  // Collect pre-stop business evidence while Host is running
+  const lsRes = await ctx.execIpab(["fs", "ls", "/", "--recursive", "--json"]);
+  const inspectRes = await ctx.execIpab([
+    "bundle",
+    "inspect",
+    "/onboarding/welcome",
+    "--json",
+  ]);
+  ctx.state.preStopObservation = {
+    lsExitCode: lsRes.exitCode,
+    entries:
+      lsRes.exitCode === 0
+        ? parseJsonStdout(lsRes, "pre-stop fs ls").entries
+        : [],
+    statExitCode: statRes.exitCode,
+    stat: statJson,
+    catExitCode: catRes.exitCode,
+    entryContent: catRes.stdout,
+    inspectExitCode: inspectRes.exitCode,
+    inspect:
+      inspectRes.exitCode === 0
+        ? parseJsonStdout(inspectRes, "pre-stop welcome inspect")
+        : null,
+  };
+
   // 6. Clean `host stop` & verify zero residual host/kernel processes
   const stopRes = await ctx.execIpab(["host", "stop", "--json"]);
   assert.equal(

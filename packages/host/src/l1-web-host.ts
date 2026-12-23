@@ -434,6 +434,15 @@ export class L1WebHost {
   }
 
   /**
+   * Returns true while at least one browser tab is attached or within the reconnect grace window.
+   */
+  hasBrowserAttachment(activityId: string): boolean {
+    const state = this.attachStates.get(activityId);
+    if (!state) return false;
+    return state.tabs.size > 0 || state.graceTimer !== null;
+  }
+
+  /**
    * Notify open browser tabs that an activity has terminated and clean up leases/caches.
    */
   onActivityTerminated(
@@ -813,6 +822,9 @@ export class L1WebHost {
       sendJson(res, bodyResult.status, { error: bodyResult.error });
       return;
     }
+    if (res.destroyed || res.writableEnded || req.socket.destroyed) {
+      return;
+    }
 
     setSecurityHeaders(res);
     res.statusCode = 200;
@@ -902,7 +914,6 @@ export class L1WebHost {
       }
     };
 
-    req.once("close", cleanup);
     res.once("close", cleanup);
     res.once("error", cleanup);
 

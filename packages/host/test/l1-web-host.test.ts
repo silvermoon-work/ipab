@@ -632,25 +632,31 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     const tab1 = await openTab();
     expect(tab1.frame.type).toBe("ready");
     expect(attachedCalls).toEqual(["act-1"]);
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(true);
 
     const tab2 = await openTab();
     expect(tab2.frame.type).toBe("ready");
     expect(attachedCalls).toEqual(["act-1"]); // still 1 transition
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(true);
 
     // Closing tab1 does NOT detach because tab2 is still open
     tab1.controller.abort();
     await new Promise((r) => setTimeout(r, 180));
     expect(detachedCalls).toEqual([]);
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(true);
 
     // Closing tab2 starts reconnect grace; opening tab3 before grace expires cancels detach
     tab2.controller.abort();
     await new Promise((r) => setTimeout(r, 40));
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(true);
     const tab3 = await openTab();
     await new Promise((r) => setTimeout(r, 160));
     expect(detachedCalls).toEqual([]);
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(true);
 
     // Terminal notification sends terminal frame and closes tab3
     webHost.onActivityTerminated("act-1", "killed");
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(false);
     const termRead = (await tab3.reader.read()) as {
       done: boolean;
       value?: Uint8Array;
@@ -682,9 +688,11 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     const rdr2 = res2.body!.getReader();
     await rdr2.read();
     expect(attachedCalls).toContain("act-2");
+    expect(webHost.hasBrowserAttachment("act-2")).toBe(true);
     ctrl2.abort();
     await new Promise((r) => setTimeout(r, 200));
     expect(detachedCalls).toContain("act-2");
+    expect(webHost.hasBrowserAttachment("act-2")).toBe(false);
   });
 
   it("throws WEB_HOST_BIND_FAILED when bindHost is invalid and omits webUrl for remote open", async () => {

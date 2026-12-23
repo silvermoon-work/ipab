@@ -1236,5 +1236,91 @@ describe(
         store.close();
       }
     });
+
+    it("Bug #47: live Web Host browser attachment prevents lease pruning and idle eviction until detach + TTL", async () => {
+      const store = new L1Store(":memory:");
+      try {
+        let nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+        const browserAttachedIds = new Set<string>();
+        const mock = createMockActivityKernel();
+        const mgr = new L1ActivityManager({
+          store,
+          client: mock.client,
+          workspaceHash: "ws1",
+          deviceId: "dev-1",
+          backgroundIdleTtlMs: 8_000,
+          now: () => nowMs,
+          hasBrowserAttachment: (id: string) => browserAttachedIds.has(id),
+        });
+
+        const opened = await mgr.open({
+          appCid: "bafywebhost47",
+          forceNew: true,
+        });
+        expect(mgr.inspect(opened.activityId).activity.linkState).toBe(
+          "detached",
+        );
+
+        // Browser connects via Web Host (no SQLite activity_attachment row)
+        browserAttachedIds.add(opened.activityId);
+        mgr.markBrowserAttached(opened.activityId);
+        expect(mgr.inspect(opened.activityId).activity.linkState).toBe(
+          "attached",
+        );
+        expect(
+          mgr.inspect(opened.activityId).activity.detachedSince,
+        ).toBeNull();
+
+        // Repeated maintenance ticks beyond bgIdleTtlMs must NOT detach or evict
+        for (let i = 0; i < 4; i++) {
+          nowMs += 4_000;
+          const pruned = mgr.pruneExpiredLeases();
+          expect(pruned.detachedActivityIds).not.toContain(opened.activityId);
+          const evicted = await mgr.evictBackgroundLru();
+          expect(evicted.evictedActivityIds).not.toContain(opened.activityId);
+          expect(mgr.inspect(opened.activityId).activity.linkState).toBe(
+            "attached",
+          );
+          expect(mgr.inspect(opened.activityId).activity.lifecycle).toBe(
+            "active",
+          );
+        }
+
+        // Detaching an orthogonal legacy attachment while browser is still connected keeps attached
+        const legacy = mgr.attach(opened.activityId, "p-legacy");
+        mgr.detach(legacy.attachmentId);
+        expect(mgr.inspect(opened.activityId).activity.linkState).toBe(
+          "attached",
+        );
+
+        // After final browser tab closes + reconnect grace expires -> detached, then reclaimed after TTL
+        browserAttachedIds.delete(opened.activityId);
+        mgr.markBrowserDetached(opened.activityId);
+        expect(mgr.inspect(opened.activityId).activity.linkState).toBe(
+          "detached",
+        );
+        expect(
+          mgr.inspect(opened.activityId).activity.detachedSince,
+        ).not.toBeNull();
+
+        // Before TTL elapses -> still running
+        nowMs += 4_000;
+        const beforeTtl = await mgr.evictBackgroundLru();
+        expect(beforeTtl.evictedActivityIds).not.toContain(opened.activityId);
+
+        // Past TTL -> evicted with reason='reclaimed'
+        nowMs += 5_000;
+        const afterTtl = await mgr.evictBackgroundLru();
+        expect(afterTtl.evictedActivityIds).toContain(opened.activityId);
+        expect(store.getActivityTerminalEvent(opened.activityId)).toMatchObject(
+          {
+            kind: "terminal",
+            reason: "reclaimed",
+          },
+        );
+      } finally {
+        store.close();
+      }
+    });
   },
 );

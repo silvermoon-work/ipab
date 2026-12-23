@@ -99,6 +99,7 @@ export interface L1ActivityManagerOptions {
   readonly backgroundIdleTtlMs?: number;
   readonly maxConcurrentEvictions?: number;
   readonly now?: () => number;
+  readonly hasBrowserAttachment?: (activityId: string) => boolean;
   readonly onActivityEvent?: (event: ActivityEventRecord) => void;
   readonly onActivityTerminated?: (
     activityId: string,
@@ -155,11 +156,14 @@ export class L1ActivityManager {
   private readonly backgroundIdleTtlMs: number;
   private readonly maxConcurrentEvictions: number;
   private readonly now: () => number;
+  private readonly hasBrowserAttachment:
+    ((activityId: string) => boolean) | undefined;
   private readonly onActivityEvent:
     ((event: ActivityEventRecord) => void) | undefined;
   private readonly onActivityTerminated:
     ((activityId: string, event: ActivityEventRecord) => void) | undefined;
 
+  private readonly browserAttachedActivities = new Set<string>();
   private readonly inFlightOpens = new Map<
     string,
     Promise<CoalescedOpenBase>
@@ -179,8 +183,15 @@ export class L1ActivityManager {
     this.maxConcurrentEvictions =
       options.maxConcurrentEvictions ?? DEFAULT_MAX_CONCURRENT_EVICTIONS;
     this.now = options.now ?? Date.now;
+    this.hasBrowserAttachment = options.hasBrowserAttachment;
     this.onActivityEvent = options.onActivityEvent;
     this.onActivityTerminated = options.onActivityTerminated;
+  }
+
+  private isBrowserAttached(activityId: string): boolean {
+    return this.hasBrowserAttachment
+      ? this.hasBrowserAttachment(activityId)
+      : this.browserAttachedActivities.has(activityId);
   }
 
   private nowIso(): string {
@@ -263,6 +274,7 @@ export class L1ActivityManager {
     ) {
       return act;
     }
+    this.browserAttachedActivities.add(activityId);
     return this.store.updateActivity(activityId, {
       linkState: "attached",
       lifecycle: "active",
@@ -278,6 +290,7 @@ export class L1ActivityManager {
     activityId: string,
     detachedSinceIso?: string,
   ): ActivityRecord | null {
+    this.browserAttachedActivities.delete(activityId);
     const act = this.store.getActivity(activityId);
     if (
       !act ||
@@ -286,10 +299,14 @@ export class L1ActivityManager {
     ) {
       return act;
     }
+    const nowIso = this.nowIso();
+    if (this.store.listActiveAttachments(activityId, nowIso).length > 0) {
+      return act;
+    }
     return this.store.updateActivity(activityId, {
       linkState: "detached",
       lifecycle: act.processState === "running" ? "idle" : act.lifecycle,
-      detachedSince: detachedSinceIso ?? this.nowIso(),
+      detachedSince: detachedSinceIso ?? nowIso,
     });
   }
 
@@ -302,6 +319,7 @@ export class L1ActivityManager {
     reason: ActivityTerminalReason,
     options: { processState?: ActivityProcessState } = {},
   ): ActivityEventRecord | null {
+    this.browserAttachedActivities.delete(activityId);
     const outcome = this.store.transaction(() => {
       const act = this.store.getActivity(activityId);
       if (!act) return null;
@@ -701,7 +719,10 @@ export class L1ActivityManager {
       existing.activityId,
       this.nowIso(),
     );
-    if (remaining.length === 0) {
+    if (
+      remaining.length === 0 &&
+      !this.isBrowserAttached(existing.activityId)
+    ) {
       const act = this.store.getActivity(existing.activityId);
       if (
         act &&
@@ -733,6 +754,9 @@ export class L1ActivityManager {
     for (const act of this.store.listActivities()) {
       if (act.linkState !== "attached") continue;
       if (act.lifecycle === "stopped" || act.lifecycle === "blocked_trust") {
+        continue;
+      }
+      if (this.isBrowserAttached(act.activityId)) {
         continue;
       }
       const active = this.store.listActiveAttachments(act.activityId, nowIso);
@@ -768,6 +792,7 @@ export class L1ActivityManager {
         (act) =>
           act.linkState === "detached" &&
           act.detachedSince !== null &&
+          !this.isBrowserAttached(act.activityId) &&
           act.processState === "running" &&
           act.lifecycle !== "stopping" &&
           act.lifecycle !== "stopped" &&
@@ -815,6 +840,9 @@ export class L1ActivityManager {
               fresh.linkState !== "detached" ||
               fresh.detachedSince === null
             ) {
+              return false;
+            }
+            if (this.isBrowserAttached(candidate.activityId)) {
               return false;
             }
             const liveAttachments = this.store.listActiveAttachments(

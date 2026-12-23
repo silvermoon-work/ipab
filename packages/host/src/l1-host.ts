@@ -359,6 +359,8 @@ export class L1Host {
         client,
         workspaceHash: endpointInfo.stateHash,
         deviceId: info.deviceId,
+        hasBrowserAttachment: (activityId) =>
+          webHostRef?.hasBrowserAttachment(activityId) ?? false,
         onActivityEvent: (ev) => {
           eventLog.notifyEvent(ev);
           if (ev.kind === "terminal" && ev.reason) {

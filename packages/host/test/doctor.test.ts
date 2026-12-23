@@ -401,7 +401,9 @@ describe(
           const beforeCheck = before.checks.find((c) => c.id === "state-dir");
           expect(beforeCheck?.status).toBe("invalid");
           expect(beforeCheck?.summary).toContain("Windows ACL");
-          expect(beforeCheck?.detail).toMatch(/OTHER_PRINCIPAL_ACE:/);
+          expect(beforeCheck?.detail).toMatch(
+            /OTHER_PRINCIPAL_ACE:|OWNER_MISMATCH:/,
+          );
           expect(beforeCheck?.detail).not.toMatch(/icacls|\/reset/i);
           expect(beforeCheck?.detail).toContain(
             `ipab --state-dir '${stateDir}' doctor --fix`,

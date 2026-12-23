@@ -64,26 +64,16 @@ ipab --version
 ipab doctor
 ```
 
-### 2. 单机单树内容面（托管 L0 `ipab-kernel`）
+### 2. 启动常驻 L1 宿主壳（或导出 OS 托管配置）
 
-无需外部服务，命令按 `--state-dir` 自动托管连接本地 `ipab-kernel`：
-
-```sh
-# 写入并查看内容树
-ipab fs set /notes/welcome ./README.md
-ipab fs ls / --recursive
-ipab fs stat /notes/welcome
-
-# 打包与离线校验 Artifact Bundle
-ipab bundle build ./my-bundle --output ./my-bundle.car
-ipab bundle inspect ./my-bundle.car --json
-```
-
-### 3. 运行 L1 宿主壳、导出 OS 托管配置与接入 MCP
+L1 宿主壳采用显式常驻模式（本地命令与 `ipab mcp`
+仅连接已运行的宿主，不会隐式拉起临时宿主机；多个 CLI 与 MCP 客户端可并发共享同一运行中宿主）：
 
 ```sh
-# 前台运行本地 L1 宿主壳（UDS / Windows Named Pipe）
+# 前台运行本地 L1 宿主壳（UDS / Windows Named Pipe，自动托管底层 L0 ipab-kernel）
 ipab host run
+
+# 在另一个终端确认宿主就绪
 ipab host status --json
 
 # 只读导出三平台 OS 托管描述（launchd / systemd --user / Windows SCM）
@@ -92,7 +82,24 @@ ipab host service-spec --platform linux
 ipab host service-spec --platform win32 --account .\alice
 ```
 
-将以下配置加入支持 MCP 的宿主（如 VS Code Copilot、Claude Code、Cursor）：
+### 3. 单机单树内容面与接入 MCP
+
+宿主运行后即可读写内容树、导入 Bundle 或接入 MCP（离线构建 `bundle build` 与诊断
+`doctor` 不依赖运行中宿主）：
+
+```sh
+# 写入并查看内容树
+ipab fs set /notes/welcome ./README.md
+ipab fs ls / --recursive
+ipab fs stat /notes/welcome
+
+# 打包与校验 Artifact Bundle
+ipab bundle build ./my-bundle --output ./my-bundle.car
+ipab bundle inspect ./my-bundle.car --json
+```
+
+将以下配置加入支持 MCP 的宿主（如 VS Code Copilot、Claude
+Code、Cursor），接入前请先确保 `ipab host run` 已在对应 `--state-dir` 运行：
 
 ```json
 {

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import type { L1HostStatusResponse, OpenBytes } from "./host-api.js";
 import { HostError, RemoteError, syntax } from "./host-error.js";
@@ -49,8 +49,6 @@ import { isL1TransportUnavailableError, L1IpcError } from "./l1-ipc-wire.js";
 export type WorkbenchTarget =
   | { readonly kind: "local"; readonly stateDir: string }
   | { readonly kind: "remote"; readonly name: string };
-
-export type WorkbenchMode = "ensure" | "existing";
 
 const REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -319,61 +317,33 @@ export interface RemoteWorkbenchResolver {
 export interface RemoteWorkbenchConnector {
   connect<T>(
     descriptor: RemoteWorkbenchDescriptor,
-    mode: WorkbenchMode,
     fn: (client: WorkbenchClient) => Promise<T>,
   ): Promise<T>;
-}
-
-export interface LocalHostStartOptions {
-  readonly stateDir: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly endpointDeps?: DeriveL1EndpointDeps;
-  readonly verifyDirectory?: boolean;
-}
-
-export interface LocalHostHandle {
-  readonly endpoint: string;
-  start(): Promise<unknown>;
-  stop(): Promise<void>;
 }
 
 export interface WorkbenchConnectionOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly endpointDeps?: DeriveL1EndpointDeps;
-  readonly verifyDirectory?: boolean;
   readonly probeTimeoutMs?: number;
   readonly remoteResolver?: RemoteWorkbenchResolver;
   readonly remoteConnector?: RemoteWorkbenchConnector;
-  readonly createLocalClient?: (
-    target: { stateDir: string } | { endpoint: string },
-  ) => WorkbenchClient;
-  readonly createLocalHost?: (
-    options: LocalHostStartOptions,
-  ) => LocalHostHandle | Promise<LocalHostHandle>;
+  readonly createLocalClient?: (target: {
+    readonly stateDir: string;
+  }) => WorkbenchClient;
 }
 
 const DEFAULT_REMOTE_RESOLVER: RemoteWorkbenchResolver = {
   resolve: () => null,
 };
 
-function isLockContentionError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "WORKBENCH_LOCKED" || code === "EEXIST") return true;
-  if (err instanceof Error && /lock/i.test(err.message)) return true;
-  return false;
-}
-
 /**
  * Open a single scoped `WorkbenchClient` for either a Local or Remote target.
  * - Remote targets never touch local stateDir, config, locks, or sockets.
- * - Local `existing` never starts a host and throws `HOST_NOT_RUNNING` on ENOENT/ECONNREFUSED.
- * - Local `ensure` starts an on-demand host via `options.createLocalHost` ONLY if the initial
- *   `hostStatus` probe fails with ENOENT/ECONNREFUSED.
+ * - Local targets never start a host: they verify the state directory exists (read-only),
+ *   probe `hostStatus` eagerly, and throw `HOST_NOT_RUNNING` when no running Host is reachable.
  */
 export async function withWorkbench<T>(
   target: WorkbenchTarget,
-  mode: WorkbenchMode,
   fn: (client: WorkbenchClient) => Promise<T>,
   options: WorkbenchConnectionOptions = {},
 ): Promise<T> {
@@ -395,7 +365,7 @@ export async function withWorkbench<T>(
       );
     }
     try {
-      return await options.remoteConnector.connect(descriptor, mode, fn);
+      return await options.remoteConnector.connect(descriptor, fn);
     } catch (err) {
       if (
         err instanceof HostError ||
@@ -413,112 +383,53 @@ export async function withWorkbench<T>(
   }
 
   const probeTimeoutMs = options.probeTimeoutMs ?? 1_500;
-  const makeLocalClient = (
-    spec: { stateDir: string } | { endpoint: string },
-  ): WorkbenchClient => {
-    if (options.createLocalClient) {
-      return options.createLocalClient(spec);
-    }
-    const ipc =
-      "endpoint" in spec
-        ? new L1IpcClient({ endpoint: spec.endpoint })
-        : new L1IpcClient({
-            stateDir: spec.stateDir,
-            ...(options.endpointDeps
-              ? { endpointDeps: options.endpointDeps }
-              : {}),
-          });
-    return createL1WorkbenchClient(ipc);
-  };
+  const makeHostNotRunningError = () =>
+    new HostError(
+      `L1 host is not running for state directory "${target.stateDir}". Start it with "ipab host run".`,
+      1,
+      "HOST_NOT_RUNNING",
+      "state",
+      { targetKind: "local", stateDir: target.stateDir },
+    );
 
-  if (mode === "existing") {
-    const makeHostNotRunningError = () =>
-      new HostError(
-        `L1 host is not running for state directory "${target.stateDir}". Start it with "ipab host run".`,
-        1,
-        "HOST_NOT_RUNNING",
-        "state",
-        { targetKind: "local", stateDir: target.stateDir },
-      );
-    if (!options.createLocalClient && !existsSync(target.stateDir)) {
-      throw makeHostNotRunningError();
-    }
+  if (!options.createLocalClient) {
     try {
-      const existingClient = makeLocalClient({ stateDir: target.stateDir });
-      return await fn(existingClient);
+      const st = statSync(target.stateDir);
+      if (!st.isDirectory()) {
+        throw makeHostNotRunningError();
+      }
     } catch (err) {
-      if (isL1TransportUnavailableError(err)) {
+      if (err instanceof HostError) {
+        throw err;
+      }
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
         throw makeHostNotRunningError();
       }
       throw err;
     }
   }
 
-  // mode === "ensure"
-  let existingClient: WorkbenchClient | null = null;
-  let connected = false;
-  if (options.createLocalClient || existsSync(target.stateDir)) {
-    try {
-      existingClient = makeLocalClient({ stateDir: target.stateDir });
-      await existingClient.hostStatus({
-        signal: AbortSignal.timeout(probeTimeoutMs),
-      });
-      connected = true;
-    } catch (err) {
-      if (!isL1TransportUnavailableError(err)) {
-        throw err;
-      }
-    }
-  }
-
-  if (connected && existingClient) {
-    return await fn(existingClient);
-  }
-
-  if (!options.createLocalHost) {
-    throw new HostError(
-      `L1 host is not running for state directory "${target.stateDir}", and no createLocalHost factory was supplied. Start the host with "ipab host run" or provide options.createLocalHost.`,
-      1,
-      "HOST_NOT_RUNNING",
-      "state",
-      { targetKind: "local", stateDir: target.stateDir },
-    );
-  }
-
-  const hostOptions: LocalHostStartOptions = {
-    stateDir: target.stateDir,
-    ...(options.env ? { env: options.env } : {}),
-    ...(options.endpointDeps ? { endpointDeps: options.endpointDeps } : {}),
-    ...(options.verifyDirectory !== undefined
-      ? { verifyDirectory: options.verifyDirectory }
-      : {}),
-  };
-
-  const host: LocalHostHandle = await options.createLocalHost(hostOptions);
-
+  let client: WorkbenchClient;
   try {
-    await host.start();
-  } catch (startErr) {
-    if (isLockContentionError(startErr)) {
-      // Concurrent host startup won the lock: re-probe the same Local endpoint once.
-      const retryClient =
-        existingClient ?? makeLocalClient({ stateDir: target.stateDir });
-      try {
-        await retryClient.hostStatus({
-          signal: AbortSignal.timeout(probeTimeoutMs),
-        });
-      } catch {
-        throw startErr;
-      }
-      return await fn(retryClient);
-    }
-    throw startErr;
-  }
-
-  try {
-    const client = makeLocalClient({ endpoint: host.endpoint });
+    client = options.createLocalClient
+      ? options.createLocalClient({ stateDir: target.stateDir })
+      : createL1WorkbenchClient(
+          new L1IpcClient({
+            stateDir: target.stateDir,
+            ...(options.endpointDeps
+              ? { endpointDeps: options.endpointDeps }
+              : {}),
+          }),
+        );
+    await client.hostStatus({
+      signal: AbortSignal.timeout(probeTimeoutMs),
+    });
     return await fn(client);
-  } finally {
-    await host.stop();
+  } catch (err) {
+    if (isL1TransportUnavailableError(err)) {
+      throw makeHostNotRunningError();
+    }
+    throw err;
   }
 }

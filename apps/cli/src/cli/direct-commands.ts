@@ -122,34 +122,31 @@ export async function runDirectCommand(
       return 0;
     }
 
-    const { built, imported } = await withWorkbench(
-      "ensure",
-      async (client) => {
-        const { assembleBundle } = await import("../assembly.js");
-        const defaultOutputDir =
-          target.kind === "local"
-            ? String(
-                effectiveConfig(
-                  await readBundleConfig(target.stateDir),
-                  parsed.flags,
-                  env,
-                ).find((i) => i.key === "bundle.outputDir")?.value ?? "dist",
-              )
-            : (env.IPAB_BUNDLE_OUTPUT_DIR ?? "dist");
-        const assembled = await assembleBundle(first ?? ".", {
-          ...(typeof parsed.options.output === "string"
-            ? { output: parsed.options.output }
-            : {}),
-          outputDir:
-            typeof parsed.options["output-dir"] === "string"
-              ? parsed.options["output-dir"]
-              : defaultOutputDir,
-          replace: Boolean(parsed.options.replace),
-        });
-        const imp = await bundleImportKernel(client, assembled.output);
-        return { built: assembled, imported: imp };
-      },
-    );
+    const { built, imported } = await withWorkbench(async (client) => {
+      const { assembleBundle } = await import("../assembly.js");
+      const defaultOutputDir =
+        target.kind === "local"
+          ? String(
+              effectiveConfig(
+                await readBundleConfig(target.stateDir),
+                parsed.flags,
+                env,
+              ).find((i) => i.key === "bundle.outputDir")?.value ?? "dist",
+            )
+          : (env.IPAB_BUNDLE_OUTPUT_DIR ?? "dist");
+      const assembled = await assembleBundle(first ?? ".", {
+        ...(typeof parsed.options.output === "string"
+          ? { output: parsed.options.output }
+          : {}),
+        outputDir:
+          typeof parsed.options["output-dir"] === "string"
+            ? parsed.options["output-dir"]
+            : defaultOutputDir,
+        replace: Boolean(parsed.options.replace),
+      });
+      const imp = await bundleImportKernel(client, assembled.output);
+      return { built: assembled, imported: imp };
+    });
     emit(
       { ...built, imported },
       `Assembled and imported ${built.cid} → ${built.output} (${imported.uploadedBlocks}/${imported.totalBlocks} blocks uploaded)`,
@@ -193,7 +190,7 @@ export async function runDirectCommand(
       allowRoot: true,
       allowEmpty: false,
     });
-    const result = await withWorkbench("ensure", (client) =>
+    const result = await withWorkbench((client) =>
       bundleInspectKernel(client, kernelTarget),
     );
     emit(
@@ -216,7 +213,7 @@ export async function runDirectCommand(
   }
 
   if (parsed.path === "bundle import") {
-    const result = await withWorkbench("ensure", (client) =>
+    const result = await withWorkbench((client) =>
       bundleImportKernel(client, first!),
     );
     emit(

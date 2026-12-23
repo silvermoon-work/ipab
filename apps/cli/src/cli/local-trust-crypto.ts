@@ -640,19 +640,41 @@ export function quoteShellArg(
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function formatNextHostRunCommand(
+export interface FormatHostRunCommandOptions {
+  readonly trustRootPath?: string;
+  readonly initTrust?: boolean;
+  readonly platform?: NodeJS.Platform;
+}
+
+export function formatHostRunCommand(
   stateDir: string,
-  trustRootPath: string,
-  platform: NodeJS.Platform = process.platform,
+  options: FormatHostRunCommandOptions = {},
 ): string {
-  return [
+  const platform = options.platform ?? process.platform;
+  const parts = [
     "ipab",
     "--state-dir",
     quoteShellArg(stateDir, platform),
     "host",
     "run",
-    "--trust-root",
-    quoteShellArg(trustRootPath, platform),
-    "--init-trust",
-  ].join(" ");
+  ];
+  if (options.trustRootPath !== undefined) {
+    parts.push("--trust-root", quoteShellArg(options.trustRootPath, platform));
+    if (options.initTrust) {
+      parts.push("--init-trust");
+    }
+  }
+  return parts.join(" ");
+}
+
+export function formatNextHostRunCommand(
+  stateDir: string,
+  trustRootPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return formatHostRunCommand(stateDir, {
+    trustRootPath,
+    initTrust: true,
+    platform,
+  });
 }

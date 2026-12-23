@@ -11,10 +11,12 @@ import {
   type L1IpcClient,
   type WorkbenchClient,
   type WorkbenchConnectionOptions,
-  type WorkbenchMode,
   type WorkbenchTarget,
 } from "@ipab/host-client";
-import { withWorkbench as defaultWithWorkbench } from "./workbench-client.js";
+import {
+  enrichLocalHostNotRunningError,
+  withWorkbench as defaultWithWorkbench,
+} from "./workbench-client.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
 import type { CliCommandContext } from "./cli/context.js";
 import { runDirectCommand } from "./cli/direct-commands.js";
@@ -95,7 +97,7 @@ async function performCli(
 
   try {
     const parsed = parse(argv);
-    jsonOutput = Boolean(parsed.flags.json);
+    jsonOutput = parsed.path !== "mcp" && Boolean(parsed.flags.json);
     if (parsed.help) {
       io.out(help(parsed.path));
       return 0;
@@ -169,14 +171,29 @@ async function performCli(
 
     const openWorkbench = options.withWorkbench ?? defaultWithWorkbench;
 
-    const withWorkbench = <T>(
-      mode: WorkbenchMode,
+    const withWorkbench = async <T>(
       fn: (client: WorkbenchClient) => Promise<T>,
     ): Promise<T> => {
       if (injectedClient && target.kind === "local") {
         return fn(injectedClient);
       }
-      return openWorkbench(target, mode, fn, workbenchOptions);
+      try {
+        return await openWorkbench(target, fn, workbenchOptions);
+      } catch (err) {
+        if (
+          target.kind === "local" &&
+          err instanceof HostError &&
+          err.code === "HOST_NOT_RUNNING" &&
+          typeof err.details?.nextCommand !== "string"
+        ) {
+          throw enrichLocalHostNotRunningError(
+            err,
+            target.stateDir,
+            options.localTrustStoreDeps?.platform,
+          );
+        }
+        throw err;
+      }
     };
 
     const ctx: CliCommandContext = {
@@ -260,6 +277,8 @@ async function performCli(
           },
         }),
       );
+    } else if (hostError.code === "HOST_NOT_RUNNING") {
+      io.err(`Error: ${hostError.code}: ${hostError.message}`);
     } else {
       io.err(`Error: ${hostError.message}`);
     }

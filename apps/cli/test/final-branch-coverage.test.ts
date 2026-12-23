@@ -270,7 +270,7 @@ describe(
               target: { kind: "local", stateDir: root },
               resolveLocalStateDir: () => root,
               emit: () => {},
-              withWorkbench: async (_m, fn) => fn(mockClient),
+              withWorkbench: async (fn) => fn(mockClient),
               workbenchOptions: {},
               first: undefined,
               second: undefined,
@@ -487,36 +487,20 @@ describe(
       await expect(bindingInspect(client, SAMPLE_SCHEMA_CID)).rejects.toThrow();
     });
 
-    it("covers workbench-client lock-message heuristic and option forwarding", async () => {
-      let probeCount = 0;
+    it("covers workbench-client option forwarding on local eager probe", async () => {
       const res = await withWorkbench(
-        { kind: "local", stateDir: "/tmp/wb-lock-msg" },
-        "ensure",
+        { kind: "local", stateDir: "/tmp/wb-opt-fwd" },
         async (c) => (await c.hostStatus()).deviceId,
         {
           env: { FOO: "1" },
-          verifyDirectory: false,
           endpointDeps: { platform: "win32" },
           createLocalClient: () =>
             ({
-              hostStatus: () => {
-                probeCount += 1;
-                if (probeCount === 1) {
-                  return Promise.reject(
-                    Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
-                  );
-                }
-                return Promise.resolve({ deviceId: "recovered-dev" });
-              },
+              hostStatus: () => Promise.resolve({ deviceId: "running-dev" }),
             }) as never,
-          createLocalHost: () => ({
-            endpoint: "mock://ep",
-            start: () => Promise.reject(new Error("workbench lock busy")),
-            stop: () => Promise.resolve(),
-          }),
         },
       );
-      expect(res).toBe("recovered-dev");
+      expect(res).toBe("running-dev");
     });
 
     it("covers additional kernel-content, cli/fs-commands, cli/direct-commands, and gateway-controller branches", async () => {
@@ -713,7 +697,7 @@ describe(
               workbenchOptions: {
                 remoteResolver: { resolve: (name) => ({ name }) },
                 remoteConnector: {
-                  connect: async (_d, _m, fn) => fn(client),
+                  connect: async (_d, fn) => fn(client),
                 },
               },
             },

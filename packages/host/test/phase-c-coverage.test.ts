@@ -1101,12 +1101,11 @@ describe(
       );
     });
 
-    it("covers workbench-client lock contention and non-transport error paths", async () => {
-      // Non-transport error in ensure probe rethrows directly
+    it("covers workbench-client non-transport and transport error paths", async () => {
+      // Non-transport error in eager probe rethrows directly
       await expect(
         withWorkbench(
           { kind: "local", stateDir: "/tmp/non-transport" },
-          "ensure",
           () => Promise.resolve("never"),
           {
             createLocalClient: () =>
@@ -1118,14 +1117,10 @@ describe(
         ),
       ).rejects.toMatchObject({ code: "INTERNAL" });
 
-      // Lock contention retry fails -> rethrows original startErr
-      const lockErr = Object.assign(new Error("lock held"), {
-        code: "WORKBENCH_LOCKED",
-      });
+      // Transport error maps directly to HOST_NOT_RUNNING without launching a host
       await expect(
         withWorkbench(
-          { kind: "local", stateDir: "/tmp/lock-fail" },
-          "ensure",
+          { kind: "local", stateDir: "/tmp/host-offline" },
           () => Promise.resolve("never"),
           {
             createLocalClient: () =>
@@ -1135,37 +1130,9 @@ describe(
                     Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
                   ),
               }) as never,
-            createLocalHost: () => ({
-              endpoint: "mock://ep",
-              start: () => Promise.reject(lockErr),
-              stop: () => Promise.resolve(),
-            }),
           },
         ),
-      ).rejects.toBe(lockErr);
-
-      // Non-lock start error rethrows
-      await expect(
-        withWorkbench(
-          { kind: "local", stateDir: "/tmp/start-fail" },
-          "ensure",
-          () => Promise.resolve("never"),
-          {
-            createLocalClient: () =>
-              ({
-                hostStatus: () =>
-                  Promise.reject(
-                    Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
-                  ),
-              }) as never,
-            createLocalHost: () => ({
-              endpoint: "mock://ep",
-              start: () => Promise.reject(new Error("disk full")),
-              stop: () => Promise.resolve(),
-            }),
-          },
-        ),
-      ).rejects.toThrow("disk full");
+      ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
     });
   },
 );

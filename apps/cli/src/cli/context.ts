@@ -1,7 +1,6 @@
 import type {
   WorkbenchClient,
   WorkbenchConnectionOptions,
-  WorkbenchMode,
   WorkbenchTarget,
 } from "../workbench-client.js";
 import type { IO } from "./format.js";
@@ -16,7 +15,6 @@ export interface CliCommandContext {
   readonly resolveLocalStateDir: () => string;
   readonly emit: (result: unknown, human: string) => void;
   readonly withWorkbench: <T>(
-    mode: WorkbenchMode,
     fn: (client: WorkbenchClient) => Promise<T>,
   ) => Promise<T>;
   readonly workbenchOptions: WorkbenchConnectionOptions;

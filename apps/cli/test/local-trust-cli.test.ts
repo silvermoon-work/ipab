@@ -20,7 +20,6 @@ import {
   type Evidence,
   type Verdict,
   type WorkbenchClient,
-  type WorkbenchMode,
 } from "@ipab/host-client";
 import { runCli, type IO } from "../src/cli.js";
 import {
@@ -599,7 +598,6 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
     let trustUnavailable = false;
     let nextApplyError: Error | null = null;
     let postEvaluateOverride: boolean | null = null;
-    const modes: WorkbenchMode[] = [];
     const fsStatCalls: string[] = [];
 
     const client = {
@@ -711,10 +709,8 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
 
     const withWorkbench = (async <T>(
       _target: unknown,
-      mode: WorkbenchMode,
       fn: (c: WorkbenchClient) => Promise<T>,
     ): Promise<T> => {
-      modes.push(mode);
       return await fn(client);
     }) as NonNullable<
       NonNullable<Parameters<typeof runCli>[3]>["withWorkbench"]
@@ -723,7 +719,6 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
     return {
       client,
       withWorkbench,
-      modes,
       fsStatCalls,
       setAuthority: (next: Authority) => {
         authority = next;
@@ -782,7 +777,6 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
     );
     expect(preEnrollCode).toBe(1);
     expect(preEnrollIo.stdout.join("")).toContain("LOCAL_TRUST_NOT_ENROLLED");
-    expect(mock.modes[0]).toBe("existing");
 
     // 3. trust enroll (first time -> changed: true)
     const enroll1Io = createMemoryIO();
@@ -799,7 +793,6 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
       epoch: "1",
       changed: true,
     });
-    expect(mock.modes.every((m) => m === "existing")).toBe(true);
 
     // 4. Delete root.private.jwk.json to prove idempotent enroll + approve/revoke NEVER read cold root private key!
     await unlink(path.join(localTrustDirPath(stateDir), ROOT_PRIVATE_FILENAME));
@@ -993,7 +986,7 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
   });
 
   it.each([["enroll"], ["approve", "my-app"], ["revoke", "my-app"]])(
-    "preserves HOST_NOT_RUNNING and suggests same --state-dir, --trust-root, and --init-trust for trust %s (human & --json) (WI21)",
+    "preserves HOST_NOT_RUNNING and suggests same --state-dir, --trust-root, and --init-trust when trust is initialized for trust %s (human & --json) (WI21/WI34)",
     async (...subArgs) => {
       const stateDir = await makeTempDir();
       const absStateDir = path.resolve(stateDir);
@@ -1003,11 +996,18 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
       );
       const { deps } = makeWinStubDeps();
 
-      const stoppedWorkbench = <T>(
-        _target: unknown,
-        mode: WorkbenchMode,
-      ): Promise<T> => {
-        expect(mode).toBe("existing");
+      // Initialize local trust so root.jwk.json exists in stateDir
+      const initIo = createMemoryIO();
+      expect(
+        await runCli(
+          ["--state-dir", stateDir, "trust", "init", "--json"],
+          initIo.io,
+          {},
+          { localTrustStoreDeps: deps },
+        ),
+      ).toBe(0);
+
+      const stoppedWorkbench = <T>(): Promise<T> => {
         return Promise.reject<T>(
           new HostError(
             `L1 host is not running for state directory "${absStateDir}". Start it with "ipab host run".`,
@@ -1063,9 +1063,85 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
       expect(parsed.error.details?.trustRoot).toBe(expectedTrustRoot);
       expect(parsed.error.details?.nextCommand).toContain("--state-dir");
       expect(parsed.error.details?.nextCommand).toContain("--trust-root");
-      expect(parsed.error.details?.nextCommand).toContain("--init-trust");
     },
   );
+
+  it("suggests plain ipab host run without --trust-root when local trust is not initialized or corrupt (WI34)", async () => {
+    const stateDir = await makeTempDir();
+    const absStateDir = path.resolve(stateDir);
+
+    const stoppedWorkbench = <T>(): Promise<T> =>
+      Promise.reject<T>(
+        new HostError(
+          `L1 host is not running for state directory "${absStateDir}".`,
+          1,
+          "HOST_NOT_RUNNING",
+          "state",
+          { targetKind: "local", stateDir: absStateDir },
+        ),
+      );
+
+    // 1. Uninitialized stateDir: plain `ipab host run --state-dir ...`
+    const plainIo = createMemoryIO();
+    const plainCode = await runCli(
+      ["--state-dir", stateDir, "fs", "ls", "/", "--json"],
+      plainIo.io,
+      {},
+      { withWorkbench: stoppedWorkbench },
+    );
+    expect(plainCode).toBe(1);
+    const plainParsed = JSON.parse(plainIo.stdout.join("")) as {
+      error: {
+        code: string;
+        message: string;
+        details?: {
+          stateDir?: string;
+          trustRoot?: string;
+          nextCommand?: string;
+        };
+      };
+    };
+    expect(plainParsed.error.code).toBe("HOST_NOT_RUNNING");
+    expect(plainParsed.error.details?.stateDir).toBe(absStateDir);
+    expect(plainParsed.error.details?.trustRoot).toBeUndefined();
+    expect(plainParsed.error.details?.nextCommand).toContain("--state-dir");
+    expect(plainParsed.error.details?.nextCommand).not.toContain(
+      "--trust-root",
+    );
+    expect(plainParsed.error.details?.nextCommand).not.toContain(
+      "--init-trust",
+    );
+
+    // 2. Corrupt local-trust/root.jwk.json: falls back to plain host run + diagnostic hint
+    const trustDir = localTrustDirPath(absStateDir);
+    await mkdir(trustDir, { recursive: true });
+    await writeFile(
+      path.join(trustDir, ROOT_PUBLIC_FILENAME),
+      "{not-valid-json",
+      "utf8",
+    );
+    const corruptIo = createMemoryIO();
+    const corruptCode = await runCli(
+      ["--state-dir", stateDir, "fs", "ls", "/", "--json"],
+      corruptIo.io,
+      {},
+      { withWorkbench: stoppedWorkbench },
+    );
+    expect(corruptCode).toBe(1);
+    const corruptParsed = JSON.parse(corruptIo.stdout.join("")) as {
+      error: {
+        code: string;
+        message: string;
+        details?: { trustRoot?: string; nextCommand?: string };
+      };
+    };
+    expect(corruptParsed.error.code).toBe("HOST_NOT_RUNNING");
+    expect(corruptParsed.error.details?.trustRoot).toBeUndefined();
+    expect(corruptParsed.error.details?.nextCommand).not.toContain(
+      "--trust-root",
+    );
+    expect(corruptParsed.error.message).toContain("is missing or invalid");
+  });
 
   it("covers crypto validation edge cases and error branches", () => {
     const kp = generateEd25519Keypair();
@@ -1450,7 +1526,10 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
         ["--state-dir", emptyState, "trust", "approve", "my-app", "--json"],
         uninitIo.io,
         {},
-        { localTrustStoreDeps: deps },
+        {
+          withWorkbench: mismatchedMock.withWorkbench,
+          localTrustStoreDeps: deps,
+        },
       ),
     ).toBe(1);
     expect(uninitIo.stdout.join("")).toContain("LOCAL_TRUST_NOT_INITIALIZED");

@@ -884,6 +884,98 @@ describe("checkDoctorTrust", () => {
     expect(check.status).toBe("invalid");
     expect(check.detail).toContain("invalid device or trust status");
   });
+
+  it("pre-filters doctor trust probe by workbench.lock state (missing/stale/malformed/unreadable/live) (WI34)", async () => {
+    const stateDir = await makeTempDir();
+    const hostStatus = vi.fn(() =>
+      Promise.resolve({ deviceId: "dev-live", trustUnavailable: false }),
+    );
+    const trustInspect = vi.fn(() =>
+      Promise.resolve({
+        root: generateEd25519Keypair().keyId,
+        generation: "0",
+        epoch: "0",
+        roster: null,
+      }),
+    );
+
+    // 1. missing -> skips IPC probe completely and reports host-not-running
+    const missingCheck = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      inspectLock: () => ({
+        status: "missing",
+        lockPath: path.join(stateDir, "workbench.lock"),
+      }),
+      createLocalClient: () => makeMockClient({ hostStatus, trustInspect }),
+    });
+    expect(missingCheck.status).toBe("missing");
+    expect(missingCheck.summary).toContain("not running");
+    expect(hostStatus).not.toHaveBeenCalled();
+
+    // 2. stale -> skips IPC probe and warns about stale lock
+    const staleCheck = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      inspectLock: () => ({
+        status: "stale",
+        lockPath: path.join(stateDir, "workbench.lock"),
+        metadata: {
+          pid: 999999,
+          acquiredAt: "2026-01-01T00:00:00.000Z",
+          endpoint: "mock://stale",
+          workbenchRunId: "stale-run",
+        },
+      }),
+      createLocalClient: () => makeMockClient({ hostStatus, trustInspect }),
+    });
+    expect(staleCheck.status).toBe("missing");
+    expect(hostStatus).not.toHaveBeenCalled();
+
+    // 3. malformed / unreadable -> reports invalid without probing IPC
+    for (const badState of [
+      {
+        status: "malformed" as const,
+        lockPath: path.join(stateDir, "workbench.lock"),
+        reason: "corrupt JSON",
+      },
+      {
+        status: "unreadable" as const,
+        lockPath: path.join(stateDir, "workbench.lock"),
+        reason: "EACCES",
+      },
+    ]) {
+      const badCheck = await checkDoctorTrust({
+        stateDir,
+        baseChecks: OK_BASE_CHECKS,
+        inspectLock: () => badState,
+        createLocalClient: () => makeMockClient({ hostStatus, trustInspect }),
+      });
+      expect(badCheck.status).toBe("invalid");
+      expect(badCheck.detail).toContain("workbench.lock");
+      expect(hostStatus).not.toHaveBeenCalled();
+    }
+
+    // 4. live -> proceeds to IPC probe
+    const liveCheck = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      inspectLock: () => ({
+        status: "live",
+        lockPath: path.join(stateDir, "workbench.lock"),
+        metadata: {
+          pid: process.pid,
+          acquiredAt: "2026-01-01T00:00:00.000Z",
+          endpoint: "mock://live",
+          workbenchRunId: "live-run",
+        },
+      }),
+      createLocalClient: () => makeMockClient({ hostStatus, trustInspect }),
+    });
+    expect(liveCheck.status).toBe("missing");
+    expect(hostStatus).toHaveBeenCalledTimes(2);
+    expect(trustInspect).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("shared roster helpers in local-trust-crypto", () => {

@@ -13,7 +13,6 @@ import {
   type RemoteWorkbenchConnector,
   type RemoteWorkbenchDescriptor,
   type WorkbenchClient,
-  type WorkbenchMode,
 } from "@ipab/host-client";
 import {
   verifyDirectoryEnvelope,
@@ -628,7 +627,6 @@ export function createRemoteWorkbenchConnector(options?: {
   return {
     async connect<T>(
       descriptor: RemoteWorkbenchDescriptor,
-      _mode: WorkbenchMode,
       fn: (client: WorkbenchClient) => Promise<T>,
     ): Promise<T> {
       const { conn, identity, directory, target } =

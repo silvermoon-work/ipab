@@ -60,9 +60,7 @@ export async function runGatewayCommand(
   const { parsed, env, emit, first, second, withWorkbench } = ctx;
 
   if (parsed.path === "gateway status") {
-    const status = await withWorkbench("existing", (client) =>
-      client.hostStatus(),
-    );
+    const status = await withWorkbench((client) => client.hostStatus());
     const gw = status.gateway;
     const lines = [
       `Gateway State: ${gw.state}`,

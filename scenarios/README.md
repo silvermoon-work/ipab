@@ -11,6 +11,7 @@ scenarios/
 ├── scenarios.runner.test.ts     # 发现、筛选（空集/未知 ID 硬失败）与生命周期串联
 ├── harness/                     # 产品专用环境适配层
 │   ├── env-isolation.mjs        # 独立临时根目录、白名单 env、fixtures 可写复制与 execIpab
+│   ├── host-lifecycle.mjs       # 显式 L1 Host 启停与只读观察阶段临时宿主辅助函数
 │   ├── process-ownership.mjs    # 追踪子进程与 detached Host/Kernel、优雅停机、兜底强杀与零残留校验
 │   └── diagnostics.mjs          # 分阶段超时预算、结构化诊断与严格失败语义
 └── <scenario-id>/               # 单个目录态 Scenario Bundle

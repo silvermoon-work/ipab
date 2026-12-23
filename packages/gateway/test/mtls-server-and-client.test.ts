@@ -1224,7 +1224,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
 
     // 1. Valid gen=2 preflight succeeds, advances remoteRosterWatermark, and NEVER mutates localVerifiedProjection
     let callbackRan = 0;
-    await connector.connect(descriptor, "existing", () => {
+    await connector.connect(descriptor, () => {
       callbackRan += 1;
       return Promise.resolve("ok");
     });
@@ -1239,7 +1239,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     // 2. Rollback to gen=1 fails preflight BEFORE callback runs
     servedRosterGen = 1;
     await expect(
-      connector.connect(descriptor, "existing", () => {
+      connector.connect(descriptor, () => {
         callbackRan += 1;
         return Promise.resolve("should-not-run");
       }),
@@ -1250,7 +1250,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     servedRosterGen = 2;
     servedRosterMembers = ["dev-server"];
     await expect(
-      connector.connect(descriptor, "existing", () => {
+      connector.connect(descriptor, () => {
         callbackRan += 1;
         return Promise.resolve("should-not-run");
       }),
@@ -1261,7 +1261,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     servedRosterMembers = ["dev-server", "dev-client"];
     servedDeviceId = "dev-impostor";
     await expect(
-      connector.connect(descriptor, "existing", () => {
+      connector.connect(descriptor, () => {
         callbackRan += 1;
         return Promise.resolve("should-not-run");
       }),
@@ -1272,36 +1272,36 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     servedDeviceId = "dev-server";
     servedTrustUnavailable = true;
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE" });
     servedTrustUnavailable = false;
     servedShutdownFence = true;
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_UNAVAILABLE" });
     servedShutdownFence = false;
 
     // 6. Missing signed roster, metadata/JWS mismatch, target memberX mismatch, self memberX mismatch
     servedRosterNull = true;
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
     servedRosterNull = false;
 
     servedAuthorityGen = 99;
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
     servedAuthorityGen = null;
 
     servedMemberKeys = { "dev-server": "wrong-target-x" };
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
 
     servedMemberKeys = { "dev-client": "wrong-self-x" };
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
     servedMemberKeys = undefined;
 
@@ -1341,7 +1341,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       credentialsDir: dir,
     });
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
     expect(callbackRan).toBe(1);
 
@@ -1355,7 +1355,7 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
       credentialsDir: dir,
     });
     await expect(
-      connector.connect(descriptor, "existing", () => Promise.resolve("no")),
+      connector.connect(descriptor, () => Promise.resolve("no")),
     ).rejects.toMatchObject({ code: "REMOTE_ROOT_MISMATCH" });
     expect(callbackRan).toBe(1);
 

@@ -630,7 +630,7 @@ describe(
         target: { kind: "local", stateDir: "/tmp/unused" },
         transport: serverTransport,
         closeTimeoutMs: 25,
-        withWorkbenchFn: async (_t, _m, fn) => fn(fakeClient),
+        withWorkbenchFn: async (_t, fn) => fn(fakeClient),
       });
 
       // Trigger transport error to exercise onerror handler

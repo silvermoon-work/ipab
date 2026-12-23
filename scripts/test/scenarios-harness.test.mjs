@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -1158,10 +1160,32 @@ test("STAB-31: terminates multiple detached PIDs in parallel within a single gra
     assert.ok(typeof pid === "number" && isPidAlive(pid));
   }
 
+  // Simulate each PID taking 350ms to finish exiting after first poll:
+  // serial execution would require >= 1050ms, whereas parallel execution
+  // overlaps all three waits and completes within a single ~350-450ms window.
+  const firstPolledAt = new Map();
+  const perPidDelayMs = 350;
+  const delayedIsPidAlive = (pid) => {
+    if (!pids.includes(pid)) {
+      return isPidAlive(pid);
+    }
+    const now = Date.now();
+    let seenAt = firstPolledAt.get(pid);
+    if (seenAt === undefined) {
+      seenAt = now;
+      firstPolledAt.set(pid, seenAt);
+    }
+    if (now - seenAt < perPidDelayMs) {
+      return true;
+    }
+    return isPidAlive(pid);
+  };
+
   const ownership = createProcessOwnership({
     stateDir,
     rootDir,
     execFn: makeHostNotRunningExecFn(),
+    isPidAliveFn: delayedIsPidAlive,
   });
   for (const [idx, pid] of pids.entries()) {
     ownership.trackPid(pid, `sleeper-${String(idx)}`);
@@ -1176,9 +1200,19 @@ test("STAB-31: terminates multiple detached PIDs in parallel within a single gra
     for (const pid of pids) {
       assert.equal(isPidAlive(pid), false);
     }
+    const pollTimes = pids.map((pid) => firstPolledAt.get(pid));
     assert.ok(
-      elapsedMs < 3_000,
-      `Expected parallel termination to complete quickly, elapsed=${String(elapsedMs)}ms`,
+      pollTimes.every((t) => typeof t === "number"),
+      "Expected all tracked PIDs to be polled",
+    );
+    const pollSpreadMs = Math.max(...pollTimes) - Math.min(...pollTimes);
+    assert.ok(
+      pollSpreadMs < 150,
+      `Expected all PIDs to start terminating concurrently, spread=${String(pollSpreadMs)}ms`,
+    );
+    assert.ok(
+      elapsedMs < perPidDelayMs * 2.5,
+      `Expected parallel termination (< ${String(perPidDelayMs * 2.5)}ms vs >= ${String(perPidDelayMs * pids.length)}ms serial), elapsed=${String(elapsedMs)}ms`,
     );
     await assert.rejects(() => access(rootDir), /ENOENT/);
   } finally {
@@ -1192,5 +1226,160 @@ test("STAB-31: terminates multiple detached PIDs in parallel within a single gra
       }
     }
     await rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+function createSimulatedChild() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killCalls = [];
+  child.kill = (sig) => {
+    child.killCalls.push(sig);
+    return true;
+  };
+  return child;
+}
+
+test("STAB-31: execIpab retains exit outcome and arms single bounded drain when exit precedes timeout/abort without close, while preserving normal output", async () => {
+  // 1) Exit(0) before timeout with no close: retains exitCode=0, collects output
+  //    arriving before drain expires, and resolves with timedOut=true.
+  {
+    const child = createSimulatedChild();
+    const startedAt = Date.now();
+    const promise = execIpab(["host", "status", "--json"], {
+      timeoutMs: 80,
+      exitCloseDrainMs: 80,
+      spawnFn: () => child,
+    });
+    child.stdout.write("normal-before-exit\n");
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    child.stdout.write("normal-after-exit\n");
+
+    const res = await promise;
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.signal, null);
+    assert.equal(res.timedOut, true);
+    assert.equal(res.stdout, "normal-before-exit\nnormal-after-exit\n");
+    assert.equal(child.killCalls.length, 0);
+    assert.ok(
+      elapsedMs < 600,
+      `Expected bounded drain to settle promptly, elapsed=${String(elapsedMs)}ms`,
+    );
+  }
+
+  // 2) Exact rejection repro: exit(0), then timeout at 60ms, then abort at 100ms,
+  //    with no close ever emitted — must reject with AbortError on the single
+  //    bounded drain rather than hanging indefinitely.
+  {
+    const child = createSimulatedChild();
+    const ac = new AbortController();
+    const startedAt = Date.now();
+    const promise = execIpab(["host", "stop", "--json"], {
+      timeoutMs: 60,
+      exitCloseDrainMs: 120,
+      signal: ac.signal,
+      spawnFn: () => child,
+    });
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    const abortTimer = setTimeout(() => ac.abort(), 100);
+    try {
+      await assert.rejects(() => promise, { name: "AbortError" });
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(
+      elapsedMs < 600,
+      `Expected single bounded drain to reject with AbortError promptly, elapsed=${String(elapsedMs)}ms`,
+    );
+  }
+
+  // 3) Exit(0) before abort (no timeout) with no close: abort arms the bounded
+  //    drain and rejects with AbortError without needing close.
+  {
+    const child = createSimulatedChild();
+    const ac = new AbortController();
+    const startedAt = Date.now();
+    const promise = execIpab(["host", "stop", "--json"], {
+      timeoutMs: 10_000,
+      exitCloseDrainMs: 80,
+      signal: ac.signal,
+      spawnFn: () => child,
+    });
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    const abortTimer = setTimeout(() => ac.abort(), 50);
+    try {
+      await assert.rejects(() => promise, { name: "AbortError" });
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(
+      elapsedMs < 600,
+      `Expected abort after exit to arm bounded drain, elapsed=${String(elapsedMs)}ms`,
+    );
+  }
+
+  // 4) Normal exit followed by delayed stdout and close (no timeout/abort):
+  //    drain must NOT arm early, so normal output after exit is preserved intact.
+  {
+    const child = createSimulatedChild();
+    const promise = execIpab(["host", "status", "--json"], {
+      timeoutMs: 5_000,
+      exitCloseDrainMs: 20,
+      spawnFn: () => child,
+    });
+    child.stdout.write('{"part":1,');
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    setTimeout(() => {
+      child.stdout.write('"part2":true}');
+      child.stdout.end();
+      child.stderr.end();
+      child.emit("close", 0, null);
+    }, 60);
+
+    const res = await promise;
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.timedOut, false);
+    assert.equal(res.stdout, '{"part":1,"part2":true}');
+  }
+
+  // 5) Timeout before exit with no close: timeout kills child, subsequent exit
+  //    arms the single bounded drain and settles with retained signal outcome.
+  {
+    const child = createSimulatedChild();
+    const startedAt = Date.now();
+    const promise = execIpab(["host", "status", "--json"], {
+      timeoutMs: 60,
+      exitCloseDrainMs: 80,
+      spawnFn: () => child,
+    });
+    const exitTimer = setTimeout(() => {
+      child.signalCode = "SIGTERM";
+      child.emit("exit", null, "SIGTERM");
+    }, 100);
+    try {
+      const res = await promise;
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(res.exitCode, -1);
+      assert.equal(res.signal, "SIGTERM");
+      assert.equal(res.timedOut, true);
+      assert.ok(child.killCalls.length >= 1);
+      assert.ok(
+        elapsedMs < 600,
+        `Expected timeout-before-exit drain to settle promptly, elapsed=${String(elapsedMs)}ms`,
+      );
+    } finally {
+      clearTimeout(exitTimer);
+    }
   }
 });

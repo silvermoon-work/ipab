@@ -105,6 +105,8 @@ export function execIpab(
     stdin,
     trackChild,
     signal,
+    spawnFn = spawn,
+    exitCloseDrainMs = 500,
   } = {},
 ) {
   if (signal?.aborted) {
@@ -113,7 +115,7 @@ export function execIpab(
 
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
-    const child = spawn(process.execPath, [cliBinPath, ...args], {
+    const child = spawnFn(process.execPath, [cliBinPath, ...args], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -129,53 +131,10 @@ export function execIpab(
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let exited = false;
+    let exitOutcome = null;
     let killTimer = null;
     let exitCloseTimer = null;
-
-    const killChildWithFallback = () => {
-      try {
-        child.kill(process.platform === "win32" ? undefined : "SIGTERM");
-      } catch {
-        // Ignore if already exited.
-      }
-      if (!killTimer) {
-        killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Ignore if already exited.
-            }
-          }
-        }, 2_000);
-        killTimer.unref();
-      }
-    };
-
-    const onAbort = () => {
-      aborted = true;
-      killChildWithFallback();
-    };
-
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    child.stdout.on("data", (chunk) => {
-      stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-    child.stderr.on("data", (chunk) => {
-      stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killChildWithFallback();
-          }, timeoutMs)
-        : null;
-    timer?.unref();
 
     const cleanupListeners = () => {
       if (timer) clearTimeout(timer);
@@ -207,6 +166,83 @@ export function execIpab(
       });
     };
 
+    const armPostExitDrain = () => {
+      if (settled || !exited || exitCloseTimer || (!timedOut && !aborted)) {
+        return;
+      }
+      // On Windows, inherited stdio handles can delay or prevent `close` after
+      // child exit. Bound post-exit drain so timeout/abort never hangs,
+      // regardless of whether `exit` occurred before or after timeout/abort.
+      exitCloseTimer = setTimeout(
+        () => {
+          try {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // Ignore stream teardown errors.
+          }
+          finish(
+            exitOutcome?.exitCode ?? null,
+            exitOutcome?.exitSignal ?? null,
+          );
+        },
+        Math.max(0, exitCloseDrainMs),
+      );
+      exitCloseTimer.unref();
+    };
+
+    const killChildWithFallback = () => {
+      if (exited) return;
+      try {
+        child.kill(process.platform === "win32" ? undefined : "SIGTERM");
+      } catch {
+        // Ignore if already exited.
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (!exited && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore if already exited.
+            }
+          }
+        }, 2_000);
+        killTimer.unref();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      if (!exited) {
+        killChildWithFallback();
+      }
+      armPostExitDrain();
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    child.stdout.on("data", (chunk) => {
+      stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            if (!exited) {
+              killChildWithFallback();
+            }
+            armPostExitDrain();
+          }, timeoutMs)
+        : null;
+    timer?.unref();
+
     child.once("error", (err) => {
       if (settled) return;
       settled = true;
@@ -215,19 +251,13 @@ export function execIpab(
     });
 
     child.once("exit", (exitCode, exitSignal) => {
-      if (settled || (!timedOut && !aborted)) return;
-      // On Windows, inherited stdio handles can delay or prevent `close` after
-      // forced termination. Bound post-exit drain so timeout/abort never hangs.
-      exitCloseTimer = setTimeout(() => {
-        try {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        } catch {
-          // Ignore stream teardown errors.
-        }
-        finish(exitCode, exitSignal);
-      }, 500);
-      exitCloseTimer.unref();
+      exited = true;
+      exitOutcome = { exitCode, exitSignal };
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      armPostExitDrain();
     });
 
     child.once("close", (exitCode, closeSignal) => {

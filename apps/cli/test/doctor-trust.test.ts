@@ -129,13 +129,19 @@ describe("checkDoctorTrust", () => {
     });
 
     expect(check.status).toBe("missing");
+    expect(check.detail).toContain("Local trust path:");
     expect(check.detail).toContain("trust init");
-    expect(check.detail).toContain("--trust-root <path-to-root.jwk.json>");
+    expect(check.detail).toContain("External trust domain path");
+    expect(check.detail).toContain(
+      "--trust-root <path-to-root.jwk.json> [--init-trust]",
+    );
+    expect(check.detail).toContain("pass --init-trust on first setup");
+    expect(check.detail).toContain("trust install <roster.jws>");
     expect(check.detail).toContain(`'${path.resolve(stateDir)}'`);
     await expect(stat(localTrustDirPath(stateDir))).rejects.toThrow();
   });
 
-  it("reports missing with exact host run command when local-trust is initialized and host is not running", async () => {
+  it("reports missing with separated local and external paths when local-trust is initialized and host is not running", async () => {
     const workDir = await makeTempDir();
     const stateDir = path.join(workDir, "my state");
     const initialized = await initLocalTrustStore(stateDir);
@@ -154,8 +160,17 @@ describe("checkDoctorTrust", () => {
     );
     expect(check.status).toBe("missing");
     expect(check.summary).toContain(initialized.rootKeyId);
-    expect(check.detail).toContain(expectedHostCmd);
-    expect(check.detail).toContain("trust enroll");
+    const [localSection, externalSection] = (check.detail ?? "").split(
+      "External trust domain path",
+    );
+    expect(localSection).toContain(expectedHostCmd);
+    expect(localSection).toContain("trust enroll");
+    expect(externalSection).toContain(
+      "--trust-root <path-to-root.jwk.json> [--init-trust]",
+    );
+    expect(externalSection).toContain("pass --init-trust on first setup");
+    expect(externalSection).toContain("trust install <roster.jws>");
+    expect(externalSection).not.toContain("trust enroll");
   });
 
   it("reports invalid without leaking file contents when local-trust/root.jwk.json is corrupt", async () => {
@@ -240,14 +255,25 @@ describe("checkDoctorTrust", () => {
 
     expect(check.status).toBe("missing");
     expect(check.summary).toContain("without an active trust authority");
-    expect(check.detail).toContain(
+    const [localSection, externalSection] = (check.detail ?? "").split(
+      "External trust domain path",
+    );
+    expect(localSection).toContain(
       formatNextHostRunCommand(
         path.resolve(stateDir),
         initialized.trustRoot,
         "linux",
       ),
     );
-    expect(check.detail).toContain("dev-local-1");
+    expect(localSection).toContain("trust enroll");
+    expect(localSection).toContain("dev-local-1");
+    expect(externalSection).toContain(
+      "--trust-root <path-to-root.jwk.json> [--init-trust]",
+    );
+    expect(externalSection).toContain("pass --init-trust on first setup");
+    expect(externalSection).toContain("trust install <roster.jws>");
+    expect(externalSection).toContain("dev-local-1");
+    expect(externalSection).not.toContain("trust enroll");
   });
 
   it("reports missing with dual paths when host returns trust.unavailable (L1IpcError) and local-trust is absent", async () => {
@@ -269,7 +295,10 @@ describe("checkDoctorTrust", () => {
 
     expect(check.status).toBe("missing");
     expect(check.detail).toContain("trust init");
-    expect(check.detail).toContain("--trust-root <path-to-root.jwk.json>");
+    expect(check.detail).toContain(
+      "--trust-root <path-to-root.jwk.json> [--init-trust]",
+    );
+    expect(check.detail).toContain("trust install <roster.jws>");
     expect(check.detail).toContain("dev-2");
   });
 
@@ -334,9 +363,10 @@ describe("checkDoctorTrust", () => {
     expect(check.summary).toContain("dev-enroll-1");
     expect(check.summary).toContain(initialized.rootKeyId);
     expect(check.detail).toContain("trust enroll");
+    expect(check.detail).toContain("trust install <roster.jws>");
   });
 
-  it("reports missing without recommending trust enroll when active authority is external and roster is null", async () => {
+  it("reports missing with dual-path guidance when active authority is external, local-trust is absent, and roster is null", async () => {
     const stateDir = await makeTempDir();
     const extRoot = generateEd25519Keypair();
 
@@ -358,9 +388,179 @@ describe("checkDoctorTrust", () => {
     });
 
     expect(check.status).toBe("missing");
-    expect(check.detail).not.toContain("trust enroll");
-    expect(check.detail).toContain("trust install");
+    expect(check.detail).toContain("no matching local-trust configuration");
+    expect(check.detail).toContain("trust install <roster.jws>");
+    expect(check.detail).toContain("trust init");
     expect(check.detail).toContain("dev-ext-1");
+  });
+
+  it("reports missing and notes invalid local-trust when active external authority has no enrollment for this device", async () => {
+    const stateDir = await makeTempDir();
+    await mkdir(localTrustDirPath(stateDir), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(localTrustDirPath(stateDir), ROOT_PUBLIC_FILENAME),
+      "{ corrupt",
+      "utf8",
+    );
+    const extRoot = generateEd25519Keypair();
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-ext-invalid",
+              trustUnavailable: false,
+            }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: extRoot.keyId,
+              generation: "0",
+              epoch: "0",
+              roster: null,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.detail).toContain("local-trust is invalid");
+    expect(check.detail).toContain(ROOT_PUBLIC_FILENAME);
+    expect(check.detail).toContain("trust install <roster.jws>");
+    expect(check.detail).toContain("dev-ext-invalid");
+  });
+
+  it("reports ok when active external root differs from local-trust root and this device is enrolled (AC-9 enrolled branch)", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    await initLocalTrustStore(stateDir);
+
+    const extRoot = generateEd25519Keypair();
+    const hot = generateEd25519Keypair();
+    const authority = makeSignedRoster(
+      extRoot,
+      [{ deviceId: "dev-mismatch-ok", key: hot.publicJwk }],
+      "5",
+      "2",
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-mismatch-ok",
+              trustUnavailable: false,
+            }),
+          trustInspect: () => Promise.resolve(authority),
+        }),
+    });
+
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain(`external root ${extRoot.keyId}`);
+    expect(check.summary).toContain("dev-mismatch-ok");
+  });
+
+  it("reports root mismatch and warns against local enroll when active root differs from local-trust and device is not enrolled (AC-9 unenrolled branch)", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    const initialized = await initLocalTrustStore(stateDir);
+
+    const extRoot = generateEd25519Keypair();
+    const otherHot = generateEd25519Keypair();
+    const expectedLocalHostCmd = formatNextHostRunCommand(
+      path.resolve(stateDir),
+      initialized.trustRoot,
+      "linux",
+    );
+
+    for (const authority of [
+      {
+        root: extRoot.keyId,
+        generation: "0",
+        epoch: "0",
+        roster: null,
+      },
+      makeSignedRoster(
+        extRoot,
+        [{ deviceId: "other-peer", key: otherHot.publicJwk }],
+        "2",
+        "1",
+      ),
+    ]) {
+      const check = await checkDoctorTrust({
+        stateDir,
+        baseChecks: OK_BASE_CHECKS,
+        platform: "linux",
+        createLocalClient: () =>
+          makeMockClient({
+            hostStatus: () =>
+              Promise.resolve({
+                deviceId: "dev-mismatch-missing",
+                trustUnavailable: false,
+              }),
+            trustInspect: () => Promise.resolve(authority),
+          }),
+      });
+
+      expect(check.status).toBe("missing");
+      expect(check.detail).toContain(extRoot.keyId);
+      expect(check.detail).toContain(initialized.rootKeyId);
+      expect(check.detail).toContain("does not match local-trust root");
+      expect(check.detail).toContain('do not run local "ipab trust enroll"');
+      expect(check.detail).toContain("trust install <roster.jws>");
+      expect(check.detail).toContain(expectedLocalHostCmd);
+      expect(check.detail).toContain("no conflicting roster");
+    }
+  });
+
+  it("reports missing and distinguishes empty same-root roster from missing roster", async () => {
+    const workDir = await makeTempDir();
+    const stateDir = path.join(workDir, "state");
+    await initLocalTrustStore(stateDir);
+    const { readLocalTrustPublicRoot, readLocalTrustRootPrivate } =
+      await import("../src/cli/local-trust-store.js");
+    const pub = await readLocalTrustPublicRoot(stateDir);
+    const priv = await readLocalTrustRootPrivate(stateDir, pub);
+    const emptyRoster = signEd25519Jws(
+      ROSTER_JWS_TYP,
+      pub.rootKeyId,
+      priv.privateJwk,
+      {
+        root: pub.rootKeyId,
+        generation: "1",
+        epoch: "1",
+        members: [],
+      },
+    );
+
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () =>
+            Promise.resolve({
+              deviceId: "dev-empty-roster",
+              trustUnavailable: false,
+            }),
+          trustInspect: () =>
+            Promise.resolve({
+              root: pub.rootKeyId,
+              generation: "1",
+              epoch: "1",
+              roster: emptyRoster,
+            }),
+        }),
+    });
+
+    expect(check.status).toBe("missing");
+    expect(check.summary).toContain("installed roster has no members");
+    expect(check.detail).toContain("refuse to overwrite it");
+    expect(check.detail).toContain("trust install <roster.jws>");
   });
 
   it("reports missing without recommending trust enroll when same-root roster exists for another device", async () => {

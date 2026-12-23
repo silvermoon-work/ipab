@@ -1,10 +1,57 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { L1Host } from "@ipab/host";
 import { describe, expect, it } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
-import { localTrustDirPath } from "../src/cli/local-trust-store.js";
+import {
+  ROSTER_JWS_TYP,
+  generateEd25519Keypair,
+  signEd25519Jws,
+} from "../src/cli/local-trust-crypto.js";
+import {
+  initLocalTrustStore,
+  localTrustDirPath,
+  readLocalTrustPublicRoot,
+  readLocalTrustRootPrivate,
+} from "../src/cli/local-trust-store.js";
+
+async function snapshotDirTree(
+  rootDir: string,
+): Promise<
+  ReadonlyArray<{ readonly relPath: string; readonly sha256: string }>
+> {
+  const entries: Array<{ readonly relPath: string; readonly sha256: string }> =
+    [];
+  async function walk(current: string): Promise<void> {
+    const items = await readdir(current, { withFileTypes: true });
+    items.sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of items) {
+      const fullPath = path.join(current, item.name);
+      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+      if (item.isDirectory()) {
+        entries.push({ relPath: `${relPath}/`, sha256: "dir" });
+        await walk(fullPath);
+      } else {
+        const bytes = await readFile(fullPath);
+        entries.push({
+          relPath,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        });
+      }
+    }
+  }
+  await walk(rootDir);
+  return entries;
+}
 
 function createMemoryIO(): {
   readonly io: IO;
@@ -73,7 +120,7 @@ describe(
           expect(freshTrust?.status).toBe("invalid");
           await expect(stat(localTrustDirPath(stateDir))).rejects.toThrow();
 
-          // 2. doctor --fix creates stateDir ONLY; never implicitly runs trust init or creates local-trust
+          // 2. AC-7: doctor --fix creates stateDir ONLY; file tree is empty, no local-trust, no Host started
           const fixed = await runDoctorJson(stateDir, ["--fix"]);
           expect(fixed.code).toBe(1);
           expect(fixed.output.ready).toBe(false);
@@ -84,9 +131,11 @@ describe(
           const fixedTrust = fixed.output.checks.find((c) => c.id === "trust");
           expect(fixedTrust?.status).toBe("missing");
           expect(fixedTrust?.detail).toContain("trust init");
+          expect(fixedTrust?.detail).toContain("trust install <roster.jws>");
+          expect(await snapshotDirTree(stateDir)).toEqual([]);
           await expect(stat(localTrustDirPath(stateDir))).rejects.toThrow();
 
-          // 3. trust init -> doctor reports missing with exact host run --trust-root ... --init-trust command
+          // 3. trust init -> doctor --fix preserves existing local-trust file tree & key bytes and does not start Host
           const initIo = createMemoryIO();
           const initCode = await runCli(
             ["--state-dir", stateDir, "--json", "trust", "init"],
@@ -100,14 +149,21 @@ describe(
             nextCommand: string;
           };
 
-          const afterInit = await runDoctorJson(stateDir);
-          expect(afterInit.code).toBe(1);
-          expect(afterInit.output.ready).toBe(false);
-          const afterInitTrust = afterInit.output.checks.find(
+          const treeBeforeFixWithKeys = await snapshotDirTree(stateDir);
+          expect(treeBeforeFixWithKeys.length).toBeGreaterThan(0);
+
+          const fixWithKeys = await runDoctorJson(stateDir, ["--fix"]);
+          expect(fixWithKeys.code).toBe(1);
+          expect(fixWithKeys.output.ready).toBe(false);
+          const fixWithKeysTrust = fixWithKeys.output.checks.find(
             (c) => c.id === "trust",
           );
-          expect(afterInitTrust?.status).toBe("missing");
-          expect(afterInitTrust?.detail).toContain(initData.nextCommand);
+          expect(fixWithKeysTrust?.status).toBe("missing");
+          expect(fixWithKeysTrust?.summary).toContain("L1 host is not running");
+          expect(fixWithKeysTrust?.detail).toContain(initData.nextCommand);
+          expect(await snapshotDirTree(stateDir)).toEqual(
+            treeBeforeFixWithKeys,
+          );
 
           // 4. Start L1Host WITHOUT --trust-root -> doctor reports trust missing (host running without trust authority)
           const hostNoTrust = new L1Host({ stateDir });
@@ -175,6 +231,131 @@ describe(
             expect(humanText).toContain("IPAB Doctor: READY");
           } finally {
             await hostWithTrust.stop();
+          }
+        } finally {
+          await rm(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "AC-6: external trust root without local-trust becomes READY (text & JSON, exit 0) after real ipab trust install",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-doctor-ext-trust-e2e-"),
+        );
+        const adminDir = path.join(workDir, "external-admin");
+        const stateDir = path.join(workDir, "external state");
+        const externalRosterPath = path.join(workDir, "external-roster.jws");
+
+        try {
+          // Initialize external administrator keys completely outside stateDir
+          const adminInit = await initLocalTrustStore(adminDir);
+          const adminPub = await readLocalTrustPublicRoot(adminDir);
+          const adminPriv = await readLocalTrustRootPrivate(adminDir, adminPub);
+
+          const host = new L1Host({
+            stateDir,
+            trustRoot: adminInit.trustRoot,
+            initTrust: true,
+          });
+          await host.start();
+          try {
+            // Confirm no local-trust directory exists under stateDir
+            await expect(stat(localTrustDirPath(stateDir))).rejects.toThrow();
+
+            // Before roster install: doctor reports NOT READY (exit 1) and guides trust install
+            const preInstall = await runDoctorJson(stateDir);
+            expect(preInstall.code).toBe(1);
+            expect(preInstall.output.ready).toBe(false);
+            const preTrust = preInstall.output.checks.find(
+              (c) => c.id === "trust",
+            );
+            expect(preTrust?.status).toBe("missing");
+            expect(preTrust?.detail).toContain("trust install <roster.jws>");
+
+            // Query actual deviceId from the running Host via CLI
+            const statusIo = createMemoryIO();
+            const statusCode = await runCli(
+              ["--state-dir", stateDir, "--json", "host", "status"],
+              statusIo.io,
+              process.env,
+            );
+            expect(statusCode).toBe(0);
+            const statusData = JSON.parse(statusIo.stdout.join("")) as {
+              deviceId: string;
+            };
+            expect(statusData.deviceId).toBeTruthy();
+
+            // External administrator signs a roster including this deviceId and installs it via real CLI
+            const memberHot = generateEd25519Keypair();
+            const rosterJws = signEd25519Jws(
+              ROSTER_JWS_TYP,
+              adminPriv.keyId,
+              adminPriv.privateJwk,
+              {
+                root: adminPriv.keyId,
+                generation: "1",
+                epoch: "1",
+                members: [
+                  {
+                    deviceId: statusData.deviceId,
+                    key: memberHot.publicJwk,
+                  },
+                ],
+              },
+            );
+            await writeFile(externalRosterPath, rosterJws, "utf8");
+
+            const installIo = createMemoryIO();
+            const installCode = await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "trust",
+                "install",
+                externalRosterPath,
+              ],
+              installIo.io,
+              process.env,
+            );
+            expect(
+              installCode,
+              `stdout=${installIo.stdout.join("\n")} stderr=${installIo.stderr.join("\n")}`,
+            ).toBe(0);
+
+            // Still no local-trust directory under stateDir
+            await expect(stat(localTrustDirPath(stateDir))).rejects.toThrow();
+
+            // JSON doctor reports READY (exit 0)
+            const readyJson = await runDoctorJson(stateDir);
+            expect(readyJson.code).toBe(0);
+            expect(readyJson.output.ready).toBe(true);
+            const readyTrust = readyJson.output.checks.find(
+              (c) => c.id === "trust",
+            );
+            expect(readyTrust?.status).toBe("ok");
+            expect(readyTrust?.summary).toContain(
+              `external root ${adminInit.rootKeyId}`,
+            );
+            expect(readyTrust?.summary).toContain(statusData.deviceId);
+
+            // Human-readable doctor reports READY (exit 0)
+            const humanIo = createMemoryIO();
+            const humanCode = await runCli(
+              ["--state-dir", stateDir, "doctor"],
+              humanIo.io,
+              process.env,
+            );
+            expect(humanCode).toBe(0);
+            const humanText = humanIo.stdout.join("\n");
+            expect(humanText).toContain("[OK] trust:");
+            expect(humanText).toContain(`external root ${adminInit.rootKeyId}`);
+            expect(humanText).toContain("IPAB Doctor: READY");
+          } finally {
+            await host.stop();
           }
         } finally {
           await rm(workDir, { recursive: true, force: true });

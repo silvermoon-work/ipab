@@ -388,14 +388,64 @@ function formatTrustInstallCommand(
   stateDir: string,
   platform: NodeJS.Platform,
 ): string {
-  return `ipab --state-dir ${quoteShellArg(stateDir, platform)} trust install <roster-file>`;
+  return `ipab --state-dir ${quoteShellArg(stateDir, platform)} trust install <roster.jws>`;
 }
 
 function formatExternalHostRunCommand(
   stateDir: string,
   platform: NodeJS.Platform,
 ): string {
-  return `ipab --state-dir ${quoteShellArg(stateDir, platform)} host run --trust-root <path-to-root.jwk.json>`;
+  return `ipab --state-dir ${quoteShellArg(stateDir, platform)} host run --trust-root <path-to-root.jwk.json> [--init-trust]`;
+}
+
+function formatUnenrolledDetail(params: {
+  readonly absStateDir: string;
+  readonly platform: NodeJS.Platform;
+  readonly root: string;
+  readonly deviceId: string;
+  readonly roster: RosterPayload | null;
+  readonly localTrust: LocalTrustState;
+  readonly initCmd: string;
+  readonly enrollCmd: string;
+  readonly inspectCmd: string;
+  readonly installCmd: string;
+}): string {
+  const {
+    absStateDir,
+    platform,
+    root,
+    deviceId,
+    roster,
+    localTrust,
+    initCmd,
+    enrollCmd,
+    inspectCmd,
+    installCmd,
+  } = params;
+  const rosterWord =
+    roster === null ? "a signed roster" : "an updated signed roster";
+
+  if (localTrust.kind === "valid" && localTrust.root.rootKeyId === root) {
+    if (roster === null) {
+      return `Local trust path: enroll this device (${deviceId}) with ${enrollCmd}. External/manual roster path: have the domain administrator issue a signed roster including device ${deviceId} and install it with ${installCmd}.`;
+    }
+    return `An existing roster is already installed under root ${root}, so single-machine ${enrollCmd} will refuse to overwrite it. Review with ${inspectCmd}, then have the domain administrator issue an updated signed roster including device ${deviceId} and install it with ${installCmd}.`;
+  }
+
+  if (localTrust.kind === "valid") {
+    const localHostCmd = formatNextHostRunCommand(
+      absStateDir,
+      localTrust.root.trustRootPath,
+      platform,
+    );
+    return `Active trust root (${root}) does not match local-trust root (${localTrust.root.rootKeyId}); do not run local "ipab trust enroll" against this host. External trust domain path: have the active domain administrator issue ${rosterWord} including device ${deviceId} and install it with ${installCmd}. Local trust path: only run ${enrollCmd} after restarting the host with the matching local trust root (${localHostCmd}) and confirming no conflicting roster is installed.`;
+  }
+
+  if (localTrust.kind === "invalid") {
+    return `Active trust root (${root}) is managed externally and local-trust is invalid (${localTrust.reason} at ${localTrust.rootPublicPath}). External trust domain path: have the active domain administrator issue ${rosterWord} including device ${deviceId} and install it with ${installCmd}. Local trust path: to use local ${enrollCmd} instead, restore or remove the invalid local-trust directory, run ${initCmd}, and restart the host with that matching local trust root when no conflicting roster exists.`;
+  }
+
+  return `Active trust root (${root}) has no matching local-trust configuration. External trust domain path: have the active domain administrator issue ${rosterWord} including device ${deviceId} and install it with ${installCmd}. Local trust path: local ${enrollCmd} only applies after initializing local trust (${initCmd}) and running the host with that matching local trust root when no conflicting roster exists.`;
 }
 
 export async function checkDoctorTrust(
@@ -462,11 +512,19 @@ export async function checkDoctorTrust(
     }
 
     // Active trust authority, but this device is not enrolled
-    const sameRoot = localRoot !== null && localRoot.rootKeyId === root;
+    const detail = formatUnenrolledDetail({
+      absStateDir,
+      platform,
+      root,
+      deviceId,
+      roster,
+      localTrust,
+      initCmd,
+      enrollCmd,
+      inspectCmd,
+      installCmd,
+    });
     if (roster === null) {
-      const detail = sameRoot
-        ? `Next: enroll this device (${deviceId}) with: ${enrollCmd}`
-        : `Active root ${root} is not managed by local-trust. Have the trust domain root administrator enroll device ${deviceId} and install the signed roster with: ${installCmd}`;
       return {
         id: "trust",
         status: "missing",
@@ -479,9 +537,6 @@ export async function checkDoctorTrust(
       roster.members.length === 0
         ? "installed roster has no members"
         : `device ${deviceId} is not enrolled in current roster`;
-    const detail = sameRoot
-      ? `An existing roster is already installed under root ${root}, so single-machine "ipab trust enroll" will not overwrite it. Review with: ${inspectCmd}, then install an updated roster including device ${deviceId} with: ${installCmd}`
-      : `Active root ${root} is managed externally. Have the trust domain root administrator add device ${deviceId} and install the updated roster with: ${installCmd}`;
     return {
       id: "trust",
       status: "missing",
@@ -517,7 +572,7 @@ export async function checkDoctorTrust(
         status: "invalid",
         summary:
           "L1 host has no active trust authority and local-trust configuration is invalid",
-        detail: `${localTrust.reason}. Repair or remove the invalid local-trust directory before running "${initCmd}", or restart the host with an external root: ${externalHostCmd}`,
+        detail: `${localTrust.reason} (${localTrust.rootPublicPath}). Local trust path: restore a trusted public key or repair/remove the invalid local-trust directory before running ${initCmd}. External trust domain path (no local trust init needed): restart host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including device ${hostProbe.deviceId}, then run ${installCmd}.`,
       };
     }
 
@@ -532,7 +587,7 @@ export async function checkDoctorTrust(
         status: "missing",
         summary:
           "L1 host is running without an active trust authority (local trust root is initialized)",
-        detail: `Restart the host with the local trust root: ${hostCmd} (or use an external root: ${externalHostCmd}), then enroll device ${hostProbe.deviceId} with: ${enrollCmd}`,
+        detail: `Local trust path: restart host with ${hostCmd}, then enroll device ${hostProbe.deviceId} with ${enrollCmd}. External trust domain path (no local trust init needed): restart host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including device ${hostProbe.deviceId}, then run ${installCmd}.`,
       };
     }
 
@@ -546,7 +601,7 @@ export async function checkDoctorTrust(
       status: "missing",
       summary:
         "L1 host is running without an active trust authority and local trust is not initialized",
-      detail: `For single-machine local trust: (1) ${initCmd}  (2) restart host with: ${hostCmd}  (3) ${enrollCmd}. Or for an existing trust domain: restart host with: ${externalHostCmd} and enroll device ${hostProbe.deviceId} via the domain administrator.`,
+      detail: `Local trust path: (1) ${initCmd} (2) restart host with ${hostCmd} (3) ${enrollCmd}. External trust domain path (no local trust init needed): (1) restart host with ${externalHostCmd} (pass --init-trust on first setup) (2) have the domain administrator issue a signed roster including device ${hostProbe.deviceId}, then run ${installCmd}.`,
     };
   }
 
@@ -557,7 +612,7 @@ export async function checkDoctorTrust(
       status: "invalid",
       summary:
         "local-trust configuration is invalid and L1 host is not running",
-      detail: `${localTrust.reason}. Repair or remove the invalid local-trust directory before running "${initCmd}", or start the host with an external root: ${externalHostCmd}`,
+      detail: `${localTrust.reason} (${localTrust.rootPublicPath}). Local trust path: restore a trusted public key or repair/remove the invalid local-trust directory before running ${initCmd}. External trust domain path (no local trust init needed): start host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including this device's deviceId, then run ${installCmd}.`,
     };
   }
 
@@ -571,7 +626,7 @@ export async function checkDoctorTrust(
       id: "trust",
       status: "missing",
       summary: `local trust root is initialized (${localTrust.root.rootKeyId}), but L1 host is not running`,
-      detail: `Start the host with: ${hostCmd} (or an external root: ${externalHostCmd}), then run: ${enrollCmd} if this device is not yet enrolled.`,
+      detail: `Local trust path: start host with ${hostCmd}, then run ${enrollCmd} in another terminal if this device is not yet enrolled. External trust domain path (no local trust init needed): start host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including this device's deviceId, then run ${installCmd}.`,
     };
   }
 
@@ -584,6 +639,6 @@ export async function checkDoctorTrust(
     id: "trust",
     status: "missing",
     summary: "trust is not configured and L1 host is not running",
-    detail: `For single-machine local trust: (1) ${initCmd}  (2) ${hostCmd}  (3) ${enrollCmd}. Or for an existing trust domain: start the host with: ${externalHostCmd} and enroll this device via the domain administrator.`,
+    detail: `Local trust path: (1) ${initCmd} (2) ${hostCmd} (3) ${enrollCmd}. External trust domain path (no local trust init needed): (1) ${externalHostCmd} (pass --init-trust on first setup) (2) have the domain administrator issue a signed roster including this device's deviceId, then run ${installCmd}.`,
   };
 }

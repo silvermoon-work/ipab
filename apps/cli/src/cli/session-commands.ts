@@ -212,6 +212,12 @@ export async function runSessionCommand(
     process.on("SIGTERM", onSignal);
     try {
       const status = await host.start(startAbort.signal);
+      if (startAbort.signal.aborted) {
+        await host.stop();
+        throw startAbort.signal.reason instanceof Error
+          ? startAbort.signal.reason
+          : new Error("Host startup interrupted by signal.");
+      }
       startCompleted = true;
       emit(status, `L1 host listening on ${status.endpoint}`);
       await host.waitForStop();

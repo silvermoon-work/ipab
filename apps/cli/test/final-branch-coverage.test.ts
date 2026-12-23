@@ -1770,5 +1770,45 @@ describe(
         await rm(root, { recursive: true, force: true });
       }
     });
+
+    it("host run stops host and suppresses readiness if SIGTERM arrives before start completes (STAB-04)", async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-cli-late-sigterm-"));
+      const { L1Host } = await import("@ipab/host");
+      const startSpy = vi
+        .spyOn(L1Host.prototype, "start")
+        .mockImplementation((signal?: AbortSignal) => {
+          process.emit("SIGTERM");
+          expect(signal?.aborted).toBe(true);
+          return Promise.resolve({
+            endpoint: "mock://late-sigterm",
+          } as Awaited<ReturnType<(typeof L1Host.prototype)["start"]>>);
+        });
+      const stopSpy = vi
+        .spyOn(L1Host.prototype, "stop")
+        .mockResolvedValue(undefined);
+      const waitSpy = vi
+        .spyOn(L1Host.prototype, "waitForStop")
+        .mockResolvedValue(undefined);
+      const io = createTestIO();
+      try {
+        const code = await runCli(
+          ["--state-dir", root, "host", "run"],
+          io.io,
+          {},
+        );
+        expect(code).toBe(1);
+        expect(io.out).toEqual([]);
+        expect(io.err.join("\n")).toContain(
+          "Host startup interrupted by signal.",
+        );
+        expect(stopSpy).toHaveBeenCalledTimes(1);
+        expect(waitSpy).not.toHaveBeenCalled();
+      } finally {
+        startSpy.mockRestore();
+        stopSpy.mockRestore();
+        waitSpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   },
 );

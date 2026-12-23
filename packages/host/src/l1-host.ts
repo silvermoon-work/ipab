@@ -248,6 +248,7 @@ export class L1Host {
     if (this.ipcServer) {
       return this.getStatus();
     }
+    signal?.throwIfAborted();
     this.stopPromise = null;
     this.stopped = false;
 
@@ -529,6 +530,7 @@ export class L1Host {
       gatewayLifecycleRef = gatewayLifecycle;
       this.gatewayLifecycle = gatewayLifecycle;
 
+      signal?.throwIfAborted();
       const ipcServer = new L1IpcServer({
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
@@ -536,14 +538,18 @@ export class L1Host {
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;
-      this.started = true;
+      signal?.throwIfAborted();
 
       // Isolated gateway initialization runs strictly AFTER local IPC is ready.
       const gatewayInit = gatewayLifecycle.startAsync(this.stateDir);
       this.gatewayInitPromise = gatewayInit;
       if (!this.options.gatewayOptions?.controller) {
-        await gatewayInit;
+        await (signal
+          ? awaitWithAbortSignal(gatewayInit, signal)
+          : gatewayInit);
       }
+      signal?.throwIfAborted();
+      this.started = true;
 
       const maintenanceIntervalMs =
         this.options.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS;

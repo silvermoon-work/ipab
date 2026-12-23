@@ -26,7 +26,7 @@ import {
   type DeriveL1EndpointDeps,
 } from "../src/l1-endpoint.js";
 import { L1Host } from "../src/l1-host.js";
-import { L1IpcClient } from "../src/l1-ipc.js";
+import { L1IpcClient, L1IpcServer } from "../src/l1-ipc.js";
 import { L1Store } from "../src/l1-store.js";
 import { validateTrustRootFile } from "../src/trust-root.js";
 
@@ -2269,6 +2269,149 @@ describe(
         sseQueue.close();
         await host.stop().catch(() => {});
         await rm(stateDir, { recursive: true, force: true });
+      }
+    });
+
+    it("rolls back owned kernel, IPC server, PID file, and lock when signal aborts during ipcServer.start() or gatewayInit (STAB-04)", async () => {
+      for (const abortPhase of ["ipcServer", "gatewayInit"] as const) {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), `ipab-l1-host-late-abort-${abortPhase}-`),
+        );
+        const sseQueue = new EventBroadcaster<KernelSseEvent>();
+        const fakeChild = createFakeChildProcess();
+        let spawned = false;
+        const stopProcess = vi.fn(() => Promise.resolve());
+        const pidFilePath = path.join(stateDir, formatKernelPidFilename(42424));
+        const lockPath = path.join(stateDir, "workbench.lock");
+        const abortController = new AbortController();
+        const abortError = new Error(
+          `Host startup interrupted during ${abortPhase}`,
+        );
+
+        const mockKernelClient = {
+          endpoint: `mock://kernel-late-abort-${abortPhase}`,
+          kernel: {
+            ping: vi.fn(() =>
+              spawned
+                ? Promise.resolve({ ok: true })
+                : Promise.reject(new Error("not started")),
+            ),
+            inspect: vi.fn().mockResolvedValue({
+              headCid: "bafyhead",
+              abiVersion: "1.0.0",
+              implementation: { name: "ipab-kernel", version: "0.3.1-mock" },
+              deviceId: `dev-late-abort-${abortPhase}`,
+              cursor: `boot-late-abort-${abortPhase}:1`,
+            }),
+          },
+          session: {
+            list: vi.fn().mockResolvedValue({
+              cursor: `boot-late-abort-${abortPhase}:1`,
+              processes: [],
+            }),
+          },
+          trust: {
+            inspect: vi.fn().mockResolvedValue({
+              root: "root-1",
+              generation: "1",
+              epoch: "1",
+              roster: null,
+            }),
+            evaluate: vi.fn().mockResolvedValue({
+              trusted: true,
+              epoch: "1",
+              barrier: "b1",
+            }),
+          },
+          subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+            sseQueue.subscribe(opts?.signal),
+          ),
+        } as unknown as KernelClient;
+
+        const origIpcStart = Object.getOwnPropertyDescriptor(
+          L1IpcServer.prototype,
+          "start",
+        )?.value as (this: L1IpcServer) => Promise<void>;
+        const ipcStartSpy =
+          abortPhase === "ipcServer"
+            ? vi
+                .spyOn(L1IpcServer.prototype, "start")
+                .mockImplementation(async function (this: L1IpcServer) {
+                  await origIpcStart.call(this);
+                  abortController.abort(abortError);
+                })
+            : null;
+        const gatewayResolvers: Array<() => void> = [];
+        const gatewayStartSpy =
+          abortPhase === "gatewayInit"
+            ? vi
+                .spyOn(GatewayLifecycle.prototype, "startAsync")
+                .mockImplementation(() => {
+                  const p = new Promise<void>((resolve) => {
+                    gatewayResolvers.push(resolve);
+                  });
+                  queueMicrotask(() => {
+                    abortController.abort(abortError);
+                  });
+                  return p;
+                })
+            : null;
+
+        const host = new L1Host({
+          stateDir,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          ...(FAST_WIN_ENDPOINT_DEPS
+            ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+            : {}),
+          watchdogOptions: {
+            deps: {
+              resolveBinary: () => "mock-ipab-kernel",
+              deriveEndpoint: () => `mock://kernel-late-abort-${abortPhase}`,
+              spawnProcess: () => {
+                spawned = true;
+                return fakeChild;
+              },
+              createClient: () => mockKernelClient,
+              stopProcess,
+            },
+          },
+        });
+
+        try {
+          let resolvedStatus: unknown = null;
+          let caught: unknown;
+          try {
+            resolvedStatus = await host.start(abortController.signal);
+          } catch (err) {
+            caught = err;
+          }
+          expect(resolvedStatus).toBeNull();
+          expect(caught).toBe(abortError);
+          expect(spawned).toBe(true);
+          expect(stopProcess).toHaveBeenCalledTimes(1);
+          expect(stopProcess).toHaveBeenCalledWith(
+            fakeChild,
+            expect.any(Object),
+          );
+          expect(existsSync(pidFilePath)).toBe(false);
+          expect(existsSync(lockPath)).toBe(false);
+
+          // IPC server must not remain listening after aborted startup.
+          const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+          await expect(
+            ipc.hostStatus({ signal: AbortSignal.timeout(500) }),
+          ).rejects.toThrow();
+        } finally {
+          ipcStartSpy?.mockRestore();
+          gatewayStartSpy?.mockRestore();
+          for (const resolve of gatewayResolvers) {
+            resolve();
+          }
+          sseQueue.close();
+          await host.stop().catch(() => {});
+          await rm(stateDir, { recursive: true, force: true });
+        }
       }
     });
   },

@@ -182,6 +182,12 @@ export interface KernelFsRmResult {
   readonly cursor: string;
 }
 
+export interface KernelAppRmResult extends KernelFsRmResult {
+  readonly removedCid: string;
+  readonly referencedByBindings: readonly string[];
+  readonly warning: string | null;
+}
+
 export interface KernelAppSummary {
   readonly name: string;
   readonly path: string;
@@ -1684,9 +1690,53 @@ export async function appRm(
     readonly expect?: string;
     readonly expectedHead?: string | null;
   } = {},
-): Promise<KernelFsRmResult> {
+): Promise<KernelAppRmResult> {
   const safeName = assertCatalogSegment(name, "App name");
-  return fsRm(client, `${KERNEL_APPS_PATH}/${safeName}`, options);
+  const appPath = `${KERNEL_APPS_PATH}/${safeName}`;
+  const rmResult = await fsRm(client, appPath, options);
+
+  const removedStat = await fsStat(
+    client,
+    { root: rmResult.previousHead, path: appPath },
+    options,
+  );
+  const removedCid = removedStat.cid;
+
+  let bindingEntries: readonly KernelFsListEntry[];
+  try {
+    const listing = await fsLs(
+      client,
+      { root: rmResult.headCid, path: KERNEL_BINDINGS_PATH },
+      options,
+    );
+    bindingEntries = listing.entries;
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      bindingEntries = [];
+    } else {
+      throw cause;
+    }
+  }
+
+  const referencedByBindings = [
+    ...new Set(
+      bindingEntries
+        .filter((entry) => entry.cid === removedCid)
+        .map((entry) => entry.name),
+    ),
+  ].sort();
+
+  const warning =
+    referencedByBindings.length > 0
+      ? `App CID ${removedCid} is still referenced by ${referencedByBindings.length} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`
+      : null;
+
+  return {
+    ...rmResult,
+    removedCid,
+    referencedByBindings,
+    warning,
+  };
 }
 
 export async function bindingList(

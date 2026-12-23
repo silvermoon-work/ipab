@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { HostError } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { COMMAND_SPECS, renderHelp } from "../src/cli-spec.js";
 import { parse, runCli, type IO } from "../src/cli.js";
@@ -699,6 +700,149 @@ describe(
             { workbenchClient: client },
           ),
         ).toBe(2);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("app rm emits warning on stderr and JSON when referenced by bindings, and stays silent when unreferenced", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-cli-apprm-warn-"));
+      try {
+        const schemaA =
+          "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const schemaB =
+          "bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const schemaOther =
+          "bafyreicccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        // 1. Referenced by multiple bindings (unsorted + duplicate + unrelated)
+        const refClient = makeMockWorkbenchClient();
+        (
+          refClient.content.inspect as ReturnType<typeof vi.fn>
+        ).mockResolvedValue({
+          rootCid: SAMPLE_CID,
+          cid: SAMPLE_CID_2,
+          node: { kind: "bundle", entries: "2", invalidManifest: false },
+        });
+        (refClient.content.list as ReturnType<typeof vi.fn>).mockResolvedValue({
+          rootCid: SAMPLE_CID_2,
+          cid: SAMPLE_CID_2,
+          entries: [
+            { name: schemaB, cid: SAMPLE_CID_2, kind: "bundle", size: null },
+            { name: schemaOther, cid: SAMPLE_CID, kind: "bundle", size: null },
+            { name: schemaA, cid: SAMPLE_CID_2, kind: "bundle", size: null },
+            { name: schemaB, cid: SAMPLE_CID_2, kind: "bundle", size: null },
+          ],
+          next: null,
+        });
+
+        const humanIo = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app"],
+            humanIo.io,
+            {},
+            { workbenchClient: refClient },
+          ),
+        ).toBe(0);
+        expect(humanIo.out.join("")).toContain("Removed /ipab/apps/demo-app");
+        expect(humanIo.err.join("")).toContain(
+          `Warning: App CID ${SAMPLE_CID_2} is still referenced by 2 default binding(s): ${schemaA}, ${schemaB}.`,
+        );
+        expect(humanIo.err.join("")).not.toContain(schemaOther);
+
+        const jsonIo = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app", "--json"],
+            jsonIo.io,
+            {},
+            { workbenchClient: refClient },
+          ),
+        ).toBe(0);
+        const parsed = JSON.parse(jsonIo.out.join("")) as {
+          path: string;
+          removedCid: string;
+          referencedByBindings: string[];
+          warning: string | null;
+        };
+        expect(parsed.path).toBe("/ipab/apps/demo-app");
+        expect(parsed.removedCid).toBe(SAMPLE_CID_2);
+        expect(parsed.referencedByBindings).toEqual([schemaA, schemaB]);
+        expect(parsed.warning).toContain(
+          `App CID ${SAMPLE_CID_2} is still referenced by 2 default binding(s): ${schemaA}, ${schemaB}.`,
+        );
+        expect(jsonIo.err.join("")).toContain(`Warning: ${parsed.warning}`);
+
+        // 2. Unreferenced (/ipab/bindings does not exist -> NOT_FOUND treated as empty)
+        const unrefClient = makeMockWorkbenchClient();
+        (
+          unrefClient.content.inspect as ReturnType<typeof vi.fn>
+        ).mockResolvedValue({
+          rootCid: SAMPLE_CID,
+          cid: SAMPLE_CID_2,
+          node: { kind: "bundle", entries: "2", invalidManifest: false },
+        });
+        (
+          unrefClient.content.list as ReturnType<typeof vi.fn>
+        ).mockRejectedValue(
+          new HostError("bindings directory absent", 1, "NOT_FOUND"),
+        );
+
+        const unrefHuman = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app"],
+            unrefHuman.io,
+            {},
+            { workbenchClient: unrefClient },
+          ),
+        ).toBe(0);
+        expect(unrefHuman.out.join("")).toContain(
+          "Removed /ipab/apps/demo-app",
+        );
+        expect(unrefHuman.err).toEqual([]);
+
+        const unrefJson = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app", "--json"],
+            unrefJson.io,
+            {},
+            { workbenchClient: unrefClient },
+          ),
+        ).toBe(0);
+        const unrefParsed = JSON.parse(unrefJson.out.join("")) as {
+          removedCid: string;
+          referencedByBindings: string[];
+          warning: string | null;
+        };
+        expect(unrefParsed.removedCid).toBe(SAMPLE_CID_2);
+        expect(unrefParsed.referencedByBindings).toEqual([]);
+        expect(unrefParsed.warning).toBeNull();
+        expect(unrefJson.err).toEqual([]);
+
+        // 3. Unexpected host error when reading /ipab/bindings propagates
+        const errClient = makeMockWorkbenchClient();
+        (
+          errClient.content.inspect as ReturnType<typeof vi.fn>
+        ).mockResolvedValue({
+          rootCid: SAMPLE_CID,
+          cid: SAMPLE_CID_2,
+          node: { kind: "bundle", entries: "2", invalidManifest: false },
+        });
+        (errClient.content.list as ReturnType<typeof vi.fn>).mockRejectedValue(
+          new HostError("storage unavailable", 1, "INTERNAL"),
+        );
+        const errIo = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app"],
+            errIo.io,
+            {},
+            { workbenchClient: errClient },
+          ),
+        ).not.toBe(0);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

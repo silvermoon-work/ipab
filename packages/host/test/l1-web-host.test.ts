@@ -577,26 +577,78 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     expect(ev1DupBody.seq).toBe(1);
     expect(ev1DupBody.idempotentReplay).toBe(true);
 
-    // Oversized payload > 64 KiB -> 413
+    // Exact 65536-byte JSON payload -> 200
+    const exactWrapperBytes = Buffer.byteLength(
+      JSON.stringify({ blob: "" }),
+      "utf8",
+    );
+    const exactRes = await fetch(`${origin}/api/a/${activityId}/event`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        kind: "message",
+        submissionId: "sub-exact-64k",
+        payload: { blob: "a".repeat(65_536 - exactWrapperBytes) },
+      }),
+    });
+    expect(exactRes.status).toBe(200);
+    const exactBody = (await exactRes.json()) as {
+      ok: boolean;
+      seq: number;
+      idempotentReplay: boolean;
+    };
+    expect(exactBody).toEqual({ ok: true, seq: 2, idempotentReplay: false });
+
+    // Oversized payload by 1 byte (65537 bytes > 64 KiB) -> 413 with PAYLOAD_TOO_LARGE code
     const bigRes = await fetch(`${origin}/api/a/${activityId}/event`, {
       method: "POST",
       headers,
       body: JSON.stringify({
-        kind: "context",
-        submissionId: "sub-big",
-        payload: { blob: "x".repeat(70_000) },
+        kind: "message",
+        submissionId: "sub-big-64k-plus-1",
+        payload: { blob: "x".repeat(65_537 - exactWrapperBytes) },
       }),
     });
     expect(bigRes.status).toBe(413);
+    const bigBody = (await bigRes.json()) as {
+      ok: boolean;
+      code?: string;
+      error: string;
+      details?: { byteLength: number; maxBytes: number };
+    };
+    expect(bigBody.ok).toBe(false);
+    expect(bigBody.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(bigBody.error).toContain("65537 bytes");
+    expect(bigBody.details).toEqual({ byteLength: 65_537, maxBytes: 65_536 });
 
-    // Verify eventLog has exactly 1 event
+    // Oversized HTTP request body (> 128 KiB) -> 413 with PAYLOAD_TOO_LARGE code
+    const hugeRes = await fetch(`${origin}/api/a/${activityId}/event`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        kind: "context",
+        submissionId: "sub-huge",
+        payload: { blob: "y".repeat(140_000) },
+      }),
+    });
+    expect(hugeRes.status).toBe(413);
+    const hugeBody = (await hugeRes.json()) as {
+      ok: boolean;
+      code?: string;
+      error: string;
+    };
+    expect(hugeBody.ok).toBe(false);
+    expect(hugeBody.code).toBe("PAYLOAD_TOO_LARGE");
+
+    // Verify eventLog has exactly 2 events (no oversize append)
     const waited = await eventLog.wait({
       activityId: "act-1",
       afterSeq: 0,
       timeoutMs: 0,
     });
-    expect(waited.events).toHaveLength(1);
+    expect(waited.events).toHaveLength(2);
     expect(waited.events[0]?.kind).toBe("message");
+    expect(waited.events[1]?.seq).toBe(2);
   });
 
   it("manages multi-tab browser attach, reconnect grace, detach, and terminal teardown", async () => {

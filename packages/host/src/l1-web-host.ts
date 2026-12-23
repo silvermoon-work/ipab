@@ -12,7 +12,10 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { ActivityTerminalReason } from "@ipab/host-client";
-import type { L1ActivityEventLog } from "./l1-activity-event-log.js";
+import {
+  ActivityEventLogError,
+  type L1ActivityEventLog,
+} from "./l1-activity-event-log.js";
 import type { L1ActivityManager } from "./l1-activity-manager.js";
 import type { L1Store } from "./l1-store.js";
 import {
@@ -244,7 +247,7 @@ async function readJsonBody(
   maxBytes: number,
 ): Promise<
   | { ok: true; value: Record<string, unknown> }
-  | { ok: false; status: number; error: string }
+  | { ok: false; status: number; code: string; error: string }
 > {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -257,6 +260,7 @@ async function readJsonBody(
       return {
         ok: false,
         status: 413,
+        code: "PAYLOAD_TOO_LARGE",
         error: `Request body exceeds ${String(maxBytes)} bytes.`,
       };
     }
@@ -269,11 +273,21 @@ async function readJsonBody(
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, status: 400, error: "JSON body must be an object." };
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_INPUT",
+        error: "JSON body must be an object.",
+      };
     }
     return { ok: true, value: parsed as Record<string, unknown> };
   } catch {
-    return { ok: false, status: 400, error: "Invalid JSON body." };
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_INPUT",
+      error: "Invalid JSON body.",
+    };
   }
 }
 
@@ -623,7 +637,11 @@ export class L1WebHost {
 
       const bodyResult = await readJsonBody(req, this.maxRequestBodyBytes);
       if (!bodyResult.ok) {
-        sendJson(res, bodyResult.status, { error: bodyResult.error });
+        sendJson(res, bodyResult.status, {
+          ok: false,
+          code: bodyResult.code,
+          error: bodyResult.error,
+        });
         return;
       }
 
@@ -819,7 +837,11 @@ export class L1WebHost {
     // Drain request body (must be small JSON)
     const bodyResult = await readJsonBody(req, 4096);
     if (!bodyResult.ok) {
-      sendJson(res, bodyResult.status, { error: bodyResult.error });
+      sendJson(res, bodyResult.status, {
+        ok: false,
+        code: bodyResult.code,
+        error: bodyResult.error,
+      });
       return;
     }
     if (res.destroyed || res.writableEnded || req.socket.destroyed) {
@@ -1065,6 +1087,7 @@ export class L1WebHost {
     if (auth.isTerminal) {
       sendJson(res, 409, {
         ok: false,
+        code: "ACTIVITY_TERMINATED",
         error: `Activity "${auth.activityId}" is terminated (${auth.terminalReason ?? "stopped"}).`,
       });
       return;
@@ -1074,6 +1097,7 @@ export class L1WebHost {
     if (kind !== "message" && kind !== "context") {
       sendJson(res, 400, {
         ok: false,
+        code: "INVALID_INPUT",
         error: 'Event kind must be "message" or "context".',
       });
       return;
@@ -1086,6 +1110,7 @@ export class L1WebHost {
     if (!submissionId) {
       sendJson(res, 400, {
         ok: false,
+        code: "INVALID_INPUT",
         error: "submissionId must be a non-empty string.",
       });
       return;
@@ -1104,16 +1129,28 @@ export class L1WebHost {
         idempotentReplay: appended.idempotentReplay,
       });
     } catch (err) {
-      const code = (err as { code?: string }).code;
+      const rawCode =
+        typeof (err as { code?: unknown }).code === "string" &&
+        (err as { code: string }).code.length > 0
+          ? (err as { code: string }).code
+          : undefined;
+      const normalizedCode =
+        rawCode === "EVENT_PAYLOAD_TOO_LARGE" ? "PAYLOAD_TOO_LARGE" : rawCode;
       const status =
-        code === "ACTIVITY_TERMINATED" || code === "SUBMISSION_ID_CONFLICT"
+        normalizedCode === "ACTIVITY_TERMINATED" ||
+        normalizedCode === "ACTIVITY_NOT_RUNNING" ||
+        normalizedCode === "SUBMISSION_ID_CONFLICT"
           ? 409
-          : code === "PAYLOAD_TOO_LARGE" || code === "EVENT_PAYLOAD_TOO_LARGE"
+          : normalizedCode === "PAYLOAD_TOO_LARGE"
             ? 413
             : 400;
       sendJson(res, status, {
         ok: false,
+        ...(normalizedCode ? { code: normalizedCode } : {}),
         error: err instanceof Error ? err.message : String(err),
+        ...(err instanceof ActivityEventLogError && err.details !== undefined
+          ? { details: err.details }
+          : {}),
       });
     }
   }

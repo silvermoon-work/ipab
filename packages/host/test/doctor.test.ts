@@ -10,6 +10,8 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -19,6 +21,7 @@ import {
   doctorText,
   formatWindowsAclFailure,
 } from "../src/doctor.js";
+import { deriveKernelEndpoint } from "../src/kernel-host.js";
 import {
   defaultVerifyWindowsDirectoryAcl,
   L1EndpointError,
@@ -585,3 +588,207 @@ describe(
     );
   },
 );
+
+async function listenOnEndpoint(
+  server: {
+    listen: (path: string, cb: () => void) => unknown;
+    once: (event: string, listener: (err: Error) => void) => unknown;
+  },
+  endpoint: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(endpoint, () => {
+      resolve();
+    });
+  });
+}
+
+async function closeServer(server: {
+  close: (cb: (err?: Error) => void) => unknown;
+}): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((err) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
+  it(
+    "reports idle (not running) ipab-kernel as status ok without warning",
+    { timeout: WIN_ACL_TIMEOUT },
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-idle-"));
+      const stateDir = path.join(root, "state");
+      try {
+        const result = await doctorDevice(stateDir, process.env, {
+          fix: true,
+        });
+        const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
+        expect(kernelCheck?.status).toBe("ok");
+        expect(kernelCheck?.summary).toBe(
+          `ipab-kernel is idle (will start on demand at ${result.endpoint}).`,
+        );
+        const text = doctorText(result);
+        expect(text).toContain("[OK] kernel-daemon: ipab-kernel is idle");
+        expect(text).not.toContain("[WARNING] kernel-daemon");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "reports running ipab-kernel as status ok with abi, version, and device details",
+    { timeout: WIN_ACL_TIMEOUT },
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-run-"));
+      const stateDir = path.join(root, "state");
+      const server = createHttpServer((req, res) => {
+        if (req.url === "/v1/kernel/ping") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("{}");
+          return;
+        }
+        if (req.url === "/v1/kernel/inspect") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              headCid:
+                "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+              cursor: "11111111-1111-4111-8111-111111111111:0",
+              abiVersion: "1.0.0",
+              deviceId: "11111111-1111-4111-8111-111111111111",
+              implementation: { name: "ipab-kernel", version: "0.2.0-test" },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("not found");
+      });
+      try {
+        await doctorDevice(stateDir, process.env, { fix: true });
+        const endpoint = deriveKernelEndpoint(stateDir);
+        await listenOnEndpoint(server, endpoint);
+
+        const result = await doctorDevice(stateDir, process.env);
+        const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
+        expect(kernelCheck?.status).toBe("ok");
+        expect(kernelCheck?.summary).toBe(
+          "ipab-kernel is running (abi 1.0.0, version 0.2.0-test, device 11111111-1111-4111-8111-111111111111)",
+        );
+      } finally {
+        if (server.listening) {
+          await closeServer(server);
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "reports warning when kernel endpoint returns an incompatible protocol response",
+    { timeout: WIN_ACL_TIMEOUT },
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-proto-"));
+      const stateDir = path.join(root, "state");
+      const server = createHttpServer((_req, res) => {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("not an ipab-kernel endpoint");
+      });
+      try {
+        await doctorDevice(stateDir, process.env, { fix: true });
+        const endpoint = deriveKernelEndpoint(stateDir);
+        await listenOnEndpoint(server, endpoint);
+
+        const result = await doctorDevice(stateDir, process.env);
+        const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
+        expect(kernelCheck?.status).toBe("warning");
+        expect(kernelCheck?.summary).toContain(
+          "returned an incompatible protocol response",
+        );
+        expect(kernelCheck?.detail).toBeTruthy();
+      } finally {
+        if (server.listening) {
+          await closeServer(server);
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "reports warning when kernel endpoint returns an ABI error envelope",
+    { timeout: WIN_ACL_TIMEOUT },
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-apierr-"));
+      const stateDir = path.join(root, "state");
+      const server = createHttpServer((_req, res) => {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "kernel.internalError",
+              message: "incompatible backend",
+              detail: null,
+            },
+          }),
+        );
+      });
+      try {
+        await doctorDevice(stateDir, process.env, { fix: true });
+        const endpoint = deriveKernelEndpoint(stateDir);
+        await listenOnEndpoint(server, endpoint);
+
+        const result = await doctorDevice(stateDir, process.env);
+        const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
+        expect(kernelCheck?.status).toBe("warning");
+        expect(kernelCheck?.summary).toContain(
+          "returned an incompatible protocol response",
+        );
+        expect(kernelCheck?.detail).toContain("incompatible backend");
+      } finally {
+        if (server.listening) {
+          await closeServer(server);
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "reports warning when probing kernel endpoint fails with a transport error",
+    { timeout: WIN_ACL_TIMEOUT },
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-probe-"));
+      const stateDir = path.join(root, "state");
+      const server = createNetServer((socket) => {
+        socket.destroy();
+      });
+      try {
+        await doctorDevice(stateDir, process.env, { fix: true });
+        const endpoint = deriveKernelEndpoint(stateDir);
+        await listenOnEndpoint(server, endpoint);
+
+        const result = await doctorDevice(stateDir, process.env);
+        const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
+        expect(kernelCheck?.status).toBe("warning");
+        expect(kernelCheck?.summary).toBe(
+          "Could not probe ipab-kernel endpoint.",
+        );
+        expect(kernelCheck?.detail).toBeTruthy();
+      } finally {
+        if (server.listening) {
+          await closeServer(server);
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+});

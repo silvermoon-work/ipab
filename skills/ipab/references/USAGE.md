@@ -110,7 +110,10 @@ ipab config unset bundle.outputDir --json
   `0700` 私有目录（`chmod 0700 <STATE_DIR>`）。推荐冷启动顺序：先执行
   `ipab doctor --json` 检查环境（若目录尚不存在或权限过宽，运行
   `ipab doctor --fix --json` 自动创建并修复为 `0700`），再执行
-  `ipab host run` 启动宿主，并用 `ipab host status --json` 确认就绪。
+  `ipab host run` 启动宿主，并用 `ipab host status --json` 确认就绪。由于
+  `ipab-kernel` 按需拉起，空闲未运行时 `kernel-daemon` 检查项会报告为
+  `ok`（`ipab-kernel is idle`）；仅当端点管道探测异常或协议不兼容时才报告
+  `warning`。
 - `host run` 在前台启动 L1 宿主壳，仅监听本地 UDS / Windows Named Pipe（零
   TCP）。支持 `--init-trust`、`--trust-root`、`--node-bin`、`--lease-ttl-ms`、
   `--max-bg-activities`、`--bg-idle-ttl-ms`、`--maintenance-interval-ms`。

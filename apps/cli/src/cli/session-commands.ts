@@ -1,7 +1,14 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { HostError, syntax, type RestartPolicy } from "@ipab/host-client";
+import {
+  HostError,
+  syntax,
+  type ActivityEventRecord,
+  type ActivityTerminalReason,
+  type RestartPolicy,
+} from "@ipab/host-client";
 import { appInspect, bindingResolve } from "../kernel-content.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
@@ -32,7 +39,11 @@ function parseNonNegInt(raw: unknown, flag: string): number {
   if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
     syntax(`Invalid ${flag}; expected a non-negative integer.`);
   }
-  return Number(raw);
+  const val = Number(raw);
+  if (!Number.isSafeInteger(val)) {
+    syntax(`Invalid ${flag}; integer exceeds safe range.`);
+  }
+  return val;
 }
 
 function parseOptionalPosInt(raw: unknown, flag: string): number | undefined {
@@ -42,6 +53,83 @@ function parseOptionalPosInt(raw: unknown, flag: string): number | undefined {
     syntax(`Invalid ${flag}; expected a positive integer.`);
   }
   return val;
+}
+
+async function launchSystemBrowser(
+  url: string,
+  env: NodeJS.ProcessEnv,
+  writeErr: (text: string) => void,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  let command: string;
+  let args: string[];
+  if (platform === "win32") {
+    command = "rundll32.exe";
+    args = ["url.dll,FileProtocolHandler", url];
+  } else if (platform === "darwin") {
+    command = "open";
+    args = [url];
+  } else if (platform === "linux") {
+    if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
+      return;
+    }
+    command = "xdg-open";
+    args = [url];
+  } else {
+    writeErr(
+      `Note: auto-open unsupported on ${platform}. Open manually: ${url}`,
+    );
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    try {
+      const child = spawn(command, args, {
+        shell: false,
+        detached: true,
+        stdio: "ignore",
+      });
+      child.once("spawn", () => {
+        child.unref();
+        finish();
+      });
+      child.once("error", (err: Error) => {
+        writeErr(
+          `Note: failed to launch browser (${err.message}). Open manually: ${url}`,
+        );
+        finish();
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      writeErr(
+        `Note: failed to launch browser (${message}). Open manually: ${url}`,
+      );
+      finish();
+    }
+  });
+}
+
+function formatOpenResult(res: {
+  disposition: string;
+  activityId: string;
+  sessionId: string | null;
+  attachmentId?: string | null | undefined;
+  webUrl?: string | undefined;
+}): string {
+  const parts = [
+    `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}${res.attachmentId ? `, attachment=${res.attachmentId}` : ""})`,
+  ];
+  if (res.webUrl) {
+    parts.push(`Web UI: ${res.webUrl}`);
+  }
+  return parts.join("\n");
 }
 
 async function resolveJwsInput(raw: string): Promise<string> {
@@ -541,6 +629,96 @@ export async function runSessionCommand(
     return 0;
   }
 
+  if (cmd === "session wait") {
+    const MAX_WAIT_TIMEOUT_MS = 2_147_483_647;
+    const afterSeq =
+      parsed.options["after-seq"] !== undefined
+        ? parseNonNegInt(parsed.options["after-seq"], "--after-seq")
+        : 0;
+    const timeoutMs =
+      parsed.options.timeout !== undefined
+        ? parseNonNegInt(parsed.options.timeout, "--timeout")
+        : 30_000;
+    if (timeoutMs > MAX_WAIT_TIMEOUT_MS) {
+      syntax(
+        `Invalid --timeout; must be at most ${String(MAX_WAIT_TIMEOUT_MS)} ms.`,
+      );
+    }
+
+    const activityId = first!;
+    const result = await withWorkbench("ensure", async (client) => {
+      const firstPage = await client.activityWait({
+        activityId,
+        afterSeq,
+        timeoutMs,
+      });
+      const events: ActivityEventRecord[] = [...firstPage.events];
+      let nextSeq = firstPage.nextSeq;
+      let terminated = firstPage.terminated;
+      let reason: ActivityTerminalReason | null = firstPage.reason;
+      const timedOut = firstPage.timedOut;
+      const snapshotTail = firstPage.snapshotTail;
+      let hasMore = firstPage.hasMore;
+
+      while (hasMore) {
+        const page = await client.activityWait({
+          activityId,
+          afterSeq: nextSeq,
+          timeoutMs: 0,
+          snapshotTail,
+        });
+        events.push(...page.events);
+        nextSeq = page.nextSeq;
+        terminated = page.terminated;
+        reason = page.reason;
+        hasMore = page.hasMore;
+        if (page.events.length === 0) {
+          break;
+        }
+      }
+
+      return {
+        activityId,
+        events,
+        nextSeq,
+        timedOut,
+        terminated,
+        reason,
+      };
+    });
+
+    const lines: string[] = [];
+    for (const ev of result.events) {
+      if (ev.kind === "terminal") {
+        lines.push(
+          `[#${String(ev.seq)}] terminal ${ev.at} reason=${ev.reason ?? "unknown"}`,
+        );
+      } else {
+        lines.push(
+          `[#${String(ev.seq)}] ${ev.kind} ${ev.at} ${JSON.stringify(ev.payload)}`,
+        );
+      }
+    }
+    if (lines.length === 0) {
+      if (result.timedOut) {
+        lines.push(
+          `Timed out waiting for events on ${activityId} (nextSeq=${String(result.nextSeq)})`,
+        );
+      } else if (result.terminated) {
+        lines.push(
+          `Activity ${activityId} terminated (reason=${result.reason ?? "unknown"}, nextSeq=${String(result.nextSeq)})`,
+        );
+      } else {
+        lines.push(
+          `No new events for ${activityId} (nextSeq=${String(result.nextSeq)})`,
+        );
+      }
+    }
+
+    emit(result, lines.join("\n"));
+    return 0;
+  }
+
   if (cmd === "session note get") {
     const note = await withWorkbench("ensure", (client) =>
       client.noteGet(first!),
@@ -645,10 +823,21 @@ export async function runSessionCommand(
         ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
       });
     });
-    emit(
-      res,
-      `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}, attachment=${res.attachmentId})`,
-    );
+    emit(res, formatOpenResult(res));
+    if (
+      res.webUrl &&
+      !parsed.options["no-browser"] &&
+      ctx.env.IPAB_NO_BROWSER !== "1"
+    ) {
+      await launchSystemBrowser(
+        res.webUrl,
+        ctx.env,
+        (msg) => {
+          ctx.io.err(msg);
+        },
+        localTrustStoreDeps?.platform,
+      );
+    }
     return 0;
   }
 
@@ -675,10 +864,21 @@ export async function runSessionCommand(
         ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
       });
     });
-    emit(
-      res,
-      `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}, attachment=${res.attachmentId})`,
-    );
+    emit(res, formatOpenResult(res));
+    if (
+      res.webUrl &&
+      !parsed.options["no-browser"] &&
+      ctx.env.IPAB_NO_BROWSER !== "1"
+    ) {
+      await launchSystemBrowser(
+        res.webUrl,
+        ctx.env,
+        (msg) => {
+          ctx.io.err(msg);
+        },
+        localTrustStoreDeps?.platform,
+      );
+    }
     return 0;
   }
 

@@ -1,5 +1,7 @@
 import type {
   ActivityView,
+  ActivityWaitInput,
+  ActivityWaitResult,
   AttachmentRecord,
   Authority,
   Availability,
@@ -193,6 +195,10 @@ export interface ActivityOps {
     input: { activityId: string; offset?: string | null; limit?: number },
     ctx: HostCallContext,
   ): Promise<LogWindow>;
+  wait(
+    input: ActivityWaitInput,
+    ctx: HostCallContext,
+  ): Promise<ActivityWaitResult>;
 }
 
 export interface NoteOps {

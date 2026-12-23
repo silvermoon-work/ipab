@@ -8,7 +8,10 @@ import {
 } from "@ipab/kernel-client";
 import { launchWithIntent, waitForSessionExit } from "./l1-reconciler.js";
 import type {
+  ActivityEventRecord,
+  ActivityProcessState,
   ActivityRecord,
+  ActivityTerminalReason,
   AttachmentRecord,
   L1Store,
   RunRecord,
@@ -49,7 +52,7 @@ export class ActivityManagerError extends Error {
 }
 
 export type InstanceKeyMode = "singleton" | "target" | "independent";
-export type OpenDisposition = "created" | "reused" | "resumed";
+export type OpenDisposition = "created" | "reused";
 
 export interface OpenActivityInput {
   readonly appCid: string;
@@ -68,9 +71,10 @@ export interface OpenActivityInput {
 export interface OpenActivityResult {
   readonly activityId: string;
   readonly sessionId: string | null;
-  readonly attachmentId: string;
+  readonly attachmentId: string | null;
   readonly disposition: OpenDisposition;
   readonly activity: ActivityRecord;
+  readonly webUrl?: string;
 }
 
 export interface ActivityView {
@@ -89,6 +93,11 @@ export interface L1ActivityManagerOptions {
   readonly backgroundIdleTtlMs?: number;
   readonly maxConcurrentEvictions?: number;
   readonly now?: () => number;
+  readonly onActivityEvent?: (event: ActivityEventRecord) => void;
+  readonly onActivityTerminated?: (
+    activityId: string,
+    event: ActivityEventRecord,
+  ) => void;
 }
 
 export function computeInstanceKey(input: {
@@ -140,6 +149,10 @@ export class L1ActivityManager {
   private readonly backgroundIdleTtlMs: number;
   private readonly maxConcurrentEvictions: number;
   private readonly now: () => number;
+  private readonly onActivityEvent:
+    ((event: ActivityEventRecord) => void) | undefined;
+  private readonly onActivityTerminated:
+    ((activityId: string, event: ActivityEventRecord) => void) | undefined;
 
   private readonly inFlightOpens = new Map<
     string,
@@ -160,6 +173,8 @@ export class L1ActivityManager {
     this.maxConcurrentEvictions =
       options.maxConcurrentEvictions ?? DEFAULT_MAX_CONCURRENT_EVICTIONS;
     this.now = options.now ?? Date.now;
+    this.onActivityEvent = options.onActivityEvent;
+    this.onActivityTerminated = options.onActivityTerminated;
   }
 
   private nowIso(): string {
@@ -224,9 +239,95 @@ export class L1ActivityManager {
     this.store.updateActivity(activityId, {
       linkState: "attached",
       lifecycle: "active",
+      detachedSince: null,
       lastInteractionAt: this.nowIso(),
     });
     return attachment;
+  }
+
+  /**
+   * Mark an activity as attached by a live browser tab in the Web Host.
+   */
+  markBrowserAttached(activityId: string): ActivityRecord | null {
+    const act = this.store.getActivity(activityId);
+    if (
+      !act ||
+      act.lifecycle === "stopped" ||
+      act.lifecycle === "blocked_trust"
+    ) {
+      return act;
+    }
+    return this.store.updateActivity(activityId, {
+      linkState: "attached",
+      lifecycle: "active",
+      detachedSince: null,
+      lastInteractionAt: this.nowIso(),
+    });
+  }
+
+  /**
+   * Mark an activity as detached after all browser tabs have closed and grace expired.
+   */
+  markBrowserDetached(
+    activityId: string,
+    detachedSinceIso?: string,
+  ): ActivityRecord | null {
+    const act = this.store.getActivity(activityId);
+    if (
+      !act ||
+      act.lifecycle === "stopped" ||
+      act.lifecycle === "blocked_trust"
+    ) {
+      return act;
+    }
+    return this.store.updateActivity(activityId, {
+      linkState: "detached",
+      lifecycle: act.processState === "running" ? "idle" : act.lifecycle,
+      detachedSince: detachedSinceIso ?? this.nowIso(),
+    });
+  }
+
+  /**
+   * Exactly-once terminal sealing for an activity.
+   * Safe to invoke from any exit path (kill, suspend, reclaim, exit, trust revoke, restart, shutdown).
+   */
+  finishActivity(
+    activityId: string,
+    reason: ActivityTerminalReason,
+    options: { processState?: ActivityProcessState } = {},
+  ): ActivityEventRecord | null {
+    const outcome = this.store.transaction(() => {
+      const act = this.store.getActivity(activityId);
+      if (!act) return null;
+
+      const sealed = this.store.appendTerminalActivityEvent({
+        activityId,
+        reason,
+      });
+
+      const isBlockedTrust =
+        reason === "trust_revoked" || act.lifecycle === "blocked_trust";
+      const nextProcessState: ActivityProcessState =
+        options.processState ??
+        (act.processState === "lost" ? "lost" : "exited");
+
+      this.store.updateActivity(activityId, {
+        lifecycle: isBlockedTrust ? "blocked_trust" : "stopped",
+        processState: nextProcessState,
+        linkState: "detached",
+        operationState: "idle",
+        detachedSince: null,
+      });
+      this.store.deleteActivityAttachments(activityId);
+      return sealed;
+    });
+
+    if (!outcome) return null;
+    if (outcome.inserted) {
+      this.onActivityTerminated?.(activityId, outcome.event);
+      this.onActivityEvent?.(outcome.event);
+    }
+    return outcome.event;
   }
 
   async open(input: OpenActivityInput): Promise<OpenActivityResult> {
@@ -265,21 +366,13 @@ export class L1ActivityManager {
         : {}),
     });
 
-    const participantId =
-      input.participantId?.trim() || `participant-${randomUUID()}`;
-
     const existingInFlight = this.inFlightOpens.get(instanceKey);
     if (existingInFlight) {
       const base = await existingInFlight;
-      const attachment = this.addAttachmentInternal(
-        base.activityId,
-        participantId,
-        input.leaseTtlMs,
-      );
       return {
         activityId: base.activityId,
         sessionId: base.sessionId,
-        attachmentId: attachment.attachmentId,
+        attachmentId: null,
         disposition: "reused",
         activity: this.requireActivity(base.activityId),
       };
@@ -293,15 +386,10 @@ export class L1ActivityManager {
     this.inFlightOpens.set(instanceKey, promise);
     try {
       const base = await promise;
-      const attachment = this.addAttachmentInternal(
-        base.activityId,
-        participantId,
-        input.leaseTtlMs,
-      );
       return {
         activityId: base.activityId,
         sessionId: base.sessionId,
-        attachmentId: attachment.attachmentId,
+        attachmentId: null,
         disposition: base.disposition,
         activity: this.requireActivity(base.activityId),
       };
@@ -358,12 +446,15 @@ export class L1ActivityManager {
     const existingClaim = this.store.getInstanceClaim(instanceKey);
     if (existingClaim && existingClaim.ownerKind === "activity") {
       const existingActivity = this.store.getActivity(existingClaim.ownerId);
-      if (existingActivity) {
+      if (
+        existingActivity &&
+        existingActivity.lifecycle !== "stopped" &&
+        existingActivity.lifecycle !== "blocked_trust" &&
+        !this.store.getActivityTerminalEvent(existingActivity.activityId)
+      ) {
         const runningRun = this.findActiveRun(existingActivity.activityId);
         if (runningRun && runningRun.sessionId) {
           this.store.updateActivity(existingActivity.activityId, {
-            lifecycle: "active",
-            processState: "running",
             lastInteractionAt: this.nowIso(),
           });
           return {
@@ -372,81 +463,10 @@ export class L1ActivityManager {
             disposition: "reused",
           };
         }
-
-        // Resume existing logical activity with a new process run.
-        let verdict: Verdict;
-        try {
-          verdict = await this.evaluateTrustForGrant(appCid, input.signal);
-        } catch (err) {
-          if (
-            err instanceof ActivityManagerError &&
-            err.code === "TRUST_DENIED"
-          ) {
-            this.store.updateActivity(existingActivity.activityId, {
-              lifecycle: "blocked_trust",
-              operationState: "failed",
-            });
-          }
-          throw err;
-        }
-
-        const nextGen = existingClaim.runGeneration + 1;
-        this.store.transaction(() => {
-          const existingGrant = this.store.getActiveLaunchGrant(
-            "activity",
-            existingActivity.activityId,
-          );
-          const grantValid =
-            existingGrant !== null &&
-            existingGrant.deviceId === this.deviceId &&
-            existingGrant.appCid === appCid &&
-            existingGrant.contractVersion === contractVersion &&
-            existingGrant.approvedEpoch === verdict.epoch &&
-            existingGrant.approvedBarrier === verdict.barrier &&
-            existingGrant.argv.length === argv.length &&
-            existingGrant.argv.every((v, i) => v === argv[i]);
-          if (!grantValid) {
-            this.store.createLaunchGrant({
-              ownerKind: "activity",
-              ownerId: existingActivity.activityId,
-              deviceId: this.deviceId,
-              appCid,
-              argv,
-              contractVersion,
-              approvedEpoch: verdict.epoch,
-              approvedBarrier: verdict.barrier,
-            });
-          }
-          this.store.updateInstanceClaimPhase(instanceKey, "launching");
-        });
-
-        try {
-          const sessionId = await this.launchActivityProcess(
-            existingActivity.activityId,
-            nextGen,
-            appCid,
-            argv,
-            contractVersion,
-            input.signal,
-          );
-          this.store.releaseInstanceClaim(instanceKey);
-          this.store.acquireInstanceClaim({
-            instanceKey,
-            ownerKind: "activity",
-            ownerId: existingActivity.activityId,
-            runGeneration: nextGen,
-            phase: "running",
-          });
-          return {
-            activityId: existingActivity.activityId,
-            sessionId,
-            disposition: "resumed",
-          };
-        } catch (err) {
-          this.store.updateInstanceClaimPhase(instanceKey, existingClaim.phase);
-          throw err;
-        }
       }
+      // Existing activity is stopped/terminated: terminal activityId is
+      // permanently immutable, so fall through to allocate a new activityId
+      // and atomically transfer the instance_claim.
     }
 
     // Evaluate live L0 trust BEFORE creating activity/claim so denied opens leave no orphan records.
@@ -454,6 +474,7 @@ export class L1ActivityManager {
 
     // Create new logical activity + launch grant + instance claim atomically.
     const activityId = preallocatedActivityId ?? randomUUID();
+    const initialDetachedSince = this.nowIso();
     this.store.transaction(() => {
       this.store.createActivity({
         activityId,
@@ -463,6 +484,7 @@ export class L1ActivityManager {
         processState: "starting",
         linkState: "detached",
         operationState: "idle",
+        detachedSince: initialDetachedSince,
       });
       this.store.createLaunchGrant({
         ownerKind: "activity",
@@ -590,11 +612,13 @@ export class L1ActivityManager {
       return null;
     }
 
+    const ts = this.nowIso();
     this.store.updateActivity(activityId, {
       lifecycle: "active",
       processState: "running",
       operationState: "idle",
-      lastInteractionAt: this.nowIso(),
+      detachedSince: ts,
+      lastInteractionAt: ts,
     });
     return launched.run.sessionId;
   }
@@ -673,10 +697,15 @@ export class L1ActivityManager {
     );
     if (remaining.length === 0) {
       const act = this.store.getActivity(existing.activityId);
-      if (act) {
+      if (
+        act &&
+        act.lifecycle !== "stopped" &&
+        act.lifecycle !== "blocked_trust"
+      ) {
         this.store.updateActivity(existing.activityId, {
           linkState: "detached",
           lifecycle: act.processState === "running" ? "idle" : act.lifecycle,
+          detachedSince: act.detachedSince ?? this.nowIso(),
         });
       }
     }
@@ -697,11 +726,15 @@ export class L1ActivityManager {
 
     for (const act of this.store.listActivities()) {
       if (act.linkState !== "attached") continue;
+      if (act.lifecycle === "stopped" || act.lifecycle === "blocked_trust") {
+        continue;
+      }
       const active = this.store.listActiveAttachments(act.activityId, nowIso);
       if (active.length === 0) {
         this.store.updateActivity(act.activityId, {
           linkState: "detached",
           lifecycle: act.processState === "running" ? "idle" : act.lifecycle,
+          detachedSince: act.detachedSince ?? nowIso,
         });
         detachedActivityIds.push(act.activityId);
       }
@@ -713,8 +746,9 @@ export class L1ActivityManager {
   /**
    * Background LRU eviction:
    * - Default max 8 background activities, 30m idle TTL, max 2 concurrent evictions.
-   * - Sorted by `lastInteractionAt ASC`, tie-broken by `activityId ASC`.
-   * - Re-verifies active leases & runGeneration under per-activity lock before invoking L0 `session.stop`.
+   * - Sorted strictly by `detachedSince ASC`, tie-broken by `activityId ASC`.
+   * - Ignores `lastInteractionAt`, `operationState === 'busy'`, and active wait observers.
+   * - Re-verifies detached state & runGeneration under per-activity lock before invoking L0 `session.stop`.
    */
   async evictBackgroundLru(
     options: { signal?: AbortSignal } = {},
@@ -727,14 +761,17 @@ export class L1ActivityManager {
       .filter(
         (act) =>
           act.linkState === "detached" &&
+          act.detachedSince !== null &&
           act.processState === "running" &&
           act.lifecycle !== "stopping" &&
+          act.lifecycle !== "stopped" &&
           act.lifecycle !== "blocked_trust",
       );
 
     detachedRunning.sort((a, b) => {
-      const cmp = a.lastInteractionAt.localeCompare(b.lastInteractionAt);
-      if (cmp !== 0) return cmp;
+      const aMs = Date.parse(a.detachedSince!);
+      const bMs = Date.parse(b.detachedSince!);
+      if (aMs !== bMs) return aMs - bMs;
       return a.activityId.localeCompare(b.activityId);
     });
 
@@ -745,8 +782,8 @@ export class L1ActivityManager {
     const candidates: ActivityRecord[] = [];
     for (let i = 0; i < detachedRunning.length; i++) {
       const act = detachedRunning[i]!;
-      const idleMs = nowMs - Date.parse(act.lastInteractionAt);
-      if (i < excessCount || idleMs >= this.backgroundIdleTtlMs) {
+      const detachedMs = nowMs - Date.parse(act.detachedSince!);
+      if (i < excessCount || detachedMs >= this.backgroundIdleTtlMs) {
         candidates.push(act);
       }
     }
@@ -765,7 +802,15 @@ export class L1ActivityManager {
         const evicted = await this.withActivityLock(
           candidate.activityId,
           async () => {
-            // Re-verify active leases and runGeneration under lock.
+            // Re-verify detached state, active leases, and runGeneration under lock.
+            const fresh = this.store.getActivity(candidate.activityId);
+            if (
+              !fresh ||
+              fresh.linkState !== "detached" ||
+              fresh.detachedSince === null
+            ) {
+              return false;
+            }
             const liveAttachments = this.store.listActiveAttachments(
               candidate.activityId,
               this.nowIso(),
@@ -786,6 +831,7 @@ export class L1ActivityManager {
               "evict",
               false,
               options.signal,
+              "reclaimed",
             );
             return true;
           },
@@ -809,13 +855,18 @@ export class L1ActivityManager {
   ): Promise<ActivityView> {
     this.requireActivity(activityId);
     const intent = options.stopIntent ?? "user_stop";
+    const terminalReason: ActivityTerminalReason =
+      intent === "trust_revoke"
+        ? "trust_revoked"
+        : intent === "evict"
+          ? "reclaimed"
+          : intent === "shutdown"
+            ? "host_shutdown"
+            : "suspended";
     await this.withActivityLock(activityId, async () => {
       const run = this.findActiveRun(activityId);
       if (!run) {
-        this.store.updateActivity(activityId, {
-          lifecycle: "stopped",
-          processState: "exited",
-        });
+        this.finishActivity(activityId, terminalReason);
         return;
       }
       await this.stopActivityRunLocked(
@@ -824,6 +875,7 @@ export class L1ActivityManager {
         intent,
         false,
         options.signal,
+        terminalReason,
       );
     });
     return this.inspect(activityId);
@@ -841,13 +893,12 @@ export class L1ActivityManager {
   ): Promise<ActivityView> {
     this.requireActivity(activityId);
     const reason = options.reason ?? "user_stop";
+    const terminalReason: ActivityTerminalReason =
+      reason === "trust_revoke" ? "trust_revoked" : "killed";
     await this.withActivityLock(activityId, async () => {
       const run = this.findActiveRun(activityId);
       if (!run) {
-        this.store.updateActivity(activityId, {
-          lifecycle: reason === "trust_revoke" ? "blocked_trust" : "stopped",
-          processState: "exited",
-        });
+        this.finishActivity(activityId, terminalReason);
         return;
       }
       await this.stopActivityRunLocked(
@@ -856,6 +907,7 @@ export class L1ActivityManager {
         reason,
         true,
         options.signal,
+        terminalReason,
       );
     });
     return this.inspect(activityId);
@@ -1012,33 +1064,102 @@ export class L1ActivityManager {
       run.status === "blocked_trust" ||
       activity.lifecycle === "blocked_trust";
 
-    this.store.updateActivity(activity.activityId, {
-      lifecycle: blockedTrust ? "blocked_trust" : "stopped",
-      processState: "exited",
-      operationState: "idle",
+    const reason: ActivityTerminalReason = blockedTrust
+      ? "trust_revoked"
+      : run.stopIntent === "evict"
+        ? "reclaimed"
+        : run.stopIntent === "shutdown"
+          ? "host_shutdown"
+          : run.stopIntent === "user_stop"
+            ? "killed"
+            : "exited";
+
+    this.finishActivity(activity.activityId, reason, {
+      processState: run.status === "lost" ? "lost" : "exited",
     });
     return this.inspect(activity.activityId);
   }
 
   /**
-   * Orderly shutdown of all running activities via single 5s L0 `session.stop`.
+   * Startup reconciliation: seal all non-terminal interactive activities left
+   * over from a previous Host boot with `host_restarted` and stop any orphaned
+   * L0 sessions before L1Reconciler runs.
+   */
+  async reconcileBoot(
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ sealedActivityIds: string[] }> {
+    const unsealed = this.store.listActivitiesWithoutTerminalEvent();
+    const sealedActivityIds: string[] = [];
+
+    for (const act of unsealed) {
+      await this.withActivityLock(act.activityId, async () => {
+        const runs = this.store.listRunsByOwner("activity", act.activityId);
+        for (const run of runs) {
+          const isNonTerminalRun =
+            run.status === "intent" ||
+            run.status === "starting" ||
+            run.status === "running" ||
+            run.status === "stopping" ||
+            run.status === "start_unknown";
+          if (!isNonTerminalRun) continue;
+
+          if (run.sessionId) {
+            try {
+              await this.client.session.stop(
+                { sessionId: run.sessionId },
+                callOpts(options.signal),
+              );
+            } catch {
+              // Best-effort cleanup of orphaned L0 sessions from prior boot.
+            }
+          }
+          this.store.updateRun(run.runId, {
+            status: "lost",
+            stopIntent: "shutdown",
+            exitAttribution: "host_restarted",
+            endedAt: this.nowIso(),
+          });
+        }
+
+        const event = this.finishActivity(act.activityId, "host_restarted", {
+          processState: "lost",
+        });
+        if (event) {
+          sealedActivityIds.push(act.activityId);
+        }
+      });
+    }
+
+    return { sealedActivityIds };
+  }
+
+  /**
+   * Orderly shutdown of all running activities via single 5s L0 `session.stop`,
+   * sealing all non-terminal activities with `host_shutdown`.
    */
   async shutdownAll(options: { signal?: AbortSignal } = {}): Promise<void> {
     const activities = this.store.listActivities();
     for (const act of activities) {
       const run = this.findActiveRun(act.activityId);
-      if (!run) continue;
-      await this.withActivityLock(act.activityId, async () => {
-        const liveRun = this.findActiveRun(act.activityId);
-        if (!liveRun) return;
-        await this.stopActivityRunLocked(
-          act.activityId,
-          liveRun,
-          "shutdown",
-          false,
-          options.signal,
-        );
-      });
+      if (run) {
+        await this.withActivityLock(act.activityId, async () => {
+          const liveRun = this.findActiveRun(act.activityId);
+          if (!liveRun) {
+            this.finishActivity(act.activityId, "host_shutdown");
+            return;
+          }
+          await this.stopActivityRunLocked(
+            act.activityId,
+            liveRun,
+            "shutdown",
+            false,
+            options.signal,
+            "host_shutdown",
+          );
+        });
+      } else if (!this.store.getActivityTerminalEvent(act.activityId)) {
+        this.finishActivity(act.activityId, "host_shutdown");
+      }
     }
   }
 
@@ -1048,6 +1169,7 @@ export class L1ActivityManager {
     stopIntent: StopIntent,
     forceKill: boolean,
     signal?: AbortSignal,
+    explicitReason?: ActivityTerminalReason,
   ): Promise<void> {
     this.store.updateRun(run.runId, {
       stopIntent,
@@ -1099,10 +1221,18 @@ export class L1ActivityManager {
       exitAttribution: finalStopIntent,
       endedAt: this.nowIso(),
     });
-    this.store.updateActivity(activityId, {
-      lifecycle: revokedMidStop ? "blocked_trust" : "stopped",
+
+    const resolvedReason: ActivityTerminalReason = revokedMidStop
+      ? "trust_revoked"
+      : (explicitReason ??
+        (finalStopIntent === "evict"
+          ? "reclaimed"
+          : finalStopIntent === "shutdown"
+            ? "host_shutdown"
+            : "killed"));
+
+    this.finishActivity(activityId, resolvedReason, {
       processState: "exited",
-      operationState: "idle",
     });
   }
 }

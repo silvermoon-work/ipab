@@ -336,9 +336,51 @@ export interface ActivityRecord {
   readonly processState: ActivityProcessState;
   readonly linkState: ActivityLinkState;
   readonly operationState: ActivityOperationState;
+  readonly detachedSince: string | null;
   readonly lastInteractionAt: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export type ActivityEventKind = "message" | "context" | "terminal";
+
+export type ActivityTerminalReason =
+  | "killed"
+  | "suspended"
+  | "reclaimed"
+  | "exited"
+  | "trust_revoked"
+  | "host_restarted"
+  | "host_shutdown"
+  | "legacy_stopped";
+
+export interface ActivityEventRecord {
+  readonly activityId: string;
+  readonly seq: number;
+  readonly kind: ActivityEventKind;
+  readonly at: string;
+  readonly payload: unknown;
+  readonly reason: ActivityTerminalReason | null;
+  readonly submissionId: string | null;
+}
+
+export interface ActivityWaitInput {
+  readonly activityId: string;
+  readonly afterSeq?: number;
+  readonly timeoutMs?: number;
+  readonly maxBytes?: number;
+  readonly snapshotTail?: number;
+}
+
+export interface ActivityWaitResult {
+  readonly activityId: string;
+  readonly events: readonly ActivityEventRecord[];
+  readonly nextSeq: number;
+  readonly snapshotTail: number;
+  readonly hasMore: boolean;
+  readonly timedOut: boolean;
+  readonly terminated: boolean;
+  readonly reason: ActivityTerminalReason | null;
 }
 
 export interface AttachmentRecord {
@@ -432,7 +474,7 @@ export interface ServiceView {
 }
 
 export type InstanceKeyMode = "singleton" | "target" | "independent";
-export type OpenDisposition = "created" | "reused" | "resumed";
+export type OpenDisposition = "created" | "reused";
 
 export interface OpenActivityInput {
   readonly appCid: string;
@@ -451,7 +493,8 @@ export interface OpenActivityInput {
 export interface OpenActivityResult {
   readonly activityId: string;
   readonly sessionId: string | null;
-  readonly attachmentId: string;
+  readonly attachmentId: string | null;
+  readonly webUrl?: string;
   readonly disposition: OpenDisposition;
   readonly activity: ActivityRecord;
 }

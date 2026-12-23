@@ -129,9 +129,48 @@ export interface ActivityRecord {
   readonly processState: ActivityProcessState;
   readonly linkState: ActivityLinkState;
   readonly operationState: ActivityOperationState;
+  readonly detachedSince: string | null;
   readonly lastInteractionAt: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export type ActivityEventKind = "message" | "context" | "terminal";
+
+export type ActivityTerminalReason =
+  | "killed"
+  | "suspended"
+  | "reclaimed"
+  | "exited"
+  | "trust_revoked"
+  | "host_restarted"
+  | "host_shutdown"
+  | "legacy_stopped";
+
+export interface ActivityEventRecord {
+  readonly activityId: string;
+  readonly seq: number;
+  readonly kind: ActivityEventKind;
+  readonly at: string;
+  readonly payload: unknown;
+  readonly reason: ActivityTerminalReason | null;
+  readonly submissionId: string | null;
+}
+
+export interface AppendActivityEventResult {
+  readonly event: ActivityEventRecord;
+  readonly idempotentReplay: boolean;
+}
+
+export interface AppendTerminalActivityEventResult {
+  readonly event: ActivityEventRecord;
+  readonly inserted: boolean;
+}
+
+export interface ActivityEventPageResult {
+  readonly events: readonly ActivityEventRecord[];
+  readonly nextSeq: number;
+  readonly hasMore: boolean;
 }
 
 export interface AttachmentRecord {
@@ -273,10 +312,30 @@ CREATE TABLE IF NOT EXISTS activity (
     CHECK (link_state IN ('detached', 'attached', 'degraded')),
   operation_state TEXT NOT NULL
     CHECK (operation_state IN ('idle', 'busy', 'failed')),
+  detached_since TEXT,
   last_interaction_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS activity_event (
+  activity_id TEXT NOT NULL REFERENCES activity(activity_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  kind TEXT NOT NULL CHECK (kind IN ('message', 'context', 'terminal')),
+  at TEXT NOT NULL,
+  payload_json TEXT,
+  reason TEXT,
+  submission_id TEXT,
+  PRIMARY KEY (activity_id, seq)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_event_one_terminal
+  ON activity_event (activity_id)
+  WHERE kind = 'terminal';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_event_submission
+  ON activity_event (activity_id, submission_id)
+  WHERE submission_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS attachment (
   attachment_id TEXT PRIMARY KEY,
@@ -459,9 +518,31 @@ function mapActivity(row: SqlRow): ActivityRecord {
     processState: str(row.process_state) as ActivityProcessState,
     linkState: str(row.link_state) as ActivityLinkState,
     operationState: str(row.operation_state) as ActivityOperationState,
+    detachedSince: optStr(row.detached_since),
     lastInteractionAt: str(row.last_interaction_at),
     createdAt: str(row.created_at),
     updatedAt: str(row.updated_at),
+  };
+}
+
+function mapActivityEvent(row: SqlRow): ActivityEventRecord {
+  const rawPayload = optStr(row.payload_json);
+  let payload: unknown = null;
+  if (rawPayload !== null) {
+    try {
+      payload = JSON.parse(rawPayload) as unknown;
+    } catch {
+      payload = rawPayload;
+    }
+  }
+  return {
+    activityId: str(row.activity_id),
+    seq: num(row.seq),
+    kind: str(row.kind) as ActivityEventKind,
+    at: str(row.at),
+    payload,
+    reason: optStr(row.reason) as ActivityTerminalReason | null,
+    submissionId: optStr(row.submission_id),
   };
 }
 
@@ -556,6 +637,8 @@ export class L1Store {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA_SQL);
     this.ensureWorkspaceKernelPidColumn();
+    this.ensureActivityDetachedSinceColumn();
+    this.sealLegacyStoppedActivities();
   }
 
   private ensureWorkspaceKernelPidColumn(): void {
@@ -565,6 +648,48 @@ export class L1Store {
     if (!columns.some((col) => str(col.name) === "kernel_pid")) {
       this.db.exec("ALTER TABLE workspace ADD COLUMN kernel_pid INTEGER;");
     }
+  }
+
+  private ensureActivityDetachedSinceColumn(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(activity);")
+      .all() as SqlRow[];
+    if (!columns.some((col) => str(col.name) === "detached_since")) {
+      this.db.exec("ALTER TABLE activity ADD COLUMN detached_since TEXT;");
+    }
+  }
+
+  private sealLegacyStoppedActivities(): void {
+    this.transaction(() => {
+      const legacyStopped = this.db
+        .prepare(
+          `SELECT a.activity_id, a.updated_at
+           FROM activity a
+           WHERE a.lifecycle IN ('stopped', 'blocked_trust')
+             AND NOT EXISTS (
+               SELECT 1 FROM activity_event e
+               WHERE e.activity_id = a.activity_id AND e.kind = 'terminal'
+             )`,
+        )
+        .all() as SqlRow[];
+      for (const row of legacyStopped) {
+        const activityId = str(row.activity_id);
+        const at = str(row.updated_at) || this.now();
+        const tail = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(seq), 0) AS tail_seq FROM activity_event WHERE activity_id = ?",
+          )
+          .get(activityId) as SqlRow | undefined;
+        const nextSeq = num(tail?.tail_seq ?? 0) + 1;
+        this.db
+          .prepare(
+            `INSERT INTO activity_event
+             (activity_id, seq, kind, at, payload_json, reason, submission_id)
+             VALUES (?, ?, 'terminal', ?, NULL, 'legacy_stopped', NULL)`,
+          )
+          .run(activityId, nextSeq, at);
+      }
+    });
   }
 
   close(): void {
@@ -1023,14 +1148,15 @@ export class L1Store {
     processState?: ActivityProcessState;
     linkState?: ActivityLinkState;
     operationState?: ActivityOperationState;
+    detachedSince?: string | null;
   }): ActivityRecord {
     const activityId = input.activityId ?? randomUUID();
     const ts = this.now();
     this.db
       .prepare(
         `INSERT INTO activity
-         (activity_id, app_cid, target_id, lifecycle, process_state, link_state, operation_state, last_interaction_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (activity_id, app_cid, target_id, lifecycle, process_state, link_state, operation_state, detached_since, last_interaction_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         activityId,
@@ -1040,6 +1166,7 @@ export class L1Store {
         input.processState ?? "absent",
         input.linkState ?? "detached",
         input.operationState ?? "idle",
+        input.detachedSince ?? null,
         ts,
         ts,
         ts,
@@ -1070,6 +1197,7 @@ export class L1Store {
       processState?: ActivityProcessState;
       linkState?: ActivityLinkState;
       operationState?: ActivityOperationState;
+      detachedSince?: string | null;
       lastInteractionAt?: string;
     },
   ): ActivityRecord {
@@ -1089,6 +1217,7 @@ export class L1Store {
                process_state = ?,
                link_state = ?,
                operation_state = ?,
+               detached_since = ?,
                last_interaction_at = ?,
                updated_at = ?
            WHERE activity_id = ?`,
@@ -1098,6 +1227,9 @@ export class L1Store {
           patch.processState ?? existing.processState,
           patch.linkState ?? existing.linkState,
           patch.operationState ?? existing.operationState,
+          patch.detachedSince !== undefined
+            ? patch.detachedSince
+            : existing.detachedSince,
           patch.lastInteractionAt ?? existing.lastInteractionAt,
           ts,
           activityId,
@@ -1637,5 +1769,250 @@ export class L1Store {
         idempotentReplay: false,
       };
     });
+  }
+
+  // ── 8. Activity Events ─────────────────────────────────────────────────────
+
+  deleteActivityAttachments(activityId: string): number {
+    const res = this.db
+      .prepare("DELETE FROM attachment WHERE activity_id = ?")
+      .run(activityId);
+    return Number(res.changes);
+  }
+
+  appendActivityEvent(input: {
+    activityId: string;
+    kind: "message" | "context";
+    payload: unknown;
+    submissionId?: string | null;
+    at?: string;
+  }): AppendActivityEventResult {
+    return this.transaction(() => {
+      const activity = this.getActivity(input.activityId);
+      if (!activity) {
+        throw new L1StoreError(
+          "NOT_FOUND",
+          `Activity "${input.activityId}" not found.`,
+        );
+      }
+
+      const submissionId =
+        typeof input.submissionId === "string" && input.submissionId.length > 0
+          ? input.submissionId
+          : null;
+
+      if (submissionId !== null) {
+        const existing = this.db
+          .prepare(
+            `SELECT * FROM activity_event
+             WHERE activity_id = ? AND submission_id = ?`,
+          )
+          .get(input.activityId, submissionId) as SqlRow | undefined;
+        if (existing) {
+          return {
+            event: mapActivityEvent(existing),
+            idempotentReplay: true,
+          };
+        }
+      }
+
+      const terminal = this.db
+        .prepare(
+          `SELECT seq FROM activity_event
+           WHERE activity_id = ? AND kind = 'terminal'
+           LIMIT 1`,
+        )
+        .get(input.activityId) as SqlRow | undefined;
+      if (terminal) {
+        throw new L1StoreError(
+          "INVALID_STATE",
+          `Activity "${input.activityId}" has already terminated and its event stream is sealed.`,
+        );
+      }
+
+      const tail = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(seq), 0) AS tail_seq FROM activity_event WHERE activity_id = ?",
+        )
+        .get(input.activityId) as SqlRow | undefined;
+      const nextSeq = num(tail?.tail_seq ?? 0) + 1;
+      const at = input.at ?? this.now();
+      const payloadJson = JSON.stringify(input.payload);
+
+      this.db
+        .prepare(
+          `INSERT INTO activity_event
+           (activity_id, seq, kind, at, payload_json, reason, submission_id)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+        )
+        .run(
+          input.activityId,
+          nextSeq,
+          input.kind,
+          at,
+          payloadJson,
+          submissionId,
+        );
+
+      const inserted = this.db
+        .prepare(
+          "SELECT * FROM activity_event WHERE activity_id = ? AND seq = ?",
+        )
+        .get(input.activityId, nextSeq) as SqlRow;
+      return {
+        event: mapActivityEvent(inserted),
+        idempotentReplay: false,
+      };
+    });
+  }
+
+  appendTerminalActivityEvent(input: {
+    activityId: string;
+    reason: ActivityTerminalReason;
+    at?: string;
+  }): AppendTerminalActivityEventResult {
+    return this.transaction(() => {
+      const activity = this.getActivity(input.activityId);
+      if (!activity) {
+        throw new L1StoreError(
+          "NOT_FOUND",
+          `Activity "${input.activityId}" not found.`,
+        );
+      }
+
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM activity_event
+           WHERE activity_id = ? AND kind = 'terminal'
+           LIMIT 1`,
+        )
+        .get(input.activityId) as SqlRow | undefined;
+      if (existing) {
+        return {
+          event: mapActivityEvent(existing),
+          inserted: false,
+        };
+      }
+
+      const tail = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(seq), 0) AS tail_seq FROM activity_event WHERE activity_id = ?",
+        )
+        .get(input.activityId) as SqlRow | undefined;
+      const nextSeq = num(tail?.tail_seq ?? 0) + 1;
+      const at = input.at ?? this.now();
+
+      this.db
+        .prepare(
+          `INSERT INTO activity_event
+           (activity_id, seq, kind, at, payload_json, reason, submission_id)
+           VALUES (?, ?, 'terminal', ?, NULL, ?, NULL)`,
+        )
+        .run(input.activityId, nextSeq, at, input.reason);
+
+      const inserted = this.db
+        .prepare(
+          "SELECT * FROM activity_event WHERE activity_id = ? AND seq = ?",
+        )
+        .get(input.activityId, nextSeq) as SqlRow;
+      return {
+        event: mapActivityEvent(inserted),
+        inserted: true,
+      };
+    });
+  }
+
+  getActivityEventTailSeq(activityId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(seq), 0) AS tail_seq FROM activity_event WHERE activity_id = ?",
+      )
+      .get(activityId) as SqlRow | undefined;
+    return num(row?.tail_seq ?? 0);
+  }
+
+  getActivityTerminalEvent(activityId: string): ActivityEventRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM activity_event
+         WHERE activity_id = ? AND kind = 'terminal'
+         LIMIT 1`,
+      )
+      .get(activityId) as SqlRow | undefined;
+    return row ? mapActivityEvent(row) : null;
+  }
+
+  listActivityEventsRange(
+    activityId: string,
+    afterSeq: number,
+    upToSeq?: number,
+  ): ActivityEventRecord[] {
+    const rows = (
+      upToSeq !== undefined
+        ? this.db
+            .prepare(
+              `SELECT * FROM activity_event
+               WHERE activity_id = ? AND seq > ? AND seq <= ?
+               ORDER BY seq ASC`,
+            )
+            .all(activityId, afterSeq, upToSeq)
+        : this.db
+            .prepare(
+              `SELECT * FROM activity_event
+               WHERE activity_id = ? AND seq > ?
+               ORDER BY seq ASC`,
+            )
+            .all(activityId, afterSeq)
+    ) as SqlRow[];
+    return rows.map(mapActivityEvent);
+  }
+
+  listActivityEventsPage(
+    activityId: string,
+    afterSeq: number,
+    upToSeq: number,
+    maxBytes: number,
+  ): ActivityEventPageResult {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM activity_event
+         WHERE activity_id = ? AND seq > ? AND seq <= ?
+         ORDER BY seq ASC`,
+      )
+      .all(activityId, afterSeq, upToSeq) as SqlRow[];
+
+    const events: ActivityEventRecord[] = [];
+    let usedBytes = 0;
+    let nextSeq = afterSeq;
+    let hasMore = false;
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const ev = mapActivityEvent(rows[i]!);
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+      if (events.length > 0 && usedBytes + evBytes > maxBytes) {
+        hasMore = true;
+        break;
+      }
+      events.push(ev);
+      usedBytes += evBytes;
+      nextSeq = ev.seq;
+    }
+
+    return { events, nextSeq, hasMore };
+  }
+
+  listActivitiesWithoutTerminalEvent(): ActivityRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT a.*
+         FROM activity a
+         WHERE NOT EXISTS (
+           SELECT 1 FROM activity_event e
+           WHERE e.activity_id = a.activity_id AND e.kind = 'terminal'
+         )
+         ORDER BY a.created_at ASC, a.activity_id ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map(mapActivity);
   }
 }

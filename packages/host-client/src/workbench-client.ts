@@ -5,6 +5,8 @@ import { HostError, RemoteError, syntax } from "./host-error.js";
 import { isHostFailureError } from "./host-failure.js";
 import type {
   ActivityView,
+  ActivityWaitInput,
+  ActivityWaitResult,
   AttachmentRecord,
   Authority,
   Availability,
@@ -174,6 +176,10 @@ export interface WorkbenchClient {
     input: { activityId: string; offset?: string | null; limit?: number },
     opts?: L1IpcCallOptions,
   ): Promise<LogWindow>;
+  activityWait(
+    input: ActivityWaitInput,
+    opts?: L1IpcCallOptions,
+  ): Promise<ActivityWaitResult>;
 
   // ── Handoff Notes ──
   noteGet(
@@ -277,6 +283,7 @@ export function createL1WorkbenchClient(ipc: L1IpcClient): WorkbenchClient {
     activityRequest: (input, opts) => ipc.activityRequest(input, opts),
     activityNotify: (input, opts) => ipc.activityNotify(input, opts),
     activityLogs: (input, opts) => ipc.activityLogs(input, opts),
+    activityWait: (input, opts) => ipc.activityWait(input, opts),
     noteGet: (id, opts) => ipc.noteGet(id, opts),
     noteSet: (input, opts) => ipc.noteSet(input, opts),
     noteHistory: (id, opts) => ipc.noteHistory(id, opts),

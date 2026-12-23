@@ -1,4 +1,5 @@
 import type {
+  ActivityWaitInput,
   Change,
   ContentCommitRequest,
   ContentInspectRequest,
@@ -342,6 +343,38 @@ export function parseActivitiesLogsBody(body: Record<string, unknown>): {
     activityId: reqStr(body, "activityId"),
     offset: typeof body.offset === "string" ? body.offset : null,
     ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
+  };
+}
+
+function parseOptionalIntField(
+  body: Record<string, unknown>,
+  field: string,
+): number | undefined {
+  const val = body[field];
+  if (val === undefined || val === null) return undefined;
+  if (typeof val !== "number" || !Number.isSafeInteger(val)) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      `Field "${field}" must be a safe integer.`,
+      400,
+    );
+  }
+  return val;
+}
+
+export function parseActivitiesWaitBody(
+  body: Record<string, unknown>,
+): ActivityWaitInput {
+  const afterSeq = parseOptionalIntField(body, "afterSeq");
+  const timeoutMs = parseOptionalIntField(body, "timeoutMs");
+  const maxBytes = parseOptionalIntField(body, "maxBytes");
+  const snapshotTail = parseOptionalIntField(body, "snapshotTail");
+  return {
+    activityId: reqStr(body, "activityId"),
+    ...(afterSeq !== undefined ? { afterSeq } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    ...(snapshotTail !== undefined ? { snapshotTail } : {}),
   };
 }
 

@@ -313,8 +313,9 @@ describe(
           participantId: "p-idle",
           leaseTtlMs: 1,
         });
-        // Age lastInteractionAt past the 30m idle threshold so maintenance timer evicts it.
+        // Age detachedSince past the idle threshold so maintenance timer evicts it.
         store.updateActivity(openedIdle.activityId, {
+          detachedSince: "2020-01-01T00:00:00.000Z",
           lastInteractionAt: "2020-01-01T00:00:00.000Z",
         });
 

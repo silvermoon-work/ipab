@@ -12,6 +12,7 @@ import {
   type GatewayLifecycleOptions,
 } from "./gateway-controller.js";
 import { GatewayMembershipSource } from "./gateway-membership.js";
+import { L1ActivityEventLog } from "./l1-activity-event-log.js";
 import {
   L1ActivityManager,
   type L1ActivityManagerOptions,
@@ -35,6 +36,7 @@ import {
   type L1TrustMonitorOptions,
 } from "./l1-trust-monitor.js";
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
+import { L1WebHost, type L1WebHostOptions } from "./l1-web-host.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
 export const DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS = 2_000;
@@ -63,6 +65,17 @@ export interface L1HostOptions {
   >;
   readonly trustMonitorOptions?: Partial<
     Pick<L1TrustMonitorOptions, "fullSweepIntervalMs" | "reconnectDelayMs">
+  >;
+  readonly webHostOptions?: Partial<
+    Pick<
+      L1WebHostOptions,
+      | "reconnectGraceMs"
+      | "heartbeatIntervalMs"
+      | "rpcTimeoutMs"
+      | "maxConcurrentRpcPerTab"
+      | "maxRequestBodyBytes"
+      | "bindHost"
+    >
   >;
 }
 
@@ -129,6 +142,8 @@ export class L1Host {
   private trustMonitor: L1TrustMonitor | null = null;
   private serviceManager: L1ServiceManager | null = null;
   private activityManager: L1ActivityManager | null = null;
+  private eventLog: L1ActivityEventLog | null = null;
+  private webHost: L1WebHost | null = null;
   private handoffNote: L1HandoffNoteService | null = null;
   private membershipSource: GatewayMembershipSource | null = null;
   private gatewayLifecycle: GatewayLifecycle | null = null;
@@ -179,6 +194,10 @@ export class L1Host {
       throw new Error("L1Host has not been started.");
     }
     return this.hostApi;
+  }
+
+  getWebHost(): L1WebHost | null {
+    return this.webHost;
   }
 
   waitForGatewayInit(): Promise<void> {
@@ -292,14 +311,38 @@ export class L1Host {
       });
       this.serviceManager = serviceManager;
 
+      const eventLog = new L1ActivityEventLog({ store });
+      this.eventLog = eventLog;
+
+      let webHostRef: L1WebHost | null = null;
+
       const activityManager = new L1ActivityManager({
         ...this.options.activityOptions,
         store,
         client,
         workspaceHash: endpointInfo.stateHash,
         deviceId: info.deviceId,
+        onActivityEvent: (ev) => {
+          eventLog.notifyEvent(ev);
+          if (ev.kind === "terminal" && ev.reason) {
+            webHostRef?.onActivityTerminated(ev.activityId, ev.reason);
+          }
+        },
       });
       this.activityManager = activityManager;
+
+      const webHost = new L1WebHost({
+        ...this.options.webHostOptions,
+        store,
+        activityManager,
+        eventLog,
+      });
+      webHostRef = webHost;
+      this.webHost = webHost;
+
+      // Seal orphaned interactive activities from any previous Host boot BEFORE
+      // L1Reconciler starts so they are sealed as `host_restarted` rather than `exited`.
+      await activityManager.reconcileBoot(signal ? { signal } : {});
 
       const reconciler = new L1Reconciler({
         store,
@@ -334,6 +377,9 @@ export class L1Host {
         onTrustChanged: () => {
           membershipSource.invalidate();
           void gatewayLifecycleRef?.refreshMembership();
+        },
+        onActivityTrustRevoked: (activityId) => {
+          activityManager.finishActivity(activityId, "trust_revoked");
         },
       });
       this.trustMonitor = trustMonitor;
@@ -390,6 +436,8 @@ export class L1Host {
         getDeviceId: () => this.kernelInfo!.deviceId,
         serviceManager,
         activityManager,
+        eventLog,
+        webHost,
         handoffNote,
         onTrustMutationStart: () => {
           gatewayLifecycleRef?.beginTrustMutationBarrier();
@@ -683,6 +731,25 @@ export class L1Host {
           // Ignore individual teardown errors so every subsystem still cleans up.
         }
       };
+      if (this.activityManager) {
+        const target = this.activityManager;
+        this.activityManager = null;
+        await safeRun(() => target.shutdownAll());
+        // Yield briefly so woken long-poll waiters can flush their terminal response
+        // before Gateway and IPC servers drain active connections.
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      }
+      if (this.eventLog) {
+        this.eventLog.dispose();
+        this.eventLog = null;
+      }
+      if (this.webHost) {
+        const target = this.webHost;
+        this.webHost = null;
+        await safeRun(() => target.stop());
+      }
       if (this.gatewayLifecycle) {
         const target = this.gatewayLifecycle;
         this.gatewayLifecycle = null;
@@ -713,11 +780,6 @@ export class L1Host {
       if (this.serviceManager) {
         const target = this.serviceManager;
         this.serviceManager = null;
-        await safeRun(() => target.shutdownAll());
-      }
-      if (this.activityManager) {
-        const target = this.activityManager;
-        this.activityManager = null;
         await safeRun(() => target.shutdownAll());
       }
       if (this.trustMonitor) {

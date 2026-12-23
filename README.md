@@ -121,7 +121,7 @@ Gateway 工作台，永不静默回退本地）；完整命令帮助可通过
 | **L1 宿主与常驻服务**    | `ipab host` / `service` / `trust`        | L1 宿主运行/状态/停机/OS 托管描述（`service-spec`）、仿 `systemd` 常驻服务编排、L0 Trust 查询与评估                                        |
 | **L1 会话与 MCP 控制壳** | `ipab open` / `exec` / `session` / `mcp` | 无 UI 活动会话治理（实例锁/租约/挂起/强杀/日志）、版本 CAS `session note`、stdio MCP 控制桥                                                |
 | **可选 mTLS Gateway**    | `ipab gateway` / `remote`                | 只读本地 Gateway 状态（`gateway status`）、P-256 身份管理（`gateway identity`）、远端别名管理与连通性测试（`remote add/list/remove/test`） |
-| **本机配置与诊断**       | `ipab config` / `doctor`                 | 宿主配置读写与 `ipab-kernel` / 状态目录健康诊断                                                                                            |
+| **本机配置与诊断**       | `ipab config` / `doctor`                 | 宿主配置读写与 `ipab-kernel` / 状态目录 / Trust 与本机 enroll 就绪诊断（`--fix` 仅补齐状态目录，不隐式 `trust init`）                      |
 
 ---
 

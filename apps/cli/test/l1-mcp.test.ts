@@ -113,7 +113,7 @@ describe(
   "l1-mcp control shell tools and stdio runner",
   { tags: ["mock"] },
   () => {
-    it("unconditionally registers all 18 tools on a single WorkbenchClient and executes every tool", async () => {
+    it("unconditionally registers all 21 static tools on a single WorkbenchClient and executes every tool", async () => {
       const mockL1 = createMockWorkbenchClient();
 
       const server = createL1McpServer({
@@ -130,7 +130,10 @@ describe(
       try {
         const { tools } = await mcpClient.listTools();
         expect(tools.map((t) => t.name).sort()).toEqual([
+          "app_list",
+          "fs_get",
           "fs_ls",
+          "fs_set",
           "fs_stat",
           "host_status",
           "service_authorize",
@@ -481,7 +484,7 @@ describe(
         });
         await mcpClient2.connect(clientT2);
         const { tools } = await mcpClient2.listTools();
-        expect(tools).toHaveLength(18);
+        expect(tools).toHaveLength(21);
         await mcpClient2.close();
         await runPromise2;
         expect(prevCloseSpy).toHaveBeenCalled();

@@ -318,7 +318,43 @@ describe(
         expect(reqRes.data).toBe("cGluZw");
         expect(mgr.inspect(a3.activityId).activity.operationState).toBe("idle");
 
-        await mgr.notify(a3.activityId, { data: "bm90aWZ5" });
+        // expectedSessionId generation guard: matching succeeds, mismatched rejects 409 SESSION_NOT_RUNNING
+        expect(a3.sessionId).toBeTruthy();
+        const a3SessionId = a3.sessionId!;
+        const reqMatched = await mgr.request(
+          a3.activityId,
+          { data: "cGluZw" },
+          undefined,
+          { expectedSessionId: a3SessionId },
+        );
+        expect(reqMatched.data).toBe("cGluZw");
+        await expect(
+          mgr.request(a3.activityId, { data: "cGluZw" }, undefined, {
+            expectedSessionId: "sess-old",
+          }),
+        ).rejects.toMatchObject({
+          code: "SESSION_NOT_RUNNING",
+        });
+
+        await mgr.notify(
+          a3.activityId,
+          { data: "bm90aWZ5" },
+          {
+            expectedSessionId: a3SessionId,
+          },
+        );
+        expect(mock.notified).toHaveLength(1);
+        await expect(
+          mgr.notify(
+            a3.activityId,
+            { data: "bm90aWZ5" },
+            {
+              expectedSessionId: "sess-old",
+            },
+          ),
+        ).rejects.toMatchObject({
+          code: "SESSION_NOT_RUNNING",
+        });
         expect(mock.notified).toHaveLength(1);
 
         const logs = await mgr.readLogs(a3.activityId);

@@ -80,6 +80,10 @@ export interface EventFilter {
   readonly rawQuery?: string;
 }
 
+export interface L1HostCapabilities {
+  readonly activityExpectedSessionId?: boolean;
+}
+
 export interface L1HostStatusResponse {
   readonly stateDir: string;
   readonly stateHash: string;
@@ -91,6 +95,7 @@ export interface L1HostStatusResponse {
   readonly trustUnavailable: boolean;
   readonly shutdownFence: boolean;
   readonly gateway: GatewayStatus;
+  readonly capabilities?: L1HostCapabilities;
 }
 
 export class HostApiError extends Error {
@@ -172,11 +177,16 @@ export interface ActivityOps {
       activityId: string;
       payload: Payload;
       timeoutMilliseconds?: number;
+      expectedSessionId?: string;
     },
     ctx: HostCallContext,
   ): Promise<Payload>;
   notify(
-    input: { activityId: string; payload: Payload },
+    input: {
+      activityId: string;
+      payload: Payload;
+      expectedSessionId?: string;
+    },
     ctx: HostCallContext,
   ): Promise<Record<string, never>>;
   logs(

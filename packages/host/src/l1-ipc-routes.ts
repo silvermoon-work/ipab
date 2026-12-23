@@ -4,13 +4,17 @@ import type {
   ContentInspectRequest,
   ContentListRequest,
   ContentProbeRequest,
-  Payload,
   Target,
   TrustApplyRequest,
   TrustInstallRequest,
   TrustListRequest,
 } from "@ipab/kernel-client";
-import type { HostApi, HostCallContext } from "@ipab/host-client";
+import {
+  parseActivitiesNotifyBody,
+  parseActivitiesRequestBody,
+  type HostApi,
+  type HostCallContext,
+} from "@ipab/host-client";
 import type { OpenActivityInput } from "./l1-activity-manager.js";
 import {
   assertMediaType,
@@ -423,27 +427,12 @@ const ROUTE_TABLE: Readonly<
   },
   "/v1/activities/request": {
     POST: jsonPostRoute(false, (body, hostApi, ctx) =>
-      hostApi.activities.request(
-        {
-          activityId: reqStr(body, "activityId"),
-          payload: body.payload as Payload,
-          ...(typeof body.timeoutMilliseconds === "number"
-            ? { timeoutMilliseconds: body.timeoutMilliseconds }
-            : {}),
-        },
-        ctx,
-      ),
+      hostApi.activities.request(parseActivitiesRequestBody(body), ctx),
     ),
   },
   "/v1/activities/notify": {
     POST: jsonPostRoute(false, (body, hostApi, ctx) =>
-      hostApi.activities.notify(
-        {
-          activityId: reqStr(body, "activityId"),
-          payload: body.payload as Payload,
-        },
-        ctx,
-      ),
+      hostApi.activities.notify(parseActivitiesNotifyBody(body), ctx),
     ),
   },
   "/v1/activities/logs": {

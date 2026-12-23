@@ -229,19 +229,46 @@ describe("l1-route-input parsers", () => {
         activityId: "act-1",
         payload: { kind: "json", value: 1 },
         timeoutMilliseconds: 500,
+        expectedSessionId: "sess-1",
       }),
     ).toEqual({
       activityId: "act-1",
       payload: { kind: "json", value: 1 },
       timeoutMilliseconds: 500,
+      expectedSessionId: "sess-1",
     });
     expect(
       parseActivitiesRequestBody({ activityId: "act-1", payload: null }),
     ).toEqual({ activityId: "act-1", payload: null });
+    expect(() =>
+      parseActivitiesRequestBody({
+        activityId: "act-1",
+        payload: null,
+        expectedSessionId: 123,
+      }),
+    ).toThrow();
 
     expect(
       parseActivitiesNotifyBody({ activityId: "act-1", payload: null }),
     ).toEqual({ activityId: "act-1", payload: null });
+    expect(
+      parseActivitiesNotifyBody({
+        activityId: "act-1",
+        payload: { data: "e30" },
+        expectedSessionId: "sess-2",
+      }),
+    ).toEqual({
+      activityId: "act-1",
+      payload: { data: "e30" },
+      expectedSessionId: "sess-2",
+    });
+    expect(() =>
+      parseActivitiesNotifyBody({
+        activityId: "act-1",
+        payload: null,
+        expectedSessionId: "",
+      }),
+    ).toThrow();
 
     expect(
       parseActivitiesLogsBody({ activityId: "act-1", offset: "10", limit: 50 }),

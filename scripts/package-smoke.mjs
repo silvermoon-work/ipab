@@ -663,7 +663,6 @@ for (const name of names) {
           stateDir: gwStateDir,
           trustRoot: rootJwkPath,
           initTrust: true,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           env: gwEnv,
         });
@@ -834,7 +833,6 @@ for (const name of names) {
         const liveHost = new L1Host({
           stateDir: gwStateDir,
           trustRoot: rootJwkPath,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           env: gwEnv,
         });

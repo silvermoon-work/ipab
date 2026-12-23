@@ -174,6 +174,78 @@ ipab session note history <ACTIVITY_ID> --json
 
 ## L0 Trust 权威（`trust`）
 
+### 本地开发单机自助快速上手（双终端）
+
+适用于**本地开发单机工作台**（非生产/多机离线冷根场景）；冷根与热签私钥均保
+存在 `<stateDir>/local-trust`，仅限本机操作，不支持 `--remote`。建议使用独立
+的 `--state-dir` 隔离测试环境：
+
+**终端 1：初始化本地密钥并前台启动带 Trust 的 Host**
+
+```sh
+# 1. 离线生成 Ed25519 冷根/热签密钥对与只读 root.jwk.json
+ipab --state-dir ./tmp-trust-state trust init --json
+
+# 2. 按 init 返回的 nextCommand 在前台启动启用了 L0 Trust 的 Host
+ipab --state-dir ./tmp-trust-state host run --trust-root ./tmp-trust-state/local-trust/root.jwk.json --init-trust
+```
+
+**终端 2（使用同一
+`--state-dir`）：注册设备、导入应用、批准、运行、撤销与再批准**
+
+```sh
+# 3. 安装单设备 roster（重复执行幂等返回 changed: false）
+ipab --state-dir ./tmp-trust-state trust enroll --json
+
+# 4. 导入 App CAR（记录返回的最终 CAR CID）并可选绑定名称
+ipab --state-dir ./tmp-trust-state bundle import ./my-app.car --json
+ipab --state-dir ./tmp-trust-state app set my-app <APP_CID>
+
+# 5. 按最终 CAR CID 或已注册名称批准，并验证裁决与运行
+ipab --state-dir ./tmp-trust-state trust approve <APP_CID_OR_NAME> --json
+ipab --state-dir ./tmp-trust-state trust evaluate <APP_CID> --json
+ipab --state-dir ./tmp-trust-state exec <APP_CID_OR_NAME> --json
+
+# 6. 撤销信任（通过 trust.changed 实时中断运行中的活动），再次查裁决并重新批准
+ipab --state-dir ./tmp-trust-state trust revoke <APP_CID_OR_NAME> --json
+ipab --state-dir ./tmp-trust-state trust evaluate <APP_CID> --json
+ipab --state-dir ./tmp-trust-state trust approve <APP_CID> --json
+```
+
+- **命令守卫与幂等性**：
+  - `--init-trust` 必须与 `--trust-root <PATH>` 搭配使用；缺少 `--trust-root`
+    时 `host run` / `host service-spec` 会直接返回 `INVALID_ARGUMENT`（退出码
+    2）。
+  - `trust enroll` / `trust approve` / `trust revoke` 仅连接已运行的本地 Host
+    （不会隐式拉起宿主）；宿主未运行时保留 `HOST_NOT_RUNNING`，并在人类与
+    `--json` 输出中提示同一 `--state-dir` 的 `--trust-root ... --init-trust`
+    启动命令。
+  - `trust approve` / `trust revoke` 在提交决策前持久化高水位 `counter`（失败留
+    空洞不复用），提交后自动调用 `trustEvaluate` 复核 `trusted`。
+- **本地开发限制与权限要求**：
+  - 本模式将冷根私钥（`root.private.jwk.json`）与热签私钥（`hot.private.jwk.json`）
+    同存于当前用户独占目录 `<stateDir>/local-trust`，仅适合本机单人开发调试；
+    多机轮换或离线冷根签名请使用下方底层协议命令。
+  - POSIX 权限要求目录 `0700`、私钥与 `counters.json` 为 `0600`、`root.jwk.json`
+    为 `0400` 且无多余硬链接/符号链接；Windows 下要求受保护的当前用户独占 DACL。
+- **常见故障与恢复步骤**：
+  - `HOST_NOT_RUNNING` / `TRUST_UNAVAILABLE`：按错误提示中的 `nextCommand`，用同
+    一 `--state-dir` 与
+    `--trust-root <STATE_DIR>/local-trust/root.jwk.json --init-trust`
+    启动或重启 Host。
+  - `LOCAL_TRUST_ALREADY_EXISTS`：`<stateDir>/local-trust`
+    已存在，CLI 拒绝覆盖；
+    如需全新测试请换用新的 `--state-dir`，或确认无重要密钥后手动删除该目录。
+  - `LOCAL_TRUST_ROOT_MISMATCH` /
+    `LOCAL_TRUST_ROSTER_CONFLICT`：运行中 Host 的根
+    或 roster 与本地密钥库不一致；请核对是否混用了不同的 `--state-dir` 或
+    `--trust-root`，必要时停掉旧 Host 并以匹配目录重启。
+  - `LOCAL_TRUST_BUSY`：存在并发的 `trust approve` / `trust revoke` 持有
+    `decision.lock`；等待其完成后重试（若前序进程异常崩溃遗留锁文件，确认无活跃
+    CLI 进程后手动移除 `decision.lock`）。
+
+### 底层 Trust 协议命令（生产 / 多机 / 远端）
+
 ```sh
 ipab trust inspect --json
 ipab trust evaluate <APP_CID> --device-id <DEVICE_ID> --json

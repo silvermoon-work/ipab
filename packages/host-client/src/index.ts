@@ -9,4 +9,8 @@ export * from "./l1-http-client.js";
 export * from "./l1-ipc-client.js";
 export * from "./l1-ipc-wire.js";
 export * from "./l1-route-input.js";
+export {
+  buildWindowsPowerShellEnv,
+  resolveWindowsSystemExecutable,
+} from "./l1-windows-acl.js";
 export * from "./workbench-client.js";

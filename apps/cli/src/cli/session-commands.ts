@@ -1,10 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { HostError, syntax, type RestartPolicy } from "@ipab/host-client";
 import { appInspect, bindingResolve } from "../kernel-content.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
+import {
+  runTrustDecision,
+  runTrustEnroll,
+  runTrustInit,
+} from "./local-trust-commands.js";
+import { formatNextHostRunCommand } from "./local-trust-crypto.js";
+import {
+  localTrustDirPath,
+  ROOT_PUBLIC_FILENAME,
+} from "./local-trust-store.js";
 
 function parseRestartPolicy(raw: unknown): RestartPolicy | undefined {
   if (raw === undefined) return undefined;
@@ -53,6 +64,7 @@ export async function runSessionCommand(
     emit,
     withWorkbench,
     workbenchOptions,
+    localTrustStoreDeps,
     first,
     second,
   } = ctx;
@@ -671,6 +683,85 @@ export async function runSessionCommand(
   }
 
   // ── trust ──
+  if (cmd === "trust init") {
+    const stateDir = resolveLocalStateDir();
+    const res = await runTrustInit(stateDir, localTrustStoreDeps);
+    emit(
+      res,
+      [
+        `Initialized local development trust store:`,
+        `  Trust root: ${res.trustRoot}`,
+        `  Root key:   ${res.rootKeyId}`,
+        `  Hot key:    ${res.hotKeyId}`,
+        `  Next:       ${res.nextCommand}`,
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  const withLocalTrustWorkbench = async <T>(
+    stateDir: string,
+    fn: Parameters<typeof withWorkbench<T>>[1],
+  ): Promise<T> => {
+    try {
+      return await withWorkbench("existing", fn);
+    } catch (err) {
+      if (err instanceof HostError && err.code === "HOST_NOT_RUNNING") {
+        const absStateDir = path.resolve(stateDir);
+        const trustRoot = path.join(
+          localTrustDirPath(absStateDir),
+          ROOT_PUBLIC_FILENAME,
+        );
+        const nextCommand = formatNextHostRunCommand(
+          absStateDir,
+          trustRoot,
+          localTrustStoreDeps?.platform,
+        );
+        throw new HostError(
+          `L1 host is not running for state directory "${absStateDir}". Start it with trust enabled using the same --state-dir: ${nextCommand}`,
+          err.exitCode,
+          "HOST_NOT_RUNNING",
+          "state",
+          {
+            ...(err.details ?? {}),
+            targetKind: "local",
+            stateDir: absStateDir,
+            trustRoot,
+            nextCommand,
+          },
+        );
+      }
+      throw err;
+    }
+  };
+
+  if (cmd === "trust enroll") {
+    const stateDir = resolveLocalStateDir();
+    const res = await withLocalTrustWorkbench(stateDir, (client) =>
+      runTrustEnroll(stateDir, client, localTrustStoreDeps),
+    );
+    emit(
+      res,
+      res.changed
+        ? `Enrolled device ${res.deviceId} (generation=${res.generation}, epoch=${res.epoch})`
+        : `Device ${res.deviceId} is already enrolled (generation=${res.generation}, epoch=${res.epoch}, unchanged)`,
+    );
+    return 0;
+  }
+
+  if (cmd === "trust approve" || cmd === "trust revoke") {
+    const stateDir = resolveLocalStateDir();
+    const action = cmd === "trust approve" ? "approve" : "revoke";
+    const res = await withLocalTrustWorkbench(stateDir, (client) =>
+      runTrustDecision(action, first!, stateDir, client, localTrustStoreDeps),
+    );
+    emit(
+      res,
+      `${action === "approve" ? "Approved" : "Revoked"} ${res.appCid} (counter=${res.counter}, epoch=${res.epoch}, trusted=${String(res.trusted)})`,
+    );
+    return 0;
+  }
+
   if (cmd === "trust inspect") {
     const authority = await withWorkbench("ensure", (client) =>
       client.trustInspect(),

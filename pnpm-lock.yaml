@@ -546,6 +546,9 @@ importers:
 
   packages/host:
     dependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../bundle
       '@ipab/host-client':
         specifier: workspace:*
         version: link:../host-client

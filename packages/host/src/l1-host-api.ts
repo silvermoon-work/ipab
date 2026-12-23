@@ -28,6 +28,10 @@ import {
   type L1ActivityManager,
 } from "./l1-activity-manager.js";
 import {
+  reconcileRawLeafBundleInspection,
+  reconcileRawLeafBundleList,
+} from "./l1-bundle-inspect.js";
+import {
   HandoffNoteError,
   type L1HandoffNoteService,
 } from "./l1-handoff-note.js";
@@ -528,13 +532,23 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
           return { headCid: info.headCid, cursor: info.cursor };
         }),
       inspect: (req, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().content.inspect(req, { signal: ctx.signal }),
-        ),
+        guardWork(async () => {
+          const client = deps.getKernelClient();
+          const inspection = await client.content.inspect(req, {
+            signal: ctx.signal,
+          });
+          return reconcileRawLeafBundleInspection(
+            client,
+            inspection,
+            ctx.signal,
+          );
+        }),
       list: (req, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().content.list(req, { signal: ctx.signal }),
-        ),
+        guardWork(async () => {
+          const client = deps.getKernelClient();
+          const page = await client.content.list(req, { signal: ctx.signal });
+          return reconcileRawLeafBundleList(client, page, ctx.signal);
+        }),
       probe: (req, ctx) =>
         guardWork(() =>
           deps.getKernelClient().content.probe(req, { signal: ctx.signal }),

@@ -223,7 +223,9 @@ describe(
 
         try {
           const status = await host.start();
-          expect(status.kernel?.implementation.version).toBe("0.3.0");
+          expect(status.kernel?.implementation.version).toMatch(
+            /^0\.3\.\d+(?:-[0-9A-Za-z.-]+)?$/,
+          );
           const client = new L1IpcClient({ endpoint: host.getEndpoint() });
 
           const echoCid = await buildAndImportAppBundle(

@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { generateKeyPairSync } from "node:crypto";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,23 @@ const CLI_MAIN_JS = path.resolve(
 const SAMPLE_UNTRUSTED_APP_CID =
   "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
 
+async function createReadOnlyTrustRoot(dir: string): Promise<string> {
+  const { publicKey } = generateKeyPairSync("ed25519");
+  const jwk = publicKey.export({ format: "jwk" }) as {
+    kty: string;
+    crv: string;
+    x: string;
+  };
+  const filePath = path.join(dir, "root.jwk.json");
+  await writeFile(
+    filePath,
+    JSON.stringify({ kty: "OKP", crv: "Ed25519", x: jwk.x }),
+    "utf8",
+  );
+  await chmod(filePath, 0o400);
+  return filePath;
+}
+
 describe(
   "L1 host shell integration against real ipab-kernel binary",
   { tags: ["release-e2e"] },
@@ -29,9 +47,10 @@ describe(
       "boots L0 via watchdog, binds L1 store, reconciles snapshot+cursor, verifies untrusted block, and shuts down cleanly",
       { timeout: 60_000 },
       async () => {
-        const stateDir = await mkdtemp(
-          path.join(tmpdir(), "ipab-l1-host-e2e-"),
-        );
+        const workDir = await mkdtemp(path.join(tmpdir(), "ipab-l1-host-e2e-"));
+        const stateDir = path.join(workDir, "state");
+        await mkdir(stateDir, { recursive: true });
+        const trustRoot = await createReadOnlyTrustRoot(workDir);
         const store = new L1Store(getL1StorePath(stateDir));
         const lock = await acquireWorkbenchLock(stateDir, {
           verifyDirectory: false,
@@ -40,6 +59,7 @@ describe(
         let shutdownFencePersisted = false;
         const watchdog = new L1KernelWatchdog({
           stateDir,
+          trustRoot,
           initTrust: true,
           probeIntervalMs: 500,
           callbacks: {
@@ -145,7 +165,7 @@ describe(
           await watchdog.stop().catch(() => {});
           store.close();
           await lock.release().catch(() => {});
-          await rm(stateDir, {
+          await rm(workDir, {
             recursive: true,
             force: true,
             maxRetries: 8,
@@ -188,6 +208,8 @@ describe(
           }
         };
 
+        const trustRoot = await createReadOnlyTrustRoot(rootDir);
+
         const hostChild = spawn(
           process.execPath,
           [
@@ -197,6 +219,8 @@ describe(
             stateDir,
             "host",
             "run",
+            "--trust-root",
+            trustRoot,
             "--init-trust",
           ],
           { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
@@ -346,6 +370,8 @@ describe(
           }
         };
 
+        const trustRoot = await createReadOnlyTrustRoot(rootDir);
+
         const spawnForegroundHost = () => {
           const child = spawn(
             process.execPath,
@@ -356,6 +382,8 @@ describe(
               stateDir,
               "host",
               "run",
+              "--trust-root",
+              trustRoot,
               "--init-trust",
             ],
             { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },

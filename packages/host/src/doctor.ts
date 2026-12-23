@@ -6,6 +6,11 @@ import {
   isKernelResponsive,
   resolveKernelStateDir,
 } from "./kernel-host.js";
+import {
+  defaultVerifyWindowsDirectoryAcl,
+  ensureSecureDirectory,
+  L1EndpointError,
+} from "./l1-endpoint.js";
 
 function message(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -30,6 +35,91 @@ function posixDirOpenFlags(): number {
   const noFollowFlag =
     typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
   return constants.O_RDONLY | dirFlag | noFollowFlag;
+}
+
+const WINDOWS_ACL_POLICY_REASON_PATTERN =
+  /^(?:OWNER_MISSING|OWNER_MISMATCH:\S+|EMPTY_DACL|DENY_ACE:\S+|UNEXPECTED_ACE_TYPE:\S+|OTHER_PRINCIPAL_ACE:\S+|MISSING_OWNER_FULL_CONTROL)$/;
+
+const WINDOWS_ACL_OWNER_REASON_PATTERN =
+  /^(?:OWNER_MISSING|OWNER_MISMATCH:\S+)$/;
+
+function extractWindowsAclVerifierReason(
+  stateDir: string,
+  errorMessage: string,
+): string | null {
+  const prefix = `Windows directory ACL check failed for ${stateDir}: `;
+  if (!errorMessage.startsWith(prefix)) {
+    return null;
+  }
+  return errorMessage.slice(prefix.length).trim();
+}
+
+function formatPowerShellSingleQuoted(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function buildDirectWindowsAclCommand(
+  stateDir: string,
+  includeOwner: boolean,
+): string {
+  const ownerStep = includeOwner ? "$sec.SetOwner($sid); " : "";
+  const quotedPath = formatPowerShellSingleQuoted(stateDir);
+  return (
+    "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User; " +
+    "$sec = New-Object Security.AccessControl.DirectorySecurity; " +
+    ownerStep +
+    "$sec.SetAccessRuleProtection($true, $false); " +
+    "$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); " +
+    `[IO.Directory]::SetAccessControl(${quotedPath}, $sec)`
+  );
+}
+
+export function formatWindowsAclFailure(
+  stateDir: string,
+  err: L1EndpointError,
+): { readonly summary: string; readonly detail: string } {
+  const quotedStateDir = formatPowerShellSingleQuoted(stateDir);
+  const doctorVerifyCmd = `ipab --state-dir ${quotedStateDir} doctor`;
+  const doctorFixCmd = `${doctorVerifyCmd} --fix`;
+
+  if (err.code === "SYMLINK_REJECTED") {
+    return {
+      summary: `State directory must not be a symbolic link or reparse point: ${stateDir}`,
+      detail: `${err.message}. Remove the symbolic link or reparse point and run \`${doctorFixCmd}\` to create a real directory with exclusive current-user Windows ACLs.`,
+    };
+  }
+
+  if (err.code === "INSECURE_DIRECTORY") {
+    return {
+      summary: `State directory path is not a directory: ${stateDir}`,
+      detail: `${err.message}. Remove or relocate the existing non-directory entry and run \`${doctorFixCmd}\` to create a real directory at "${stateDir}".`,
+    };
+  }
+
+  const verifierReason = extractWindowsAclVerifierReason(stateDir, err.message);
+  if (
+    verifierReason === null ||
+    !WINDOWS_ACL_POLICY_REASON_PATTERN.test(verifierReason)
+  ) {
+    return {
+      summary: `Could not verify Windows ACL for state directory: ${stateDir}`,
+      detail:
+        `${err.message}. Windows ACL verification did not complete; do not modify directory ACLs based on a verifier error. ` +
+        `Resolve the Windows PowerShell (\`powershell.exe\`) verification issue and re-run \`${doctorVerifyCmd}\`.`,
+    };
+  }
+
+  const psCommand = buildDirectWindowsAclCommand(
+    stateDir,
+    WINDOWS_ACL_OWNER_REASON_PATTERN.test(verifierReason),
+  );
+  return {
+    summary: `State directory failed Windows ACL verification: ${stateDir}`,
+    detail:
+      `${err.message}. Windows requires the state directory to be owned by the current user SID with a protected DACL granting exclusive inheritable FullControl to the current user SID only (no inherited or other-principal ACEs such as SYSTEM or Administrators). ` +
+      `If this directory is empty, remove it and run \`${doctorFixCmd}\` to recreate it with a compliant ACL. ` +
+      `Otherwise, directly apply a protected current-SID-only ACL in Windows PowerShell (\`powershell.exe\`) without resetting to inherited permissions: \`${psCommand}\`, then re-verify with \`${doctorVerifyCmd}\`.`,
+  };
 }
 
 export type CheckStatus = "ok" | "missing" | "invalid" | "warning";
@@ -159,26 +249,37 @@ export async function doctorDevice(
       }
     } else {
       try {
+        await defaultVerifyWindowsDirectoryAcl(stateDir);
         await access(stateDir, constants.R_OK | constants.W_OK);
         stateDirReady = true;
         checks.push({
           id: "state-dir",
           status: "ok",
-          summary: `State directory is readable and writable: ${stateDir}`,
+          summary: `State directory is readable and writable with valid Windows ACL: ${stateDir}`,
         });
-      } catch (accessErr) {
-        checks.push({
-          id: "state-dir",
-          status: "invalid",
-          summary: `State directory is not readable and writable: ${stateDir}`,
-          detail: message(accessErr),
-        });
+      } catch (winErr) {
+        if (winErr instanceof L1EndpointError) {
+          const formatted = formatWindowsAclFailure(stateDir, winErr);
+          checks.push({
+            id: "state-dir",
+            status: "invalid",
+            summary: formatted.summary,
+            detail: formatted.detail,
+          });
+        } else {
+          checks.push({
+            id: "state-dir",
+            status: "invalid",
+            summary: `State directory is not readable and writable: ${stateDir}`,
+            detail: message(winErr),
+          });
+        }
       }
     }
   } else if (options.fix && isEnoent(lstatError)) {
     try {
-      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       if (process.platform !== "win32") {
+        await mkdir(stateDir, { recursive: true, mode: 0o700 });
         const handle = await open(stateDir, posixDirOpenFlags());
         try {
           await handle.chmod(0o700);
@@ -196,6 +297,7 @@ export async function doctorDevice(
           constants.R_OK | constants.W_OK | constants.X_OK,
         );
       } else {
+        await ensureSecureDirectory(stateDir);
         await access(stateDir, constants.R_OK | constants.W_OK);
       }
       stateDirReady = true;

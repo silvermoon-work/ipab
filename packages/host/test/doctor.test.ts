@@ -191,9 +191,9 @@ describe(
 
     it("formats Windows ACL failure guidance for custom paths without icacls /reset", () => {
       const stateDir = "C:\\Users\\O'Brien\\Custom State\\.ipab-lab";
-      const expectedVerifyCmd = `ipab --state-dir "${stateDir}" doctor`;
-      const expectedFixCmd = `ipab --state-dir "${stateDir}" doctor --fix`;
       const escapedPsPath = "'C:\\Users\\O''Brien\\Custom State\\.ipab-lab'";
+      const expectedVerifyCmd = `ipab --state-dir ${escapedPsPath} doctor`;
+      const expectedFixCmd = `ipab --state-dir ${escapedPsPath} doctor --fix`;
 
       const symlinkResult = formatWindowsAclFailure(
         stateDir,
@@ -279,13 +279,14 @@ describe(
 
     it("does not recommend ACL changes for generic Windows ACL verifier errors", () => {
       const stateDir = "C:\\Users\\Alice\\Custom State\\.ipab-lab";
-      const expectedVerifyCmd = `ipab --state-dir "${stateDir}" doctor`;
+      const expectedVerifyCmd = `ipab --state-dir '${stateDir}' doctor`;
 
       for (const verifierMessage of [
         `Windows directory ACL check failed for ${stateDir}: Windows ACL helper timed out after 10000ms`,
         `Windows directory ACL check failed for ${stateDir}: Failed to spawn Windows ACL helper: ENOENT`,
         `Windows directory ACL check failed for ${stateDir}: Windows ACL helper exited unexpectedly (code=1)`,
         `Windows directory ACL check failed for ${stateDir}: Access to the path '${stateDir}' is denied.`,
+        "Unexpected verifier error without standard prefix",
       ]) {
         const result = formatWindowsAclFailure(
           stateDir,
@@ -299,6 +300,91 @@ describe(
         expect(result.detail).not.toContain("doctor --fix");
         expect(result.detail).not.toMatch(/icacls|\/reset/i);
       }
+    });
+
+    it("matches only the actual verifier reason when the stateDir path contains policy or owner tokens", () => {
+      const emptyDaclDir = "C:\\Data\\EMPTY_DACL";
+      const timeoutResult = formatWindowsAclFailure(
+        emptyDaclDir,
+        new L1EndpointError(
+          "ACL_VIOLATION",
+          `Windows directory ACL check failed for ${emptyDaclDir}: Windows ACL worker request timed out after 30000ms`,
+        ),
+      );
+      expect(timeoutResult.summary).toContain("Could not verify Windows ACL");
+      expect(timeoutResult.detail).not.toContain("SetAccessControl");
+      expect(timeoutResult.detail).not.toContain("SetAccessRuleProtection");
+      expect(timeoutResult.detail).not.toContain("doctor --fix");
+      expect(timeoutResult.detail).toContain(
+        `\`ipab --state-dir '${emptyDaclDir}' doctor\``,
+      );
+
+      const accessDeniedResult = formatWindowsAclFailure(
+        emptyDaclDir,
+        new L1EndpointError(
+          "ACL_VIOLATION",
+          `Windows directory ACL check failed for ${emptyDaclDir}: Access to the path '${emptyDaclDir}' is denied.`,
+        ),
+      );
+      expect(accessDeniedResult.summary).toContain(
+        "Could not verify Windows ACL",
+      );
+      expect(accessDeniedResult.detail).not.toContain("SetAccessControl");
+      expect(accessDeniedResult.detail).not.toContain("doctor --fix");
+
+      const ownerTokenDir = "C:\\Data\\OWNER_MISSING";
+      const nonOwnerPolicyResult = formatWindowsAclFailure(
+        ownerTokenDir,
+        new L1EndpointError(
+          "ACL_VIOLATION",
+          `Windows directory ACL check failed for ${ownerTokenDir}: OTHER_PRINCIPAL_ACE:S-1-5-18`,
+        ),
+      );
+      expect(nonOwnerPolicyResult.summary).toContain(
+        "failed Windows ACL verification",
+      );
+      expect(nonOwnerPolicyResult.detail).toContain("SetAccessControl");
+      expect(nonOwnerPolicyResult.detail).not.toContain("SetOwner");
+    });
+
+    it("uses PowerShell literal single quotes for doctor and doctor --fix commands when stateDir contains $", () => {
+      const stateDir = "C:\\Data\\$Archive";
+      const expectedVerifyCmd = `ipab --state-dir '${stateDir}' doctor`;
+      const expectedFixCmd = `ipab --state-dir '${stateDir}' doctor --fix`;
+
+      const policyResult = formatWindowsAclFailure(
+        stateDir,
+        new L1EndpointError(
+          "ACL_VIOLATION",
+          `Windows directory ACL check failed for ${stateDir}: OTHER_PRINCIPAL_ACE:S-1-5-18`,
+        ),
+      );
+      expect(policyResult.detail).toContain(`\`${expectedFixCmd}\``);
+      expect(policyResult.detail).toContain(`\`${expectedVerifyCmd}\``);
+      expect(policyResult.detail).toContain(
+        `[IO.Directory]::SetAccessControl('${stateDir}', $sec)`,
+      );
+      expect(policyResult.detail).not.toContain(`"${stateDir}"`);
+
+      const verifierResult = formatWindowsAclFailure(
+        stateDir,
+        new L1EndpointError(
+          "ACL_VIOLATION",
+          `Windows directory ACL check failed for ${stateDir}: Windows ACL worker request timed out after 30000ms`,
+        ),
+      );
+      expect(verifierResult.detail).toContain(`\`${expectedVerifyCmd}\``);
+      expect(verifierResult.detail).not.toContain(`"${stateDir}"`);
+
+      const symlinkResult = formatWindowsAclFailure(
+        stateDir,
+        new L1EndpointError(
+          "SYMLINK_REJECTED",
+          `Refusing reparse point / symlink directory: ${stateDir}`,
+        ),
+      );
+      expect(symlinkResult.detail).toContain(`\`${expectedFixCmd}\``);
+      expect(symlinkResult.detail).not.toContain(`"${stateDir}"`);
     });
 
     it.skipIf(process.platform !== "win32")(
@@ -318,10 +404,10 @@ describe(
           expect(beforeCheck?.detail).toMatch(/OTHER_PRINCIPAL_ACE:/);
           expect(beforeCheck?.detail).not.toMatch(/icacls|\/reset/i);
           expect(beforeCheck?.detail).toContain(
-            `ipab --state-dir "${stateDir}" doctor --fix`,
+            `ipab --state-dir '${stateDir}' doctor --fix`,
           );
           expect(beforeCheck?.detail).toContain(
-            `\`ipab --state-dir "${stateDir}" doctor\``,
+            `\`ipab --state-dir '${stateDir}' doctor\``,
           );
           expect(beforeCheck?.detail).toContain(
             "$sec.SetAccessRuleProtection($true, $false)",

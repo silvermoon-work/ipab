@@ -37,10 +37,22 @@ function posixDirOpenFlags(): number {
   return constants.O_RDONLY | dirFlag | noFollowFlag;
 }
 
-const WINDOWS_ACL_POLICY_PATTERN =
-  /\b(?:OWNER_MISSING|OWNER_MISMATCH:|EMPTY_DACL|DENY_ACE:|UNEXPECTED_ACE_TYPE:|OTHER_PRINCIPAL_ACE:|MISSING_OWNER_FULL_CONTROL)/;
+const WINDOWS_ACL_POLICY_REASON_PATTERN =
+  /^(?:OWNER_MISSING|OWNER_MISMATCH:\S+|EMPTY_DACL|DENY_ACE:\S+|UNEXPECTED_ACE_TYPE:\S+|OTHER_PRINCIPAL_ACE:\S+|MISSING_OWNER_FULL_CONTROL)$/;
 
-const WINDOWS_ACL_OWNER_PATTERN = /\b(?:OWNER_MISSING|OWNER_MISMATCH:)/;
+const WINDOWS_ACL_OWNER_REASON_PATTERN =
+  /^(?:OWNER_MISSING|OWNER_MISMATCH:\S+)$/;
+
+function extractWindowsAclVerifierReason(
+  stateDir: string,
+  errorMessage: string,
+): string | null {
+  const prefix = `Windows directory ACL check failed for ${stateDir}: `;
+  if (!errorMessage.startsWith(prefix)) {
+    return null;
+  }
+  return errorMessage.slice(prefix.length).trim();
+}
 
 function formatPowerShellSingleQuoted(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -66,7 +78,8 @@ export function formatWindowsAclFailure(
   stateDir: string,
   err: L1EndpointError,
 ): { readonly summary: string; readonly detail: string } {
-  const doctorVerifyCmd = `ipab --state-dir "${stateDir}" doctor`;
+  const quotedStateDir = formatPowerShellSingleQuoted(stateDir);
+  const doctorVerifyCmd = `ipab --state-dir ${quotedStateDir} doctor`;
   const doctorFixCmd = `${doctorVerifyCmd} --fix`;
 
   if (err.code === "SYMLINK_REJECTED") {
@@ -83,7 +96,11 @@ export function formatWindowsAclFailure(
     };
   }
 
-  if (!WINDOWS_ACL_POLICY_PATTERN.test(err.message)) {
+  const verifierReason = extractWindowsAclVerifierReason(stateDir, err.message);
+  if (
+    verifierReason === null ||
+    !WINDOWS_ACL_POLICY_REASON_PATTERN.test(verifierReason)
+  ) {
     return {
       summary: `Could not verify Windows ACL for state directory: ${stateDir}`,
       detail:
@@ -94,7 +111,7 @@ export function formatWindowsAclFailure(
 
   const psCommand = buildDirectWindowsAclCommand(
     stateDir,
-    WINDOWS_ACL_OWNER_PATTERN.test(err.message),
+    WINDOWS_ACL_OWNER_REASON_PATTERN.test(verifierReason),
   );
   return {
     summary: `State directory failed Windows ACL verification: ${stateDir}`,

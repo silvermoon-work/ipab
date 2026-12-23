@@ -916,5 +916,65 @@ describe(
         await rm(stateDir, { recursive: true, force: true });
       }
     });
+
+    it("stop({ detachAttached: true }) detaches supervision without signaling an attached L0 or clearing its PID binding", async () => {
+      const workBase = path.resolve(".test-work", "l1-watchdog-detach");
+      await mkdir(workBase, { recursive: true });
+      const stateDir = await mkdtemp(path.join(workBase, "state-"));
+      const pidFilePath = path.join(stateDir, formatKernelPidFilename(42424));
+
+      try {
+        const { writeFile } = await import("node:fs/promises");
+        await writeFile(pidFilePath, "42424\n", "utf8");
+
+        const killSpy = vi.fn();
+        const onShutdownFence = vi.fn();
+        const pidChanges: Array<number | null> = [];
+        const client = {
+          endpoint: "/expected/detach.sock",
+          kernel: {
+            ping: vi.fn(() => Promise.resolve({})),
+            inspect: vi.fn(() => Promise.resolve(sampleInfo)),
+          },
+        } as unknown as KernelClient;
+
+        const watchdog = new L1KernelWatchdog({
+          stateDir,
+          probeIntervalMs: 60_000,
+          pollIntervalMs: 5,
+          persistedKernel: {
+            deviceId: "dev-expected",
+            kernelBoot: "boot-1",
+            kernelPid: 42424,
+          },
+          callbacks: {
+            onShutdownFence,
+            onKernelPidChanged: (pid) => {
+              pidChanges.push(pid);
+            },
+          },
+          deps: {
+            deriveEndpoint: () => "/expected/detach.sock",
+            createClient: () => client,
+            killPid: killSpy,
+            platform: "linux",
+          },
+        });
+
+        await watchdog.start();
+        expect(watchdog.getStatus().pid).toBe(42424);
+        expect(pidChanges).toEqual([42424]);
+
+        await watchdog.stop({ detachAttached: true });
+        expect(watchdog.getStatus().state).toBe("stopped");
+        expect(watchdog.getStatus().shutdownFence).toBe(false);
+        expect(killSpy).not.toHaveBeenCalled();
+        expect(onShutdownFence).not.toHaveBeenCalled();
+        expect(pidChanges).toEqual([42424]);
+        expect((await readFile(pidFilePath, "utf8")).trim()).toBe("42424");
+      } finally {
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
   },
 );

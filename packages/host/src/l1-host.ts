@@ -879,7 +879,9 @@ export class L1Host {
       if (this.watchdog) {
         const target = this.watchdog;
         this.watchdog = null;
-        await safeRun(() => target.stop());
+        await safeRun(() =>
+          target.stop(wasStarted ? {} : { detachAttached: true }),
+        );
       }
       if (this.store) {
         this.store.close();

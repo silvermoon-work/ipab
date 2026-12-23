@@ -174,7 +174,7 @@ describe(
         });
         try {
           const bootStatus = await bootstrapHost.start();
-          expect(bootStatus.kernel?.implementation.version).toBe("0.3.0");
+          expect(bootStatus.kernel?.implementation.version).toBe("0.3.1-rc.0");
           hostDeviceId = bootStatus.deviceId;
           const gen1Roster = signRealRoster(root, "1", "1", [
             { deviceId: hostDeviceId, key: hostHotKey.publicJwk },

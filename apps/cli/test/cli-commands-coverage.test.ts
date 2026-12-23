@@ -762,12 +762,16 @@ describe(
         ).toBe(0);
         const parsed = JSON.parse(jsonIo.out.join("")) as {
           path: string;
-          removedCid: string;
-          referencedByBindings: string[];
+          removedCid: string | null;
+          bindingCheckStatus: "checked" | "unknown";
+          bindingCheckError: string | null;
+          referencedByBindings: string[] | null;
           warning: string | null;
         };
         expect(parsed.path).toBe("/ipab/apps/demo-app");
         expect(parsed.removedCid).toBe(SAMPLE_CID_2);
+        expect(parsed.bindingCheckStatus).toBe("checked");
+        expect(parsed.bindingCheckError).toBeNull();
         expect(parsed.referencedByBindings).toEqual([schemaA, schemaB]);
         expect(parsed.warning).toContain(
           `App CID ${SAMPLE_CID_2} is still referenced by 2 default binding(s): ${schemaA}, ${schemaB}.`,
@@ -813,36 +817,222 @@ describe(
           ),
         ).toBe(0);
         const unrefParsed = JSON.parse(unrefJson.out.join("")) as {
-          removedCid: string;
-          referencedByBindings: string[];
+          removedCid: string | null;
+          bindingCheckStatus: "checked" | "unknown";
+          bindingCheckError: string | null;
+          referencedByBindings: string[] | null;
           warning: string | null;
         };
         expect(unrefParsed.removedCid).toBe(SAMPLE_CID_2);
+        expect(unrefParsed.bindingCheckStatus).toBe("checked");
+        expect(unrefParsed.bindingCheckError).toBeNull();
         expect(unrefParsed.referencedByBindings).toEqual([]);
         expect(unrefParsed.warning).toBeNull();
         expect(unrefJson.err).toEqual([]);
 
-        // 3. Unexpected host error when reading /ipab/bindings propagates
-        const errClient = makeMockWorkbenchClient();
+        // 3. Post-commit previousHead inspect failure still emits committed receipt + unknown reference status
+        const errInspectClient = makeMockWorkbenchClient();
         (
-          errClient.content.inspect as ReturnType<typeof vi.fn>
+          errInspectClient.content.inspect as ReturnType<typeof vi.fn>
+        ).mockRejectedValue(
+          new HostError("snapshot unreadable", 1, "INTERNAL"),
+        );
+        const errInspectHuman = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app"],
+            errInspectHuman.io,
+            {},
+            { workbenchClient: errInspectClient },
+          ),
+        ).toBe(0);
+        expect(errInspectClient.content.commit).toHaveBeenCalledTimes(1);
+        expect(errInspectClient.content.list).not.toHaveBeenCalled();
+        expect(errInspectHuman.out.join("")).toContain(
+          `Removed /ipab/apps/demo-app (head: ${SAMPLE_CID_2})`,
+        );
+        expect(errInspectHuman.err.join("")).toContain("Warning:");
+        expect(errInspectHuman.err.join("")).toContain("/ipab/apps/demo-app");
+        expect(errInspectHuman.err.join("")).toContain(SAMPLE_CID_2);
+        expect(errInspectHuman.err.join("")).toContain(
+          "reference status is unknown",
+        );
+        expect(errInspectHuman.err.join("")).toContain("snapshot unreadable");
+
+        const errInspectJson = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app", "--json"],
+            errInspectJson.io,
+            {},
+            { workbenchClient: errInspectClient },
+          ),
+        ).toBe(0);
+        const errInspectParsed = JSON.parse(errInspectJson.out.join("")) as {
+          path: string;
+          headCid: string;
+          previousHead: string;
+          removedCid: string | null;
+          bindingCheckStatus: "checked" | "unknown";
+          bindingCheckError: string | null;
+          referencedByBindings: string[] | null;
+          warning: string | null;
+        };
+        expect(errInspectParsed.path).toBe("/ipab/apps/demo-app");
+        expect(errInspectParsed.headCid).toBe(SAMPLE_CID_2);
+        expect(errInspectParsed.previousHead).toBe(SAMPLE_CID);
+        expect(errInspectParsed.removedCid).toBeNull();
+        expect(errInspectParsed.bindingCheckStatus).toBe("unknown");
+        expect(errInspectParsed.bindingCheckError).toBe("snapshot unreadable");
+        expect(errInspectParsed.referencedByBindings).toBeNull();
+        expect(errInspectParsed.warning).toContain(
+          "reference status is unknown",
+        );
+        expect(errInspectParsed.warning).toContain("snapshot unreadable");
+        expect(errInspectJson.err.join("")).toContain(
+          `Warning: ${errInspectParsed.warning}`,
+        );
+
+        // 4. Post-commit /ipab/bindings list INTERNAL failure still emits committed receipt + unknown reference status
+        const errListClient = makeMockWorkbenchClient();
+        (
+          errListClient.content.inspect as ReturnType<typeof vi.fn>
         ).mockResolvedValue({
           rootCid: SAMPLE_CID,
           cid: SAMPLE_CID_2,
           node: { kind: "bundle", entries: "2", invalidManifest: false },
         });
-        (errClient.content.list as ReturnType<typeof vi.fn>).mockRejectedValue(
+        (
+          errListClient.content.list as ReturnType<typeof vi.fn>
+        ).mockRejectedValue(
           new HostError("storage unavailable", 1, "INTERNAL"),
         );
-        const errIo = createTestIO();
+        const errListHuman = createTestIO();
         expect(
           await runCli(
             ["--state-dir", dir, "app", "rm", "demo-app"],
-            errIo.io,
+            errListHuman.io,
             {},
-            { workbenchClient: errClient },
+            { workbenchClient: errListClient },
+          ),
+        ).toBe(0);
+        expect(errListClient.content.commit).toHaveBeenCalledTimes(1);
+        expect(errListHuman.out.join("")).toContain(
+          `Removed /ipab/apps/demo-app (head: ${SAMPLE_CID_2})`,
+        );
+        expect(errListHuman.err.join("")).toContain("Warning:");
+        expect(errListHuman.err.join("")).toContain(SAMPLE_CID_2);
+        expect(errListHuman.err.join("")).toContain(
+          "reference status is unknown",
+        );
+        expect(errListHuman.err.join("")).toContain("storage unavailable");
+
+        const errListJson = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app", "--json"],
+            errListJson.io,
+            {},
+            { workbenchClient: errListClient },
+          ),
+        ).toBe(0);
+        const errListParsed = JSON.parse(errListJson.out.join("")) as {
+          path: string;
+          headCid: string;
+          previousHead: string;
+          removedCid: string | null;
+          bindingCheckStatus: "checked" | "unknown";
+          bindingCheckError: string | null;
+          referencedByBindings: string[] | null;
+          warning: string | null;
+        };
+        expect(errListParsed.path).toBe("/ipab/apps/demo-app");
+        expect(errListParsed.headCid).toBe(SAMPLE_CID_2);
+        expect(errListParsed.removedCid).toBe(SAMPLE_CID_2);
+        expect(errListParsed.bindingCheckStatus).toBe("unknown");
+        expect(errListParsed.bindingCheckError).toBe("storage unavailable");
+        expect(errListParsed.referencedByBindings).toBeNull();
+        expect(errListParsed.warning).toContain("reference status is unknown");
+        expect(errListParsed.warning).toContain("storage unavailable");
+        expect(errListJson.err.join("")).toContain(
+          `Warning: ${errListParsed.warning}`,
+        );
+
+        // 5. Non-Error rejection in post-commit check is stringified cleanly
+        const errNonErrorClient = makeMockWorkbenchClient();
+        (
+          errNonErrorClient.content.inspect as ReturnType<typeof vi.fn>
+        ).mockRejectedValue("plain-inspect-failure");
+        const nonErrIo = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app", "--json"],
+            nonErrIo.io,
+            {},
+            { workbenchClient: errNonErrorClient },
+          ),
+        ).toBe(0);
+        expect(
+          (
+            JSON.parse(nonErrIo.out.join("")) as {
+              bindingCheckError: string | null;
+            }
+          ).bindingCheckError,
+        ).toBe("plain-inspect-failure");
+
+        const errListNonErrorClient = makeMockWorkbenchClient();
+        (
+          errListNonErrorClient.content.inspect as ReturnType<typeof vi.fn>
+        ).mockResolvedValue({
+          rootCid: SAMPLE_CID,
+          cid: SAMPLE_CID_2,
+          node: { kind: "bundle", entries: "2", invalidManifest: false },
+        });
+        (
+          errListNonErrorClient.content.list as ReturnType<typeof vi.fn>
+        ).mockRejectedValue("plain-list-failure");
+        const nonErrListIo = createTestIO();
+        expect(
+          await runCli(
+            ["--state-dir", dir, "app", "rm", "demo-app", "--json"],
+            nonErrListIo.io,
+            {},
+            { workbenchClient: errListNonErrorClient },
+          ),
+        ).toBe(0);
+        expect(
+          (
+            JSON.parse(nonErrListIo.out.join("")) as {
+              bindingCheckError: string | null;
+            }
+          ).bindingCheckError,
+        ).toBe("plain-list-failure");
+
+        // 6. Pre-commit CAS conflict still fails non-zero without emitting a removal receipt
+        const conflictClient = makeMockWorkbenchClient();
+        (
+          conflictClient.content.commit as ReturnType<typeof vi.fn>
+        ).mockRejectedValue(new HostError("CAS conflict", 1, "CONFLICT"));
+        const conflictIo = createTestIO();
+        expect(
+          await runCli(
+            [
+              "--state-dir",
+              dir,
+              "app",
+              "rm",
+              "demo-app",
+              "--expect",
+              SAMPLE_CID,
+            ],
+            conflictIo.io,
+            {},
+            { workbenchClient: conflictClient },
           ),
         ).not.toBe(0);
+        expect(conflictIo.out.join("")).not.toContain("Removed ");
+        expect(conflictClient.content.inspect).not.toHaveBeenCalled();
+        expect(conflictClient.content.list).not.toHaveBeenCalled();
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

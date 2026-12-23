@@ -193,6 +193,19 @@ describe("checkDoctorTrust", () => {
     expect(check.status).toBe("invalid");
     expect(check.summary).not.toContain(secretSentinel);
     expect(check.detail).not.toContain(secretSentinel);
+    const [localSection, externalSection] = (check.detail ?? "").split(
+      "External trust domain path",
+    );
+    expect(localSection).toContain("keep the existing local-trust directory");
+    expect(localSection).toContain(ROOT_PUBLIC_FILENAME);
+    expect(localSection).toContain("fix directory/file permissions");
+    expect(localSection).toContain("re-run ipab doctor");
+    expect(localSection).not.toMatch(/\b(remove|delete|rm)\b/i);
+    expect(localSection).not.toContain("trust init");
+    expect(externalSection).toContain(
+      "--trust-root <path-to-root.jwk.json> [--init-trust]",
+    );
+    expect(externalSection).toContain("trust install <roster.jws>");
   });
 
   it("reports invalid when local-trust directory exists without root.jwk.json", async () => {
@@ -332,6 +345,20 @@ describe("checkDoctorTrust", () => {
 
     expect(check.status).toBe("invalid");
     expect(check.summary).toContain("invalid");
+    const [localSection, externalSection] = (check.detail ?? "").split(
+      "External trust domain path",
+    );
+    expect(localSection).toContain("keep the existing local-trust directory");
+    expect(localSection).toContain(ROOT_PUBLIC_FILENAME);
+    expect(localSection).toContain("fix directory/file permissions");
+    expect(localSection).toContain("re-run ipab doctor");
+    expect(localSection).not.toMatch(/\b(remove|delete|rm)\b/i);
+    expect(localSection).not.toContain("trust init");
+    expect(externalSection).toContain(
+      "--trust-root <path-to-root.jwk.json> [--init-trust]",
+    );
+    expect(externalSection).toContain("trust install <roster.jws>");
+    expect(externalSection).toContain("dev-3");
   });
 
   it("reports missing and recommends trust enroll when active authority matches local root and roster is null", async () => {
@@ -427,8 +454,17 @@ describe("checkDoctorTrust", () => {
     expect(check.status).toBe("missing");
     expect(check.detail).toContain("local-trust is invalid");
     expect(check.detail).toContain(ROOT_PUBLIC_FILENAME);
-    expect(check.detail).toContain("trust install <roster.jws>");
-    expect(check.detail).toContain("dev-ext-invalid");
+    const [externalSection, localSection] = (check.detail ?? "").split(
+      "Local trust path:",
+    );
+    expect(externalSection).toContain("trust install <roster.jws>");
+    expect(externalSection).toContain("dev-ext-invalid");
+    expect(localSection).toContain("keep the existing local-trust directory");
+    expect(localSection).toContain(ROOT_PUBLIC_FILENAME);
+    expect(localSection).toContain("fix directory/file permissions");
+    expect(localSection).toContain("re-run ipab doctor");
+    expect(localSection).not.toMatch(/\b(remove|delete|rm)\b/i);
+    expect(localSection).not.toContain("trust init");
   });
 
   it("reports ok when active external root differs from local-trust root and this device is enrolled (AC-9 enrolled branch)", async () => {

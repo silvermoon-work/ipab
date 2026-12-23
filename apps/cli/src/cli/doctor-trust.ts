@@ -442,7 +442,7 @@ function formatUnenrolledDetail(params: {
   }
 
   if (localTrust.kind === "invalid") {
-    return `Active trust root (${root}) is managed externally and local-trust is invalid (${localTrust.reason} at ${localTrust.rootPublicPath}). External trust domain path: have the active domain administrator issue ${rosterWord} including device ${deviceId} and install it with ${installCmd}. Local trust path: to use local ${enrollCmd} instead, restore or remove the invalid local-trust directory, run ${initCmd}, and restart the host with that matching local trust root when no conflicting roster exists.`;
+    return `Active trust root (${root}) is managed externally and local-trust is invalid (${localTrust.reason} at ${localTrust.rootPublicPath}). External trust domain path: have the active domain administrator issue ${rosterWord} including device ${deviceId} and install it with ${installCmd}. Local trust path: keep the existing local-trust directory to avoid losing intact root or hot private keys, restore the matching trusted public key (${ROOT_PUBLIC_FILENAME}) or fix directory/file permissions, then re-run ipab doctor before using local ${enrollCmd} with a matching host trust root and no conflicting roster.`;
   }
 
   return `Active trust root (${root}) has no matching local-trust configuration. External trust domain path: have the active domain administrator issue ${rosterWord} including device ${deviceId} and install it with ${installCmd}. Local trust path: local ${enrollCmd} only applies after initializing local trust (${initCmd}) and running the host with that matching local trust root when no conflicting roster exists.`;
@@ -572,7 +572,7 @@ export async function checkDoctorTrust(
         status: "invalid",
         summary:
           "L1 host has no active trust authority and local-trust configuration is invalid",
-        detail: `${localTrust.reason} (${localTrust.rootPublicPath}). Local trust path: restore a trusted public key or repair/remove the invalid local-trust directory before running ${initCmd}. External trust domain path (no local trust init needed): restart host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including device ${hostProbe.deviceId}, then run ${installCmd}.`,
+        detail: `${localTrust.reason} (${localTrust.rootPublicPath}). Local trust path: keep the existing local-trust directory to preserve any intact root or hot private keys, restore the matching trusted public key (${ROOT_PUBLIC_FILENAME}) or fix directory/file permissions, then re-run ipab doctor. External trust domain path (no local trust init needed): restart host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including device ${hostProbe.deviceId}, then run ${installCmd}.`,
       };
     }
 
@@ -612,7 +612,7 @@ export async function checkDoctorTrust(
       status: "invalid",
       summary:
         "local-trust configuration is invalid and L1 host is not running",
-      detail: `${localTrust.reason} (${localTrust.rootPublicPath}). Local trust path: restore a trusted public key or repair/remove the invalid local-trust directory before running ${initCmd}. External trust domain path (no local trust init needed): start host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including this device's deviceId, then run ${installCmd}.`,
+      detail: `${localTrust.reason} (${localTrust.rootPublicPath}). Local trust path: keep the existing local-trust directory to preserve any intact root or hot private keys, restore the matching trusted public key (${ROOT_PUBLIC_FILENAME}) or fix directory/file permissions, then re-run ipab doctor. External trust domain path (no local trust init needed): start host with ${externalHostCmd} (pass --init-trust on first setup), have the domain administrator issue a signed roster including this device's deviceId, then run ${installCmd}.`,
     };
   }
 

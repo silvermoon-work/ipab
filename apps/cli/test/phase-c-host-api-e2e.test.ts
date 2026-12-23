@@ -713,45 +713,11 @@ describe(
           );
           expect(afterExtStatus.workbenchRunId).toBe(startedExt.workbenchRunId);
 
-          // Mode 2: Cold stateDir (no running L1Host) -> MCP fails fast with HOST_NOT_RUNNING on stderr and empty stdout
-          const coldChild = spawn(
-            process.execPath,
-            [cliMain, "--state-dir", dirCold, "mcp"],
-            {
-              stdio: ["pipe", "pipe", "pipe"],
-              windowsHide: true,
-              env: { ...process.env, IPAB_VERIFY_DIR: "0" },
-            },
-          );
-          let coldStdout = "";
-          let coldStderr = "";
-          coldChild.stdout.setEncoding("utf8");
-          coldChild.stderr.setEncoding("utf8");
-          coldChild.stdout.on("data", (d: string) => {
-            coldStdout += d;
-          });
-          coldChild.stderr.on("data", (d: string) => {
-            coldStderr += d;
-          });
-          const coldCode = await new Promise<number | null>(
-            (resolve, reject) => {
-              const timer = setTimeout(() => {
-                coldChild.kill("SIGKILL");
-                reject(
-                  new Error(`Cold MCP did not fail fast; stderr=${coldStderr}`),
-                );
-              }, 15_000);
-              coldChild.once("exit", (code) => {
-                clearTimeout(timer);
-                resolve(code);
-              });
-            },
-          );
-          expect(coldCode).not.toBe(0);
-          expect(coldStdout).toBe("");
-          expect(coldStderr).toContain("HOST_NOT_RUNNING");
-          expect(coldStderr).toContain("host run");
-          expect(coldStderr).toContain("--state-dir");
+          // Mode 2: Cold stateDir (no running L1Host) -> MCP serves initialize, static tools/list, resources/list,
+          // returns HOST_NOT_RUNNING on routed tool calls, does not auto-start L1Host, and exits 0 on EOF (STAB-06/30)
+          const coldResult = await runMcpSubprocessEof(dirCold);
+          expect(coldResult.code).toBe(0);
+          expect(coldResult.stderr).not.toContain("unsettled top-level await");
 
           await expect(
             withWorkbench({ kind: "local", stateDir: dirCold }, (c) =>

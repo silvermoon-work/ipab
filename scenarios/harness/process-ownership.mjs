@@ -25,16 +25,30 @@ export function isPidAlive(pid) {
   }
 }
 
-async function waitForPidExit(pid, timeoutMs, pollMs = 50) {
-  const deadline = Date.now() + timeoutMs;
+async function waitForPidExit(
+  pid,
+  timeoutMs,
+  { pollMs = 50, isPidAliveFn = isPidAlive, signal } = {},
+) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return true;
-    await delay(Math.min(pollMs, Math.max(10, deadline - Date.now())));
+    if (!isPidAliveFn(pid)) return true;
+    if (signal?.aborted) return !isPidAliveFn(pid);
+    const waitMs = Math.min(pollMs, Math.max(10, deadline - Date.now()));
+    try {
+      await delay(waitMs, undefined, signal ? { signal } : undefined);
+    } catch {
+      return !isPidAliveFn(pid);
+    }
   }
-  return !isPidAlive(pid);
+  return !isPidAliveFn(pid);
 }
 
-async function terminateChild(child, graceMs) {
+async function terminateChild(
+  child,
+  graceMs,
+  { isPidAliveFn = isPidAlive, signal } = {},
+) {
   if (
     child.pid === undefined ||
     child.exitCode !== null ||
@@ -44,15 +58,23 @@ async function terminateChild(child, graceMs) {
   }
 
   const pid = child.pid;
+  const isWin32 = process.platform === "win32";
   try {
-    child.kill(process.platform === "win32" ? undefined : "SIGTERM");
+    child.kill(isWin32 ? undefined : "SIGTERM");
   } catch {
     // Ignore if already exited.
   }
 
-  const exitedGracefully = await waitForPidExit(pid, graceMs);
-  if (exitedGracefully) {
-    return { pid, killed: false };
+  const exitedGracefully = await waitForPidExit(pid, graceMs, {
+    isPidAliveFn,
+    signal,
+  });
+  if (exitedGracefully || signal?.aborted) {
+    return { pid, killed: isWin32 && !exitedGracefully };
+  }
+
+  if (isWin32) {
+    return { pid, killed: true };
   }
 
   try {
@@ -60,21 +82,33 @@ async function terminateChild(child, graceMs) {
   } catch {
     // Ignore if already exited.
   }
-  await waitForPidExit(pid, 2_000);
+  await waitForPidExit(pid, Math.min(2_000, graceMs), {
+    isPidAliveFn,
+    signal,
+  });
   return { pid, killed: true };
 }
 
-async function terminatePid(pid, graceMs) {
-  if (!isPidAlive(pid)) return { pid, killed: false };
+async function terminatePid(
+  pid,
+  graceMs,
+  { isPidAliveFn = isPidAlive, signal } = {},
+) {
+  if (!isPidAliveFn(pid)) return { pid, killed: false };
 
+  const isWin32 = process.platform === "win32";
   try {
-    process.kill(pid, process.platform === "win32" ? "SIGKILL" : "SIGTERM");
+    process.kill(pid, isWin32 ? "SIGKILL" : "SIGTERM");
   } catch {
     return { pid, killed: false };
   }
 
-  if (await waitForPidExit(pid, graceMs)) {
-    return { pid, killed: false };
+  if (await waitForPidExit(pid, graceMs, { isPidAliveFn, signal })) {
+    return { pid, killed: isWin32 };
+  }
+
+  if (isWin32 || signal?.aborted) {
+    return { pid, killed: true };
   }
 
   try {
@@ -82,7 +116,10 @@ async function terminatePid(pid, graceMs) {
   } catch {
     // Ignore if already exited.
   }
-  await waitForPidExit(pid, 2_000);
+  await waitForPidExit(pid, Math.min(2_000, graceMs), {
+    isPidAliveFn,
+    signal,
+  });
   return { pid, killed: true };
 }
 
@@ -220,18 +257,28 @@ export function createProcessOwnership({
     trackedPids.set(pid, label);
   }
 
-  async function discoverStateDirPids() {
+  async function discoverStateDirPids({ timeoutMs = 3_000, signal } = {}) {
     const discoveryErrors = [];
-    if (!stateDir) return discoveryErrors;
+    let hostConfirmedNotRunning = false;
+    if (!stateDir) {
+      return { errors: discoveryErrors, hostConfirmedNotRunning };
+    }
 
+    let anyLiveLockPid = false;
     const lockPid = await readLockPid(stateDir, "l1-host.lock");
     if (lockPid !== null) {
       trackPid(lockPid, "l1-host.lock");
+      if (isPidAliveFn(lockPid)) {
+        anyLiveLockPid = true;
+      }
     }
 
     const workbenchLockPid = await readLockPid(stateDir, "l1-workbench.lock");
     if (workbenchLockPid !== null) {
       trackPid(workbenchLockPid, "l1-workbench.lock");
+      if (isPidAliveFn(workbenchLockPid)) {
+        anyLiveLockPid = true;
+      }
     }
 
     const kernelPidFiles = await readKernelPidFiles(stateDir);
@@ -247,6 +294,13 @@ export function createProcessOwnership({
       discoveryErrors.push(sqliteRes.error);
     }
 
+    if (signal?.aborted) {
+      discoveryErrors.push(
+        "host status aborted because cleanup budget expired",
+      );
+      return { errors: discoveryErrors, hostConfirmedNotRunning: false };
+    }
+
     // Query running host status to learn managed kernel PID before requesting
     // graceful shutdown. Distinguish confirmed HOST_NOT_RUNNING from timeout /
     // unexpected failure so we never silently assume zero residuals.
@@ -257,7 +311,8 @@ export function createProcessOwnership({
           cwd: rootDir,
           env,
           cliBinPath,
-          timeoutMs: process.platform === "win32" ? 10_000 : 3_000,
+          timeoutMs,
+          signal,
         },
       );
       if (statusRes.timedOut) {
@@ -287,7 +342,9 @@ export function createProcessOwnership({
             );
           }
         }
-      } else if (!isHostNotRunningResult(statusRes)) {
+      } else if (isHostNotRunningResult(statusRes)) {
+        hostConfirmedNotRunning = !anyLiveLockPid;
+      } else {
         const detail = (statusRes.stderr || statusRes.stdout || "").trim();
         discoveryErrors.push(
           `host status failed with exitCode=${String(statusRes.exitCode)}${
@@ -303,11 +360,13 @@ export function createProcessOwnership({
       );
     }
 
-    return discoveryErrors;
+    return { errors: discoveryErrors, hostConfirmedNotRunning };
   }
 
-  async function cleanup({ timeoutMs = 15_000 } = {}) {
+  async function cleanup({ timeoutMs = 15_000, signal } = {}) {
     const startedAt = Date.now();
+    const deadline = startedAt + Math.max(1, timeoutMs);
+    const remainingMs = () => Math.max(0, deadline - Date.now());
     const errors = [];
     const stoppedPids = [];
     const killedPids = [];
@@ -318,54 +377,89 @@ export function createProcessOwnership({
     const graceMs = Math.max(500, Math.min(3_000, Math.floor(timeoutMs / 4)));
 
     // 1. Discover any detached L1Host / ipab-kernel PIDs bound to stateDir.
-    const discoveryErrors = await discoverStateDirPids();
-    errors.push(...discoveryErrors);
+    const statusTimeoutMs = Math.min(
+      process.platform === "win32" ? 6_000 : 3_000,
+      Math.max(250, Math.floor(remainingMs() * 0.3)),
+    );
+    const discovery = await discoverStateDirPids({
+      timeoutMs: statusTimeoutMs,
+      signal,
+    });
+    errors.push(...discovery.errors);
 
     // 2. Prefer graceful product shutdown via `ipab --state-dir <dir> host stop --json`.
-    if (stateDir) {
+    // Skip redundant CLI spawn when `host status` already definitively confirmed
+    // HOST_NOT_RUNNING and no lock PID is alive (unless a custom stopHostFn was supplied).
+    if (
+      stateDir &&
+      (typeof stopHostFn === "function" || !discovery.hostConfirmedNotRunning)
+    ) {
       hostStopAttempted = true;
-      try {
-        if (typeof stopHostFn === "function") {
-          await stopHostFn({ stateDir, env, timeoutMs: graceMs });
-          hostStopExitCode = 0;
-        } else {
-          const stopRes = await execFn(
-            ["--state-dir", stateDir, "host", "stop", "--json"],
-            {
-              cwd: rootDir,
+      if (signal?.aborted) {
+        errors.push("host stop aborted because cleanup budget expired");
+      } else {
+        try {
+          if (typeof stopHostFn === "function") {
+            await stopHostFn({
+              stateDir,
               env,
-              cliBinPath,
-              timeoutMs: Math.min(
-                process.platform === "win32" ? 10_000 : 5_000,
-                timeoutMs,
-              ),
-            },
-          );
-          hostStopExitCode = stopRes.exitCode;
-          if (stopRes.timedOut) {
-            errors.push("host stop timed out during cleanup");
-          } else if (
-            stopRes.exitCode !== 0 &&
-            !isHostNotRunningResult(stopRes)
-          ) {
-            const detail = (stopRes.stderr || stopRes.stdout || "").trim();
-            errors.push(
-              `host stop failed with exitCode=${String(stopRes.exitCode)}${
-                detail ? `: ${detail}` : ""
-              }`,
+              timeoutMs: Math.min(graceMs, Math.max(250, remainingMs())),
+              signal,
+            });
+            hostStopExitCode = 0;
+          } else {
+            const stopTimeoutMs = Math.min(
+              process.platform === "win32" ? 8_000 : 5_000,
+              Math.max(250, Math.floor(remainingMs() * 0.45)),
             );
+            const stopRes = await execFn(
+              ["--state-dir", stateDir, "host", "stop", "--json"],
+              {
+                cwd: rootDir,
+                env,
+                cliBinPath,
+                timeoutMs: stopTimeoutMs,
+                signal,
+              },
+            );
+            hostStopExitCode = stopRes.exitCode;
+            if (stopRes.timedOut) {
+              errors.push("host stop timed out during cleanup");
+            } else if (
+              stopRes.exitCode !== 0 &&
+              !isHostNotRunningResult(stopRes)
+            ) {
+              const detail = (stopRes.stderr || stopRes.stdout || "").trim();
+              errors.push(
+                `host stop failed with exitCode=${String(stopRes.exitCode)}${
+                  detail ? `: ${detail}` : ""
+                }`,
+              );
+            }
           }
+        } catch (err) {
+          errors.push(
+            `host stop failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
-      } catch (err) {
-        errors.push(
-          `host stop failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
       }
     }
 
-    // 3. Terminate tracked ChildProcess instances (graceful then SIGKILL).
-    for (const [pid, entry] of trackedChildren.entries()) {
-      const outcome = await terminateChild(entry.child, graceMs);
+    // 3. Terminate tracked ChildProcess instances in parallel (graceful then SIGKILL).
+    const childGraceMs = Math.max(
+      250,
+      Math.min(graceMs, Math.floor(remainingMs() * 0.5)),
+    );
+    const childOutcomes = await Promise.all(
+      Array.from(trackedChildren.entries()).map(async ([pid, entry]) => ({
+        pid,
+        outcome: await terminateChild(entry.child, childGraceMs, {
+          isPidAliveFn,
+          signal,
+        }),
+      })),
+    );
+    for (const { pid, outcome } of childOutcomes) {
       if (outcome.killed) {
         killedPids.push(pid);
       } else {
@@ -373,15 +467,28 @@ export function createProcessOwnership({
       }
     }
 
-    // 4. Wait for and terminate any remaining discovered/detached PIDs.
-    for (const pid of trackedPids.keys()) {
-      if (trackedChildren.has(pid)) continue;
-      if (!isPidAliveFn(pid)) {
-        stoppedPids.push(pid);
-        continue;
-      }
-      const outcome = await terminatePid(pid, graceMs);
-      if (outcome.killed) {
+    // 4. Wait for and terminate any remaining discovered/detached PIDs in parallel.
+    const pidGraceMs = Math.max(
+      250,
+      Math.min(graceMs, Math.floor(remainingMs() * 0.5)),
+    );
+    const detachedPids = Array.from(trackedPids.keys()).filter(
+      (pid) => !trackedChildren.has(pid),
+    );
+    const pidOutcomes = await Promise.all(
+      detachedPids.map(async (pid) => {
+        if (!isPidAliveFn(pid)) {
+          return { pid, killed: false };
+        }
+        const outcome = await terminatePid(pid, pidGraceMs, {
+          isPidAliveFn,
+          signal,
+        });
+        return { pid, killed: outcome.killed };
+      }),
+    );
+    for (const { pid, killed } of pidOutcomes) {
+      if (killed) {
         killedPids.push(pid);
       } else {
         stoppedPids.push(pid);
@@ -419,11 +526,12 @@ export function createProcessOwnership({
         if (typeof removeRootFn === "function") {
           await removeRootFn(rootDir);
         } else {
+          const isWin32 = process.platform === "win32";
           await rm(rootDir, {
             recursive: true,
             force: true,
-            maxRetries: 5,
-            retryDelay: 50,
+            maxRetries: signal?.aborted ? 1 : isWin32 ? 10 : 5,
+            retryDelay: isWin32 ? 100 : 50,
           });
         }
         let stillExists = false;

@@ -1,5 +1,6 @@
 import path, { join } from "node:path";
 import {
+  HostError,
   isL1TransportUnavailableError,
   resolveKernelStateDir,
   type HostApi,
@@ -37,6 +38,7 @@ import {
 } from "./l1-trust-monitor.js";
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
 import { L1WebHost, type L1WebHostOptions } from "./l1-web-host.js";
+import { validateTrustRootFile } from "./trust-root.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
 export const DEFAULT_INITIAL_TRUST_PROBE_TIMEOUT_MS = 2_000;
@@ -246,8 +248,13 @@ export class L1Host {
     if (this.ipcServer) {
       return this.getStatus();
     }
+    signal?.throwIfAborted();
     this.stopPromise = null;
     this.stopped = false;
+
+    if (this.options.trustRoot !== undefined) {
+      await validateTrustRootFile(this.options.trustRoot);
+    }
 
     const verifyDirectory = this.options.verifyDirectory ?? true;
     const lock = await acquireWorkbenchLock(this.stateDir, {
@@ -455,6 +462,18 @@ export class L1Host {
       } finally {
         clearTimeout(probeTimer);
       }
+      if (
+        this.options.trustRoot !== undefined &&
+        trustMonitor.isTrustUnavailable()
+      ) {
+        throw new HostError(
+          `Kernel trust engine failed to initialize with --trust-root "${this.options.trustRoot}".`,
+          1,
+          "INVALID_TRUST_ROOT",
+          "startup",
+          { trustRoot: this.options.trustRoot },
+        );
+      }
       trustMonitor.start({ skipInitialScan: true });
 
       await serviceManager.reconcileBoot(lock.workbenchRunId, {
@@ -511,6 +530,7 @@ export class L1Host {
       gatewayLifecycleRef = gatewayLifecycle;
       this.gatewayLifecycle = gatewayLifecycle;
 
+      signal?.throwIfAborted();
       const ipcServer = new L1IpcServer({
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
@@ -518,14 +538,18 @@ export class L1Host {
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;
-      this.started = true;
+      signal?.throwIfAborted();
 
       // Isolated gateway initialization runs strictly AFTER local IPC is ready.
       const gatewayInit = gatewayLifecycle.startAsync(this.stateDir);
       this.gatewayInitPromise = gatewayInit;
       if (!this.options.gatewayOptions?.controller) {
-        await gatewayInit;
+        await (signal
+          ? awaitWithAbortSignal(gatewayInit, signal)
+          : gatewayInit);
       }
+      signal?.throwIfAborted();
+      this.started = true;
 
       const maintenanceIntervalMs =
         this.options.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS;

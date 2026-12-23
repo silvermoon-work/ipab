@@ -236,23 +236,86 @@ async function waitForExit(pid, timeoutMs = 5_000) {
 }
 
 export async function run(ctx) {
-  // 0. Cold fail-fast: `ipab mcp` without a running Host must fail with HOST_NOT_RUNNING
-  // on stderr and leave stdout completely empty (clean stdio protocol).
-  const coldMcpRes = await ctx.execIpab(["mcp"]);
+  // 0. Offline MCP startup (STAB-06 / STAB-30): `ipab mcp` without a running Host must
+  // complete initialize and static tools/list (21 tools), return structured HOST_NOT_RUNNING
+  // on routed tool calls without auto-starting L1Host, and exit cleanly on transport close.
+  const coldTransportErrors = [];
+  ctx.signal?.throwIfAborted();
+  const coldTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [ctx.cliBinPath, "--state-dir", ctx.stateDir, "mcp"],
+    cwd: ctx.workDir,
+    env: ctx.env,
+    stderr: "pipe",
+  });
+  coldTransport.onerror = (err) => {
+    coldTransportErrors.push(err);
+  };
+  const coldClient = new Client({
+    name: "ipab-scenario-cold-mcp-client",
+    version: "0.1.0",
+  });
+  const onColdAbort = () => {
+    void coldClient.close().catch(() => {});
+    void coldTransport.close().catch(() => {});
+  };
+  ctx.signal?.addEventListener("abort", onColdAbort, { once: true });
+  let coldMcpPid;
+  try {
+    await coldClient.connect(coldTransport);
+    coldMcpPid = coldTransport.pid;
+    if (coldMcpPid !== undefined) {
+      ctx.ownership.trackPid(coldMcpPid, "ipab-mcp-cold");
+    }
+    assert.equal(
+      coldTransportErrors.length,
+      0,
+      `Dirty stdout or transport errors during offline MCP connect: ${coldTransportErrors.map(String).join("; ")}`,
+    );
+    const coldListed = await coldClient.listTools(undefined, {
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    const coldToolNames = coldListed.tools.map((t) => t.name).sort();
+    assert.deepEqual(
+      coldToolNames,
+      EXPECTED_21_TOOLS,
+      `Expected 21 static tools while offline, got: ${coldToolNames.join(", ")}`,
+    );
+    const coldCallRes = await coldClient.callTool(
+      { name: "host_status", arguments: {} },
+      undefined,
+      ctx.signal ? { signal: ctx.signal } : undefined,
+    );
+    assert.equal(
+      coldCallRes.isError,
+      true,
+      `Expected offline host_status tool call to return isError=true, got: ${JSON.stringify(coldCallRes)}`,
+    );
+    const coldErrText =
+      coldCallRes.content?.find((item) => item.type === "text")?.text ?? "";
+    assert.match(
+      coldErrText,
+      /HOST_NOT_RUNNING|not running/i,
+      `Expected HOST_NOT_RUNNING in offline tool error, got: ${coldErrText}`,
+    );
+  } finally {
+    ctx.signal?.removeEventListener("abort", onColdAbort);
+    await coldClient.close().catch(() => {});
+    await coldTransport.close().catch(() => {});
+  }
+  if (coldMcpPid !== undefined) {
+    const coldExited = await waitForExit(coldMcpPid, 5_000);
+    assert.equal(
+      coldExited,
+      true,
+      `Offline MCP child process (pid=${coldMcpPid}) did not exit cleanly after EOF`,
+    );
+  }
+  const coldHostStatus = await ctx.execIpab(["host", "status", "--json"]);
   assert.notEqual(
-    coldMcpRes.exitCode,
+    coldHostStatus.exitCode,
     0,
-    `Expected ipab mcp without running host to fail, got exitCode=0`,
-  );
-  assert.equal(
-    coldMcpRes.stdout.trim(),
-    "",
-    `Expected cold ipab mcp stdout to remain empty, got: ${coldMcpRes.stdout}`,
-  );
-  assert.match(
-    coldMcpRes.stderr,
-    /HOST_NOT_RUNNING|not running/i,
-    `Expected HOST_NOT_RUNNING on stderr, got: ${coldMcpRes.stderr}`,
+    "Offline ipab mcp must not auto-start L1Host",
   );
 
   // 0b. Explicitly start the local L1 Host for the duration of the MCP scenario.
@@ -610,7 +673,7 @@ export async function run(ctx) {
       },
     );
     if (eofChild.pid !== undefined) {
-      ctx.ownership.trackPid(eofChild.pid, "ipab-mcp-eof");
+      ctx.ownership.trackChild(eofChild, "ipab-mcp-eof");
     }
     const onEofAbort = () => {
       if (eofChild.exitCode === null && eofChild.signalCode === null) {
@@ -902,6 +965,7 @@ export async function run(ctx) {
       "alice",
       "--lease-ttl-ms",
       "60000",
+      "--no-browser",
       "--json",
     ]);
     assert.equal(openRes.exitCode, 0, openRes.stderr || openRes.stdout);
@@ -1192,9 +1256,12 @@ export async function run(ctx) {
     );
 
     const coldMcp = await execIpabInStateDir(ctx, trustedStateDir, ["mcp"]);
-    assert.notEqual(coldMcp.exitCode, 0);
+    assert.equal(
+      coldMcp.exitCode,
+      0,
+      `Expected cold ipab mcp on EOF to exit 0 (STAB-06/30), got exitCode=${coldMcp.exitCode}, stderr=${coldMcp.stderr}`,
+    );
     assert.equal(coldMcp.stdout, "", "Cold ipab mcp must not write to stdout");
-    assert.match(coldMcp.stderr, /HOST_NOT_RUNNING/);
 
     const filesAfterCold = await snapshotDirectoryFiles(trustedStateDir);
     const launchesAfterCold = await readLaunchLogPids(launchLogPath);
@@ -1213,7 +1280,7 @@ export async function run(ctx) {
     ctx.state.preStopObservation.stoppedEnabledServiceColdZeroWrite = {
       coldHostStatusFailed: coldStatus.exitCode !== 0,
       coldServiceListFailed: coldSvcList.exitCode !== 0,
-      coldMcpFailed: coldMcp.exitCode !== 0 && coldMcp.stdout === "",
+      coldMcpOfflineCleanEof: coldMcp.exitCode === 0 && coldMcp.stdout === "",
       fileCountBefore: filesBeforeCold.length,
       fileCountAfter: filesAfterCold.length,
       filesIdentical:

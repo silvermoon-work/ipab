@@ -349,13 +349,124 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
 
     await expect(
       fsStat(client, { root: null, path: "/missing" }),
-    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    ).rejects.toMatchObject({ code: "NOT_FOUND", exitCode: 1 });
     await expect(fsSet(client, "/exists", sampleCid)).rejects.toMatchObject({
       code: "CONFLICT",
+      exitCode: 3,
     });
     await expect(
       fsRm(client, "/exists", { expect: sampleCid }),
-    ).rejects.toMatchObject({ code: "CONFLICT" });
+    ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
+
+    const headConflictClient = {
+      content: {
+        commit: vi.fn(() =>
+          Promise.reject(
+            new HostFailureError({
+              code: "content.headConflict",
+              message: "head mismatch",
+              httpStatus: 409,
+              detail: { kind: "head", actual: sampleCid },
+            }),
+          ),
+        ),
+      },
+    } as unknown as ContentClient;
+    await expect(
+      fsSet(headConflictClient, "/exists", sampleCid, {
+        expectedHead: sampleCid,
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
+  });
+
+  it("exits with code 3 and structured CONFLICT JSON on fs/app/binding CAS conflicts", async () => {
+    const sampleCid =
+      "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+    const schemaCid =
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454";
+
+    const makeConflictClient = (
+      code: "content.pathConflict" | "content.headConflict",
+    ) =>
+      ({
+        content: {
+          commit: vi.fn(() =>
+            Promise.reject(
+              new HostFailureError({
+                code,
+                message:
+                  code === "content.pathConflict"
+                    ? "path already bound"
+                    : "head mismatch",
+                httpStatus: 409,
+                detail:
+                  code === "content.pathConflict"
+                    ? { kind: "path", index: 0, actual: sampleCid }
+                    : { kind: "head", actual: sampleCid },
+              }),
+            ),
+          ),
+        },
+      }) as unknown as ContentClient;
+
+    const cases: readonly {
+      readonly argv: readonly string[];
+      readonly code: "content.pathConflict" | "content.headConflict";
+    }[] = [
+      {
+        argv: ["fs", "set", "/notes/x", sampleCid, "--json"],
+        code: "content.pathConflict",
+      },
+      {
+        argv: [
+          "fs",
+          "set",
+          "/notes/x",
+          sampleCid,
+          "--expected-head",
+          sampleCid,
+          "--json",
+        ],
+        code: "content.headConflict",
+      },
+      {
+        argv: ["fs", "rm", "/notes/x", "--expect", sampleCid, "--json"],
+        code: "content.pathConflict",
+      },
+      {
+        argv: ["app", "set", "qa-app", sampleCid, "--json"],
+        code: "content.pathConflict",
+      },
+      {
+        argv: ["app", "rm", "qa-app", "--expect", sampleCid, "--json"],
+        code: "content.pathConflict",
+      },
+      {
+        argv: ["binding", "set", schemaCid, sampleCid, "--json"],
+        code: "content.pathConflict",
+      },
+      {
+        argv: ["binding", "rm", schemaCid, "--expect", sampleCid, "--json"],
+        code: "content.pathConflict",
+      },
+    ];
+
+    for (const tc of cases) {
+      const io = createTestIO();
+      const exitCode = await runCli(tc.argv, io.io, process.env, {
+        workbenchClient: makeConflictClient(tc.code) as never,
+      });
+      expect(exitCode).toBe(3);
+      const parsed = JSON.parse(io.stdout[0]!) as {
+        error: {
+          code: string;
+          details: { status: number; kernelCode: string };
+        };
+      };
+      expect(parsed.error.code).toBe("CONFLICT");
+      expect(parsed.error.details.status).toBe(409);
+      expect(parsed.error.details.kernelCode).toBe(tc.code);
+    }
   });
 
   it("runs CLI commands with injected KernelClient and local config/help/version", async () => {

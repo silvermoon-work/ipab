@@ -1,7 +1,8 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { computeSidHash, computeStateHash } from "@ipab/host-client";
+import { computeSidHash, computeStateHash, HostError } from "@ipab/host-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it, vi } from "vitest";
@@ -534,6 +535,223 @@ describe(
         await ipcServer.stop();
         await rm(stateDir, { recursive: true, force: true });
       }
+    });
+
+    it("serves initialize, static tools/list, and resources/list when local host is offline with an absent stateDir without side effects", async () => {
+      const parentDir = await mkdtemp(path.join(tmpdir(), "ipab-mcp-offline-"));
+      const absentStateDir = path.join(parentDir, "never-created-state");
+      const downloadOutput = path.join(parentDir, "should-not-exist.bin");
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({
+        name: "offline-test-client",
+        version: "1.0.0",
+      });
+
+      const expectedStaticTools = [
+        "host_status",
+        "service_list",
+        "service_inspect",
+        "service_authorize",
+        "service_start",
+        "service_stop",
+        "session_list",
+        "session_inspect",
+        "session_open",
+        "session_suspend",
+        "session_kill",
+        "session_note_get",
+        "session_note_set",
+        "session_note_history",
+        "trust_inspect",
+        "trust_evaluate",
+        "app_list",
+        "fs_ls",
+        "fs_stat",
+        "fs_set",
+        "fs_get",
+      ];
+
+      try {
+        const runPromise = runL1McpStdio({
+          target: { kind: "local", stateDir: absentStateDir },
+          transport: serverTransport,
+        });
+
+        await mcpClient.connect(clientTransport);
+
+        const { tools } = await mcpClient.listTools();
+        expect(tools.map((t) => t.name)).toEqual(expectedStaticTools);
+
+        const { resources } = await mcpClient.listResources();
+        expect(resources).toEqual([]);
+
+        const statusRes = await mcpClient.callTool({
+          name: "host_status",
+          arguments: {},
+        });
+        expect(statusRes.isError).toBe(true);
+        expect(parseToolJson(statusRes)).toMatchObject({
+          error: { code: "HOST_NOT_RUNNING" },
+        });
+
+        const serviceRes = await mcpClient.callTool({
+          name: "service_list",
+          arguments: {},
+        });
+        expect(serviceRes.isError).toBe(true);
+        expect(parseToolJson(serviceRes)).toMatchObject({
+          error: { code: "HOST_NOT_RUNNING" },
+        });
+
+        const fsLsRes = await mcpClient.callTool({
+          name: "fs_ls",
+          arguments: { target: "/" },
+        });
+        expect(fsLsRes.isError).toBe(true);
+        expect(parseToolJson(fsLsRes)).toMatchObject({
+          error: { code: "HOST_NOT_RUNNING" },
+        });
+
+        const fsGetRes = await mcpClient.callTool({
+          name: "fs_get",
+          arguments: { target: "/readme.txt", output: downloadOutput },
+        });
+        expect(fsGetRes.isError).toBe(true);
+        expect(parseToolJson(fsGetRes)).toMatchObject({
+          error: { code: "HOST_NOT_RUNNING" },
+        });
+
+        expect(existsSync(absentStateDir)).toBe(false);
+        expect(existsSync(downloadOutput)).toBe(false);
+
+        await mcpClient.close();
+        await serverTransport.close();
+        await runPromise;
+      } finally {
+        await rm(parentDir, { recursive: true, force: true });
+      }
+    });
+
+    it("handles an existing stopped stateDir offline and recovers automatically once the L1 IPC server starts", async () => {
+      const stateDir = await mkdtemp(path.join(tmpdir(), "ipab-mcp-recover-"));
+      const endpointDeps: DeriveL1EndpointDeps | undefined =
+        process.platform === "win32"
+          ? {
+              deriveKernelEndpointFn: (dir) =>
+                `\\\\.\\pipe\\ipab-${computeSidHash(`recover-sid-${process.pid}`)}-${computeStateHash(dir)}`,
+              canonicalize: (dir) => dir,
+            }
+          : undefined;
+      const { endpoint } = deriveL1Endpoint(stateDir, endpointDeps);
+      let ipcServer: L1IpcServer | null = null;
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({
+        name: "recover-test-client",
+        version: "1.0.0",
+      });
+
+      try {
+        const runPromise = runL1McpStdio({
+          target: { kind: "local", stateDir },
+          workbenchOptions: {
+            ...(endpointDeps ? { endpointDeps } : {}),
+          },
+          transport: serverTransport,
+        });
+
+        await mcpClient.connect(clientTransport);
+        const { tools } = await mcpClient.listTools();
+        expect(tools).toHaveLength(21);
+
+        const offlineRes = await mcpClient.callTool({
+          name: "host_status",
+          arguments: {},
+        });
+        expect(offlineRes.isError).toBe(true);
+        expect(parseToolJson(offlineRes)).toMatchObject({
+          error: { code: "HOST_NOT_RUNNING" },
+        });
+
+        ipcServer = new L1IpcServer({
+          endpoint,
+          verifyDirectory: false,
+          handler: (method, routePath) => {
+            if (method === "GET" && routePath === "/v1/host/status") {
+              return Promise.resolve({
+                stateDir,
+                stateHash: "h-recovered",
+                endpoint,
+                workbenchRunId: "wb-recovered",
+                deviceId: "dev-recovered",
+                kernel: null,
+                watchdog: { state: "healthy" },
+                trustUnavailable: false,
+                shutdownFence: false,
+              });
+            }
+            return Promise.reject(
+              new L1IpcError("NOT_FOUND", `Unknown ${routePath}`, 404),
+            );
+          },
+        });
+        await ipcServer.start();
+
+        const onlineRes = await mcpClient.callTool({
+          name: "host_status",
+          arguments: {},
+        });
+        expect(onlineRes.isError).not.toBe(true);
+        expect(parseToolJson(onlineRes)).toMatchObject({
+          deviceId: "dev-recovered",
+        });
+
+        await mcpClient.close();
+        await serverTransport.close();
+        await runPromise;
+      } finally {
+        if (ipcServer) await ipcServer.stop();
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    });
+
+    it("falls back to deferred scoped execution when an initial remote/custom scope is unavailable", async () => {
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({
+        name: "remote-offline-test-client",
+        version: "1.0.0",
+      });
+      const offlineError = new HostError(
+        "Remote host unreachable",
+        1,
+        "REMOTE_UNAVAILABLE",
+        "transport",
+      );
+
+      const runPromise = runL1McpStdio({
+        target: { kind: "remote", name: "offline-remote" },
+        transport: serverTransport,
+        withWorkbenchFn: () => Promise.reject(offlineError),
+      });
+
+      await mcpClient.connect(clientTransport);
+      const { tools } = await mcpClient.listTools();
+      expect(tools).toHaveLength(21);
+
+      const res = await mcpClient.callTool({
+        name: "host_status",
+        arguments: {},
+      });
+      expect(res.isError).toBe(true);
+      expect(parseToolJson(res)).toMatchObject({
+        error: { code: "REMOTE_UNAVAILABLE" },
+      });
+
+      await mcpClient.close();
+      await serverTransport.close();
+      await runPromise;
     });
   },
 );

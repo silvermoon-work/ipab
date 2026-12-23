@@ -14,6 +14,7 @@ import {
   appList,
   appRm,
   appSet,
+  bindingInspect,
   bindingList,
   bindingResolve,
   bindingRm,
@@ -171,18 +172,18 @@ describe(
           // 4. CAS conflict tests: absent conflict, stale expect, stale expectedHead, concurrent race
           await expect(
             fsSet(client, "/notes/hello.txt", helloFile),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
 
           const wrongCid = setBundleRes.cid;
           await expect(
             fsSet(client, "/notes/hello.txt", helloFile, { expect: wrongCid }),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
 
           await expect(
             fsSet(client, "/notes/stale-head.txt", helloFile, {
               expectedHead: setFileRes.previousHead,
             }),
-          ).rejects.toMatchObject({ code: "CONFLICT" });
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
 
           // Concurrent CAS race on the same new path: exactly 1 succeeds, 1 fails with CONFLICT
           const fileA = path.join(workDir, "race-a.txt");
@@ -200,6 +201,7 @@ describe(
           expect(rejected).toHaveLength(1);
           expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
             code: "CONFLICT",
+            exitCode: 3,
           });
 
           // Existing file untouched after all conflict attempts
@@ -241,10 +243,37 @@ describe(
           expect(resolved.schemaCid).toBe(tid);
           expect(resolved.appCid).toBe(setBundleRes.cid);
 
+          // CAS conflict on appRm leaves App and binding untouched.
+          await expect(
+            appRm(client, "guide-viewer", { expect: setFileRes.cid }),
+          ).rejects.toMatchObject({ code: "CONFLICT", exitCode: 3 });
+          expect(await appList(client)).toHaveLength(1);
+
+          // Removing an App still referenced by a default binding warns explicitly
+          // and never silently deletes the binding (STAB-12).
+          const rmReferenced = await appRm(client, "guide-viewer");
+          expect(rmReferenced.removedCid).toBe(setBundleRes.cid);
+          expect(rmReferenced.bindingCheckStatus).toBe("checked");
+          expect(rmReferenced.bindingCheckError).toBeNull();
+          expect(rmReferenced.referencedByBindings).toEqual([tid]);
+          expect(rmReferenced.warning).toContain(setBundleRes.cid);
+          expect(rmReferenced.warning).toContain("1 default binding(s)");
+          expect(rmReferenced.warning).toContain(tid);
+          expect(await appList(client)).toHaveLength(0);
+          const stillBound = await bindingInspect(client, tid);
+          expect(stillBound.appCid).toBe(setBundleRes.cid);
+
           await bindingRm(client, tid);
           expect(await bindingList(client)).toHaveLength(0);
 
-          await appRm(client, "guide-viewer");
+          // Removing an unreferenced App succeeds with empty referencedByBindings and null warning.
+          await appSet(client, "guide-viewer", setBundleRes.cid);
+          const rmUnreferenced = await appRm(client, "guide-viewer");
+          expect(rmUnreferenced.removedCid).toBe(setBundleRes.cid);
+          expect(rmUnreferenced.bindingCheckStatus).toBe("checked");
+          expect(rmUnreferenced.bindingCheckError).toBeNull();
+          expect(rmUnreferenced.referencedByBindings).toEqual([]);
+          expect(rmUnreferenced.warning).toBeNull();
           expect(await appList(client)).toHaveLength(0);
 
           // 6. fs rm atomic removal

@@ -37,8 +37,10 @@ const ENV_WHITELIST = [
 
 /**
  * Build a strictly isolated environment for a scenario run.
- * Inherits the vitest.setup.ts contract (TASK_CONTENT_CONFIG + IPAB_STATE_DIR)
- * and isolates HOME / USERPROFILE / XDG_* with an explicit host-env whitelist.
+ * Inherits the vitest.setup.ts contract (TASK_CONTENT_CONFIG + IPAB_STATE_DIR),
+ * isolates HOME / USERPROFILE / XDG_* with an explicit host-env whitelist, and
+ * sets IPAB_NO_BROWSER=1 so headless scenarios never spawn detached system
+ * browsers that retain file handles inside the isolated HOME directory.
  */
 export function buildIsolatedEnv({
   homeDir,
@@ -62,6 +64,7 @@ export function buildIsolatedEnv({
   isolated.XDG_CACHE_HOME = path.join(homeDir, ".cache");
   isolated.IPAB_STATE_DIR = stateDir;
   isolated.TASK_CONTENT_CONFIG = storeConfigPath;
+  isolated.IPAB_NO_BROWSER = "1";
   isolated.NO_COLOR = "1";
   isolated.FORCE_COLOR = "0";
 
@@ -105,6 +108,8 @@ export function execIpab(
     stdin,
     trackChild,
     signal,
+    spawnFn = spawn,
+    exitCloseDrainMs = 500,
   } = {},
 ) {
   if (signal?.aborted) {
@@ -113,7 +118,7 @@ export function execIpab(
 
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
-    const child = spawn(process.execPath, [cliBinPath, ...args], {
+    const child = spawnFn(process.execPath, [cliBinPath, ...args], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -128,9 +133,69 @@ export function execIpab(
     const stderrChunks = [];
     let timedOut = false;
     let aborted = false;
+    let settled = false;
+    let exited = false;
+    let exitOutcome = null;
     let killTimer = null;
+    let exitCloseTimer = null;
+
+    const cleanupListeners = () => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (exitCloseTimer) clearTimeout(exitCloseTimer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const finish = (exitCode, closeSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      if (aborted) {
+        reject(toAbortError(signal));
+        return;
+      }
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      resolve({
+        args: [...args],
+        exitCode: exitCode ?? -1,
+        signal: closeSignal,
+        stdout,
+        stderr,
+        timedOut,
+        durationMs: Date.now() - startedAt,
+      });
+    };
+
+    const armPostExitDrain = () => {
+      if (settled || !exited || exitCloseTimer || (!timedOut && !aborted)) {
+        return;
+      }
+      // On Windows, inherited stdio handles can delay or prevent `close` after
+      // child exit. Bound post-exit drain so timeout/abort never hangs,
+      // regardless of whether `exit` occurred before or after timeout/abort.
+      exitCloseTimer = setTimeout(
+        () => {
+          try {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // Ignore stream teardown errors.
+          }
+          finish(
+            exitOutcome?.exitCode ?? null,
+            exitOutcome?.exitSignal ?? null,
+          );
+        },
+        Math.max(0, exitCloseDrainMs),
+      );
+      exitCloseTimer.unref();
+    };
 
     const killChildWithFallback = () => {
+      if (exited) return;
       try {
         child.kill(process.platform === "win32" ? undefined : "SIGTERM");
       } catch {
@@ -138,7 +203,7 @@ export function execIpab(
       }
       if (!killTimer) {
         killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
+          if (!exited && child.exitCode === null && child.signalCode === null) {
             try {
               child.kill("SIGKILL");
             } catch {
@@ -152,7 +217,10 @@ export function execIpab(
 
     const onAbort = () => {
       aborted = true;
-      killChildWithFallback();
+      if (!exited) {
+        killChildWithFallback();
+      }
+      armPostExitDrain();
     };
 
     if (signal) {
@@ -170,41 +238,33 @@ export function execIpab(
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            killChildWithFallback();
+            if (!exited) {
+              killChildWithFallback();
+            }
+            armPostExitDrain();
           }, timeoutMs)
         : null;
     timer?.unref();
 
-    const cleanupListeners = () => {
-      if (timer) clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
-    };
-
     child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
       cleanupListeners();
       reject(aborted ? toAbortError(signal) : err);
     });
 
-    child.once("close", (exitCode, closeSignal) => {
-      cleanupListeners();
-      if (aborted) {
-        reject(toAbortError(signal));
-        return;
+    child.once("exit", (exitCode, exitSignal) => {
+      exited = true;
+      exitOutcome = { exitCode, exitSignal };
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
       }
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      resolve({
-        args: [...args],
-        exitCode: exitCode ?? -1,
-        signal: closeSignal,
-        stdout,
-        stderr,
-        timedOut,
-        durationMs: Date.now() - startedAt,
-      });
+      armPostExitDrain();
+    });
+
+    child.once("close", (exitCode, closeSignal) => {
+      finish(exitCode, closeSignal);
     });
 
     if (stdin !== undefined) {
@@ -638,13 +698,16 @@ export async function runTrackedScenarioCleanup({
 
   try {
     if (owner) {
-      result = await owner.cleanup({ timeoutMs: primaryBudgetMs });
+      result = await owner.cleanup({ timeoutMs: primaryBudgetMs, signal });
     } else if (
       createdRootDir &&
       typeof createFallbackOwnership === "function"
     ) {
       const fallbackOwnership = createFallbackOwnership(createdRootDir);
-      result = await fallbackOwnership.cleanup({ timeoutMs: primaryBudgetMs });
+      result = await fallbackOwnership.cleanup({
+        timeoutMs: primaryBudgetMs,
+        signal,
+      });
     }
   } catch (err) {
     primaryError = err instanceof Error ? err : new Error(String(err));

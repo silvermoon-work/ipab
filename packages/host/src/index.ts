@@ -19,3 +19,4 @@ export * from "./l1-store.js";
 export * from "./l1-trust-monitor.js";
 export * from "./l1-watchdog.js";
 export * from "./l1-web-host.js";
+export * from "./trust-root.js";

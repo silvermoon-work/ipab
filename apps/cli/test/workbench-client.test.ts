@@ -327,7 +327,7 @@ describe(
         ).toBe(0);
         expect(withWorkbenchSpy).toHaveBeenCalledTimes(1);
 
-        // KernelApiError formatting in CLI both human and --json
+        // KernelApiError formatting in CLI both human and --json (CAS conflicts exit 3, other errors exit 1)
         const kErr = new KernelApiError({
           code: "content.headConflict",
           message: "stale head",
@@ -345,7 +345,7 @@ describe(
                 Promise.reject(kErr)) as unknown as typeof withWorkbench,
             },
           ),
-        ).toBe(1);
+        ).toBe(3);
         expect(JSON.parse(capKJson.outLines[0]!)).toEqual({
           error: {
             code: "content.headConflict",
@@ -360,8 +360,24 @@ describe(
             withWorkbench: (() =>
               Promise.reject(kErr)) as unknown as typeof withWorkbench,
           }),
-        ).toBe(1);
+        ).toBe(3);
         expect(capKHuman.errLines[0]).toContain("content.headConflict");
+
+        const kNonConflictErr = new KernelApiError({
+          code: "content.notFound",
+          message: "missing",
+          httpStatus: 404,
+          detail: null,
+        });
+        const capKNotFound = createCapturedIO();
+        expect(
+          await runCli(["service", "list"], capKNotFound.io, process.env, {
+            withWorkbench: (() =>
+              Promise.reject(
+                kNonConflictErr,
+              )) as unknown as typeof withWorkbench,
+          }),
+        ).toBe(1);
 
         // --version works without connecting
         const capVer = createCapturedIO();
@@ -498,7 +514,7 @@ describe(
         ).rejects.toMatchObject({ code: "HOST_NOT_RUNNING" });
         expect(existsSync(absentDir)).toBe(false);
 
-        // CLI host status --json, host stop --json, fs ls --json, and mcp (stderr-only) all return HOST_NOT_RUNNING without creating stateDir
+        // CLI host status --json, host stop --json, and fs ls --json all return HOST_NOT_RUNNING without creating stateDir
         for (const sub of [
           ["host", "status", "--json"],
           ["host", "stop", "--json"],
@@ -515,18 +531,6 @@ describe(
           expect(payload.error.details?.nextCommand).toContain("--state-dir");
           expect(existsSync(absentDir)).toBe(false);
         }
-
-        // ipab mcp on absent stateDir writes ONLY to stderr, never stdout
-        const mcpCap = createCapturedIO();
-        const mcpCode = await runCli(
-          ["--state-dir", absentDir, "mcp"],
-          mcpCap.io,
-          {},
-        );
-        expect(mcpCode).toBe(1);
-        expect(mcpCap.outLines).toEqual([]);
-        expect(mcpCap.errLines.join("\n")).toContain("HOST_NOT_RUNNING");
-        expect(existsSync(absentDir)).toBe(false);
       } finally {
         await rm(root, { recursive: true, force: true });
       }

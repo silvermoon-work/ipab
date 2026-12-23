@@ -182,6 +182,14 @@ export interface KernelFsRmResult {
   readonly cursor: string;
 }
 
+export interface KernelAppRmResult extends KernelFsRmResult {
+  readonly removedCid: string | null;
+  readonly bindingCheckStatus: "checked" | "unknown";
+  readonly bindingCheckError: string | null;
+  readonly referencedByBindings: readonly string[] | null;
+  readonly warning: string | null;
+}
+
 export interface KernelAppSummary {
   readonly name: string;
   readonly path: string;
@@ -234,7 +242,7 @@ export function mapKernelError(cause: unknown, context?: string): never {
             : "";
       throw new HostError(
         `${prefix}CAS conflict (${cause.code}): ${cause.message}${detailText}`,
-        1,
+        3,
         "CONFLICT",
         "state",
         meta,
@@ -1684,9 +1692,80 @@ export async function appRm(
     readonly expect?: string;
     readonly expectedHead?: string | null;
   } = {},
-): Promise<KernelFsRmResult> {
+): Promise<KernelAppRmResult> {
   const safeName = assertCatalogSegment(name, "App name");
-  return fsRm(client, `${KERNEL_APPS_PATH}/${safeName}`, options);
+  const appPath = `${KERNEL_APPS_PATH}/${safeName}`;
+  const rmResult = await fsRm(client, appPath, options);
+
+  // Mutation is committed from this point onward; never discard the receipt if
+  // post-commit reference inspection fails.
+  let removedCid: string;
+  try {
+    const removedStat = await fsStat(
+      client,
+      { root: rmResult.previousHead, path: appPath },
+      options,
+    );
+    removedCid = removedStat.cid;
+  } catch (cause) {
+    const bindingCheckError =
+      cause instanceof Error ? cause.message : String(cause);
+    return {
+      ...rmResult,
+      removedCid: null,
+      bindingCheckStatus: "unknown",
+      bindingCheckError,
+      referencedByBindings: null,
+      warning: `Removed ${rmResult.path} (head: ${rmResult.headCid}), but default binding reference status is unknown because inspecting previous head ${rmResult.previousHead} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list".`,
+    };
+  }
+
+  let bindingEntries: readonly KernelFsListEntry[];
+  try {
+    const listing = await fsLs(
+      client,
+      { root: rmResult.headCid, path: KERNEL_BINDINGS_PATH },
+      options,
+    );
+    bindingEntries = listing.entries;
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      bindingEntries = [];
+    } else {
+      const bindingCheckError =
+        cause instanceof Error ? cause.message : String(cause);
+      return {
+        ...rmResult,
+        removedCid,
+        bindingCheckStatus: "unknown",
+        bindingCheckError,
+        referencedByBindings: null,
+        warning: `Removed ${rmResult.path} (CID ${removedCid}, head: ${rmResult.headCid}), but default binding reference status is unknown because listing ${KERNEL_BINDINGS_PATH} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list".`,
+      };
+    }
+  }
+
+  const referencedByBindings = [
+    ...new Set(
+      bindingEntries
+        .filter((entry) => entry.cid === removedCid)
+        .map((entry) => entry.name),
+    ),
+  ].sort();
+
+  const warning =
+    referencedByBindings.length > 0
+      ? `App CID ${removedCid} is still referenced by ${referencedByBindings.length} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`
+      : null;
+
+  return {
+    ...rmResult,
+    removedCid,
+    bindingCheckStatus: "checked",
+    bindingCheckError: null,
+    referencedByBindings,
+    warning,
+  };
 }
 
 export async function bindingList(
@@ -1780,6 +1859,38 @@ export async function bindingRm(
   return fsRm(client, `${KERNEL_BINDINGS_PATH}/${schemaCid}`, options);
 }
 
+export async function bindingResolveBySchemaCid(
+  client: ContentClient,
+  schemaCid: string,
+  targetLabel: string | null = null,
+  options: KernelContentOptions = {},
+): Promise<KernelBindingResolution> {
+  const bindingPath = `${KERNEL_BINDINGS_PATH}/${schemaCid}`;
+  try {
+    const bound = await fsStat(
+      client,
+      { root: null, path: bindingPath },
+      options,
+    );
+    return {
+      target: targetLabel,
+      schemaCid,
+      appCid: bound.cid,
+      bindingPath,
+    };
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      return {
+        target: targetLabel,
+        schemaCid,
+        appCid: null,
+        bindingPath,
+      };
+    }
+    throw cause;
+  }
+}
+
 export async function bindingResolve(
   client: ContentClient,
   targetOrSchemaCid: string,
@@ -1812,28 +1923,5 @@ export async function bindingResolve(
     targetLabel = trimmed;
   }
 
-  const bindingPath = `${KERNEL_BINDINGS_PATH}/${schemaCid}`;
-  try {
-    const bound = await fsStat(
-      client,
-      { root: null, path: bindingPath },
-      options,
-    );
-    return {
-      target: targetLabel,
-      schemaCid,
-      appCid: bound.cid,
-      bindingPath,
-    };
-  } catch (cause) {
-    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
-      return {
-        target: targetLabel,
-        schemaCid,
-        appCid: null,
-        bindingPath,
-      };
-    }
-    throw cause;
-  }
+  return bindingResolveBySchemaCid(client, schemaCid, targetLabel, options);
 }

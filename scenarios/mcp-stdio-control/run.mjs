@@ -902,6 +902,7 @@ export async function run(ctx) {
       "alice",
       "--lease-ttl-ms",
       "60000",
+      "--no-browser",
       "--json",
     ]);
     assert.equal(openRes.exitCode, 0, openRes.stderr || openRes.stdout);

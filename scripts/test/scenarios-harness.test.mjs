@@ -13,6 +13,7 @@ import {
 } from "../../scenarios/harness/diagnostics.mjs";
 import {
   bindPhaseContext,
+  buildIsolatedEnv,
   createScenarioEnvironment,
   createTempRootTracker,
   execIpab,
@@ -1381,5 +1382,36 @@ test("STAB-31: execIpab retains exit outcome and arms single bounded drain when 
     } finally {
       clearTimeout(exitTimer);
     }
+  }
+});
+
+test("STAB-31: buildIsolatedEnv and createScenarioEnvironment enforce IPAB_NO_BROWSER=1 baseline by default", async () => {
+  const defaultEnv = buildIsolatedEnv({
+    homeDir: "/tmp/h",
+    stateDir: "/tmp/s",
+    storeConfigPath: "/tmp/store.json",
+    baseEnv: { PATH: "/usr/bin" },
+  });
+  assert.equal(defaultEnv.IPAB_NO_BROWSER, "1");
+
+  const overriddenEnv = buildIsolatedEnv({
+    homeDir: "/tmp/h",
+    stateDir: "/tmp/s",
+    storeConfigPath: "/tmp/store.json",
+    baseEnv: { PATH: "/usr/bin" },
+    extraEnv: { IPAB_NO_BROWSER: "0" },
+  });
+  assert.equal(overriddenEnv.IPAB_NO_BROWSER, "0");
+
+  const baseDir = await makeTempRoot("no-browser-env-");
+  try {
+    const scenarioEnv = await createScenarioEnvironment({
+      scenarioId: "stab31-no-browser-baseline",
+      baseDir,
+    });
+    assert.equal(scenarioEnv.env.IPAB_NO_BROWSER, "1");
+    await rm(scenarioEnv.rootDir, { recursive: true, force: true });
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
   }
 });

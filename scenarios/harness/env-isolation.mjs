@@ -37,8 +37,10 @@ const ENV_WHITELIST = [
 
 /**
  * Build a strictly isolated environment for a scenario run.
- * Inherits the vitest.setup.ts contract (TASK_CONTENT_CONFIG + IPAB_STATE_DIR)
- * and isolates HOME / USERPROFILE / XDG_* with an explicit host-env whitelist.
+ * Inherits the vitest.setup.ts contract (TASK_CONTENT_CONFIG + IPAB_STATE_DIR),
+ * isolates HOME / USERPROFILE / XDG_* with an explicit host-env whitelist, and
+ * sets IPAB_NO_BROWSER=1 so headless scenarios never spawn detached system
+ * browsers that retain file handles inside the isolated HOME directory.
  */
 export function buildIsolatedEnv({
   homeDir,
@@ -62,6 +64,7 @@ export function buildIsolatedEnv({
   isolated.XDG_CACHE_HOME = path.join(homeDir, ".cache");
   isolated.IPAB_STATE_DIR = stateDir;
   isolated.TASK_CONTENT_CONFIG = storeConfigPath;
+  isolated.IPAB_NO_BROWSER = "1";
   isolated.NO_COLOR = "1";
   isolated.FORCE_COLOR = "0";
 

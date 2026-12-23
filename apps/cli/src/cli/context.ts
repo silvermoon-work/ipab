@@ -5,6 +5,7 @@ import type {
   WorkbenchTarget,
 } from "../workbench-client.js";
 import type { IO } from "./format.js";
+import type { LocalTrustStoreDeps } from "./local-trust-store.js";
 import type { Parsed } from "./parse.js";
 
 export interface CliCommandContext {
@@ -19,6 +20,7 @@ export interface CliCommandContext {
     fn: (client: WorkbenchClient) => Promise<T>,
   ) => Promise<T>;
   readonly workbenchOptions: WorkbenchConnectionOptions;
+  readonly localTrustStoreDeps?: LocalTrustStoreDeps;
   readonly first: string | undefined;
   readonly second: string | undefined;
 }

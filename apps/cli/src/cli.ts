@@ -6,6 +6,7 @@ import {
   L1IpcError,
   object,
   stateLocation,
+  syntax,
   type DeriveL1EndpointDeps,
   type L1IpcClient,
   type WorkbenchClient,
@@ -20,6 +21,7 @@ import { runDirectCommand } from "./cli/direct-commands.js";
 import { help, processIO, type IO } from "./cli/format.js";
 import { runFsCommand } from "./cli/fs-commands.js";
 import { runGatewayCommand } from "./cli/gateway-commands.js";
+import type { LocalTrustStoreDeps } from "./cli/local-trust-store.js";
 import { parse, type Parsed } from "./cli/parse.js";
 import { runSessionCommand } from "./cli/session-commands.js";
 
@@ -31,11 +33,23 @@ export interface RunCliOptions {
   readonly l1EndpointDeps?: DeriveL1EndpointDeps;
   readonly workbenchOptions?: WorkbenchConnectionOptions;
   readonly withWorkbench?: typeof defaultWithWorkbench;
+  readonly localTrustStoreDeps?: LocalTrustStoreDeps;
 }
+
+const LOCAL_TRUST_COMMANDS = new Set([
+  "trust init",
+  "trust enroll",
+  "trust approve",
+  "trust revoke",
+]);
 
 const LOCAL_ONLY_COMMANDS = new Set([
   "host run",
   "host service-spec",
+  "trust init",
+  "trust enroll",
+  "trust approve",
+  "trust revoke",
   "config list",
   "config get",
   "config set",
@@ -100,6 +114,26 @@ async function performCli(
       return 0;
     }
 
+    if (
+      (parsed.path === "host run" || parsed.path === "host service-spec") &&
+      parsed.options["init-trust"] === true &&
+      (typeof parsed.options["trust-root"] !== "string" ||
+        !parsed.options["trust-root"].trim())
+    ) {
+      syntax(
+        '--init-trust requires --trust-root <PATH>; run "ipab trust init" first.',
+      );
+    }
+
+    if (
+      LOCAL_TRUST_COMMANDS.has(parsed.path) &&
+      parsed.flags.remote !== undefined
+    ) {
+      syntax(
+        `Command "${parsed.path}" is for local development trust management only and cannot be used with --remote.`,
+      );
+    }
+
     // Select target strictly BEFORE stateLocation, reading local config, packing, probing, locking, or MCP connect.
     const target: WorkbenchTarget =
       parsed.flags.remote !== undefined
@@ -154,6 +188,9 @@ async function performCli(
       emit,
       withWorkbench,
       workbenchOptions,
+      ...(options.localTrustStoreDeps
+        ? { localTrustStoreDeps: options.localTrustStoreDeps }
+        : {}),
       first: parsed.positional[0],
       second: parsed.positional[1],
     };

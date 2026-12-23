@@ -5,6 +5,11 @@ import { appInspect, bindingResolve } from "../kernel-content.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
+import {
+  runTrustDecision,
+  runTrustEnroll,
+  runTrustInit,
+} from "./local-trust-commands.js";
 
 function parseRestartPolicy(raw: unknown): RestartPolicy | undefined {
   if (raw === undefined) return undefined;
@@ -53,6 +58,7 @@ export async function runSessionCommand(
     emit,
     withWorkbench,
     workbenchOptions,
+    localTrustStoreDeps,
     first,
     second,
   } = ctx;
@@ -671,6 +677,49 @@ export async function runSessionCommand(
   }
 
   // ── trust ──
+  if (cmd === "trust init") {
+    const stateDir = resolveLocalStateDir();
+    const res = await runTrustInit(stateDir, localTrustStoreDeps);
+    emit(
+      res,
+      [
+        `Initialized local development trust store:`,
+        `  Trust root: ${res.trustRoot}`,
+        `  Root key:   ${res.rootKeyId}`,
+        `  Hot key:    ${res.hotKeyId}`,
+        `  Next:       ${res.nextCommand}`,
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "trust enroll") {
+    const stateDir = resolveLocalStateDir();
+    const res = await withWorkbench("existing", (client) =>
+      runTrustEnroll(stateDir, client, localTrustStoreDeps),
+    );
+    emit(
+      res,
+      res.changed
+        ? `Enrolled device ${res.deviceId} (generation=${res.generation}, epoch=${res.epoch})`
+        : `Device ${res.deviceId} is already enrolled (generation=${res.generation}, epoch=${res.epoch}, unchanged)`,
+    );
+    return 0;
+  }
+
+  if (cmd === "trust approve" || cmd === "trust revoke") {
+    const stateDir = resolveLocalStateDir();
+    const action = cmd === "trust approve" ? "approve" : "revoke";
+    const res = await withWorkbench("existing", (client) =>
+      runTrustDecision(action, first!, stateDir, client, localTrustStoreDeps),
+    );
+    emit(
+      res,
+      `${action === "approve" ? "Approved" : "Revoked"} ${res.appCid} (counter=${res.counter}, epoch=${res.epoch}, trusted=${String(res.trusted)})`,
+    );
+    return 0;
+  }
+
   if (cmd === "trust inspect") {
     const authority = await withWorkbench("ensure", (client) =>
       client.trustInspect(),

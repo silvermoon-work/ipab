@@ -66,7 +66,8 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   },
   trust: {
     path: "trust",
-    summary: "Inspect and evaluate L0 trust authority and app verdicts",
+    summary:
+      "Initialize local dev trust, enroll device, approve/revoke apps, or inspect L0 authority",
   },
   gateway: {
     path: "gateway",
@@ -568,7 +569,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [0, 0],
     acceptsJson: true,
     options: [
-      "--init-trust               Initialize L0 local trust authority if absent",
+      "--init-trust               Initialize L0 local trust authority if absent (requires --trust-root PATH)",
       "--trust-root PATH          Read-only Ed25519 cold-root public JWK file for L0 trust",
       "--node-bin PATH            Explicit Node.js binary path passed to L0 kernel",
       "--lease-ttl-ms N           Default activity attachment lease TTL in milliseconds",
@@ -617,7 +618,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--account USER       Windows SCM workbench user account (LocalSystem prohibited)",
       "--trust-root PATH    Include --trust-root PATH in host run arguments",
       "--node-bin PATH      Include --node-bin PATH in host run arguments",
-      "--init-trust         Include --init-trust in host run arguments",
+      "--init-trust         Include --init-trust in host run arguments (requires --trust-root PATH)",
     ],
     examples: [
       "ipab host service-spec",
@@ -960,6 +961,80 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
 
   // ---- trust ----
+  "trust init": {
+    path: "trust init",
+    usage: "ipab trust init",
+    summary:
+      "Generate local-development Ed25519 cold-root and hot signing keys under <stateDir>/local-trust",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab trust init", "ipab trust init --json"],
+    notes: [
+      "Local-development single-device workbench helper only. Do not use for production or multi-device authority.",
+      "Cold-root and hot private keys are stored in <stateDir>/local-trust with owner-only permissions.",
+    ],
+  },
+  "trust enroll": {
+    path: "trust enroll",
+    usage: "ipab trust enroll",
+    summary:
+      "Sign and install a single-device local-development trust roster for the running local Host",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab trust enroll", "ipab trust enroll --json"],
+    notes: [
+      "Local-development helper only; requires a running local Host initialized with --trust-root and --init-trust.",
+      "Idempotent when the same single-device roster is already installed; refuses to overwrite conflicting rosters.",
+    ],
+  },
+  "trust approve": {
+    path: "trust approve",
+    usage: "ipab trust approve APP_CID_OR_NAME",
+    summary:
+      "Sign and apply a local-development approve decision for an App CID or name",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    arguments: [
+      "APP_CID_OR_NAME  App Bundle CID or registered App name under /ipab/apps",
+    ],
+    examples: [
+      "ipab trust approve md-editor",
+      "ipab trust approve bafy... --json",
+    ],
+    notes: [
+      "Local-development helper only; signs with the local hot key and verifies the post-apply verdict.",
+    ],
+  },
+  "trust revoke": {
+    path: "trust revoke",
+    usage: "ipab trust revoke APP_CID_OR_NAME",
+    summary:
+      "Sign and apply a local-development revoke decision for an App CID or name",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    arguments: [
+      "APP_CID_OR_NAME  App Bundle CID or registered App name under /ipab/apps",
+    ],
+    examples: [
+      "ipab trust revoke md-editor",
+      "ipab trust revoke bafy... --json",
+    ],
+    notes: [
+      "Local-development helper only; signs with the local hot key and verifies the post-apply verdict.",
+    ],
+  },
   "trust inspect": {
     path: "trust inspect",
     usage: "ipab trust inspect",

@@ -174,6 +174,33 @@ ipab session note history <ACTIVITY_ID> --json
 
 ## L0 Trust 权威（`trust`）
 
+### 本地开发单机自助快速上手
+
+适用于**本地开发单机工作台**（非生产/多机离线冷根场景）；私钥保存在
+`<stateDir>/local-trust`（属主独占权限），仅限本机操作，不支持 `--remote`：
+
+```sh
+ipab trust init --json
+ipab host run --trust-root <STATE_DIR>/local-trust/root.jwk.json --init-trust
+ipab trust enroll --json
+ipab trust approve <APP_CID_OR_NAME> --json
+ipab trust revoke <APP_CID_OR_NAME> --json
+```
+
+- `--init-trust` 必须与 `--trust-root <PATH>` 搭配使用；缺少 `--trust-root` 时
+  `host run` / `host service-spec` 会直接以退出码 2 报错。
+- `trust init` 离线生成 Ed25519 冷根/热签密钥对，并输出下一步可直接执行的
+  `host run` 命令；已存在密钥时拒绝覆盖（如需重建请按状态目录隔离或手动清理后重
+  新初始化）。
+- `trust enroll` 仅连接已运行的本地 Host（不会隐式拉起宿主），首次安装单设备
+  roster，重复执行同一配置幂等返回
+  `changed: false`，遇到冲突 roster 时拒绝覆盖。
+- `trust approve` / `trust revoke` 仅读取本地热钥签名并提交决策，自动递增高水位
+  `counter` 并在提交后复核裁决（`trusted`）。若需多机轮换或离线冷根签名，请使用
+  下方底层命令。
+
+### 底层 Trust 协议命令（生产 / 多机 / 远端）
+
 ```sh
 ipab trust inspect --json
 ipab trust evaluate <APP_CID> --device-id <DEVICE_ID> --json

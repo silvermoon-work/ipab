@@ -520,4 +520,247 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       statusCode: 500,
     });
   });
+
+  it("reconciles raw-leaf UnixFS v1 bundles reported as invalidManifest directories on content.inspect and content.list", async () => {
+    const manifestYaml = [
+      "version: 0",
+      "title: Bug Example",
+      "description: Raw-leaf bundle",
+      "entry: index.md",
+      "type: bug-type.json",
+      "preview: preview.md",
+      "",
+    ].join("\n");
+    const typeJson = JSON.stringify({
+      contentType: "text/markdown",
+      schema: {
+        type: "object",
+        properties: { severity: { type: "string" } },
+      },
+    });
+    const bundleCid =
+      "bafybeibundle000000000000000000000000000000000000000000001";
+    const invalidDirCid =
+      "bafybeiinvalid00000000000000000000000000000000000000000001";
+    const plainDirCid =
+      "bafybeiplaindir0000000000000000000000000000000000000000001";
+    const manifestCid =
+      "bafkreimanifest0000000000000000000000000000000000000000001";
+
+    const inspectImpl = vi.fn(
+      async (req: { target: { root: string | null; path: string } }) => {
+        await Promise.resolve();
+        const { root, path } = req.target;
+        if (
+          (root === null && path === "/qa/bug") ||
+          (root === bundleCid && path === "/")
+        ) {
+          return {
+            rootCid: "bafyhead1",
+            cid: bundleCid,
+            node: {
+              kind: "directory" as const,
+              entries: 4,
+              invalidManifest: true,
+            },
+          };
+        }
+        if (root === bundleCid && path === "/.bundle.yaml") {
+          return {
+            rootCid: bundleCid,
+            cid: manifestCid,
+            node: {
+              kind: "block" as const,
+              codec: "raw" as const,
+              size: String(Buffer.byteLength(manifestYaml)),
+            },
+          };
+        }
+        if (root === bundleCid && path === "/index.md") {
+          return {
+            rootCid: bundleCid,
+            cid: "bafkreientry",
+            node: { kind: "block" as const, codec: "raw" as const, size: "12" },
+          };
+        }
+        if (root === bundleCid && path === "/preview.md") {
+          return {
+            rootCid: bundleCid,
+            cid: "bafkreipreview",
+            node: { kind: "file" as const, size: "10" },
+          };
+        }
+        if (root === bundleCid && path === "/bug-type.json") {
+          return {
+            rootCid: bundleCid,
+            cid: "bafkreitype",
+            node: {
+              kind: "block" as const,
+              codec: "raw" as const,
+              size: String(Buffer.byteLength(typeJson)),
+            },
+          };
+        }
+        if (
+          (root === null && path === "/qa/broken") ||
+          (root === invalidDirCid && path === "/")
+        ) {
+          return {
+            rootCid: "bafyhead1",
+            cid: invalidDirCid,
+            node: {
+              kind: "directory" as const,
+              entries: 1,
+              invalidManifest: true,
+            },
+          };
+        }
+        if (root === invalidDirCid && path === "/.bundle.yaml") {
+          return {
+            rootCid: invalidDirCid,
+            cid: "bafkrebad",
+            node: {
+              kind: "block" as const,
+              codec: "raw" as const,
+              size: "12",
+            },
+          };
+        }
+        if (root === plainDirCid && path === "/") {
+          return {
+            rootCid: plainDirCid,
+            cid: plainDirCid,
+            node: {
+              kind: "directory" as const,
+              entries: 0,
+              invalidManifest: false,
+            },
+          };
+        }
+        throw new Error(`Unexpected inspect target: ${String(root)}:${path}`);
+      },
+    );
+
+    const downloadFileImpl = vi.fn(
+      async (req: { target: { root: string | null; path: string } }) => {
+        await Promise.resolve();
+        const { root, path } = req.target;
+        let payload: string;
+        if (root === bundleCid && path === "/.bundle.yaml") {
+          payload = manifestYaml;
+        } else if (root === bundleCid && path === "/bug-type.json") {
+          payload = typeJson;
+        } else if (root === invalidDirCid && path === "/.bundle.yaml") {
+          payload = "not: valid: [";
+        } else {
+          throw new Error(
+            `Unexpected download target: ${String(root)}:${path}`,
+          );
+        }
+        return {
+          status: 200 as const,
+          rootCid: root,
+          nodeCid: "bafkrei",
+          etag: '"etag"',
+          acceptRanges: "bytes" as const,
+          contentLength: BigInt(Buffer.byteLength(payload)),
+          contentRange: null,
+          stream: Readable.from([Buffer.from(payload, "utf8")]),
+        };
+      },
+    );
+
+    const listImpl = vi.fn(async () => {
+      await Promise.resolve();
+      return {
+        rootCid: "bafyhead1",
+        cid: "bafyqadir",
+        entries: [
+          { name: "bug", kind: "directory" as const, cid: bundleCid },
+          { name: "broken", kind: "directory" as const, cid: invalidDirCid },
+          { name: "sub", kind: "directory" as const, cid: plainDirCid },
+          { name: "readme.md", kind: "file" as const, cid: "bafkreireadme" },
+        ],
+        next: null,
+      };
+    });
+
+    const kernelClient = {
+      content: {
+        inspect: inspectImpl,
+        list: listImpl,
+      },
+      downloadFile: downloadFileImpl,
+    } as unknown as KernelClient;
+
+    const { api } = createDeps({
+      getKernelClient: () => kernelClient,
+    });
+
+    const ctx = makeCtx();
+
+    // Valid raw-leaf bundle is promoted to kind: "bundle" with canonical tid and manifest
+    const inspected = await api.content.inspect(
+      { target: { root: null, path: "/qa/bug" } },
+      ctx,
+    );
+    expect(inspected.node.kind).toBe("bundle");
+    if (inspected.node.kind === "bundle") {
+      expect(inspected.node.entries).toBe(4);
+      expect(inspected.node.manifestCid).toBe(manifestCid);
+      expect(inspected.node.tid).toMatch(/^bafyrei[a-z2-7]+$/);
+      expect(inspected.node.manifest).toEqual({
+        title: "Bug Example",
+        description: "Raw-leaf bundle",
+        entry: "index.md",
+        type: "bug-type.json",
+        preview: "preview.md",
+      });
+    }
+
+    // Genuinely broken manifest stays directory + invalidManifest: true
+    const broken = await api.content.inspect(
+      { target: { root: null, path: "/qa/broken" } },
+      ctx,
+    );
+    expect(broken.node).toEqual({
+      kind: "directory",
+      entries: 1,
+      invalidManifest: true,
+    });
+
+    // content.list reconciles valid raw-leaf bundle entries to kind: "bundle"
+    const listed = await api.content.list(
+      { target: { root: null, path: "/qa" }, after: null, limit: 10 },
+      ctx,
+    );
+    expect(listed.entries).toEqual([
+      { name: "bug", kind: "bundle", cid: bundleCid },
+      { name: "broken", kind: "directory", cid: invalidDirCid },
+      { name: "sub", kind: "directory", cid: plainDirCid },
+      { name: "readme.md", kind: "file", cid: "bafkreireadme" },
+    ]);
+
+    // Caller abort is propagated instead of swallowed
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled"));
+    inspectImpl.mockImplementationOnce(() =>
+      Promise.resolve({
+        rootCid: "bafyhead1",
+        cid: bundleCid,
+        node: {
+          kind: "directory" as const,
+          entries: 4,
+          invalidManifest: true,
+        },
+      }),
+    );
+    inspectImpl.mockRejectedValueOnce(aborted.signal.reason);
+    await expect(
+      api.content.inspect(
+        { target: { root: null, path: "/qa/bug" } },
+        { source: "local", signal: aborted.signal },
+      ),
+    ).rejects.toThrow("cancelled");
+  });
 });

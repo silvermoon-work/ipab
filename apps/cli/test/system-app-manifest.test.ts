@@ -243,6 +243,25 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
         }),
       ),
     ).toThrow(/duplicate/i);
+
+    const deterministic = parseReleaseManifestJson(
+      JSON.stringify({
+        format: 1,
+        apps: { console: [rm.apps.console![0]] },
+      }),
+    );
+    expect(deterministic.generatedAt).toBeUndefined();
+    expect(deterministic.apps.console).toHaveLength(1);
+
+    expect(() =>
+      parseReleaseManifestJson(
+        JSON.stringify({
+          format: 1,
+          generatedAt: "not-a-timestamp",
+          apps: { console: [rm.apps.console![0]] },
+        }),
+      ),
+    ).toThrow(/generatedAt/i);
   });
 
   it("evaluates host compatibility and selects the highest compatible release", () => {

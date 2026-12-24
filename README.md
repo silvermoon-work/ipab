@@ -215,7 +215,7 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 
 - [愿景（Vision）](VISION.md) 与
   [核心概念 Wiki](wiki/README.md)：长期场景、术语与边界。
-- [命令参考](docs/reference.md)：16 顶层入口完整命令手册、全局选项与退出码。
+- [命令参考](docs/reference.md)：15 顶层入口完整命令手册、全局选项与退出码。
 - [旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md)：旧 Hub 退役边界、存量迁移前置条件与历史 HTTPS 接入参考。
 - [App SDK 分层](docs/design-overview.md#app-sdk-分层) 与
   [标准 Open App 协议](docs/open-app.md)：开发面向 MCP

@@ -156,15 +156,16 @@ L1 宿主壳通过本地 UDS（macOS/Linux）或 Named
 Pipe（Windows）提供控制面 IPC，不开启任何未授权回环 TCP 端口（远端访问仅在显式配置 mTLS
 Gateway 后启用）。
 
-| 命令                                                                                                                                                               | JSON | 说明                                                                                   |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---- | -------------------------------------------------------------------------------------- |
-| `ipab host run [--init-trust] [--trust-root PATH] [--node-bin PATH] [--lease-ttl-ms N] [--max-bg-activities N] [--bg-idle-ttl-ms N] [--maintenance-interval-ms N]` | 是   | （仅本地）在前台运行 L1 宿主壳。`--init-trust` 必须与 `--trust-root <PATH>` 联用       |
-| `ipab host status`                                                                                                                                                 | 是   | 检查运行中的 L1 宿主壳与 L0 内核看门狗状态                                             |
-| `ipab host stop`                                                                                                                                                   | 是   | 有序关闭运行中的 L1 宿主壳                                                             |
-| `ipab host service-spec [--platform darwin\|linux\|win32] [--exec-path PATH] [--account USER] [--trust-root PATH] [--node-bin PATH] [--init-trust]`                | 是   | （仅本地）渲染只读、确定性的系统守护配置（`launchd`、`systemd --user` 或 Windows SCM） |
+| 命令                                                                                                                                                               | JSON | 说明                                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ipab host run [--init-trust] [--trust-root PATH] [--node-bin PATH] [--lease-ttl-ms N] [--max-bg-activities N] [--bg-idle-ttl-ms N] [--maintenance-interval-ms N]` | 是   | （仅本地）在前台运行 L1 宿主壳。`--trust-root <PATH>` 须指向只读 Ed25519 冷根公钥 JWK 文件；`--init-trust` 必须与 `--trust-root <PATH>` 联用 |
+| `ipab host status`                                                                                                                                                 | 是   | 检查运行中的 L1 宿主壳与 L0 内核看门狗状态                                                                                                   |
+| `ipab host stop`                                                                                                                                                   | 是   | 有序关闭运行中的 L1 宿主壳                                                                                                                   |
+| `ipab host service-spec [--platform darwin\|linux\|win32] [--exec-path PATH] [--account USER] [--trust-root PATH] [--node-bin PATH] [--init-trust]`                | 是   | （仅本地）渲染只读、确定性的系统守护配置（`launchd`、`systemd --user` 或 Windows SCM）                                                       |
 
 ```sh
-ipab host run --trust-root ./local-trust --init-trust
+ipab trust init
+ipab host run --trust-root <stateDir>/local-trust/root.jwk.json --init-trust
 ipab host status --json
 ipab host service-spec --platform linux
 ipab host stop
@@ -325,15 +326,18 @@ ipab doctor [--fix] [--json]
 
 以下均为仅本地命令，管理通过 `--remote NAME` 连接的远端 mTLS Gateway 工作台：
 
-| 命令                                                            | JSON | 说明                                                    |
-| --------------------------------------------------------------- | ---- | ------------------------------------------------------- |
-| `ipab remote add NAME ORIGIN --device-id ID --identity-ref REF` | 是   | 注册新的远端 Gateway 别名（不覆盖已存在别名）           |
-| `ipab remote list`                                              | 是   | 列出已配置的远端工作台别名                              |
-| `ipab remote remove NAME --confirm NAME`                        | 是   | 移除远端别名（需 `--confirm` 二次确认；不删除身份密钥） |
-| `ipab remote test NAME`                                         | 是   | 验证远端 Gateway 的 mTLS 连通性并检查状态               |
+| 命令                                                            | JSON | 说明                                                                                               |
+| --------------------------------------------------------------- | ---- | -------------------------------------------------------------------------------------------------- |
+| `ipab remote add NAME ORIGIN --device-id ID --identity-ref REF` | 是   | 注册新的远端 Gateway 别名（不覆盖已存在别名）；`--identity-ref` 使用裸身份别名（不含 `ref:` 前缀） |
+| `ipab remote list`                                              | 是   | 列出已配置的远端工作台别名                                                                         |
+| `ipab remote remove NAME --confirm NAME`                        | 是   | 移除远端别名（需 `--confirm` 二次确认；不删除身份密钥）                                            |
+| `ipab remote test NAME`                                         | 是   | 验证远端 Gateway 的 mTLS 连通性并检查状态                                                          |
+
+> `--identity-ref` 接收裸 Gateway 身份别名（如 `client-1`，不带冒号）；`ref:`
+> 前缀仅用于本地宿主配置键 `gateway.identityRef`。
 
 ```sh
-ipab remote add lab https://127.0.0.1:8443 --device-id dev-lab --identity-ref ref:client-1
+ipab remote add lab https://127.0.0.1:8443 --device-id dev-lab --identity-ref client-1
 ipab remote test lab --json
 ipab --remote lab fs stat / --json
 ```

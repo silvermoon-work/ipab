@@ -64,6 +64,22 @@ import {
 
 export const KERNEL_APPS_PATH = "/ipab/apps";
 export const KERNEL_BINDINGS_PATH = "/ipab/bindings";
+export const KERNEL_OPEN_PATH = "/ipab/open";
+export const KERNEL_OPEN_FALLBACK_PATH = "/ipab/open/fallback";
+
+export type RouteKey =
+  | { readonly kind: "schema"; readonly schemaCid: string }
+  | { readonly kind: "fallback" };
+
+export function routeKeyToPath(key: RouteKey): string {
+  return key.kind === "schema"
+    ? `${KERNEL_BINDINGS_PATH}/${key.schemaCid}`
+    : KERNEL_OPEN_FALLBACK_PATH;
+}
+
+export function formatRouteKey(key: RouteKey): string {
+  return key.kind === "schema" ? `schema(${key.schemaCid})` : "fallback";
+}
 
 const PROBE_BATCH_LIMIT = 4096;
 const LIST_PAGE_LIMIT = 1024;
@@ -187,7 +203,23 @@ export interface KernelAppRmResult extends KernelFsRmResult {
   readonly bindingCheckStatus: "checked" | "unknown";
   readonly bindingCheckError: string | null;
   readonly referencedByBindings: readonly string[] | null;
+  readonly referencedByFallback: boolean | null;
+  readonly referencedByRoutes: readonly RouteKey[] | null;
   readonly warning: string | null;
+}
+
+export interface KernelFallbackBinding {
+  readonly routeKey: { readonly kind: "fallback" };
+  readonly path: typeof KERNEL_OPEN_FALLBACK_PATH;
+  readonly appCid: string;
+  readonly kind: NodeKind;
+}
+
+export interface KernelOpenResolution {
+  readonly route: "explicit" | "schema" | "fallback";
+  readonly routeKey: RouteKey | null;
+  readonly appCid: string;
+  readonly readOnly: boolean;
 }
 
 export interface KernelAppSummary {
@@ -1716,7 +1748,9 @@ export async function appRm(
       bindingCheckStatus: "unknown",
       bindingCheckError,
       referencedByBindings: null,
-      warning: `Removed ${rmResult.path} (head: ${rmResult.headCid}), but default binding reference status is unknown because inspecting previous head ${rmResult.previousHead} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list".`,
+      referencedByFallback: null,
+      referencedByRoutes: null,
+      warning: `Removed ${rmResult.path} (head: ${rmResult.headCid}), but default binding reference status is unknown because inspecting previous head ${rmResult.previousHead} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list" and "ipab binding fallback inspect".`,
     };
   }
 
@@ -1740,7 +1774,36 @@ export async function appRm(
         bindingCheckStatus: "unknown",
         bindingCheckError,
         referencedByBindings: null,
-        warning: `Removed ${rmResult.path} (CID ${removedCid}, head: ${rmResult.headCid}), but default binding reference status is unknown because listing ${KERNEL_BINDINGS_PATH} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list".`,
+        referencedByFallback: null,
+        referencedByRoutes: null,
+        warning: `Removed ${rmResult.path} (CID ${removedCid}, head: ${rmResult.headCid}), but default binding reference status is unknown because listing ${KERNEL_BINDINGS_PATH} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list" and "ipab binding fallback inspect".`,
+      };
+    }
+  }
+
+  let fallbackEntries: readonly KernelFsListEntry[];
+  try {
+    const openListing = await fsLs(
+      client,
+      { root: rmResult.headCid, path: KERNEL_OPEN_PATH },
+      options,
+    );
+    fallbackEntries = openListing.entries;
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+      fallbackEntries = [];
+    } else {
+      const bindingCheckError =
+        cause instanceof Error ? cause.message : String(cause);
+      return {
+        ...rmResult,
+        removedCid,
+        bindingCheckStatus: "unknown",
+        bindingCheckError,
+        referencedByBindings: null,
+        referencedByFallback: null,
+        referencedByRoutes: null,
+        warning: `Removed ${rmResult.path} (CID ${removedCid}, head: ${rmResult.headCid}), but fallback reference status is unknown because listing ${KERNEL_OPEN_PATH} failed: ${bindingCheckError}. Check bindings manually with "ipab binding list" and "ipab binding fallback inspect".`,
       };
     }
   }
@@ -1753,10 +1816,30 @@ export async function appRm(
     ),
   ].sort();
 
-  const warning =
-    referencedByBindings.length > 0
-      ? `App CID ${removedCid} is still referenced by ${referencedByBindings.length} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`
-      : null;
+  const referencedByFallback = fallbackEntries.some(
+    (entry) => entry.name === "fallback" && entry.cid === removedCid,
+  );
+
+  const referencedByRoutes: RouteKey[] = [
+    ...referencedByBindings.map((schemaCid): RouteKey => ({
+      kind: "schema",
+      schemaCid,
+    })),
+    ...(referencedByFallback ? [{ kind: "fallback" as const }] : []),
+  ];
+
+  const warningParts: string[] = [];
+  if (referencedByBindings.length > 0) {
+    warningParts.push(
+      `App CID ${removedCid} is still referenced by ${referencedByBindings.length} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`,
+    );
+  }
+  if (referencedByFallback) {
+    warningParts.push(
+      `App CID ${removedCid} is still referenced by the open fallback route (${KERNEL_OPEN_FALLBACK_PATH}). Update or remove it explicitly with "ipab binding fallback set" / "ipab binding fallback rm".`,
+    );
+  }
+  const warning = warningParts.length > 0 ? warningParts.join(" ") : null;
 
   return {
     ...rmResult,
@@ -1764,6 +1847,8 @@ export async function appRm(
     bindingCheckStatus: "checked",
     bindingCheckError: null,
     referencedByBindings,
+    referencedByFallback,
+    referencedByRoutes,
     warning,
   };
 }
@@ -1810,18 +1895,11 @@ export async function bindingInspect(
   };
 }
 
-export async function bindingSet(
+async function resolveAppRefToSource(
   client: ContentClient,
-  schemaCidInput: string,
   appRef: string,
-  options: KernelContentOptions & {
-    readonly replace?: boolean;
-    readonly expect?: string;
-    readonly expectedHead?: string | null;
-  } = {},
-): Promise<KernelFsSetResult> {
-  const schemaCid = exactCid(schemaCidInput, true);
-  // Resolve appRef: either a registered App name under /ipab/apps/<name> or a CID/local source.
+  options: KernelContentOptions = {},
+): Promise<string> {
   let appSource = appRef;
   if (!appRef.includes("/") && !appRef.includes("\\")) {
     let isCid = true;
@@ -1839,6 +1917,21 @@ export async function bindingSet(
       appSource = appStat.cid;
     }
   }
+  return appSource;
+}
+
+export async function bindingSet(
+  client: ContentClient,
+  schemaCidInput: string,
+  appRef: string,
+  options: KernelContentOptions & {
+    readonly replace?: boolean;
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsSetResult> {
+  const schemaCid = exactCid(schemaCidInput, true);
+  const appSource = await resolveAppRefToSource(client, appRef, options);
   return fsSet(
     client,
     `${KERNEL_BINDINGS_PATH}/${schemaCid}`,
@@ -1857,6 +1950,211 @@ export async function bindingRm(
 ): Promise<KernelFsRmResult> {
   const schemaCid = exactCid(schemaCidInput, true);
   return fsRm(client, `${KERNEL_BINDINGS_PATH}/${schemaCid}`, options);
+}
+
+export async function bindingFallbackInspect(
+  client: ContentClient,
+  options: KernelContentOptions = {},
+): Promise<KernelFallbackBinding> {
+  const stat = await fsStat(
+    client,
+    { root: null, path: KERNEL_OPEN_FALLBACK_PATH },
+    options,
+  );
+  return {
+    routeKey: { kind: "fallback" },
+    path: KERNEL_OPEN_FALLBACK_PATH,
+    appCid: stat.cid,
+    kind: stat.kind,
+  };
+}
+
+export async function bindingFallbackSet(
+  client: ContentClient,
+  appRef: string,
+  options: KernelContentOptions & {
+    readonly replace?: boolean;
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsSetResult> {
+  const appSource = await resolveAppRefToSource(client, appRef, options);
+  return fsSet(client, KERNEL_OPEN_FALLBACK_PATH, appSource, options);
+}
+
+export async function bindingFallbackRm(
+  client: ContentClient,
+  options: KernelContentOptions & {
+    readonly expect?: string;
+    readonly expectedHead?: string | null;
+  } = {},
+): Promise<KernelFsRmResult> {
+  return fsRm(client, KERNEL_OPEN_FALLBACK_PATH, options);
+}
+
+type CatalogLinkLookup =
+  | { readonly status: "absent" }
+  | {
+      readonly status: "present";
+      readonly path: string;
+      readonly cid: string;
+      readonly kind: NodeKind;
+    };
+
+/**
+ * Check whether a catalog link exists at `headCid` by walking parent directory
+ * entries on that exact HEAD. Absent entries return `{ status: "absent" }`,
+ * whereas a non-directory intermediate node or an unreadable/dangling entry
+ * throws immediately so callers fail closed without silent fallback.
+ */
+async function lookupCatalogLinkAtHead(
+  client: ContentClient,
+  headCid: string,
+  parentSegments: readonly string[],
+  leafName: string,
+  options: KernelContentOptions = {},
+): Promise<CatalogLinkLookup> {
+  let currentPath = "/";
+  for (const segment of parentSegments) {
+    const listing = await fsLs(
+      client,
+      { root: headCid, path: currentPath },
+      options,
+    );
+    const entry = listing.entries.find((e) => e.name === segment);
+    if (!entry) {
+      return { status: "absent" };
+    }
+    const nextPath =
+      currentPath === "/" ? `/${segment}` : `${currentPath}/${segment}`;
+    if (entry.kind !== "directory") {
+      throw new HostError(
+        `Catalog path "${nextPath}" is a ${entry.kind}, expected a directory.`,
+        1,
+        "WRONG_KIND",
+      );
+    }
+    currentPath = nextPath;
+  }
+
+  const leafListing = await fsLs(
+    client,
+    { root: headCid, path: currentPath },
+    options,
+  );
+  const leaf = leafListing.entries.find((e) => e.name === leafName);
+  if (!leaf) {
+    return { status: "absent" };
+  }
+  const fullPath =
+    currentPath === "/" ? `/${leafName}` : `${currentPath}/${leafName}`;
+  return {
+    status: "present",
+    path: fullPath,
+    cid: leaf.cid,
+    kind: leaf.kind,
+  };
+}
+
+async function verifyBoundAppAtLink(
+  client: ContentClient,
+  link: Extract<CatalogLinkLookup, { readonly status: "present" }>,
+  options: KernelContentOptions = {},
+): Promise<string> {
+  let appStat: KernelFsStatResult;
+  try {
+    appStat = await fsStat(client, { root: link.cid, path: "/" }, options);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new HostError(
+      `Binding at "${link.path}" points to unreadable App CID ${link.cid}: ${detail}`,
+      cause instanceof HostError ? cause.exitCode : 1,
+      cause instanceof HostError ? cause.code : "NOT_FOUND",
+    );
+  }
+  if (!appStat.isBundle || appStat.invalidManifest) {
+    throw new HostError(
+      `Binding at "${link.path}" points to ${appStat.cid}, which is not a valid App Bundle (kind: ${appStat.kind}).`,
+      1,
+      "WRONG_KIND",
+    );
+  }
+  return appStat.cid;
+}
+
+export async function resolveOpenApp(
+  client: ContentClient,
+  targetStat: KernelFsStatResult,
+  parsedTarget: Target,
+  openTarget: string,
+  explicitApp?: string,
+  options: KernelContentOptions = {},
+): Promise<KernelOpenResolution> {
+  if (explicitApp !== undefined) {
+    const app = await appInspect(client, explicitApp, options);
+    return {
+      route: "explicit",
+      routeKey: null,
+      appCid: app.cid,
+      readOnly: false,
+    };
+  }
+
+  // Pin a single Swarm HEAD for both exact schema binding and fallback lookup.
+  const swarmHeadCid =
+    parsedTarget.root === null
+      ? targetStat.rootCid
+      : (await fsStat(client, { root: null, path: "/" }, options)).rootCid;
+
+  if (targetStat.isBundle && targetStat.tid) {
+    const exact = await lookupCatalogLinkAtHead(
+      client,
+      swarmHeadCid,
+      ["ipab", "bindings"],
+      targetStat.tid,
+      options,
+    );
+    if (exact.status === "present") {
+      const appCid = await verifyBoundAppAtLink(client, exact, options);
+      return {
+        route: "schema",
+        routeKey: { kind: "schema", schemaCid: targetStat.tid },
+        appCid,
+        readOnly: false,
+      };
+    }
+  }
+
+  const fallback = await lookupCatalogLinkAtHead(
+    client,
+    swarmHeadCid,
+    ["ipab", "open"],
+    "fallback",
+    options,
+  );
+  if (fallback.status === "present") {
+    const appCid = await verifyBoundAppAtLink(client, fallback, options);
+    return {
+      route: "fallback",
+      routeKey: { kind: "fallback" },
+      appCid,
+      readOnly: true,
+    };
+  }
+
+  if (!targetStat.isBundle || !targetStat.tid) {
+    throw new HostError(
+      `Target "${openTarget}" is not a Content Bundle with a Schema TID, and no fallback is configured at ${KERNEL_OPEN_FALLBACK_PATH}. Pass --app APP or configure a fallback with "ipab binding fallback set APP".`,
+      1,
+      "WRONG_KIND",
+    );
+  }
+
+  throw new HostError(
+    `No App binding found for "${openTarget}" (TID ${targetStat.tid}) and no fallback configured at ${KERNEL_OPEN_FALLBACK_PATH}. Pass --app APP or configure a fallback with "ipab binding fallback set APP".`,
+    1,
+    "NOT_FOUND",
+  );
 }
 
 export async function bindingResolveBySchemaCid(

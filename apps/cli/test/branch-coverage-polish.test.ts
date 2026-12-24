@@ -328,25 +328,79 @@ describe(
             list: vi
               .fn()
               .mockImplementation(
-                (req: { target: { root: string | null; path: string } }) =>
-                  Promise.resolve({
+                (req: { target: { root: string | null; path: string } }) => {
+                  let entries: Array<{
+                    name: string;
+                    cid: string;
+                    kind: string;
+                    size: number | null;
+                  }> = [];
+                  if (
+                    (req.target.root === null ||
+                      req.target.root === SAMPLE_CID) &&
+                    req.target.path === "/"
+                  ) {
+                    entries = [
+                      {
+                        name: "demo-app",
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                      {
+                        name: "ipab",
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                    ];
+                  } else if (req.target.path === "/ipab") {
+                    entries = [
+                      {
+                        name: "apps",
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                      {
+                        name: "bindings",
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                      {
+                        name: "open",
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                    ];
+                  } else if (req.target.path === "/ipab/apps") {
+                    entries = [
+                      {
+                        name: "demo-app",
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                    ];
+                  } else if (req.target.path === "/ipab/bindings") {
+                    entries = [
+                      {
+                        name: SAMPLE_SCHEMA_CID,
+                        cid: SAMPLE_CID_2,
+                        kind: "directory",
+                        size: null,
+                      },
+                    ];
+                  }
+                  return Promise.resolve({
                     rootCid: SAMPLE_CID,
                     cid: SAMPLE_CID,
-                    entries:
-                      (req.target.root === SAMPLE_CID &&
-                        req.target.path === "/") ||
-                      req.target.path === "/ipab/apps"
-                        ? [
-                            {
-                              name: "demo-app",
-                              cid: SAMPLE_CID_2,
-                              kind: "directory",
-                              size: null,
-                            },
-                          ]
-                        : [],
+                    entries,
                     next: null,
-                  }),
+                  });
+                },
               ),
             probe: vi.fn().mockImplementation((req: { cids: string[] }) =>
               Promise.resolve({

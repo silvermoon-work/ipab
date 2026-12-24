@@ -28,16 +28,71 @@ function createTestIO(): { io: IO; out: string[]; err: string[] } {
   };
 }
 
+const HEAD_CID = "bafybeibwzifw52ttrkqlikfzext5akxu7lz4xiwjgwzmqcpdzmp3n5vnbe";
+const DIR_CID = "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354";
+
 function createMockClient(
   inspectImpl: (req: {
     target: { root: string | null; path: string };
   }) => unknown,
+  catalogLinks: Record<string, string> = {},
 ): {
   client: WorkbenchClient;
   activityOpen: ReturnType<typeof vi.fn>;
   inspect: ReturnType<typeof vi.fn>;
+  list: ReturnType<typeof vi.fn>;
 } {
-  const inspect = vi.fn().mockImplementation(inspectImpl);
+  const inspect = vi
+    .fn()
+    .mockImplementation(
+      (req: { target: { root: string | null; path: string } }) => {
+        const res = inspectImpl(req);
+        if (res && typeof res === "object" && !("rootCid" in res)) {
+          return { rootCid: req.target.root ?? HEAD_CID, ...res };
+        }
+        return res;
+      },
+    );
+  const list = vi
+    .fn()
+    .mockImplementation(
+      (req: { target: { root: string | null; path: string } }) => {
+        const prefix = req.target.path === "/" ? "/" : `${req.target.path}/`;
+        const childMap = new Map<
+          string,
+          { name: string; cid: string; kind: string; size: number | null }
+        >();
+        for (const [linkPath, linkCid] of Object.entries(catalogLinks)) {
+          if (!linkPath.startsWith(prefix)) continue;
+          const rest = linkPath.slice(prefix.length);
+          const slashIdx = rest.indexOf("/");
+          if (slashIdx === -1) {
+            childMap.set(rest, {
+              name: rest,
+              cid: linkCid,
+              kind: "directory",
+              size: null,
+            });
+          } else {
+            const dirName = rest.slice(0, slashIdx);
+            if (!childMap.has(dirName)) {
+              childMap.set(dirName, {
+                name: dirName,
+                cid: DIR_CID,
+                kind: "directory",
+                size: null,
+              });
+            }
+          }
+        }
+        return Promise.resolve({
+          rootCid: req.target.root ?? HEAD_CID,
+          cid: DIR_CID,
+          entries: [...childMap.values()],
+          next: null,
+        });
+      },
+    );
   const activityOpen = vi.fn().mockResolvedValue({
     disposition: "created",
     activityId: "act-viewer-1",
@@ -47,9 +102,9 @@ function createMockClient(
   });
   const client = {
     activityOpen,
-    content: { inspect },
+    content: { inspect, list },
   } as unknown as WorkbenchClient;
-  return { client, activityOpen, inspect };
+  return { client, activityOpen, inspect, list };
 }
 
 describe("ipab open launch argv", { tags: ["unit"] }, () => {
@@ -144,40 +199,40 @@ describe("ipab open launch argv", { tags: ["unit"] }, () => {
   });
 
   it("resolves bound App and target CID when --app is omitted", async () => {
-    const { client, activityOpen } = createMockClient(({ target }) => {
-      if (target.root === null && target.path === "/qa/bug") {
-        return {
-          cid: TARGET_CID,
-          node: {
-            kind: "bundle",
-            tid: SCHEMA_CID,
-            manifest: {
-              title: "Sample Bug",
-              entry: "bug.json",
+    const { client, activityOpen } = createMockClient(
+      ({ target }) => {
+        if (target.root === null && target.path === "/qa/bug") {
+          return {
+            cid: TARGET_CID,
+            node: {
+              kind: "bundle",
               tid: SCHEMA_CID,
+              manifest: {
+                title: "Sample Bug",
+                entry: "bug.json",
+                tid: SCHEMA_CID,
+              },
             },
-          },
-        };
-      }
-      if (
-        target.root === null &&
-        target.path === `/ipab/bindings/${SCHEMA_CID}`
-      ) {
-        return {
-          cid: APP_CID,
-          node: {
-            kind: "bundle",
-            tid: SCHEMA_CID,
-            manifest: {
-              title: "Bug Viewer",
-              entry: "dist/entry.mjs",
+          };
+        }
+        if (target.root === APP_CID && target.path === "/") {
+          return {
+            cid: APP_CID,
+            node: {
+              kind: "bundle",
               tid: SCHEMA_CID,
+              manifest: {
+                title: "Bug Viewer",
+                entry: "dist/entry.mjs",
+                tid: SCHEMA_CID,
+              },
             },
-          },
-        };
-      }
-      throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
-    });
+          };
+        }
+        throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
+      },
+      { [`/ipab/bindings/${SCHEMA_CID}`]: APP_CID },
+    );
 
     const { io, err } = createTestIO();
     const code = await runCli(
@@ -300,50 +355,50 @@ describe("ipab open launch argv", { tags: ["unit"] }, () => {
 
   it("WI62: derives binding TID and argv CID from one target inspection even if path is rebound", async () => {
     let targetReads = 0;
-    const { client, activityOpen } = createMockClient(({ target }) => {
-      if (target.root === null && target.path === "/qa/bug") {
-        targetReads += 1;
-        if (targetReads === 1) {
+    const { client, activityOpen } = createMockClient(
+      ({ target }) => {
+        if (target.root === null && target.path === "/qa/bug") {
+          targetReads += 1;
+          if (targetReads === 1) {
+            return {
+              cid: TARGET_CID,
+              node: {
+                kind: "bundle",
+                tid: SCHEMA_CID,
+                manifest: {
+                  title: "Bundle A",
+                  entry: "bug.json",
+                  tid: SCHEMA_CID,
+                },
+              },
+            };
+          }
           return {
-            cid: TARGET_CID,
+            cid: REBOUND_FILE_CID,
+            node: {
+              kind: "file",
+              size: 42,
+            },
+          };
+        }
+        if (target.root === APP_CID && target.path === "/") {
+          return {
+            cid: APP_CID,
             node: {
               kind: "bundle",
               tid: SCHEMA_CID,
               manifest: {
-                title: "Bundle A",
-                entry: "bug.json",
+                title: "App A",
+                entry: "dist/entry.mjs",
                 tid: SCHEMA_CID,
               },
             },
           };
         }
-        return {
-          cid: REBOUND_FILE_CID,
-          node: {
-            kind: "file",
-            size: 42,
-          },
-        };
-      }
-      if (
-        target.root === null &&
-        target.path === `/ipab/bindings/${SCHEMA_CID}`
-      ) {
-        return {
-          cid: APP_CID,
-          node: {
-            kind: "bundle",
-            tid: SCHEMA_CID,
-            manifest: {
-              title: "App A",
-              entry: "dist/entry.mjs",
-              tid: SCHEMA_CID,
-            },
-          },
-        };
-      }
-      throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
-    });
+        throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
+      },
+      { [`/ipab/bindings/${SCHEMA_CID}`]: APP_CID },
+    );
 
     const { io, err } = createTestIO();
     const code = await runCli(

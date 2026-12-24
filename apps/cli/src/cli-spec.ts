@@ -46,7 +46,9 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   },
   binding: {
     path: "binding",
-    summary: "Manage Schema-to-App bindings under /ipab/bindings",
+    summary:
+      "Manage Schema-to-App bindings under /ipab/bindings and fallback under /ipab/open/fallback",
+    subgroups: ["fallback"],
   },
   config: {
     path: "config",
@@ -82,6 +84,11 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
 };
 
 export const SUBGROUPS: Readonly<Record<string, GroupSpec>> = {
+  "binding fallback": {
+    path: "binding fallback",
+    summary:
+      "Inspect, set, or remove the open fallback App at /ipab/open/fallback",
+  },
   "session note": {
     path: "session note",
     summary:
@@ -488,6 +495,60 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: ["TARGET_OR_SCHEMA_CID  Bundle tree path, CID, or Schema TID"],
     examples: ["ipab binding resolve /docs/guide --json"],
+  },
+  "binding fallback inspect": {
+    path: "binding fallback inspect",
+    usage: "ipab binding fallback inspect",
+    summary: "Inspect the fallback App bound at /ipab/open/fallback",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: [
+      "ipab binding fallback inspect",
+      "ipab binding fallback inspect --json",
+    ],
+  },
+  "binding fallback set": {
+    path: "binding fallback set",
+    usage:
+      "ipab binding fallback set APP [--expect OLD_CID | --replace] [--expected-head HEAD_CID]",
+    summary:
+      "Bind the open fallback App via a real DAG link at /ipab/open/fallback",
+    booleans: ["replace"],
+    values: ["expect", "expected-head"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    arguments: [
+      "APP  Registered App name under /ipab/apps, App CID, or local App source",
+    ],
+    options: [
+      "--expect CID         CAS: require existing fallback points to CID",
+      "--replace            Overwrite an existing fallback binding",
+      "--expected-head CID  CAS: require tree HEAD equals CID before commit",
+    ],
+    examples: [
+      "ipab binding fallback set bundle-inspector",
+      "ipab binding fallback set bundle-inspector --replace",
+    ],
+  },
+  "binding fallback rm": {
+    path: "binding fallback rm",
+    usage:
+      "ipab binding fallback rm [--expect OLD_CID] [--expected-head HEAD_CID]",
+    summary: "Remove the fallback App binding at /ipab/open/fallback",
+    booleans: [],
+    values: ["expect", "expected-head"],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    options: [
+      "--expect CID         CAS: require existing fallback points to CID",
+      "--expected-head CID  CAS: require tree HEAD equals CID before commit",
+    ],
+    examples: ["ipab binding fallback rm"],
   },
 
   // ---- config & doctor ----

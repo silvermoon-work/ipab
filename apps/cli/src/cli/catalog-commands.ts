@@ -5,6 +5,9 @@ import {
   appList,
   appRm,
   appSet,
+  bindingFallbackInspect,
+  bindingFallbackRm,
+  bindingFallbackSet,
   bindingInspect,
   bindingList,
   bindingResolve,
@@ -184,6 +187,64 @@ export async function runCatalogCommand(
         ? `Schema ${resolution.schemaCid} → ${resolution.appCid} (${resolution.bindingPath})`
         : `No binding found for schema ${resolution.schemaCid} (${resolution.bindingPath}).`,
     );
+    return 0;
+  }
+
+  if (parsed.path === "binding fallback inspect") {
+    const fallback = await withWorkbench((client) =>
+      bindingFallbackInspect(client),
+    );
+    emit(
+      fallback,
+      [
+        `Route: fallback`,
+        `Path: ${fallback.path}`,
+        `App CID: ${fallback.appCid}`,
+        `Kind: ${fallback.kind}`,
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (parsed.path === "binding fallback set") {
+    if (isBuiltinReference(first!.trim())) {
+      rejectBuiltinAppReference(first!.trim());
+    }
+    const expect =
+      typeof parsed.options.expect === "string"
+        ? parsed.options.expect
+        : undefined;
+    const expectedHead =
+      typeof parsed.options["expected-head"] === "string"
+        ? parsed.options["expected-head"]
+        : undefined;
+    const result = await withWorkbench((client) =>
+      bindingFallbackSet(client, first!, {
+        replace: Boolean(parsed.options.replace),
+        ...(expect !== undefined ? { expect } : {}),
+        ...(expectedHead !== undefined ? { expectedHead } : {}),
+      }),
+    );
+    emit(result, `${result.path} → ${result.cid} (head: ${result.headCid})`);
+    return 0;
+  }
+
+  if (parsed.path === "binding fallback rm") {
+    const expect =
+      typeof parsed.options.expect === "string"
+        ? parsed.options.expect
+        : undefined;
+    const expectedHead =
+      typeof parsed.options["expected-head"] === "string"
+        ? parsed.options["expected-head"]
+        : undefined;
+    const result = await withWorkbench((client) =>
+      bindingFallbackRm(client, {
+        ...(expect !== undefined ? { expect } : {}),
+        ...(expectedHead !== undefined ? { expectedHead } : {}),
+      }),
+    );
+    emit(result, `Removed ${result.path} (head: ${result.headCid})`);
     return 0;
   }
 

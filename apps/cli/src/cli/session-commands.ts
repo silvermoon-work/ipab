@@ -11,9 +11,9 @@ import {
 } from "@ipab/host-client";
 import {
   appInspect,
-  bindingResolveBySchemaCid,
   fsStat,
   parseKernelTarget,
+  resolveOpenApp,
 } from "../kernel-content.js";
 import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
@@ -155,14 +155,112 @@ function hasExplicitAppCidArg(argv: readonly string[]): boolean {
   return false;
 }
 
+function hasExplicitReadOnlyArg(argv: readonly string[]): boolean {
+  for (const arg of argv) {
+    if (arg === "--") break;
+    const lower = arg.toLowerCase();
+    if (
+      lower === "--read-only" ||
+      lower === "--read-only=true" ||
+      lower === "--read-only=1"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const READ_ONLY_OVERRIDE_FLAGS = new Set([
+  "--no-read-only",
+  "--no-readonly",
+  "--read-write",
+  "--rw",
+  "--writable",
+  "--write",
+]);
+
+const WRITE_MODE_VALUES = new Set(["write", "rw", "read-write", "readwrite"]);
+
+const FALSY_VALUES = new Set(["false", "0", "no", "off"]);
+
+function assertNoReadOnlyOverride(argv: readonly string[]): void {
+  for (let i = 0; i < argv.length; i += 1) {
+    const raw = argv[i]!;
+    const lower = raw.toLowerCase();
+    if (READ_ONLY_OVERRIDE_FLAGS.has(lower)) {
+      throw new HostError(
+        `Cannot override read-only mode when opening via fallback route (rejected argument "${raw}").`,
+        2,
+        "INVALID_ARGUMENT",
+      );
+    }
+    const eqIdx = lower.indexOf("=");
+    if (eqIdx !== -1) {
+      const flag = lower.slice(0, eqIdx);
+      const val = lower.slice(eqIdx + 1);
+      if (
+        (flag === "--read-only" ||
+          flag === "--readonly" ||
+          flag === "--ipab-read-only") &&
+        FALSY_VALUES.has(val)
+      ) {
+        throw new HostError(
+          `Cannot override read-only mode when opening via fallback route (rejected argument "${raw}").`,
+          2,
+          "INVALID_ARGUMENT",
+        );
+      }
+      if (
+        (flag === "--mode" || flag === "--ipab-mode") &&
+        WRITE_MODE_VALUES.has(val)
+      ) {
+        throw new HostError(
+          `Cannot override read-only mode when opening via fallback route (rejected argument "${raw}").`,
+          2,
+          "INVALID_ARGUMENT",
+        );
+      }
+    } else if (lower === "--mode" || lower === "--ipab-mode") {
+      const next = argv[i + 1]?.toLowerCase();
+      if (next !== undefined && WRITE_MODE_VALUES.has(next)) {
+        throw new HostError(
+          `Cannot override read-only mode when opening via fallback route (rejected argument "${raw} ${argv[i + 1]!}").`,
+          2,
+          "INVALID_ARGUMENT",
+        );
+      }
+    } else if (
+      lower === "--read-only" ||
+      lower === "--readonly" ||
+      lower === "--ipab-read-only"
+    ) {
+      const next = argv[i + 1]?.toLowerCase();
+      if (next !== undefined && FALSY_VALUES.has(next)) {
+        throw new HostError(
+          `Cannot override read-only mode when opening via fallback route (rejected argument "${raw} ${argv[i + 1]!}").`,
+          2,
+          "INVALID_ARGUMENT",
+        );
+      }
+    }
+  }
+}
+
 export function buildOpenLaunchArgv(
   appCid: string,
   targetCid: string,
   extraArgv: readonly string[],
+  options: { readonly readOnly?: boolean } = {},
 ): string[] {
+  const readOnly = options.readOnly === true;
+  if (readOnly) {
+    assertNoReadOnlyOverride(extraArgv);
+  }
+  const readOnlyPrefix =
+    readOnly && !hasExplicitReadOnlyArg(extraArgv) ? ["--read-only"] : [];
   return hasExplicitAppCidArg(extraArgv)
-    ? [targetCid, ...extraArgv]
-    : ["--app-cid", appCid, targetCid, ...extraArgv];
+    ? [...readOnlyPrefix, targetCid, ...extraArgv]
+    : ["--app-cid", appCid, ...readOnlyPrefix, targetCid, ...extraArgv];
 }
 
 function formatOpenResult(res: {
@@ -846,35 +944,23 @@ export async function runSessionCommand(
       "--lease-ttl-ms",
     );
     const res = await withWorkbench(async (client) => {
-      const targetStat = await fsStat(
+      const parsedTarget = parseKernelTarget(openTarget, { allowEmpty: false });
+      const targetStat = await fsStat(client, parsedTarget);
+      const resolved = await resolveOpenApp(
         client,
-        parseKernelTarget(openTarget, { allowEmpty: false }),
+        targetStat,
+        parsedTarget,
+        openTarget,
+        explicitApp,
       );
-      const appCid = explicitApp
-        ? (await appInspect(client, explicitApp)).cid
-        : await (async () => {
-            if (!targetStat.isBundle || !targetStat.tid) {
-              throw new HostError(
-                `Target "${openTarget}" is not a Content Bundle with a Schema TID.`,
-                1,
-                "WRONG_KIND",
-              );
-            }
-            const resolved = await bindingResolveBySchemaCid(
-              client,
-              targetStat.tid,
-              openTarget,
-            );
-            if (!resolved.appCid) {
-              throw new HostError(
-                `No App binding found for "${openTarget}". Pass --app to specify an App.`,
-              );
-            }
-            return resolved.appCid;
-          })();
-      const argv = buildOpenLaunchArgv(appCid, targetStat.cid, extraArgv);
+      const argv = buildOpenLaunchArgv(
+        resolved.appCid,
+        targetStat.cid,
+        extraArgv,
+        { readOnly: resolved.readOnly },
+      );
       return client.activityOpen({
-        appCid,
+        appCid: resolved.appCid,
         targetId: openTarget,
         canonicalTargetIdentity: openTarget,
         argv,

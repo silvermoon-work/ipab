@@ -76,7 +76,7 @@ export interface ReleaseManifestEntry {
 
 export interface ReleaseManifest {
   readonly format: 1;
-  readonly generatedAt: string;
+  readonly generatedAt?: string;
   readonly apps: Readonly<Record<string, readonly ReleaseManifestEntry[]>>;
 }
 
@@ -690,8 +690,9 @@ export function validateReleaseManifest(
     throw new Error("release-manifest.json format must be 1");
   }
   if (
-    typeof obj.generatedAt !== "string" ||
-    Number.isNaN(Date.parse(obj.generatedAt))
+    obj.generatedAt !== undefined &&
+    (typeof obj.generatedAt !== "string" ||
+      Number.isNaN(Date.parse(obj.generatedAt)))
   ) {
     throw new Error(
       "release-manifest.json generatedAt must be an ISO timestamp",
@@ -823,7 +824,9 @@ export function validateReleaseManifest(
 
   return {
     format: 1,
-    generatedAt: obj.generatedAt,
+    ...(typeof obj.generatedAt === "string"
+      ? { generatedAt: obj.generatedAt }
+      : {}),
     apps: appsOut,
   };
 }

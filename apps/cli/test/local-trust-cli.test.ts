@@ -384,6 +384,154 @@ describe("local-trust store & ACL hardening", { tags: ["unit"] }, () => {
     expect(await readFile(rootPrivatePath, "utf8")).toBe(markerContent);
   });
 
+  it("reports residual directory when rmdir fails during init rollback without deleting concurrent marker (WI22)", async () => {
+    const stateDir = await makeTempDir();
+    const { deps } = makeWinStubDeps();
+    const dir = localTrustDirPath(stateDir);
+    const rootPrivatePath = path.join(dir, ROOT_PRIVATE_FILENAME);
+    const markerContent = '{"marker":"other-initializer"}\n';
+
+    const racingDeps: LocalTrustStoreDeps = {
+      ...deps,
+      ensureSecureDir: async (p) => {
+        const resolved = path.resolve(p);
+        await mkdir(resolved, { recursive: true });
+        if (resolved === dir) {
+          await writeFile(rootPrivatePath, markerContent, "utf8");
+        }
+        return resolved;
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await initLocalTrustStore(stateDir, racingDeps);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(HostError);
+    const hostErr = caught as HostError;
+    expect(hostErr.code).toBe("LOCAL_TRUST_ALREADY_EXISTS");
+    expect(hostErr.message).toContain("already exists");
+    expect(hostErr.message).toContain("Rollback incomplete");
+    expect(hostErr.message).toContain(dir);
+    expect(hostErr.details).toMatchObject({
+      rollbackIncomplete: true,
+      residualPaths: [dir],
+      rollbackFailures: [
+        {
+          path: dir,
+          kind: "directory",
+        },
+      ],
+    });
+    const serialized = `${hostErr.message}\n${JSON.stringify(hostErr.details)}`;
+    expect(serialized).not.toContain('"kty"');
+    expect(serialized).not.toContain("Ed25519");
+    expect(await readFile(rootPrivatePath, "utf8")).toBe(markerContent);
+  });
+
+  it("reports residual file and directory when unlink fails during init rollback without leaking keys (WI22)", async () => {
+    const stateDir = await makeTempDir();
+    const { deps } = makeWinStubDeps();
+    const dir = localTrustDirPath(stateDir);
+    const rootPrivatePath = path.join(dir, ROOT_PRIVATE_FILENAME);
+    const hotPrivatePath = path.join(dir, HOT_PRIVATE_FILENAME);
+    const aclError = new Error("ACL protect failed on hot key");
+
+    const failingDeps: LocalTrustStoreDeps = {
+      ...deps,
+      protectWindowsFileAcl: async (filePath) => {
+        if (filePath === hotPrivatePath) {
+          throw aclError;
+        }
+        await deps.protectWindowsFileAcl?.(filePath);
+      },
+      unlink: async (filePath) => {
+        if (filePath === rootPrivatePath) {
+          const eacces = new Error(
+            "EACCES: permission denied",
+          ) as NodeJS.ErrnoException;
+          eacces.code = "EACCES";
+          throw eacces;
+        }
+        await unlink(filePath);
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await initLocalTrustStore(stateDir, failingDeps);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(HostError);
+    const hostErr = caught as HostError;
+    expect(hostErr.code).toBe("OPERATION_FAILED");
+    expect(hostErr.cause).toBe(aclError);
+    expect(hostErr.message).toContain("ACL protect failed on hot key");
+    expect(hostErr.message).toContain("Rollback incomplete");
+    expect(hostErr.message).toContain(rootPrivatePath);
+    expect(hostErr.message).toContain("EACCES");
+    expect(hostErr.message).toContain(dir);
+    expect(hostErr.details).toMatchObject({
+      rollbackIncomplete: true,
+      residualPaths: [rootPrivatePath, dir],
+      rollbackFailures: [
+        { path: rootPrivatePath, kind: "file", code: "EACCES" },
+        { path: dir, kind: "directory" },
+      ],
+    });
+
+    const persistedPrivateKey = JSON.parse(
+      await readFile(rootPrivatePath, "utf8"),
+    ) as { d: string; x: string };
+    const serialized = `${hostErr.message}\n${JSON.stringify(hostErr.details)}`;
+    expect(serialized).not.toContain(persistedPrivateKey.d);
+    expect(serialized).not.toContain(persistedPrivateKey.x);
+  });
+
+  it("rethrows original error unchanged when init rollback succeeds or sees ENOENT (WI22)", async () => {
+    const stateDir = await makeTempDir();
+    const { deps } = makeWinStubDeps();
+    const dir = localTrustDirPath(stateDir);
+    const hotPrivatePath = path.join(dir, HOT_PRIVATE_FILENAME);
+    const original = new HostError(
+      "Simulated ACL verification error",
+      1,
+      "LOCAL_TRUST_INSECURE_FILE",
+      "state",
+    );
+
+    const cleanDeps: LocalTrustStoreDeps = {
+      ...deps,
+      protectWindowsFileAcl: async (filePath) => {
+        if (filePath === hotPrivatePath) {
+          throw original;
+        }
+        await deps.protectWindowsFileAcl?.(filePath);
+      },
+      unlink: async (filePath) => {
+        // Delete file first, then simulate ENOENT on second unlink attempt
+        await unlink(filePath);
+        await unlink(filePath);
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await initLocalTrustStore(stateDir, cleanDeps);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBe(original);
+    expect((caught as HostError).message).not.toContain("Rollback incomplete");
+    await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("enforces exclusive decision lock and monotonic counter high-water mark", async () => {
     const stateDir = await makeTempDir();
     const { deps } = makeWinStubDeps();

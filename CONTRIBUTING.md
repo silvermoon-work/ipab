@@ -153,7 +153,7 @@ pnpm exec turbo run typecheck --filter=@ipab/host
    `inputs.sha === GITHUB_SHA === HEAD` 及 `origin/${GITHUB_REF_NAME}`
    祖先关系，
    在三 Node 环境（默认、`22.20.0`、`24.11.1`）× 三分组（`static`、`cli`、
-   `workspace`）执行全部 `test-coverage`、E2E 与 6 包安装 smoke，全部通过才产生
+   `workspace`）执行全部 `test-coverage`、E2E 与 3 包安装 smoke，全部通过才产生
    `Release verification (v2)`。
 3. **单包 npm Trusted Publishing（`.github/workflows/publish-npm.yaml`）**：经
    明确授权后，按依赖顺序逐包推送唯一映射 tag（`@ipab/<pkg>@<version>`），通过
@@ -164,10 +164,10 @@ pnpm exec turbo run typecheck --filter=@ipab/host
 
 ### 发布分支门禁（`scripts/lib/publish-gate.mjs`）
 
-全部 6 个 npm 交付包（`packages/{app-protocol,bundle,bundle-builder,host-client,host}`
-与
-`apps/cli`）均声明 `deliverable.yaml`（`type: npm`），并在各自 `package.json`
-准确配置：
+全部 3 个公开 npm 交付包（`packages/{host-client,host}` 与 `apps/cli`；私有内嵌
+`packages/gateway` 不独立发布）均声明
+`deliverable.yaml`（`type: npm`），并在各自
+`package.json` 准确配置：
 
 ```json
 {

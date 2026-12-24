@@ -159,7 +159,8 @@ ipab service remove indexer --json
 ipab open /docs/guide --app md-editor --no-browser --json
 ipab exec md-editor --singleton --no-browser -- --mode=read
 
-ipab session list --json
+ipab session list --json          # active & attention-needing sessions (default)
+ipab session list -a --json       # include cleanly stopped historical sessions
 ipab session inspect <ACTIVITY_ID> --json
 ipab session wait <ACTIVITY_ID> --after-seq 0 --timeout 30000 --json
 ipab session request <ACTIVITY_ID> "ping" --timeout 10000 --json

@@ -6,6 +6,7 @@ import {
   syntax,
   type ActivityEventRecord,
   type ActivityTerminalReason,
+  type ActivityView,
   type RestartPolicy,
 } from "@ipab/host-client";
 import {
@@ -32,6 +33,35 @@ function parseRestartPolicy(raw: unknown): RestartPolicy | undefined {
   syntax(
     `Invalid --restart-policy "${label}"; expected always, on-failure, or never.`,
   );
+}
+
+/**
+ * Default visibility filter for `ipab session list` (without `-a`/`--all`).
+ *
+ * Hides cleanly terminated `stopped` activities (process `exited`/`absent`,
+ * `operationState === "idle"`, no remaining attachments) while keeping active,
+ * transitional, and attention-needing sessions visible (`active`, `idle`,
+ * `stopping`, `blocked_trust`, running/starting/stopping/lost processes, or
+ * failed/busy operations).
+ */
+export function isDefaultVisibleSession(view: ActivityView): boolean {
+  const { activity, attachments } = view;
+  if (activity.lifecycle !== "stopped") {
+    return true;
+  }
+  if (
+    activity.processState !== "exited" &&
+    activity.processState !== "absent"
+  ) {
+    return true;
+  }
+  if (activity.operationState !== "idle") {
+    return true;
+  }
+  if (attachments.length > 0) {
+    return true;
+  }
+  return false;
 }
 
 function parseNonNegInt(raw: unknown, flag: string): number {
@@ -474,12 +504,21 @@ export async function runSessionCommand(
 
   // ── session & session note ──
   if (cmd === "session list") {
+    const showAll = parsed.options.all === true;
     const res = await withWorkbench((client) => client.activityList());
+    const activities = showAll
+      ? res.activities
+      : res.activities.filter(isDefaultVisibleSession);
+    const hiddenStoppedCount = res.activities.length - activities.length;
+    const emptyMessage =
+      !showAll && hiddenStoppedCount > 0
+        ? `No active interactive activities (${String(hiddenStoppedCount)} stopped hidden; pass -a/--all to include).`
+        : "No interactive activities.";
     emit(
-      res,
+      { ...res, activities },
       table(
         ["ACTIVITY", "LIFECYCLE", "PROCESS", "LINK", "ATTACHMENTS", "APP CID"],
-        res.activities.map((v) => [
+        activities.map((v) => [
           v.activity.activityId,
           v.activity.lifecycle,
           v.activity.processState,
@@ -487,7 +526,7 @@ export async function runSessionCommand(
           String(v.attachments.length),
           shortCid(v.activity.appCid),
         ]),
-        "No interactive activities.",
+        emptyMessage,
       ),
     );
     return 0;

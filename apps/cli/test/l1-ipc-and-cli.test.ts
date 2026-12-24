@@ -987,5 +987,257 @@ describe(
         await rm(dir, { recursive: true, force: true });
       }
     });
+
+    it("filters cleanly terminated stopped sessions from session list by default and includes them with -a/--all (WI-73)", async () => {
+      const makeView = (
+        activityId: string,
+        overrides: {
+          lifecycle?:
+            "active" | "idle" | "stopping" | "stopped" | "blocked_trust";
+          processState?:
+            "absent" | "starting" | "running" | "stopping" | "exited" | "lost";
+          linkState?: "detached" | "attached" | "degraded";
+          operationState?: "idle" | "busy" | "failed";
+          attachments?: Array<{
+            attachmentId: string;
+            activityId: string;
+            participantId: string;
+            expiresAt: string;
+            createdAt: string;
+          }>;
+        } = {},
+      ) => ({
+        activity: {
+          activityId,
+          appCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          targetId: null,
+          lifecycle: overrides.lifecycle ?? "active",
+          processState: overrides.processState ?? "running",
+          linkState: overrides.linkState ?? "attached",
+          operationState: overrides.operationState ?? "idle",
+          detachedSince: null,
+          lastInteractionAt: "2026-12-20T00:00:00.000Z",
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+        activeRun: null,
+        attachments: overrides.attachments ?? [],
+      });
+
+      const mixedActivities = [
+        makeView("act-active", {
+          lifecycle: "active",
+          processState: "running",
+        }),
+        makeView("act-idle", {
+          lifecycle: "idle",
+          processState: "running",
+          linkState: "detached",
+        }),
+        makeView("act-stopping", {
+          lifecycle: "stopping",
+          processState: "stopping",
+          linkState: "detached",
+        }),
+        makeView("act-blocked", {
+          lifecycle: "blocked_trust",
+          processState: "absent",
+          linkState: "detached",
+          operationState: "failed",
+        }),
+        makeView("act-lost", {
+          lifecycle: "stopped",
+          processState: "lost",
+          linkState: "detached",
+          operationState: "idle",
+        }),
+        makeView("act-failed-op", {
+          lifecycle: "stopped",
+          processState: "exited",
+          linkState: "detached",
+          operationState: "failed",
+        }),
+        makeView("act-still-starting", {
+          lifecycle: "stopped",
+          processState: "starting",
+          linkState: "detached",
+          operationState: "idle",
+        }),
+        makeView("act-still-attached", {
+          lifecycle: "stopped",
+          processState: "exited",
+          linkState: "attached",
+          operationState: "idle",
+          attachments: [
+            {
+              attachmentId: "att-leftover",
+              activityId: "act-still-attached",
+              participantId: "cli",
+              expiresAt: "2026-12-20T01:00:00.000Z",
+              createdAt: "2026-12-20T00:00:00.000Z",
+            },
+          ],
+        }),
+        makeView("act-stopped-exited", {
+          lifecycle: "stopped",
+          processState: "exited",
+          linkState: "detached",
+          operationState: "idle",
+        }),
+        makeView("act-stopped-absent", {
+          lifecycle: "stopped",
+          processState: "absent",
+          linkState: "detached",
+          operationState: "idle",
+        }),
+      ];
+
+      const mockL1 = {
+        activityList: vi.fn().mockResolvedValue({
+          activities: mixedActivities,
+        }),
+      } as unknown as L1IpcClient;
+
+      // Default --json hides only cleanly stopped exited/absent sessions
+      const capDefaultJson = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "list", "--json"],
+          capDefaultJson.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      const defaultIds = (
+        JSON.parse(capDefaultJson.outLines[0]!) as {
+          activities: Array<{ activity: { activityId: string } }>;
+        }
+      ).activities.map((v) => v.activity.activityId);
+      expect(defaultIds).toEqual([
+        "act-active",
+        "act-idle",
+        "act-stopping",
+        "act-blocked",
+        "act-lost",
+        "act-failed-op",
+        "act-still-starting",
+        "act-still-attached",
+      ]);
+
+      // Default human table omits cleanly stopped sessions
+      const capDefaultTable = createCapturedIO();
+      expect(
+        await runCli(["session", "list"], capDefaultTable.io, process.env, {
+          l1Client: mockL1,
+        }),
+      ).toBe(0);
+      const defaultTableText = capDefaultTable.outLines.join("\n");
+      expect(defaultTableText).toContain("act-active");
+      expect(defaultTableText).toContain("act-blocked");
+      expect(defaultTableText).toContain("act-lost");
+      expect(defaultTableText).not.toContain("act-stopped-exited");
+      expect(defaultTableText).not.toContain("act-stopped-absent");
+
+      // -a --json includes all historical stopped sessions
+      const capShortAllJson = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "list", "-a", "--json"],
+          capShortAllJson.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      const shortAllIds = (
+        JSON.parse(capShortAllJson.outLines[0]!) as {
+          activities: Array<{ activity: { activityId: string } }>;
+        }
+      ).activities.map((v) => v.activity.activityId);
+      expect(shortAllIds).toHaveLength(mixedActivities.length);
+      expect(shortAllIds).toContain("act-stopped-exited");
+      expect(shortAllIds).toContain("act-stopped-absent");
+
+      // --all human table includes all historical stopped sessions
+      const capLongAllTable = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "list", "--all"],
+          capLongAllTable.io,
+          process.env,
+          { l1Client: mockL1 },
+        ),
+      ).toBe(0);
+      const longAllTableText = capLongAllTable.outLines.join("\n");
+      expect(longAllTableText).toContain("act-stopped-exited");
+      expect(longAllTableText).toContain("act-stopped-absent");
+
+      // When only stopped sessions exist, default table explains how to view them
+      const stoppedOnlyL1 = {
+        activityList: vi.fn().mockResolvedValue({
+          activities: [
+            makeView("act-old-1", {
+              lifecycle: "stopped",
+              processState: "exited",
+              linkState: "detached",
+            }),
+            makeView("act-old-2", {
+              lifecycle: "stopped",
+              processState: "absent",
+              linkState: "detached",
+            }),
+          ],
+        }),
+      } as unknown as L1IpcClient;
+
+      const capStoppedOnlyTable = createCapturedIO();
+      expect(
+        await runCli(["session", "list"], capStoppedOnlyTable.io, process.env, {
+          l1Client: stoppedOnlyL1,
+        }),
+      ).toBe(0);
+      expect(capStoppedOnlyTable.outLines[0]).toBe(
+        "No active interactive activities (2 stopped hidden; pass -a/--all to include).",
+      );
+
+      const capStoppedOnlyJson = createCapturedIO();
+      expect(
+        await runCli(
+          ["session", "list", "--json"],
+          capStoppedOnlyJson.io,
+          process.env,
+          { l1Client: stoppedOnlyL1 },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(capStoppedOnlyJson.outLines[0]!)).toEqual({
+        activities: [],
+      });
+
+      // Truly empty list preserves standard empty message
+      const emptyL1 = {
+        activityList: vi.fn().mockResolvedValue({ activities: [] }),
+      } as unknown as L1IpcClient;
+      const capEmpty = createCapturedIO();
+      expect(
+        await runCli(["session", "list"], capEmpty.io, process.env, {
+          l1Client: emptyL1,
+        }),
+      ).toBe(0);
+      expect(capEmpty.outLines[0]).toBe("No interactive activities.");
+
+      // --help documents -a, --all and default filtering
+      const capHelp = createCapturedIO();
+      expect(
+        await runCli(["session", "list", "--help"], capHelp.io, process.env),
+      ).toBe(0);
+      const helpText = capHelp.outLines.join("\n");
+      expect(helpText).toContain("-a, --all");
+      expect(helpText).toContain("stopped");
+
+      // Boolean option rejects inline values
+      const capBad = createCapturedIO();
+      expect(
+        await runCli(["session", "list", "--all=true"], capBad.io, process.env),
+      ).toBe(2);
+    });
   },
 );

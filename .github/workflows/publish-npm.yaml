@@ -2,10 +2,7 @@ name: Publish npm package
 on:
   push:
     tags:
-      - "@ipab/app-protocol@*"
       - "@ipab/cli@*"
-      - "@ipab/bundle@*"
-      - "@ipab/bundle-builder@*"
       - "@ipab/host-client@*"
       - "@ipab/host@*"
   workflow_dispatch:
@@ -15,9 +12,6 @@ on:
         required: true
         type: choice
         options:
-          - "@ipab/app-protocol"
-          - "@ipab/bundle"
-          - "@ipab/bundle-builder"
           - "@ipab/host-client"
           - "@ipab/host"
           - "@ipab/cli"

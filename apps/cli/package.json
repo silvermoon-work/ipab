@@ -68,15 +68,15 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-protocol": "workspace:*",
+    "@ipab/app-protocol": "catalog:",
     "@ipab/host": "workspace:*",
     "@ipab/host-client": "workspace:*",
     "@ipld/dag-cbor": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
-    "@ipab/bundle-builder": "workspace:*",
+    "@ipab/bundle-builder": "catalog:",
     "@ipld/car": "catalog:",
     "@ipld/dag-pb": "catalog:",
-    "@ipab/bundle": "workspace:*",
+    "@ipab/bundle": "catalog:",
     "ipfs-unixfs": "catalog:",
     "ipfs-unixfs-importer": "catalog:",
     "multiformats": "catalog:",

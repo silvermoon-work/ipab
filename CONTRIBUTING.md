@@ -3,15 +3,12 @@
 感谢参与 **IPAB（InterPlanetary Artifact Bench）** 核心仓开发。本仓严格定位为
 **L1 Host
 Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`）**，
-当前在 0.3.0 阶段交付 **6 个公开 npm 包**：
+当前交付 **3 个公开 npm 包**（外加私有内嵌 `@ipab/gateway`）：
 
 - **L1 宿主与访问层核心包（长期留仓）**：`@ipab/host`、`@ipab/host-client`、`@ipab/cli`
-- **0.3.0 暂留待抽离内容包（0.3.0 后计划抽离至
-  `silvermoon-work/ipab-bundle`）**：`@ipab/bundle`、`@ipab/bundle-builder`
-- **0.3.0 暂留待迁移协议包（0.3.0 后计划迁入 `ipab-kernel` 与
-  `@ipab/kernel-client`
-  成对维护，不迁往 `ipab-sdk`）**：`@ipab/app-protocol`（零运行期依赖的 Kernel
-  ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包）
+- **已迁出并通过 npm catalog 消费的外部包**：`@ipab/app-protocol`（Kernel ABI
+  1.0.0 §5.1–§5.2 子进程纯协议原语包）、`@ipab/bundle` 与
+  `@ipab/bundle-builder`（离线 UnixFS Artifact Bundle 校验与 CAR 构建器）
 
 长期协议与仓库分工遵循**“协议跟随能力提供方”**原则：L0 子进程传输 ABI 归
 `ipab-kernel`，上层宿主与 App 协议（含当前 Host API 及未来 Host 提供的 Open /
@@ -44,9 +41,10 @@ ipab --version
 
 pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true`）：
 
-- `packages/`：6 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）、私有可选 mTLS
+- `packages/`：3 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）与私有可选 mTLS
   Gateway 库（`@ipab/gateway`，`private: true`，编译期嵌入 `@ipab/host` 与
-  `@ipab/cli`、不独立发布到 npm）、0.3.0 暂留待抽离内容包（`@ipab/bundle`、`@ipab/bundle-builder`）以及 0.3.0 暂留待迁移 L0 子进程协议包（`@ipab/app-protocol`）。
+  `@ipab/cli`、不独立发布到 npm）。`@ipab/app-protocol`、`@ipab/bundle` 与
+  `@ipab/bundle-builder` 已迁出主仓并通过 npm catalog 消费。
 - `apps/`：1 个可执行应用包（`@ipab/cli`，客户端 CLI 与内置 stdio MCP 控制桥）。
 - `skills/ipab`、`scenarios/`：配套 Agent Skill 规范与 Tier 2 黑盒 Scenario
   Bundles（非代码 workspace）。
@@ -62,16 +60,16 @@ pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true
 
 | 命令                      | 用途                                                                                                       |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `pnpm build`              | Turbo 按依赖顺序构建全部 6 包                                                                              |
+| `pnpm build`              | Turbo 按依赖顺序构建全部工作区包                                                                           |
 | `pnpm typecheck`          | 严格检查根配置及全部代码包类型                                                                             |
 | `pnpm lint`               | 全仓 type-aware ESLint（`--max-warnings=0`）                                                               |
 | `pnpm format-check`       | 只读 Prettier 格式检查（内容缓存）                                                                         |
 | `pnpm format`             | 有意修改格式时运行 Prettier 写回                                                                           |
-| `pnpm lint-package`       | 对全部 6 个交付包执行 `publint --strict`                                                                   |
+| `pnpm lint-package`       | 对全部 3 个交付包执行 `publint --strict`                                                                   |
 | `pnpm test`               | 单轮执行全部成员测试（不含覆盖率）                                                                         |
 | `pnpm test-ci`            | 执行成员 `unit`/`mock` 白名单测试（日常 CI 范围）                                                          |
 | `pnpm test-coverage`      | 执行全部测试并强制检验四项 90% 全局覆盖率门槛                                                              |
-| `pnpm test-package-smoke` | 打包 6 个 tarball 并在隔离消费目录验证公开导出与二进制入口                                                 |
+| `pnpm test-package-smoke` | 打包 3 个 tarball 并在隔离消费目录验证公开导出与二进制入口                                                 |
 | `pnpm check`              | 提交前日常验证：`format-check` + `build` + `lint-package` + `typecheck` + `lint` + `test-ci`               |
 | `pnpm check-release`      | 发布前只读全量验证：静态检查 + 全量 `test-coverage` + `test-package-smoke`                                 |
 | `pnpm install-hooks`      | 显式安装本地 `pre-push` Git hook（冲突时 fail-closed）                                                     |
@@ -81,7 +79,7 @@ pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true
 
 ```sh
 pnpm exec turbo run test-ci --filter=@ipab/cli
-pnpm exec turbo run typecheck --filter=@ipab/bundle
+pnpm exec turbo run typecheck --filter=@ipab/host
 ```
 
 ## 本地 Git Hook（`prepare` 与 `pre-push`）
@@ -106,7 +104,7 @@ pnpm exec turbo run typecheck --filter=@ipab/bundle
   map）。0.3.0 已彻底剥离 `template` 与 `skill` 子命令，不再随 `@ipab/cli`
   离线打包模板或 Skill CAR 资产；脚手架模板与示例统一归置在
   [`extract/`](extract/README.md)（非 workspace 成员，不参与构建与 npm 交付）。
-- `pnpm test-package-smoke` 通过 `@silvermoon-work/devtool.package-smoke` 将 6
+- `pnpm test-package-smoke` 通过 `@silvermoon-work/devtool.package-smoke` 将 3
   个公开包分别打包为 tarball 并在隔离临时目录安装，执行
   [`scripts/package-smoke.mjs`](scripts/package-smoke.mjs) 验证公开 `exports`
   加载、`@ipab/host-client` 与 `@ipab/app-protocol` 零运行期依赖契约、CLI

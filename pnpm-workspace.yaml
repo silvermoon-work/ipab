@@ -7,7 +7,10 @@ saveExact: false
 strictPeerDependencies: true
 
 catalog:
+  "@ipab/app-protocol": 0.3.0-rc.0
   "@ipab/app-sdk": 0.1.0-rc.1
+  "@ipab/bundle": 0.3.0-rc.0
+  "@ipab/bundle-builder": 0.3.0-rc.0
   "@ipab/kernel": 0.3.1-rc.0
   "@ipab/kernel-client": 0.3.0
   "@ipab/mcp-apps-sdk": 0.1.0-rc.3
@@ -49,8 +52,11 @@ minimumReleaseAgeExclude:
   - "@ipab/web-app-sdk@0.1.0-rc.2"
   - "@silvermoon-work/devtool.package-smoke@0.1.0"
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
+  - "@ipab/app-protocol@0.3.0-rc.0"
   - "@ipab/app-sdk@0.1.0-rc.1"
   - "@ipab/bundle@0.1.0-rc.14"
+  - "@ipab/bundle@0.3.0-rc.0"
+  - "@ipab/bundle-builder@0.3.0-rc.0"
   - "@ipab/kernel-client@0.3.0"
   - "@ipab/kernel-darwin-arm64@0.3.1-rc.0"
   - "@ipab/kernel-darwin-x64@0.3.1-rc.0"

@@ -782,14 +782,27 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   // ---- session & session note ----
   "session list": {
     path: "session list",
-    usage: "ipab session list",
-    summary: "List interactive activities and active attachments",
-    booleans: [],
+    usage: "ipab session list [-a|--all]",
+    summary:
+      "List active and attention-needing interactive activities (use -a/--all for stopped history)",
+    booleans: ["all"],
     values: [],
+    shortAliases: { a: "all" },
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsJson: true,
-    examples: ["ipab session list --json"],
+    options: [
+      "-a, --all  Include cleanly terminated stopped/exited historical activities",
+    ],
+    examples: [
+      "ipab session list",
+      "ipab session list --json",
+      "ipab session list -a",
+      "ipab session list --all --json",
+    ],
+    notes: [
+      "By default, cleanly terminated stopped sessions are hidden in both table and --json output; active, idle, stopping, blocked_trust, lost, and failed sessions remain visible.",
+    ],
   },
   "session inspect": {
     path: "session inspect",

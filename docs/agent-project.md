@@ -56,12 +56,15 @@
   - **0.3.0 演进线暂不提前修改包版本号发版**，待全量端到端验收闭环后再按
     `release/*` 流程统一对齐版本号发版。
 
-## 1. 仓库边界与 6 包交付清单
+## 1. 仓库边界与 3 包交付清单
 
 本仓（`silvermoon-work/ipab`）严格定位为 **L1 Host
 Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
-及未来可选 Gateway）**，workspace 为 `apps/*` 与 `packages/*`，0.3.0 阶段交付
-**6 个公开 npm 包**（根包保持 `private: true`）：
+及私有内嵌可选 Gateway `@ipab/gateway`）**，workspace 为 `apps/*` 与
+`packages/*`，交付 **3 个公开 npm 包**（根包与 `@ipab/gateway` 保持
+`private: true`）；`@ipab/app-protocol`、`@ipab/bundle` 与
+`@ipab/bundle-builder` 已迁出本仓源码并通过 `pnpm-workspace.yaml`
+`catalog`（`0.3.0-rc.0`）从 npm 消费：
 
 **长期协议与仓库分工原则（协议跟随能力提供方）**：
 
@@ -74,15 +77,12 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 - **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
   负责承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
-| 分类                      | 目录                      | 包名                   | 角色与 0.3.0 后去向                                                                                                                                                                                                                   |
-| ------------------------- | ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 核心（长期留仓）**   | `packages/host`           | `@ipab/host`           | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选内置 mTLS Gateway 槽                                                                                                                                                |
-| **L1 核心（长期留仓）**   | `packages/host-client`    | `@ipab/host-client`    | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                                                                |
-| **L1 私有内嵌（不发布）** | `packages/gateway`        | `@ipab/gateway`        | `private: true` 可选 TLS 1.3 mTLS Gateway 服务端、远端传输与 P-256 身份管理；编译期嵌入 `@ipab/host`（`#gateway`）与 `@ipab/cli`（`#gateway-client` / `#gateway-identity`），默认关闭零监听                                           |
-| **L1 核心（长期留仓）**   | `apps/cli`                | `@ipab/cli`            | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖）                                                                                         |
-| **0.3.0 暂留待抽离**      | `packages/bundle`         | `@ipab/bundle`         | 离线 UnixFS Artifact Bundle 校验、DAG-CBOR 纯类型编码、卡片预览与 SVG；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                               |
-| **0.3.0 暂留待抽离**      | `packages/bundle-builder` | `@ipab/bundle-builder` | 确定性有界 UnixFS Bundle / Schema CAR 构建器；0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                                                        |
-| **0.3.0 暂留待迁移**      | `packages/app-protocol`   | `@ipab/app-protocol`   | 零运行期依赖的 Kernel ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包（`Down`/`Up` 帧、128 KiB / 64 KiB 限长编解码、`IPAB_KERNEL_ENDPOINT`、`argv` 校验与最小回调契约）；0.3.0 后计划迁入 `ipab-kernel`（**不迁往 `ipab-sdk`**） |
+| 分类                      | 目录                   | 包名                | 角色                                                                                                                                                                                        |
+| ------------------------- | ---------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 核心（长期留仓）**   | `packages/host`        | `@ipab/host`        | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选内置 mTLS Gateway 槽                                                                                                      |
+| **L1 核心（长期留仓）**   | `packages/host-client` | `@ipab/host-client` | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                      |
+| **L1 私有内嵌（不发布）** | `packages/gateway`     | `@ipab/gateway`     | `private: true` 可选 TLS 1.3 mTLS Gateway 服务端、远端传输与 P-256 身份管理；编译期嵌入 `@ipab/host`（`#gateway`）与 `@ipab/cli`（`#gateway-client` / `#gateway-identity`），默认关闭零监听 |
+| **L1 核心（长期留仓）**   | `apps/cli`             | `@ipab/cli`         | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖）                                               |
 
 - **非 npm 待抽离资产暂存区（`extract/`）**：原根级 `templates/*`（→
   `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与
@@ -98,9 +98,10 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   - `@ipab/host` 是仓内**唯一持有 `@ipab/kernel` 与 `@ipab/kernel-client`
     生产依赖**的包，并通过 `@ipab/host/gateway` 暴露可选内置 `GatewayController`
     边界（默认关闭、零网络监听）。
-  - `@ipab/cli` 生产仅通过 `workspace:*` 依赖
-    `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/host-client`、`@ipab/host`，**零
-    `@ipab/kernel` / `@ipab/kernel-client` 直接生产依赖**，也**零
+  - `@ipab/cli` 生产通过 `workspace:*` 依赖 `@ipab/host-client`、`@ipab/host`，
+    通过 `catalog:` 消费外部 npm 包 `@ipab/app-protocol`、`@ipab/bundle`、
+    `@ipab/bundle-builder`，**零 `@ipab/kernel` / `@ipab/kernel-client`
+    直接生产依赖**，也**零
     `@ipab/ipfs-store` / `@ipab/hub-protocol` / `@ipab/hub`
     生产依赖**，也不生产依赖 App SDK、`skills`、`liquidjs` 或
     `esbuild`（`@ipab/bundle` 亦零 `@ipab/ipfs-store` 依赖）。
@@ -199,11 +200,11 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
      `typecheck`、全仓 `lint` 与成员
      `test-ci`（`--tags-filter "(unit or mock) and !release-e2e"`），
      不执行耗时 E2E 或生成部分覆盖率。
-   - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 6 包隔离
+   - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 3 包隔离
      安装 smoke 由 `pnpm check-release` 及远端 `release-validation.yaml`
      强制执行。
    - `scripts/package-smoke.mjs` 仅通过公开包导出（`exports`）与已安装二进制
-     入口验证全部 6 包（禁止绕过 `exports` 导入包内私有 `dist/*` 文件）。
+     入口验证全部 3 包（禁止绕过 `exports` 导入包内私有 `dist/*` 文件）。
 
 ## 6. 工程门禁与测试纪律
 
@@ -213,9 +214,10 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   零包死任务；`.gitattributes` 统一文本文件 LF。
 - **0.3.0 测试基线与演进范围**：
   - 0.3.0 测试体系演进与覆盖率基线覆盖
-    **全部 6 个交付包**：L1 宿主与访问层核心包
-    （`@ipab/host`、`@ipab/host-client`、`@ipab/cli`）以及 0.3.0 暂留非核心包
-    （`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/app-protocol`）。
+    **全部 3 个公开交付包与私有内嵌 `@ipab/gateway`**：L1 宿主与访问层核心包
+    （`@ipab/host`、`@ipab/host-client`、`@ipab/cli`）及私有 `@ipab/gateway`。
+    `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
+    已迁出主仓，由各自独立仓维护其测试与发布基线。
   - TS `@ipab/ipfs-store` 与 `@ipab/hub`、`@ipab/hub-protocol` 已退出主仓源码与
     0.3.0 发布（Hub 行为保护与维护留在 `release/0.2.0` 分支），不为这三包保留
     或补建测试基线。
@@ -270,10 +272,10 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   分支对准确提交 SHA 手动触发三环境（默认 Node、`22.20.0`、`24.11.1`）× 三分组
   （`static`、`cli`、`workspace`）完整验证（显式拒绝 `main` 及其他非发布分支），
   核对 `inputs.sha === GITHUB_SHA === HEAD` 及 `origin/${GITHUB_REF_NAME}` 祖先
-  关系，覆盖四项 90% 覆盖率、全部 E2E 与 6 包安装 smoke，9 项全部成功才产生
+  关系，覆盖四项 90% 覆盖率、全部 E2E 与 3 包安装 smoke，9 项全部成功才产生
   `Release verification (v2)`；日常 `CI verification (v2)` 与旧
   `Release verification (v1)` 不是完整发布证据。
-- **单包 npm 发布（`publish-npm.yaml`）**：全部 6 个交付包均配置
+- **单包 npm 发布（`publish-npm.yaml`）**：全部 3 个交付包均配置
   `deliverable.yaml`（`type: npm`）与
   `prepublishOnly: node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml`
   （共享门禁实现位于 `scripts/lib/publish-gate.mjs`，单元测试位于

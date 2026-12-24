@@ -169,15 +169,15 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 - **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
   承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
-### 核心仓 npm 交付包（共 6 个公开 npm 包）
+### 核心仓 npm 交付包（共 3 个公开 npm 包）
 
-| 类别                                  | 包名                                           | 定位与 0.3.0 边界                                                                                                                                                                                                                                                      |
-| ------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 宿主与访问层核心包（长期留仓）** | `@ipab/host`、`@ipab/host-client`、`@ipab/cli` | 本机 L1 宿主运行期（唯一托管 L0 `ipab-kernel`）、零运行期依赖 L1 本地 IPC 客户端与 Host API 契约、客户端 CLI 与内置 stdio MCP 控制桥                                                                                                                                   |
-| **0.3.0 暂留待抽离内容包**            | `@ipab/bundle`、`@ipab/bundle-builder`         | 离线 UnixFS Artifact Bundle 校验与 ABI §4.1 确定性 CAR 构建器（零 TS Store 依赖）；0.3.0 期间保留在 `packages/` 原位，0.3.0 后计划抽离至 `silvermoon-work/ipab-bundle`                                                                                                 |
-| **0.3.0 暂留待迁移协议包**            | `@ipab/app-protocol`                           | 零运行期依赖的 Kernel ABI 1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包（`Down`/`Up` 外层帧、128 KiB / 64 KiB 限长编解码、`IPAB_KERNEL_ENDPOINT`、`argv` 校验与最小回调契约）；0.3.0 期间保留原位，0.3.0 后计划迁入 `ipab-kernel` 与 `@ipab/kernel-client` 成对维护 |
+| 类别                                  | 包名                                           | 定位与边界                                                                                                                           |
+| ------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| **L1 宿主与访问层核心包（长期留仓）** | `@ipab/host`、`@ipab/host-client`、`@ipab/cli` | 本机 L1 宿主运行期（唯一托管 L0 `ipab-kernel`）、零运行期依赖 L1 本地 IPC 客户端与 Host API 契约、客户端 CLI 与内置 stdio MCP 控制桥 |
 
-> 注：`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`
+> 注：`@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
+> 已迁出核心仓并由本仓通过 npm
+> catalog（`@0.3.0-rc.0`）外部消费；`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`
 > 已退出核心仓交付；已发布的 npm 历史版本不会自动撤包，下游仓依赖升级与存量部署迁移独立推进。非 npm 待抽离资产（`templates/*`、`examples/*`、`experiments/mcp-apps-probe`）已统一归置至
 > [`extract/`](extract/README.md)（非 workspace 成员、不随主仓 npm 发布）。
 
@@ -241,13 +241,14 @@ pnpm link-cli
 ipab --version
 ```
 
-- **Monorepo 结构**：`apps/`（`@ipab/cli`）、`packages/`（5 个包：L1 核心
-  `@ipab/host` / `@ipab/host-client`，0.3.0 暂留内容包 `@ipab/bundle` /
-  `@ipab/bundle-builder` 与 L0 子进程协议包
-  `@ipab/app-protocol`）、`skills/ipab`、`scenarios/`；非 npm 待抽离资产统一置于
+- **Monorepo 结构**：`apps/`（`@ipab/cli`）、`packages/`（3 个包：L1 核心
+  `@ipab/host` / `@ipab/host-client` 与私有内嵌可选 Gateway
+  `@ipab/gateway`）、`skills/ipab`、`scenarios/`；`@ipab/app-protocol`、
+  `@ipab/bundle` 与 `@ipab/bundle-builder` 已迁出主仓并通过 npm catalog
+  消费；非 npm 待抽离资产统一置于
   [`extract/`](extract/README.md)。
 - **验证分层**：日常 `pnpm check`／`pnpm check-ci` 执行 unit/mock；发布前只读
-  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 6 包安装 smoke。详见
+  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 3 包安装 smoke。详见
   [参与贡献（CONTRIBUTING.md）](CONTRIBUTING.md) ·
   [问题反馈](https://github.com/silvermoon-work/ipab/issues)。
 

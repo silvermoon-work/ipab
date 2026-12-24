@@ -61,9 +61,6 @@ async function resolveCliEsmExport(
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
 assert.deepEqual([...names].sort(), [
-  "@ipab/app-protocol",
-  "@ipab/bundle",
-  "@ipab/bundle-builder",
   "@ipab/cli",
   "@ipab/host",
   "@ipab/host-client",
@@ -173,7 +170,11 @@ assert.deepEqual(
   [".", "./package.json"],
   "@ipab/app-protocol must expose only '.' and './package.json'",
 );
-const protocolRoot = await import("@ipab/app-protocol");
+const protocolEntryUrl = new URL(
+  protocolManifest.exports["."].import,
+  protocolManifestUrl,
+);
+const protocolRoot = await import(protocolEntryUrl.href);
 const encodedStop = protocolRoot.encodeDownFrame({ kind: "stop" });
 assert.deepEqual(protocolRoot.parseDownFrame(encodedStop), { kind: "stop" });
 assert.throws(
@@ -181,9 +182,6 @@ assert.throws(
     protocolRoot.parseUpFrame(new TextEncoder().encode('{"kind":"stop"}\n')),
   (err) =>
     err instanceof protocolRoot.AppProtocolError && err.code === "INVALID_KIND",
-);
-await import(
-  new URL(protocolManifest.exports["."].import, protocolManifestUrl)
 );
 for (const name of names) {
   const pkg = JSON.parse(
@@ -260,7 +258,12 @@ for (const name of names) {
           "@ipld/car/iterator",
         );
         const { CarBlockIterator } = await import(carIteratorUrl.href);
-        const { openBundle } = await import("@ipab/bundle");
+        const bundleUrl = await resolveCliEsmExport(
+          cliPackageDir,
+          installedNodeModules,
+          "@ipab/bundle",
+        );
+        const { openBundle } = await import(bundleUrl.href);
         const carIterator = await CarBlockIterator.fromBytes(
           await readFile(carPath),
         );

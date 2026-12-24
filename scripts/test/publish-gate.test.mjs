@@ -420,7 +420,7 @@ describe("publish-gate pure helpers", () => {
 
     const deliverable = parseYaml(
       await readFile(
-        join(REPO_ROOT, "packages", "app-protocol", "deliverable.yaml"),
+        join(REPO_ROOT, "packages", "host-client", "deliverable.yaml"),
         "utf8",
       ),
       "deliverable.yaml",

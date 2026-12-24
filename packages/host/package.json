@@ -64,7 +64,7 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/bundle": "workspace:*",
+    "@ipab/bundle": "catalog:",
     "@ipab/host-client": "workspace:*",
     "@ipab/kernel": "catalog:",
     "@ipab/kernel-client": "catalog:"

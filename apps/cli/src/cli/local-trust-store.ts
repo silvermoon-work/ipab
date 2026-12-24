@@ -151,6 +151,14 @@ export interface LocalTrustStoreDeps {
   readonly verifyWindowsDirAcl?: (dirPath: string) => Promise<void>;
   readonly protectWindowsFileAcl?: (filePath: string) => Promise<void>;
   readonly verifyWindowsFileAcl?: (filePath: string) => Promise<void>;
+  readonly unlink?: (filePath: string) => Promise<void>;
+  readonly rmdir?: (dirPath: string) => Promise<void>;
+}
+
+export interface LocalTrustRollbackFailure {
+  readonly path: string;
+  readonly kind: "file" | "directory";
+  readonly code?: string;
 }
 
 export interface LocalTrustInitResult {
@@ -637,6 +645,56 @@ function safeParseJson(raw: string, errorCode: string, label: string): unknown {
   }
 }
 
+function formatRollbackWarning(
+  failures: readonly LocalTrustRollbackFailure[],
+): string {
+  const entries = failures.map((failure) =>
+    failure.code
+      ? `${failure.kind} ${failure.path} (${failure.code})`
+      : `${failure.kind} ${failure.path}`,
+  );
+  return `Rollback incomplete; leftover path(s) could not be removed: ${entries.join(", ")}. Inspect the local-trust directory or use a fresh --state-dir.`;
+}
+
+function attachRollbackWarning(
+  err: unknown,
+  failures: readonly LocalTrustRollbackFailure[],
+): HostError {
+  const warning = formatRollbackWarning(failures);
+  const residualPaths = failures.map((failure) => failure.path);
+  const rollbackDetails = {
+    rollbackIncomplete: true,
+    residualPaths,
+    rollbackFailures: failures,
+  };
+
+  if (err instanceof HostError) {
+    const wrapped = new HostError(
+      `${err.message} ${warning}`,
+      err.exitCode,
+      err.code,
+      err.phase,
+      {
+        ...err.details,
+        ...rollbackDetails,
+      },
+    );
+    wrapped.cause = err;
+    return wrapped;
+  }
+
+  const originalMessage = err instanceof Error ? err.message : String(err);
+  const wrapped = new HostError(
+    `${originalMessage} ${warning}`,
+    1,
+    "OPERATION_FAILED",
+    "state",
+    rollbackDetails,
+  );
+  wrapped.cause = err;
+  return wrapped;
+}
+
 export async function initLocalTrustStore(
   stateDir: string,
   deps: LocalTrustStoreDeps = {},
@@ -766,23 +824,45 @@ export async function initLocalTrustStore(
       hotKeyId: hotPair.keyId,
     };
   } catch (err) {
+    const unlinkFile = deps.unlink ?? unlink;
+    const removeDir = deps.rmdir ?? rmdir;
+    const rollbackFailures: LocalTrustRollbackFailure[] = [];
+
     // Clean up ONLY objects exclusively created by this call.
     for (const filePath of [...createdFiles].reverse()) {
       try {
         await chmod(filePath, POSIX_PRIVATE_FILE_MODE).catch(() => undefined);
-        await unlink(filePath);
-      } catch {
-        // Ignore cleanup errors to preserve original failure.
+        await unlinkFile(filePath);
+      } catch (cleanupErr) {
+        const code = getErrnoCode(cleanupErr);
+        if (code !== "ENOENT") {
+          rollbackFailures.push({
+            path: filePath,
+            kind: "file",
+            ...(code ? { code } : {}),
+          });
+        }
       }
     }
     if (createdDir) {
       try {
-        await rmdir(dirPath);
-      } catch {
-        // Ignore cleanup errors.
+        await removeDir(dirPath);
+      } catch (cleanupErr) {
+        const code = getErrnoCode(cleanupErr);
+        if (code !== "ENOENT") {
+          rollbackFailures.push({
+            path: dirPath,
+            kind: "directory",
+            ...(code ? { code } : {}),
+          });
+        }
       }
     }
-    throw err;
+
+    if (rollbackFailures.length === 0) {
+      throw err;
+    }
+    throw attachRollbackWarning(err, rollbackFailures);
   }
 }
 

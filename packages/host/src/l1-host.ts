@@ -2,6 +2,7 @@ import path, { join } from "node:path";
 import {
   HostError,
   isL1TransportUnavailableError,
+  L1_API_VERSION,
   resolveKernelStateDir,
   type HostApi,
   type L1HostStatusResponse,
@@ -585,6 +586,7 @@ export class L1Host {
       endpoint: this.endpointInfo.endpoint,
       workbenchRunId: this.lock.workbenchRunId,
       deviceId: this.kernelInfo.deviceId,
+      l1ApiVersion: L1_API_VERSION,
       kernel: this.kernelInfo,
       watchdog: this.watchdog.getStatus(),
       trustUnavailable: this.trustMonitor?.isTrustUnavailable() ?? false,

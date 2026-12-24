@@ -86,12 +86,15 @@ export interface L1HostCapabilities {
   readonly activityExpectedSessionId?: boolean;
 }
 
+export const L1_API_VERSION = "1.0.0";
+
 export interface L1HostStatusResponse {
   readonly stateDir: string;
   readonly stateHash: string;
   readonly endpoint: string;
   readonly workbenchRunId: string;
   readonly deviceId: string;
+  readonly l1ApiVersion?: string;
   readonly kernel: KernelInfo | null;
   readonly watchdog: L1WatchdogStatus;
   readonly trustUnavailable: boolean;

@@ -82,7 +82,7 @@ export function parse(argv: readonly string[]): Parsed {
       i += 1;
       continue;
     }
-    if (token === "-V" || token === "--version") {
+    if (token === "-V" || (token === "--version" && remaining.length === 0)) {
       wantVersion = true;
       i += 1;
       continue;

@@ -50,8 +50,15 @@ export async function runDirectCommand(
 
   if (parsed.path === "doctor") {
     const stateDir = resolveLocalStateDir();
-    const [{ doctorDevice, doctorText }, { checkDoctorTrust }] =
-      await Promise.all([import("@ipab/host"), import("./doctor-trust.js")]);
+    const [
+      { doctorDevice, doctorText },
+      { checkDoctorTrust },
+      { checkDoctorSystemApps, formatDoctorSystemAppsText },
+    ] = await Promise.all([
+      import("@ipab/host"),
+      import("./doctor-trust.js"),
+      import("./doctor-system-apps.js"),
+    ]);
     const baseResult = await doctorDevice(stateDir, env, {
       fix: Boolean(parsed.options.fix),
       diagnostic: (text, progress) => {
@@ -62,12 +69,21 @@ export async function runDirectCommand(
       stateDir: baseResult.stateDir,
       baseChecks: baseResult.checks,
     });
+    const systemApps = await checkDoctorSystemApps({
+      stateDir: baseResult.stateDir,
+    });
     const result = {
       ...baseResult,
       checks: [...baseResult.checks, trustCheck],
       ready: baseResult.ready && trustCheck.status === "ok",
+      systemApps,
     };
-    emit(result, doctorText(result));
+    emit(
+      result,
+      `${doctorText(result)}\n${formatDoctorSystemAppsText(systemApps, {
+        fix: Boolean(parsed.options.fix),
+      })}`,
+    );
     return result.ready ? 0 : 1;
   }
 

@@ -77,6 +77,10 @@ ipab app list --json
 ipab app inspect md-editor --json
 ipab app set md-editor ./md-editor.car --replace --json
 ipab app rm md-editor --expect <OLD_CID> --json
+ipab app install system-console --manifest-file ./release-manifest.json --apply-bindings --json
+ipab app upgrade --all --check --manifest-url https://.../release-manifest.json --json
+ipab app upgrade --all --manifest-url https://.../release-manifest.json --yes --json
+ipab app rollback system-console --receipt rcpt_... --apply-bindings --json
 
 ipab binding list --json
 ipab binding inspect <SCHEMA_CID> --json
@@ -87,6 +91,20 @@ ipab binding rm <SCHEMA_CID> --expect <OLD_CID> --json
 
 - `app` 管理 `/ipab/apps/<NAME>`；`binding` 管理 `/ipab/bindings/<SCHEMA_CID>`
   真实 DAG 链接。
+- `app install` / `app upgrade` / `app rollback` 提供官方系统应用发布清单生命
+  周期管理：
+  - 支持 `NAME...` 或 `--all`、`--version SPEC`、`--manifest-url URL`、
+    `--manifest-file PATH`、`--apply-bindings` / `--no-bindings`、
+    `--force-bindings`、`--yes`、`--dry-run`（升级支持 `--check` 只读检查；
+    回滚必须传 `--receipt ID`，并支持 `--cleanup-added-bindings` /
+    `--keep-added-bindings`）。远端拉取强制仅允许 HTTPS（重定向白名单、禁用
+    凭证转发并限制响应体大小）。
+  - 整批预检通过前不写入或导入任何内容（CAR SHA-256、单根 CID、
+    `resources/system-app.json` 一致性、宿主 `kernelAbiVersion`/
+    `kernelVersion`/`l1ApiVersion` 兼容性、降级/同版本替换拦截）；写入前先本
+    地保留旧版 `.car` 并持久化 `intent` 收据至
+    `<stateDir>/system-apps/receipts/<RECEIPT_ID>.json`，
+    全部绑定变更使用精确 CAS 保护并记录部分结果。
 
 ## L1 宿主、配置与诊断（`host` / `config` / `doctor`）
 
@@ -114,6 +132,10 @@ ipab config unset bundle.outputDir --json
   `ipab-kernel` 按需拉起，空闲未运行时 `kernel-daemon` 检查项会报告为
   `ok`（`ipab-kernel is idle`）；仅当端点管道探测异常或协议不兼容时才报告
   `warning`。
+- `ipab doctor --json` 当本地宿主已在运行时，会附加纯离线、只读且信息性的
+  `systemApps` 字段（检查宿主已注册系统应用的 `resources/system-app.json` 兼容
+  性、绑定漂移、Trust 状态及本地收据/历史 `.car` 完整性；宿主未运行或探针超时
+  时自动跳过或标记错误，绝不发起公网请求，也不影响 `ready` 与退出码）。
 - `host run` 在前台启动 L1 宿主壳，控制面仅监听本地 UDS / Windows Named Pipe，
   并默认在本机回环 `127.0.0.1:0` 启动独立 MCP Apps Web Host（`L1WebHost`）。
   支持 `--init-trust`、`--trust-root`、`--node-bin`、`--lease-ttl-ms`、

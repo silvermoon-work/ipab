@@ -424,6 +424,117 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     arguments: ["NAME  App short name"],
     examples: ["ipab app rm md-editor"],
   },
+  "app install": {
+    path: "app install",
+    usage:
+      "ipab app install [NAME... | --all] [--version SPEC] [--manifest-url URL | --manifest-file PATH] [--apply-bindings | --no-bindings] [--force-bindings] [--yes] [--dry-run]",
+    summary:
+      "Install official System App(s) from release-manifest.json with compatibility and CAR verification",
+    booleans: [
+      "all",
+      "apply-bindings",
+      "no-bindings",
+      "force-bindings",
+      "yes",
+      "dry-run",
+    ],
+    values: ["version", "manifest-url", "manifest-file"],
+    repeatableValues: [],
+    positionalRange: [0, 32],
+    acceptsJson: true,
+    arguments: [
+      "NAME...  System App short name(s) (mutually exclusive with --all)",
+    ],
+    options: [
+      "--all                 Install all System Apps in release-manifest.json",
+      "--version SPEC        Exact SemVer or SemVer range to install",
+      "--manifest-url URL    Custom HTTPS release-manifest.json URL",
+      "--manifest-file PATH  Local release-manifest.json file path",
+      "--apply-bindings      Apply declared route bindings without prompting",
+      "--no-bindings         Skip route binding updates",
+      "--force-bindings      Overwrite route bindings currently owned by another App",
+      "--yes                 Confirm non-conflicting route binding updates non-interactively",
+      "--dry-run             Preview compatibility selection and binding diff without writing",
+    ],
+    examples: [
+      "ipab app install console --yes",
+      "ipab app install --all --apply-bindings",
+      "ipab app install console --version 1.0.0 --dry-run",
+    ],
+  },
+  "app upgrade": {
+    path: "app upgrade",
+    usage:
+      "ipab app upgrade [NAME... | --all] [--version SPEC] [--check] [--manifest-url URL | --manifest-file PATH] [--apply-bindings | --no-bindings] [--force-bindings] [--yes] [--dry-run]",
+    summary:
+      "Upgrade installed System App(s) to the highest compatible release with CAS and rollback receipt retention",
+    booleans: [
+      "all",
+      "check",
+      "apply-bindings",
+      "no-bindings",
+      "force-bindings",
+      "yes",
+      "dry-run",
+    ],
+    values: ["version", "manifest-url", "manifest-file"],
+    repeatableValues: [],
+    positionalRange: [0, 32],
+    acceptsJson: true,
+    arguments: [
+      "NAME...  Installed System App short name(s) (mutually exclusive with --all)",
+    ],
+    options: [
+      "--all                 Upgrade all installed System Apps present in release-manifest.json",
+      "--version SPEC        Exact SemVer or SemVer range to upgrade to",
+      "--check               Check available upgrades and planned routes without downloading CARs or writing",
+      "--manifest-url URL    Custom HTTPS release-manifest.json URL",
+      "--manifest-file PATH  Local release-manifest.json file path",
+      "--apply-bindings      Apply declared route binding updates without prompting",
+      "--no-bindings         Skip route binding updates",
+      "--force-bindings      Overwrite route bindings currently owned by another App",
+      "--yes                 Confirm non-conflicting route binding updates non-interactively",
+      "--dry-run             Preview target version and binding diff without writing",
+    ],
+    examples: [
+      "ipab app upgrade system-console --check",
+      "ipab app upgrade system-console --yes",
+      "ipab app upgrade --all --apply-bindings",
+    ],
+  },
+  "app rollback": {
+    path: "app rollback",
+    usage:
+      "ipab app rollback NAME --receipt RECEIPT_ID [--apply-bindings | --no-bindings] [--cleanup-added-bindings | --keep-added-bindings] [--yes] [--dry-run]",
+    summary:
+      "Roll back a System App offline using an explicit scoped receipt ID and retained CAR",
+    booleans: [
+      "apply-bindings",
+      "no-bindings",
+      "cleanup-added-bindings",
+      "keep-added-bindings",
+      "yes",
+      "dry-run",
+    ],
+    values: ["receipt"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    arguments: ["NAME  System App short name"],
+    options: [
+      "--receipt ID              Required receipt ID scoped to this (stateDir, swarm, app)",
+      "--apply-bindings          Restore route bindings without prompting",
+      "--no-bindings             Skip route binding updates",
+      "--cleanup-added-bindings  Delete routes proven by the receipt to have been created (null -> B)",
+      "--keep-added-bindings     Keep routes proven by the receipt to have been created (null -> B)",
+      "--yes                     Confirm non-conflicting route binding updates non-interactively",
+      "--dry-run                 Preview rollback target and binding diff without writing",
+    ],
+    examples: [
+      "ipab app rollback system-console --receipt rcpt_0123456789abcdef --yes",
+      "ipab app rollback system-console --receipt rcpt_0123456789abcdef --apply-bindings --cleanup-added-bindings",
+    ],
+  },
 
   // ---- binding ----
   "binding list": {

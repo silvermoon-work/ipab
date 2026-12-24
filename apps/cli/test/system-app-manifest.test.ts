@@ -1,0 +1,506 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_RELEASE_MANIFEST_URL,
+  OFFICIAL_RELEASE_DOWNLOAD_PREFIX,
+  assertNoDuplicateJsonKeys,
+  bindingsEqual,
+  compareSemver,
+  evaluateSystemAppCompatibility,
+  isPrereleaseSemVer,
+  isValidCid,
+  isValidSemVerRange,
+  parseReleaseManifestJson,
+  parseSemVer,
+  parseSystemAppManifestJson,
+  satisfiesSemVerRange,
+  selectReleaseManifestEntry,
+  systemAppManifestMatchesReleaseEntry,
+  validateReleaseAssetUrl,
+  type HostCompatibilityTarget,
+  type ReleaseManifest,
+  type SystemAppManifest,
+} from "../src/system-app-manifest.js";
+import {
+  fetchStrictHttpsBytes,
+  planBindingChanges,
+} from "../src/system-app-lifecycle.js";
+
+const VALID_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+const OTHER_CID = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
+const VALID_SHA = "a".repeat(64);
+const VALID_URL = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.1.0/console.car`;
+
+function makeSystemAppManifest(
+  overrides: Partial<Record<string, unknown>> = {},
+): SystemAppManifest {
+  return parseSystemAppManifestJson(
+    JSON.stringify({
+      format: 1,
+      name: "console",
+      version: "0.1.0",
+      kernelAbi: "^1.0.0",
+      minKernelVersion: "0.3.0",
+      l1ApiVersion: "^1.0.0",
+      bindings: [
+        { kind: "schema", schemaCid: VALID_CID },
+        { kind: "fallback" },
+      ],
+      ...overrides,
+    }),
+  );
+}
+
+function makeReleaseManifest(
+  overrides: Partial<Record<string, unknown>> = {},
+): ReleaseManifest {
+  return parseReleaseManifestJson(
+    JSON.stringify({
+      format: 1,
+      generatedAt: "2026-04-20T00:00:00Z",
+      apps: {
+        console: [
+          {
+            version: "0.1.0",
+            cid: VALID_CID,
+            sha256: VALID_SHA,
+            url: VALID_URL,
+            kernelAbi: "^1.0.0",
+            minKernelVersion: "0.3.0",
+            l1ApiVersion: "^1.0.0",
+            bindings: [
+              { kind: "schema", schemaCid: VALID_CID },
+              { kind: "fallback" },
+            ],
+          },
+          {
+            version: "0.2.0",
+            cid: OTHER_CID,
+            sha256: "b".repeat(64),
+            url: `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.2.0/console.car`,
+            kernelAbi: "^1.0.0",
+            minKernelVersion: "0.3.0",
+            l1ApiVersion: "^1.0.0",
+            bindings: [{ kind: "schema", schemaCid: VALID_CID }],
+          },
+          {
+            version: "0.3.0-rc.1",
+            cid: OTHER_CID,
+            sha256: "c".repeat(64),
+            url: `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.3.0-rc.1/console.car`,
+            kernelAbi: "^1.0.0",
+            minKernelVersion: "0.3.0",
+            l1ApiVersion: "^1.0.0",
+            bindings: [],
+          },
+          {
+            version: "2.0.0",
+            cid: OTHER_CID,
+            sha256: "d".repeat(64),
+            url: `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v2.0.0/console.car`,
+            kernelAbi: "^2.0.0",
+            minKernelVersion: "2.0.0",
+            l1ApiVersion: "^2.0.0",
+            bindings: [],
+          },
+        ],
+      },
+      ...overrides,
+    }),
+  );
+}
+
+describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
+  it("detects duplicate JSON keys at root and nested objects while ignoring strings", () => {
+    expect(() => {
+      assertNoDuplicateJsonKeys(
+        '{"a": 1, "b": "{\\"a\\": 2, \\"a\\": 3}", "c": [{"d": 1}, {"d": 2}]}',
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertNoDuplicateJsonKeys('{"a": 1, "a": 2}');
+    }).toThrow(/Duplicate JSON key/);
+    expect(() => {
+      assertNoDuplicateJsonKeys('{"nested": {"k": 1, "k": 2}}');
+    }).toThrow(/Duplicate JSON key/);
+    expect(() => {
+      assertNoDuplicateJsonKeys('{"a": [1, true, null, -3.5e+2]}');
+    }).not.toThrow();
+  });
+
+  it("validates CIDs and SemVer parsing, comparison, and ranges", () => {
+    expect(isValidCid(VALID_CID)).toBe(true);
+    expect(isValidCid("not-a-cid")).toBe(false);
+    expect(isValidCid("")).toBe(false);
+
+    expect(parseSemVer("1.2.3")).toEqual({
+      major: 1,
+      minor: 2,
+      patch: 3,
+      prerelease: [],
+    });
+    expect(parseSemVer("1.2.3-rc.1+build.9")?.prerelease).toEqual(["rc", 1]);
+    expect(parseSemVer("v1.2.3")).toBeNull();
+    expect(parseSemVer("01.2.3")).toBeNull();
+    expect(isPrereleaseSemVer("1.0.0-alpha.1")).toBe(true);
+    expect(isPrereleaseSemVer("1.0.0")).toBe(false);
+
+    expect(compareSemver("1.0.0", "1.0.0")).toBe(0);
+    expect(compareSemver("1.0.0-alpha.1", "1.0.0")).toBeLessThan(0);
+    expect(compareSemver("1.0.0-alpha.2", "1.0.0-alpha.10")).toBeLessThan(0);
+    expect(compareSemver("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
+    expect(compareSemver("2.0.0", "1.9.9")).toBeGreaterThan(0);
+
+    expect(isValidSemVerRange("^1.2.0")).toBe(true);
+    expect(isValidSemVerRange(">=0.3.0 <1.0.0 || ^2.0.0")).toBe(true);
+    expect(isValidSemVerRange("~1.2.3")).toBe(true);
+    expect(isValidSemVerRange("")).toBe(false);
+    expect(isValidSemVerRange("invalid")).toBe(false);
+
+    expect(satisfiesSemVerRange("1.5.0", "^1.2.0")).toBe(true);
+    expect(satisfiesSemVerRange("2.0.0", "^1.2.0")).toBe(false);
+    expect(satisfiesSemVerRange("0.2.5", "^0.2.3")).toBe(true);
+    expect(satisfiesSemVerRange("0.3.0", "^0.2.3")).toBe(false);
+    expect(satisfiesSemVerRange("0.0.3", "^0.0.3")).toBe(true);
+    expect(satisfiesSemVerRange("0.0.4", "^0.0.3")).toBe(false);
+    expect(satisfiesSemVerRange("1.2.9", "~1.2.3")).toBe(true);
+    expect(satisfiesSemVerRange("1.3.0", "~1.2.3")).toBe(false);
+    expect(satisfiesSemVerRange("0.4.0", ">=0.3.0 <1.0.0")).toBe(true);
+    expect(satisfiesSemVerRange("0.2.9", ">=0.3.0 <1.0.0")).toBe(false);
+    expect(satisfiesSemVerRange("1.0.0", ">0.9.0 <=1.0.0")).toBe(true);
+    expect(satisfiesSemVerRange("1.0.0", "=1.0.0")).toBe(true);
+    expect(satisfiesSemVerRange("2.1.0", "^1.0.0 || ^2.0.0")).toBe(true);
+    expect(satisfiesSemVerRange("1.2.4-rc.1", "^1.2.0")).toBe(false);
+    expect(satisfiesSemVerRange("1.2.3-rc.2", ">=1.2.3-rc.1 <1.2.4")).toBe(
+      true,
+    );
+    expect(satisfiesSemVerRange("bad", "^1.0.0")).toBe(false);
+  });
+
+  it("validates SystemAppManifest and ReleaseManifest schemas strictly", () => {
+    const manifest = makeSystemAppManifest();
+    expect(manifest.name).toBe("console");
+    expect(manifest.bindings).toHaveLength(2);
+
+    expect(() =>
+      parseSystemAppManifestJson(JSON.stringify({ format: 2 })),
+    ).toThrow(/format/);
+    expect(() => makeSystemAppManifest({ name: "Bad_Name!" })).toThrow(/name/);
+    expect(() => makeSystemAppManifest({ version: "not-semver" })).toThrow(
+      /version/,
+    );
+    expect(() =>
+      makeSystemAppManifest({
+        bindings: [{ kind: "schema", schemaCid: "not-a-cid" }],
+      }),
+    ).toThrow(/schemaCid/);
+    expect(() =>
+      makeSystemAppManifest({
+        bindings: [{ kind: "fallback", extra: "bad" }],
+      }),
+    ).toThrow(/only "kind"/i);
+    expect(() =>
+      makeSystemAppManifest({
+        bindings: [
+          { kind: "schema", schemaCid: VALID_CID },
+          { kind: "schema", schemaCid: VALID_CID },
+        ],
+      }),
+    ).toThrow(/duplicate/i);
+
+    expect(DEFAULT_RELEASE_MANIFEST_URL).toMatch(/^https:\/\//);
+    expect(() => {
+      validateReleaseAssetUrl(VALID_URL, { requireOfficialPrefix: true });
+    }).not.toThrow();
+    expect(() => {
+      validateReleaseAssetUrl("https://example.com/a.car", {
+        requireOfficialPrefix: true,
+      });
+    }).toThrow(/must start with/i);
+    expect(() => {
+      validateReleaseAssetUrl("https://example.com/a.car", {
+        requireOfficialPrefix: false,
+      });
+    }).not.toThrow();
+    expect(() => {
+      validateReleaseAssetUrl("http://example.com/a.car", {
+        requireOfficialPrefix: false,
+      });
+    }).toThrow(/HTTPS/i);
+    expect(() => {
+      validateReleaseAssetUrl("https://user:pass@example.com/a.car", {
+        requireOfficialPrefix: false,
+      });
+    }).toThrow(/credentials/i);
+
+    const rm = makeReleaseManifest();
+    expect(rm.apps.console).toHaveLength(4);
+    expect(() =>
+      parseReleaseManifestJson(
+        JSON.stringify({
+          format: 1,
+          generatedAt: "2026-04-20T00:00:00Z",
+          apps: { console: [rm.apps.console![0], rm.apps.console![0]] },
+        }),
+      ),
+    ).toThrow(/duplicate/i);
+  });
+
+  it("evaluates host compatibility and selects the highest compatible release", () => {
+    const host: HostCompatibilityTarget = {
+      kernelAbiVersion: "1.0.0",
+      kernelVersion: "0.3.0",
+      l1ApiVersion: "1.0.0",
+    };
+    const manifest = makeSystemAppManifest();
+    expect(evaluateSystemAppCompatibility(manifest, host).compatible).toBe(
+      true,
+    );
+
+    const mismatch = evaluateSystemAppCompatibility(manifest, {
+      kernelAbiVersion: "2.0.0",
+      kernelVersion: null,
+      l1ApiVersion: "0.1.0",
+    });
+    expect(mismatch.compatible).toBe(false);
+    expect(mismatch.reasons).toHaveLength(3);
+
+    const releaseManifest = makeReleaseManifest();
+    const consoleEntries = releaseManifest.apps.console!;
+    const selected = selectReleaseManifestEntry(
+      "console",
+      consoleEntries,
+      host,
+    );
+    expect(selected.entry.version).toBe("0.2.0");
+
+    const explicit = selectReleaseManifestEntry(
+      "console",
+      consoleEntries,
+      host,
+      "0.1.0",
+    );
+    expect(explicit.entry.version).toBe("0.1.0");
+
+    const prerelease = selectReleaseManifestEntry(
+      "console",
+      consoleEntries,
+      host,
+      "0.3.0-rc.1",
+    );
+    expect(prerelease.entry.version).toBe("0.3.0-rc.1");
+
+    expect(() =>
+      selectReleaseManifestEntry("console", consoleEntries, host, "2.0.0"),
+    ).toThrow(/compatible/i);
+
+    expect(() => selectReleaseManifestEntry("missing-app", [], host)).toThrow(
+      /no release/i,
+    );
+  });
+
+  it("compares bindings, checks manifest agreement, and plans CAS binding diffs", () => {
+    const manifest = makeSystemAppManifest();
+    const rm = makeReleaseManifest();
+    const entry = rm.apps.console![0]!;
+    expect(bindingsEqual(manifest.bindings, entry.bindings)).toBe(true);
+    expect(
+      systemAppManifestMatchesReleaseEntry("console", manifest, entry),
+    ).toEqual([]);
+
+    const diffs = systemAppManifestMatchesReleaseEntry(
+      "console",
+      makeSystemAppManifest({ version: "9.9.9", bindings: [] }),
+      entry,
+    );
+    expect(diffs.length).toBeGreaterThanOrEqual(2);
+
+    const plan = planBindingChanges({
+      operation: "upgrade",
+      targetBindings: [
+        { kind: "schema", schemaCid: VALID_CID },
+        { kind: "fallback" },
+      ],
+      currentBindingsMap: new Map([
+        [`schema:${VALID_CID}`, VALID_CID],
+        [`schema:${OTHER_CID}`, VALID_CID],
+        ["fallback", OTHER_CID],
+      ]),
+      previousAppCid: VALID_CID,
+      targetAppCid: OTHER_CID,
+      noBindings: false,
+      forceBindings: false,
+    });
+    expect(
+      plan.filter((item) => item.action === "switch-same-app"),
+    ).toHaveLength(2);
+    expect(
+      plan
+        .filter((item) => item.action === "switch-same-app")
+        .every((item) => item.willApply),
+    ).toBe(true);
+    expect(plan.find((item) => item.action === "unchanged")?.willApply).toBe(
+      false,
+    );
+
+    const rollbackPlan = planBindingChanges({
+      operation: "rollback",
+      targetBindings: [{ kind: "schema", schemaCid: VALID_CID }],
+      currentBindingsMap: new Map([
+        [`schema:${VALID_CID}`, OTHER_CID],
+        [`schema:${OTHER_CID}`, OTHER_CID],
+      ]),
+      previousAppCid: OTHER_CID,
+      targetAppCid: VALID_CID,
+      noBindings: false,
+      forceBindings: false,
+      rollbackSourceReceipt: {
+        format: 2,
+        receiptId: "rcpt-test-1",
+        operation: "upgrade",
+        status: "completed",
+        swarmScope: "test-host:127.0.0.1:43110",
+        name: "console",
+        createdAt: "2026-04-20T00:00:00.000Z",
+        updatedAt: "2026-04-20T00:00:01.000Z",
+        manifestSource: "https://example.com/manifest.json",
+        from: {
+          cid: VALID_CID,
+          version: "1.0.0",
+          sha256: null,
+          carPath: null,
+          manifest: null,
+        },
+        to: {
+          cid: OTHER_CID,
+          version: "1.1.0",
+          sha256: null,
+          carPath: null,
+          manifest: null,
+        },
+        beforeHead: null,
+        afterRegistrationHead: null,
+        afterHead: null,
+        registrationOutcome: "applied",
+        bindingsPolicy: "applied",
+        bindingTransitions: [
+          {
+            route: `schema(${OTHER_CID})`,
+            binding: { kind: "schema", schemaCid: OTHER_CID },
+            before: null,
+            expected: null,
+            target: OTHER_CID,
+            action: "create",
+            outcome: "applied",
+            observedAfter: OTHER_CID,
+            provenNullToTarget: true,
+          },
+        ],
+      },
+    });
+    expect(
+      rollbackPlan.find((item) => item.route === `schema(${OTHER_CID})`),
+    ).toMatchObject({
+      action: "cleanup-added",
+      willApply: false,
+      currentAppCid: OTHER_CID,
+      targetAppCid: null,
+    });
+  });
+
+  it("enforces HTTPS-only, redirect allowlists, and byte limits in fetchStrictHttpsBytes", async () => {
+    await expect(
+      fetchStrictHttpsBytes("http://example.com/manifest.json", {
+        maxBytes: 1024,
+        timeoutMs: 5000,
+        label: "manifest",
+        allowedHosts: new Set(["example.com"]),
+      }),
+    ).rejects.toThrow(/HTTPS/i);
+
+    let calls = 0;
+    const redirectFetch: typeof fetch = (input) => {
+      calls += 1;
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (calls === 1) {
+        expect(url).toBe("https://github.com/a");
+        return Promise.resolve(
+          new Response(null, {
+            status: 302,
+            headers: {
+              location: "https://objects.githubusercontent.com/b",
+            },
+          }),
+        );
+      }
+      expect(url).toBe("https://objects.githubusercontent.com/b");
+      return Promise.resolve(new Response("ok-bytes", { status: 200 }));
+    };
+    const bytes = await fetchStrictHttpsBytes("https://github.com/a", {
+      maxBytes: 1024,
+      timeoutMs: 5000,
+      label: "asset",
+      allowedHosts: new Set(["github.com", "objects.githubusercontent.com"]),
+      fetchImpl: redirectFetch,
+    });
+    expect(new TextDecoder().decode(bytes)).toBe("ok-bytes");
+
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/a", {
+        maxBytes: 1024,
+        timeoutMs: 5000,
+        label: "asset",
+        allowedHosts: new Set(["github.com", "objects.githubusercontent.com"]),
+        fetchImpl: () =>
+          Promise.resolve(
+            new Response(null, {
+              status: 302,
+              headers: { location: "https://evil.example.com/b" },
+            }),
+          ),
+      }),
+    ).rejects.toThrow(/host/i);
+
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/big", {
+        maxBytes: 10,
+        timeoutMs: 5000,
+        label: "asset",
+        allowedHosts: new Set(["github.com"]),
+        fetchImpl: () =>
+          Promise.resolve(
+            new Response("0123456789abcdef", {
+              status: 200,
+              headers: { "content-length": "16" },
+            }),
+          ),
+      }),
+    ).rejects.toThrow(/exceed|limit|large/i);
+
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/stream-big", {
+        maxBytes: 5,
+        timeoutMs: 5000,
+        label: "asset",
+        allowedHosts: new Set(["github.com"]),
+        fetchImpl: () =>
+          Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+                  controller.enqueue(new Uint8Array([5, 6, 7, 8]));
+                  controller.close();
+                },
+              }),
+              { status: 200 },
+            ),
+          ),
+      }),
+    ).rejects.toThrow(/exceed|limit|large/i);
+  });
+});

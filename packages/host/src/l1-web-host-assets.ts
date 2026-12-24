@@ -8,17 +8,24 @@ export const WEB_HOST_SHELL_HTML = `<!doctype html>
   <link rel="stylesheet" href="/assets/shell.css" />
 </head>
 <body>
-  <header class="shell-bar">
-    <div class="shell-brand">
-      <span class="shell-title">IPAB</span>
-      <span id="activity-label" class="shell-activity"></span>
-    </div>
-    <div class="shell-controls">
+  <div id="status-banner" class="shell-banner" role="status" aria-live="polite">
+    <span id="status-pill" class="shell-pill shell-pill-pending">Connecting</span>
+    <span id="banner-message" class="shell-banner-message" hidden></span>
+    <button id="banner-reload-btn" class="shell-btn" type="button" hidden>Reload</button>
+  </div>
+  <aside id="resource-switcher" class="shell-switcher" hidden aria-label="UI Resource Switcher">
+    <div id="switcher-drawer" class="shell-switcher-drawer" hidden>
       <select id="resource-select" class="shell-select" hidden aria-label="Select UI Resource"></select>
-      <span id="status-pill" class="shell-pill shell-pill-pending">Connecting</span>
       <button id="reload-btn" class="shell-btn" type="button">Reload</button>
     </div>
-  </header>
+    <button
+      id="switcher-toggle"
+      class="shell-switcher-toggle"
+      type="button"
+      aria-expanded="false"
+      aria-controls="switcher-drawer"
+    >Views</button>
+  </aside>
   <main class="shell-main">
     <section id="status-panel" class="shell-status" hidden>
       <h2 id="status-heading" class="shell-status-heading"></h2>
@@ -46,6 +53,7 @@ export const WEB_HOST_SHELL_CSS = `:root {
   --muted: #6b7280;
   --border: #e5e7eb;
   --bar-bg: #f9fafb;
+  --shadow: 0 4px 16px rgba(15, 23, 42, 0.14);
   --ok-bg: #dcfce7;
   --ok-fg: #166534;
   --warn-bg: #fef3c7;
@@ -60,6 +68,7 @@ export const WEB_HOST_SHELL_CSS = `:root {
     --muted: #94a3b8;
     --border: #1e293b;
     --bar-bg: #1e293b;
+    --shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
     --ok-bg: #14532d;
     --ok-fg: #bbf7d0;
     --warn-bg: #78350f;
@@ -69,9 +78,11 @@ export const WEB_HOST_SHELL_CSS = `:root {
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
   height: 100%;
   background: var(--bg);
   color: var(--fg);
@@ -82,44 +93,66 @@ body {
   display: flex;
   flex-direction: column;
 }
-.shell-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 14px;
-  background: var(--bar-bg);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.shell-brand {
+.shell-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  max-width: calc(100vw - 24px);
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bar-bg);
+  box-shadow: var(--shadow);
 }
-.shell-title {
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-.shell-activity {
+.shell-banner-message {
   color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.shell-controls {
+.shell-switcher {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.shell-switcher-drawer {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bar-bg);
+  box-shadow: var(--shadow);
+}
+.shell-switcher-toggle {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bar-bg);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow);
 }
 .shell-pill {
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
+  flex-shrink: 0;
 }
 .shell-pill-ok { background: var(--ok-bg); color: var(--ok-fg); }
 .shell-pill-pending { background: var(--warn-bg); color: var(--warn-fg); }
@@ -135,6 +168,8 @@ body {
 }
 .shell-main {
   flex: 1;
+  width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -142,7 +177,7 @@ body {
 }
 .shell-status {
   max-width: 560px;
-  margin: 48px auto;
+  margin: 64px auto;
   padding: 20px 24px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -160,15 +195,22 @@ body {
 }
 .shell-frame {
   flex: 1;
+  display: block;
   width: 100%;
+  height: 100%;
   border: 0;
   background: var(--bg);
 }
 `;
 
 export const WEB_HOST_SHELL_JS = `(() => {
-  const activityLabel = document.getElementById("activity-label");
+  const statusBanner = document.getElementById("status-banner");
   const statusPill = document.getElementById("status-pill");
+  const bannerMessage = document.getElementById("banner-message");
+  const bannerReloadBtn = document.getElementById("banner-reload-btn");
+  const resourceSwitcher = document.getElementById("resource-switcher");
+  const switcherToggle = document.getElementById("switcher-toggle");
+  const switcherDrawer = document.getElementById("switcher-drawer");
   const statusPanel = document.getElementById("status-panel");
   const statusHeading = document.getElementById("status-heading");
   const statusMessage = document.getElementById("status-message");
@@ -181,10 +223,6 @@ export const WEB_HOST_SHELL_JS = `(() => {
   const activityId = match ? decodeURIComponent(match[1]) : "";
   const cap = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "";
 
-  if (activityLabel) {
-    activityLabel.textContent = activityId ? activityId.slice(0, 12) : "";
-  }
-
   let frameGeneration = 0;
   let bootstrapGeneration = 0;
   let bootstrapInFlight = false;
@@ -195,23 +233,61 @@ export const WEB_HOST_SHELL_JS = `(() => {
   let terminated = false;
   let eventQueue = Promise.resolve();
 
-  function setPill(text, tone) {
+  function setSwitcherExpanded(expanded) {
+    if (switcherDrawer) {
+      switcherDrawer.hidden = !expanded;
+    }
+    if (switcherToggle && typeof switcherToggle.setAttribute === "function") {
+      switcherToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+  }
+
+  function hideSwitcher() {
+    setSwitcherExpanded(false);
+    if (resourceSwitcher) {
+      resourceSwitcher.hidden = true;
+    }
+    resourceSelect.hidden = true;
+  }
+
+  function setBanner(visible, detail, showReload) {
+    if (statusBanner) {
+      statusBanner.hidden = !visible;
+    }
+    if (bannerMessage) {
+      bannerMessage.textContent = detail || "";
+      bannerMessage.hidden = !detail;
+    }
+    if (bannerReloadBtn) {
+      bannerReloadBtn.hidden = !showReload;
+    }
+  }
+
+  function setPill(text, tone, opts) {
     statusPill.textContent = text;
     statusPill.className = "shell-pill shell-pill-" + tone;
+    const visible = opts && typeof opts.bannerVisible === "boolean" ? opts.bannerVisible : true;
+    const detail = opts && typeof opts.detail === "string" ? opts.detail : "";
+    const showReload = Boolean(opts && opts.showReload);
+    setBanner(visible, detail, showReload);
   }
 
   function syncLivePill() {
     if (terminated || !statusPanel.hidden) return;
     if (bootstrapInFlight || frameLoading) {
-      setPill("Loading", "pending");
+      setPill("Loading", "pending", { bannerVisible: true });
       return;
     }
     if (attachState === "connected") {
-      setPill("Connected", "ok");
+      setPill("Connected", "ok", { bannerVisible: false });
     } else if (attachState === "reconnecting") {
-      setPill("Reconnecting", "pending");
+      setPill("Reconnecting", "pending", {
+        bannerVisible: true,
+        detail: "Connection to Host interrupted.",
+        showReload: true,
+      });
     } else if (attachState === "connecting") {
-      setPill("Connecting", "pending");
+      setPill("Connecting", "pending", { bannerVisible: true });
     }
   }
 
@@ -251,7 +327,8 @@ export const WEB_HOST_SHELL_JS = `(() => {
       attachAbort = null;
     }
     attachState = "idle";
-    setPill("Terminated", "err");
+    hideSwitcher();
+    setPill("Terminated", "err", { bannerVisible: true });
     showStatus(
       "Activity Ended",
       "This activity has terminated (reason: " + (reason || "unknown") + "). Open a new activity from the CLI to continue.",
@@ -311,7 +388,8 @@ export const WEB_HOST_SHELL_JS = `(() => {
             attachAbort = null;
           }
           attachState = "unavailable";
-          setPill("Unavailable", "err");
+          hideSwitcher();
+          setPill("Unavailable", "err", { bannerVisible: true });
           showStatus("Activity Unavailable", "This link is invalid, expired, or from a previous Host session.", false);
           return;
         }
@@ -357,7 +435,8 @@ export const WEB_HOST_SHELL_JS = `(() => {
   async function bootstrap(resourceUri) {
     if (terminated) return;
     if (!activityId || !cap) {
-      setPill("Unavailable", "err");
+      hideSwitcher();
+      setPill("Unavailable", "err", { bannerVisible: true });
       showStatus("Activity Unavailable", "Missing activity identifier or capability token.", false);
       return;
     }
@@ -365,7 +444,7 @@ export const WEB_HOST_SHELL_JS = `(() => {
     const myBootstrap = bootstrapGeneration;
     bootstrapInFlight = true;
     frameLoading = true;
-    setPill("Loading", "pending");
+    setPill("Loading", "pending", { bannerVisible: true });
     try {
       const payload = resourceUri ? { resourceUri } : {};
       const res = await apiPost("bootstrap", payload);
@@ -373,13 +452,15 @@ export const WEB_HOST_SHELL_JS = `(() => {
       bootstrapInFlight = false;
       if (res.status === 403 || res.status === 404) {
         frameLoading = false;
-        setPill("Unavailable", "err");
+        hideSwitcher();
+        setPill("Unavailable", "err", { bannerVisible: true });
         showStatus("Activity Unavailable", "This link is invalid, expired, or from a previous Host session.", false);
         return;
       }
       if (!res.ok || !res.data) {
         frameLoading = false;
-        setPill("Error", "err");
+        hideSwitcher();
+        setPill("Error", "err", { bannerVisible: true });
         showStatus("Connection Error", (res.data && res.data.error) || "Failed to load activity.", true);
         return;
       }
@@ -390,7 +471,8 @@ export const WEB_HOST_SHELL_JS = `(() => {
       }
       if (info.status === "no_ui" || info.status === "non_mcp" || info.status === "protocol_error") {
         frameLoading = false;
-        setPill(info.status === "no_ui" ? "No UI" : "Unavailable", "pending");
+        hideSwitcher();
+        setPill(info.status === "no_ui" ? "No UI" : "Unavailable", "pending", { bannerVisible: true });
         showStatus(
           info.status === "no_ui" ? "No UI Declared" : info.status === "non_mcp" ? "Non-MCP Session" : "Protocol Error",
           info.message || "This session does not expose a browser UI. The headless session remains running.",
@@ -411,8 +493,14 @@ export const WEB_HOST_SHELL_JS = `(() => {
           resourceSelect.appendChild(opt);
         }
         resourceSelect.hidden = false;
+        if (resourceSwitcher) {
+          resourceSwitcher.hidden = false;
+        }
+        if (switcherToggle) {
+          switcherToggle.textContent = "Views (" + resources.length + ")";
+        }
       } else {
-        resourceSelect.hidden = true;
+        hideSwitcher();
       }
       if (info.selectedResource && typeof info.selectedResource.sandboxUrl === "string") {
         showFrame(info.selectedResource.sandboxUrl);
@@ -421,14 +509,16 @@ export const WEB_HOST_SHELL_JS = `(() => {
         }
       } else {
         frameLoading = false;
-        setPill("No UI", "pending");
+        hideSwitcher();
+        setPill("No UI", "pending", { bannerVisible: true });
         showStatus("No UI Available", "No HTML UI resource could be loaded.", true);
       }
     } catch (err) {
       if (myBootstrap !== bootstrapGeneration || terminated) return;
       bootstrapInFlight = false;
       frameLoading = false;
-      setPill("Disconnected", "err");
+      hideSwitcher();
+      setPill("Disconnected", "err", { bannerVisible: true });
       showStatus("Host Unreachable", "Could not reach the local IPAB Host. Ensure 'ipab host run' is active and reopen the activity.", true);
     }
   }
@@ -564,13 +654,35 @@ export const WEB_HOST_SHELL_JS = `(() => {
     }
   });
 
+  if (switcherToggle) {
+    switcherToggle.addEventListener("click", () => {
+      const nextExpanded = switcherDrawer ? switcherDrawer.hidden : false;
+      setSwitcherExpanded(nextExpanded);
+    });
+  }
+
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (event) => {
+      if (event && event.key === "Escape" && switcherDrawer && !switcherDrawer.hidden) {
+        setSwitcherExpanded(false);
+      }
+    });
+  }
+
   resourceSelect.addEventListener("change", () => {
+    setSwitcherExpanded(false);
     void bootstrap(resourceSelect.value);
   });
 
   reloadBtn.addEventListener("click", () => {
     void bootstrap(resourceSelect.hidden ? undefined : resourceSelect.value);
   });
+
+  if (bannerReloadBtn) {
+    bannerReloadBtn.addEventListener("click", () => {
+      void bootstrap(resourceSelect.hidden ? undefined : resourceSelect.value);
+    });
+  }
 
   retryBtn.addEventListener("click", () => {
     void bootstrap(resourceSelect.hidden ? undefined : resourceSelect.value);

@@ -315,13 +315,10 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
     expect(diffs.length).toBeGreaterThanOrEqual(2);
 
     const plan = planBindingChanges({
+      operation: "upgrade",
       targetBindings: [
         { kind: "schema", schemaCid: VALID_CID },
         { kind: "fallback" },
-      ],
-      previousDeclaredBindings: [
-        { kind: "schema", schemaCid: VALID_CID },
-        { kind: "schema", schemaCid: OTHER_CID },
       ],
       currentBindingsMap: new Map([
         [`schema:${VALID_CID}`, VALID_CID],
@@ -334,14 +331,80 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
       forceBindings: false,
     });
     expect(
-      plan.find((item) => item.action === "update-same-app")?.willApply,
+      plan.filter((item) => item.action === "switch-same-app"),
+    ).toHaveLength(2);
+    expect(
+      plan
+        .filter((item) => item.action === "switch-same-app")
+        .every((item) => item.willApply),
     ).toBe(true);
-    expect(plan.find((item) => item.action === "remove-owned")?.willApply).toBe(
-      true,
-    );
     expect(plan.find((item) => item.action === "unchanged")?.willApply).toBe(
       false,
     );
+
+    const rollbackPlan = planBindingChanges({
+      operation: "rollback",
+      targetBindings: [{ kind: "schema", schemaCid: VALID_CID }],
+      currentBindingsMap: new Map([
+        [`schema:${VALID_CID}`, OTHER_CID],
+        [`schema:${OTHER_CID}`, OTHER_CID],
+      ]),
+      previousAppCid: OTHER_CID,
+      targetAppCid: VALID_CID,
+      noBindings: false,
+      forceBindings: false,
+      rollbackSourceReceipt: {
+        format: 2,
+        receiptId: "rcpt-test-1",
+        operation: "upgrade",
+        status: "completed",
+        swarmScope: "test-host:127.0.0.1:43110",
+        name: "console",
+        createdAt: "2026-04-20T00:00:00.000Z",
+        updatedAt: "2026-04-20T00:00:01.000Z",
+        manifestSource: "https://example.com/manifest.json",
+        from: {
+          cid: VALID_CID,
+          version: "1.0.0",
+          sha256: null,
+          carPath: null,
+          manifest: null,
+        },
+        to: {
+          cid: OTHER_CID,
+          version: "1.1.0",
+          sha256: null,
+          carPath: null,
+          manifest: null,
+        },
+        beforeHead: null,
+        afterRegistrationHead: null,
+        afterHead: null,
+        registrationOutcome: "applied",
+        bindingsPolicy: "applied",
+        bindingTransitions: [
+          {
+            route: `schema(${OTHER_CID})`,
+            binding: { kind: "schema", schemaCid: OTHER_CID },
+            before: null,
+            expected: null,
+            target: OTHER_CID,
+            action: "create",
+            outcome: "applied",
+            observedAfter: OTHER_CID,
+            provenNullToTarget: true,
+          },
+        ],
+      },
+    });
+    expect(
+      rollbackPlan.find((item) => item.route === `schema(${OTHER_CID})`),
+    ).toMatchObject({
+      action: "cleanup-added",
+      willApply: false,
+      currentAppCid: OTHER_CID,
+      targetAppCid: null,
+    });
   });
 
   it("enforces HTTPS-only, redirect allowlists, and byte limits in fetchStrictHttpsBytes", async () => {

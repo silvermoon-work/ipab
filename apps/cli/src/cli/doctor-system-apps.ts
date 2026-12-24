@@ -15,12 +15,14 @@ import {
   bindingList,
 } from "../kernel-content.js";
 import {
+  deriveSwarmScope,
   listSystemAppReceipts,
   systemAppCarPath,
   type SystemAppReceipt,
 } from "../system-app-lifecycle.js";
 import {
   evaluateSystemAppCompatibility,
+  OFFICIAL_SYSTEM_APP_NAMES,
   parseSystemAppManifestJson,
   type CompatibilityResult,
   type SystemAppBinding,
@@ -133,6 +135,21 @@ async function readSystemAppManifestFromHost(
   return parseSystemAppManifestJson(text);
 }
 
+function checkRetainedCarPresent(
+  stateDir: string,
+  receipt: SystemAppReceipt,
+): boolean {
+  if (receipt.to.carPath) {
+    return existsSync(receipt.to.carPath);
+  }
+  if (receipt.to.sha256) {
+    return existsSync(systemAppCarPath(stateDir, receipt.to.sha256));
+  }
+  return false;
+}
+
+const OFFICIAL_SYSTEM_APP_SET = new Set<string>(OFFICIAL_SYSTEM_APP_NAMES);
+
 async function inspectSingleSystemApp(
   client: WorkbenchClient,
   stateDir: string,
@@ -149,22 +166,39 @@ async function inspectSingleSystemApp(
   const suggestedCommands: string[] = [];
 
   if (!hostCid) {
-    if (!receipt) return null;
-    const retainedCarPresent = existsSync(
-      systemAppCarPath(stateDir, receipt.current.sha256),
-    );
-    issues.push(
-      `Receipt exists (version ${receipt.current.version}) but /ipab/apps/${name} is not registered in Host.`,
-    );
-    suggestedCommands.push(`ipab app install ${name} --yes`);
+    if (!receipt && !OFFICIAL_SYSTEM_APP_SET.has(name)) return null;
+    if (receipt) {
+      const retainedCarPresent = checkRetainedCarPresent(stateDir, receipt);
+      issues.push(
+        `Receipt ${receipt.receiptId} exists (version ${receipt.to.version ?? "unknown"}) but /ipab/apps/${name} is not registered in Host.`,
+      );
+      suggestedCommands.push(`ipab app install ${name}`);
+      return {
+        name,
+        status: "missing",
+        cid: null,
+        version: null,
+        receiptVersion: receipt.to.version,
+        receiptCid: receipt.to.cid,
+        retainedCarPresent,
+        compatibility: null,
+        bindings: [],
+        trustDecision: null,
+        issues,
+        suggestedCommands,
+      };
+    }
+    // WI #119: Fresh Host advisory guidance for official System Apps.
+    issues.push(`Official System App "${name}" is not installed on this Host.`);
+    suggestedCommands.push(`ipab app install ${name}`);
     return {
       name,
       status: "missing",
       cid: null,
       version: null,
-      receiptVersion: receipt.current.version,
-      receiptCid: receipt.current.cid,
-      retainedCarPresent,
+      receiptVersion: null,
+      receiptCid: null,
+      retainedCarPresent: null,
       compatibility: null,
       bindings: [],
       trustDecision: null,
@@ -197,24 +231,23 @@ async function inspectSingleSystemApp(
         suggestedCommands: [],
       };
     }
-    const retainedCarPresent = existsSync(
-      systemAppCarPath(stateDir, receipt.current.sha256),
-    );
+    const retainedCarPresent = checkRetainedCarPresent(stateDir, receipt);
     return {
       name,
       status: "error",
       cid: hostCid,
       version: null,
-      receiptVersion: receipt.current.version,
-      receiptCid: receipt.current.cid,
+      receiptVersion: receipt.to.version,
+      receiptCid: receipt.to.cid,
       retainedCarPresent,
       compatibility: null,
       bindings: [],
       trustDecision: null,
       issues: [`Failed to inspect bundle metadata: ${formatErrorReason(err)}`],
-      suggestedCommands: retainedCarPresent
-        ? [`ipab app rollback ${name} --yes`]
-        : [`ipab app install ${name} --yes`],
+      suggestedCommands:
+        retainedCarPresent && receipt.from.cid !== null
+          ? [`ipab app rollback ${name} --receipt ${receipt.receiptId}`]
+          : [`ipab app install ${name}`],
     };
   }
 
@@ -226,17 +259,21 @@ async function inspectSingleSystemApp(
     issues.push(
       `Registered bundle at /ipab/apps/${name} is missing resources/system-app.json.`,
     );
-    suggestedCommands.push(`ipab app rollback ${name} --yes`);
+    if (receipt.from.cid !== null) {
+      suggestedCommands.push(
+        `ipab app rollback ${name} --receipt ${receipt.receiptId}`,
+      );
+    } else {
+      suggestedCommands.push(`ipab app install ${name}`);
+    }
     return {
       name,
       status: "warning",
       cid: hostCid,
       version: null,
-      receiptVersion: receipt.current.version,
-      receiptCid: receipt.current.cid,
-      retainedCarPresent: existsSync(
-        systemAppCarPath(stateDir, receipt.current.sha256),
-      ),
+      receiptVersion: receipt.to.version,
+      receiptCid: receipt.to.cid,
+      retainedCarPresent: checkRetainedCarPresent(stateDir, receipt),
       compatibility: null,
       bindings: [],
       trustDecision: null,
@@ -255,9 +292,11 @@ async function inspectSingleSystemApp(
     issues.push(
       `Incompatible with current Host: ${compatibility.reasons.join("; ")}`,
     );
-    suggestedCommands.push(`ipab app upgrade ${name} --yes`);
-    if (receipt && receipt.history.length > 0) {
-      suggestedCommands.push(`ipab app rollback ${name} --yes`);
+    suggestedCommands.push(`ipab app upgrade ${name}`);
+    if (receipt && receipt.from.cid !== null) {
+      suggestedCommands.push(
+        `ipab app rollback ${name} --receipt ${receipt.receiptId}`,
+      );
     }
   }
 
@@ -296,6 +335,7 @@ async function inspectSingleSystemApp(
     trustDecision = verdict.trusted ? "trusted" : "untrusted";
     if (!verdict.trusted) {
       issues.push("Trust verdict is untrusted.");
+      suggestedCommands.push(`ipab trust approve ${hostCid}`);
     }
   } catch {
     trustDecision = null;
@@ -303,12 +343,10 @@ async function inspectSingleSystemApp(
 
   let retainedCarPresent: boolean | null = null;
   if (receipt) {
-    retainedCarPresent = existsSync(
-      systemAppCarPath(stateDir, receipt.current.sha256),
-    );
-    if (receipt.current.cid !== hostCid) {
+    retainedCarPresent = checkRetainedCarPresent(stateDir, receipt);
+    if (receipt.to.cid !== hostCid) {
       issues.push(
-        `Host CID (${hostCid}) differs from local receipt CID (${receipt.current.cid}).`,
+        `Host CID (${hostCid}) differs from local receipt CID (${receipt.to.cid}).`,
       );
     }
     if (!retainedCarPresent) {
@@ -328,8 +366,8 @@ async function inspectSingleSystemApp(
     status,
     cid: hostCid,
     version: manifest.version,
-    receiptVersion: receipt?.current.version ?? null,
-    receiptCid: receipt?.current.cid ?? null,
+    receiptVersion: receipt?.to.version ?? null,
+    receiptCid: receipt?.to.cid ?? null,
     retainedCarPresent,
     compatibility,
     bindings: bindingStatuses,
@@ -361,14 +399,22 @@ export async function checkDoctorSystemApps(
   }
 
   try {
-    const receipts = await listSystemAppReceipts(options.stateDir);
-    const receiptByName = new Map(receipts.map((r) => [r.name, r]));
-
     return await withWorkbench(
       { kind: "local", stateDir: options.stateDir },
       async (client) => {
         const probeSignal = AbortSignal.timeout(probeTimeoutMs);
         const hostStatus = await client.hostStatus({ signal: probeSignal });
+        const swarmScope = deriveSwarmScope(hostStatus);
+        const receipts = await listSystemAppReceipts(options.stateDir, {
+          swarmScope,
+        });
+        const receiptByName = new Map<string, SystemAppReceipt>();
+        for (const r of receipts) {
+          if (!receiptByName.has(r.name)) {
+            receiptByName.set(r.name, r);
+          }
+        }
+
         const installedApps = await appList(client);
         const hostCidByName = new Map(
           installedApps.map((app) => [app.name, app.cid]),
@@ -386,7 +432,9 @@ export async function checkDoctorSystemApps(
           fallbackCid = null;
         }
 
+        // WI #119: Seed the 5 official System App names so fresh Hosts report advisory install commands.
         const candidateNames = new Set<string>([
+          ...OFFICIAL_SYSTEM_APP_NAMES,
           ...receiptByName.keys(),
           ...hostCidByName.keys(),
         ]);

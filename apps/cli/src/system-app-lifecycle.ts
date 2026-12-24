@@ -2,12 +2,15 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   chmod,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   rename,
+  rm,
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { openBundle } from "@ipab/bundle";
@@ -31,15 +34,19 @@ import {
   bindingRm,
   bindingSet,
   formatRouteKey,
+  fsCat,
   uploadCarWithProbe,
 } from "./kernel-content.js";
 import {
+  compareSemver,
   DEFAULT_RELEASE_MANIFEST_URL,
+  evaluateSystemAppCompatibility,
   OFFICIAL_REDIRECT_ALLOWED_HOSTS,
   parseReleaseManifestJson,
   parseSystemAppManifestJson,
   selectReleaseManifestEntry,
   systemAppManifestMatchesReleaseEntry,
+  type CompatibilityResult,
   type HostCompatibilityTarget,
   type ReleaseManifest,
   type ReleaseManifestEntry,
@@ -53,36 +60,66 @@ export const MAX_CAR_BYTES = 128 * 1024 * 1024; // 128 MiB
 export const DEFAULT_MANIFEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_CAR_TIMEOUT_MS = 120_000;
 const MAX_REDIRECTS = 5;
-const MAX_RECEIPT_HISTORY = 20;
+const RECEIPT_ID_RE = /^rcpt_[0-9a-f]{24}$/;
 
 export type FetchLike = (
   input: string | URL,
   init?: RequestInit,
 ) => Promise<Response>;
 
-export interface SystemAppReceiptEntry {
-  readonly version: string;
-  readonly cid: string;
-  readonly sha256: string;
-  readonly carPath: string;
-  readonly installedAt: string;
-  readonly manifestSource: string;
-  readonly bindings: readonly SystemAppBinding[];
-}
-
-export interface SystemAppReceipt {
-  readonly format: 1;
-  readonly name: string;
-  readonly current: SystemAppReceiptEntry;
-  readonly history: readonly SystemAppReceiptEntry[];
+export interface SystemAppVersionSnapshot {
+  readonly cid: string | null;
+  readonly version: string | null;
+  readonly sha256: string | null;
+  readonly carPath: string | null;
+  readonly manifest: SystemAppManifest | null;
 }
 
 export type BindingPlanAction =
   | "create"
-  | "update-same-app"
+  | "switch-same-app"
   | "conflict-other-app"
   | "unchanged"
-  | "remove-owned";
+  | "cleanup-added"
+  | "ambiguous-receipt";
+
+export type ReceiptBindingOutcome =
+  "pending" | "applied" | "conflict" | "failed" | "skipped" | "unchanged";
+
+export interface SystemAppReceiptBindingEntry {
+  readonly binding: SystemAppBinding;
+  readonly route: string;
+  readonly before: string | null;
+  readonly expected: string | null;
+  readonly target: string | null;
+  readonly action: BindingPlanAction;
+  readonly outcome: ReceiptBindingOutcome;
+  readonly observedAfter: string | null;
+  readonly provenNullToTarget: boolean;
+  readonly error?: string;
+}
+
+export interface SystemAppReceipt {
+  readonly format: 2;
+  readonly receiptId: string;
+  readonly operation: "install" | "upgrade" | "rollback";
+  readonly status: "intent" | "partial" | "completed" | "failed";
+  readonly swarmScope: string;
+  readonly name: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly manifestSource: string | null;
+  readonly from: SystemAppVersionSnapshot;
+  readonly to: SystemAppVersionSnapshot & { readonly cid: string };
+  readonly beforeHead: string | null;
+  readonly afterRegistrationHead: string | null;
+  readonly afterHead: string | null;
+  readonly registrationOutcome:
+    "pending" | "applied" | "unchanged" | "conflict" | "failed";
+  readonly bindingsPolicy: "applied" | "skipped" | "partial";
+  readonly bindingTransitions: readonly SystemAppReceiptBindingEntry[];
+  readonly rollbackOfReceiptId?: string;
+}
 
 export interface BindingPlanItem {
   readonly binding: SystemAppBinding;
@@ -91,6 +128,7 @@ export interface BindingPlanItem {
   readonly currentAppCid: string | null;
   readonly targetAppCid: string | null;
   readonly willApply: boolean;
+  readonly requiresSeparateCleanupConfirm?: boolean;
   readonly reason?: string;
 }
 
@@ -98,9 +136,22 @@ export interface BindingApplyOutcome {
   readonly binding: SystemAppBinding;
   readonly route: string;
   readonly action: BindingPlanAction;
+  readonly outcome: ReceiptBindingOutcome;
   readonly applied: boolean;
+  readonly expectedAppCid: string | null;
   readonly observedAppCid: string | null;
   readonly reason?: string;
+}
+
+export interface EffectiveOpenRoute {
+  readonly binding: SystemAppBinding;
+  readonly route: string;
+  readonly exactAppCid: string | null;
+  readonly fallbackAppCid: string | null;
+  readonly effectiveAppCid: string | null;
+  readonly effectiveVia: "exact" | "fallback" | "none";
+  readonly matchesRegistered: boolean;
+  readonly note?: string;
 }
 
 export interface TrustVerdictSummary {
@@ -113,23 +164,35 @@ export interface TrustVerdictSummary {
 export interface SystemAppOperationItemResult {
   readonly name: string;
   readonly operation: "install" | "upgrade" | "rollback";
-  readonly status: "applied" | "up-to-date" | "dry-run";
+  readonly status: "applied" | "partial" | "up-to-date" | "dry-run" | "check";
+  readonly swarmScope: string;
+  readonly receiptId: string | null;
+  readonly receiptPath: string | null;
   readonly previousVersion: string | null;
   readonly previousCid: string | null;
+  readonly previousSha256: string | null;
   readonly targetVersion: string;
   readonly targetCid: string;
   readonly observedCid: string | null;
   readonly sha256: string;
+  readonly compatibility: CompatibilityResult;
+  readonly rereadStatus: "ok" | "unknown";
+  readonly rereadError?: string;
   readonly bindingsPlan: readonly BindingPlanItem[];
   readonly bindingsApplied: readonly BindingApplyOutcome[];
+  readonly effectiveRoutes: readonly EffectiveOpenRoute[];
   readonly trust: TrustVerdictSummary | null;
-  readonly receiptPath: string | null;
+  readonly previousTrust: TrustVerdictSummary | null;
+  readonly targetTrust: TrustVerdictSummary | null;
+  readonly trustByCid: Readonly<Record<string, TrustVerdictSummary>>;
+  readonly nextCommands: readonly string[];
 }
 
 export interface SystemAppOperationResult {
   readonly kind: "system-app-lifecycle";
   readonly operation: "install" | "upgrade" | "rollback";
   readonly dryRun: boolean;
+  readonly checkOnly: boolean;
   readonly manifestSource: string | null;
   readonly items: readonly SystemAppOperationItemResult[];
 }
@@ -145,6 +208,10 @@ export interface SystemAppLifecycleDeps {
     summary: string,
     signal?: AbortSignal,
   ) => Promise<boolean>;
+  readonly confirmCleanupAddedBindings?: (
+    summary: string,
+    signal?: AbortSignal,
+  ) => Promise<boolean>;
   readonly interactive?: boolean;
 }
 
@@ -152,6 +219,7 @@ export interface InstallUpgradeOptions {
   readonly names?: readonly string[];
   readonly all?: boolean;
   readonly version?: string;
+  readonly check?: boolean;
   readonly manifestUrl?: string;
   readonly manifestFile?: string;
   readonly applyBindings?: boolean;
@@ -164,10 +232,11 @@ export interface InstallUpgradeOptions {
 
 export interface RollbackOptions {
   readonly name: string;
-  readonly to?: string;
+  readonly receipt?: string;
   readonly applyBindings?: boolean;
   readonly noBindings?: boolean;
-  readonly forceBindings?: boolean;
+  readonly cleanupAddedBindings?: boolean;
+  readonly keepAddedBindings?: boolean;
   readonly yes?: boolean;
   readonly dryRun?: boolean;
   readonly signal?: AbortSignal;
@@ -396,13 +465,13 @@ export async function verifySystemAppCarBytes(
   carBytes: Uint8Array,
   expected: {
     readonly cid: string;
-    readonly sha256: string;
+    readonly sha256?: string;
     readonly releaseEntry?: ReleaseManifestEntry;
   },
   signal?: AbortSignal,
 ): Promise<VerifiedSystemAppCar> {
   const actualSha = sha256Hex(carBytes);
-  if (actualSha !== expected.sha256) {
+  if (expected.sha256 !== undefined && actualSha !== expected.sha256) {
     throw new HostError(
       `CAR SHA-256 mismatch for "${appName}": expected ${expected.sha256}, got ${actualSha}.`,
     );
@@ -480,6 +549,15 @@ export async function verifySystemAppCarBytes(
       `CAR for "${appName}" is missing ${SYSTEM_APP_MANIFEST_PATH}.`,
     );
   }
+  const bundleEntry = (bundle.manifest as { readonly entry?: unknown }).entry;
+  if (typeof bundleEntry === "string" && bundleEntry.length > 0) {
+    const normalizedEntry = bundleEntry.replace(/^\.\/+/, "");
+    if (!bundle.files.includes(normalizedEntry)) {
+      throw new HostError(
+        `CAR for "${appName}" declares manifest.entry "${bundleEntry}", which is missing from bundle files.`,
+      );
+    }
+  }
 
   const stream = await bundle.readFile(
     SYSTEM_APP_MANIFEST_PATH,
@@ -539,11 +617,24 @@ export function systemAppsDir(stateDir: string): string {
   return join(stateDir, "system-apps");
 }
 
+export function deriveSwarmScope(status: L1HostStatusResponse): string {
+  const device = status.deviceId || "unknown-device";
+  const stateHash = status.stateHash || "unknown-state";
+  return `swarm:${device}:${stateHash}`;
+}
+
+export function generateReceiptId(): string {
+  return `rcpt_${randomBytes(12).toString("hex")}`;
+}
+
 export function systemAppReceiptPath(
   stateDir: string,
-  appName: string,
+  receiptId: string,
 ): string {
-  return join(systemAppsDir(stateDir), "receipts", `${appName}.json`);
+  if (!RECEIPT_ID_RE.test(receiptId)) {
+    throw new HostError(`Invalid system-app receipt ID "${receiptId}".`);
+  }
+  return join(systemAppsDir(stateDir), "receipts", `${receiptId}.json`);
 }
 
 export function systemAppCarPath(stateDir: string, sha256: string): string {
@@ -567,11 +658,47 @@ async function atomicWritePrivateFile(
   }
 }
 
-export async function readSystemAppReceipt(
+function isValidReceiptObject(
+  parsed: unknown,
+  expectedReceiptId?: string,
+): parsed is SystemAppReceipt {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return false;
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    rec.format !== 2 ||
+    typeof rec.receiptId !== "string" ||
+    !RECEIPT_ID_RE.test(rec.receiptId) ||
+    typeof rec.swarmScope !== "string" ||
+    rec.swarmScope.length === 0 ||
+    typeof rec.name !== "string" ||
+    rec.name.length === 0 ||
+    typeof rec.from !== "object" ||
+    rec.from === null ||
+    typeof rec.to !== "object" ||
+    rec.to === null ||
+    typeof (rec.to as Record<string, unknown>).cid !== "string" ||
+    !Array.isArray(rec.bindingTransitions)
+  ) {
+    return false;
+  }
+  if (expectedReceiptId && rec.receiptId !== expectedReceiptId) {
+    return false;
+  }
+  return true;
+}
+
+export async function readSystemAppReceiptById(
   stateDir: string,
-  appName: string,
+  receiptId: string,
 ): Promise<SystemAppReceipt | null> {
-  const path = systemAppReceiptPath(stateDir, appName);
+  if (!RECEIPT_ID_RE.test(receiptId)) {
+    throw new HostError(
+      `Invalid receipt ID "${receiptId}". Expected format "rcpt_<24 hex chars>".`,
+    );
+  }
+  const path = systemAppReceiptPath(stateDir, receiptId);
   let text: string;
   try {
     text = await readFile(path, "utf8");
@@ -580,25 +707,24 @@ export async function readSystemAppReceipt(
     if (code === "ENOENT") return null;
     throw err;
   }
-  const parsed: unknown = JSON.parse(text);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
     throw new HostError(`Local system-app receipt at "${path}" is malformed.`);
   }
-  const rec = parsed as Record<string, unknown>;
-  if (
-    rec.format !== 1 ||
-    rec.name !== appName ||
-    typeof rec.current !== "object" ||
-    rec.current === null ||
-    !Array.isArray(rec.history)
-  ) {
+  if (!isValidReceiptObject(parsed, receiptId)) {
     throw new HostError(`Local system-app receipt at "${path}" is malformed.`);
   }
-  return parsed as SystemAppReceipt;
+  return parsed;
 }
 
 export async function listSystemAppReceipts(
   stateDir: string,
+  filter?: {
+    readonly swarmScope?: string;
+    readonly name?: string;
+  },
 ): Promise<readonly SystemAppReceipt[]> {
   const dir = join(systemAppsDir(stateDir), "receipts");
   let entries: string[];
@@ -613,22 +739,46 @@ export async function listSystemAppReceipts(
   const receipts: SystemAppReceipt[] = [];
   for (const entry of entries.sort()) {
     if (!entry.endsWith(".json")) continue;
-    const appName = entry.slice(0, -".json".length);
+    const receiptId = entry.slice(0, -".json".length);
+    if (!RECEIPT_ID_RE.test(receiptId)) continue;
     try {
-      const receipt = await readSystemAppReceipt(stateDir, appName);
-      if (receipt) receipts.push(receipt);
+      const receipt = await readSystemAppReceiptById(stateDir, receiptId);
+      if (!receipt) continue;
+      if (filter?.swarmScope && receipt.swarmScope !== filter.swarmScope) {
+        continue;
+      }
+      if (filter?.name && receipt.name !== filter.name) {
+        continue;
+      }
+      receipts.push(receipt);
     } catch {
-      // Malformed receipt is skipped by listing; individual lookup reports it.
+      // Malformed receipt is skipped during listing; direct lookup reports it.
     }
   }
+  receipts.sort((a, b) => {
+    const cmp = b.createdAt.localeCompare(a.createdAt);
+    return cmp !== 0 ? cmp : b.receiptId.localeCompare(a.receiptId);
+  });
   return receipts;
+}
+
+export async function readLatestSystemAppReceipt(
+  stateDir: string,
+  swarmScope: string,
+  appName: string,
+): Promise<SystemAppReceipt | null> {
+  const list = await listSystemAppReceipts(stateDir, {
+    swarmScope,
+    name: appName,
+  });
+  return list[0] ?? null;
 }
 
 export async function writeSystemAppReceipt(
   stateDir: string,
   receipt: SystemAppReceipt,
 ): Promise<string> {
-  const path = systemAppReceiptPath(stateDir, receipt.name);
+  const path = systemAppReceiptPath(stateDir, receipt.receiptId);
   await atomicWritePrivateFile(path, `${JSON.stringify(receipt, null, 2)}\n`);
   return path;
 }
@@ -641,6 +791,157 @@ async function saveRetainedCar(
   const path = systemAppCarPath(stateDir, sha256);
   await atomicWritePrivateFile(path, carBytes);
   return path;
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await readFile(path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+async function readHeadCid(
+  client: WorkbenchClient,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const snap = await client.content.snapshot(signal ? { signal } : undefined);
+    return snap.headCid;
+  } catch {
+    return null;
+  }
+}
+
+async function readInstalledSystemAppManifest(
+  client: WorkbenchClient,
+  appCid: string,
+  signal?: AbortSignal,
+): Promise<SystemAppManifest | null> {
+  try {
+    const res = await fsCat(
+      client,
+      { root: appCid, path: `/${SYSTEM_APP_MANIFEST_PATH}` },
+      signal ? { signal } : {},
+    );
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(res.bytes);
+    return parseSystemAppManifestJson(text);
+  } catch {
+    return null;
+  }
+}
+
+async function retainPreviousCarLocally(params: {
+  readonly client: WorkbenchClient;
+  readonly stateDir: string;
+  readonly appName: string;
+  readonly previousCid: string;
+  readonly latestReceipt: SystemAppReceipt | null;
+  readonly signal?: AbortSignal;
+}): Promise<{
+  readonly carPath: string;
+  readonly sha256: string;
+  readonly manifest: SystemAppManifest | null;
+}> {
+  const { client, stateDir, appName, previousCid, latestReceipt, signal } =
+    params;
+
+  // Reuse an already-retained local CAR if it matches previousCid.
+  const candidateCarPaths: Array<{ path: string; sha256: string | null }> = [];
+  if (
+    latestReceipt?.to.cid === previousCid &&
+    latestReceipt.to.carPath !== null
+  ) {
+    candidateCarPaths.push({
+      path: latestReceipt.to.carPath,
+      sha256: latestReceipt.to.sha256,
+    });
+  }
+  if (
+    latestReceipt?.from.cid === previousCid &&
+    latestReceipt.from.carPath !== null
+  ) {
+    candidateCarPaths.push({
+      path: latestReceipt.from.carPath,
+      sha256: latestReceipt.from.sha256,
+    });
+  }
+
+  for (const cand of candidateCarPaths) {
+    if (!(await fileExists(cand.path))) continue;
+    try {
+      const existingBytes = await readFile(cand.path);
+      const verified = await verifySystemAppCarBytes(
+        appName,
+        existingBytes,
+        {
+          cid: previousCid,
+          ...(cand.sha256 ? { sha256: cand.sha256 } : {}),
+        },
+        signal,
+      );
+      return {
+        carPath: cand.path,
+        sha256: verified.sha256,
+        manifest: verified.systemAppManifest,
+      };
+    } catch {
+      // Fall through to re-exporting from Host.
+    }
+  }
+
+  // Export the previous bundle CAR directly from Host before any writes.
+  let exportedCar: Uint8Array;
+  try {
+    const dl = await client.downloadCar({
+      target: { root: previousCid, path: "/" },
+      ...(signal ? { signal } : {}),
+    });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of dl.stream) {
+      const buf = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(chunk as Uint8Array);
+      total += buf.byteLength;
+      if (total > MAX_CAR_BYTES) {
+        throw new Error(
+          `Exported CAR exceeds maximum allowed size (${MAX_CAR_BYTES} bytes).`,
+        );
+      }
+      chunks.push(buf);
+    }
+    exportedCar = new Uint8Array(Buffer.concat(chunks));
+  } catch (err) {
+    throw new HostError(
+      `Cannot retain previous CAR for "${appName}" (${previousCid}) from Host before writing: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  const sha = sha256Hex(exportedCar);
+  let manifest: SystemAppManifest | null;
+  try {
+    const verified = await verifySystemAppCarBytes(
+      appName,
+      exportedCar,
+      { cid: previousCid, sha256: sha },
+      signal,
+    );
+    manifest = verified.systemAppManifest;
+  } catch {
+    // Previous app may have been an ad-hoc/non-system-app bundle without resources/system-app.json;
+    // still retain its CAR bytes locally so rollback can restore its exact DAG.
+    manifest = await readInstalledSystemAppManifest(
+      client,
+      previousCid,
+      signal,
+    );
+  }
+  const carPath = await saveRetainedCar(stateDir, sha, exportedCar);
+  return { carPath, sha256: sha, manifest };
 }
 
 // ── Host Compatibility & Binding Diff Helpers ──
@@ -657,6 +958,16 @@ export function extractHostCompatibilityTarget(
 
 function bindingKey(b: SystemAppBinding): string {
   return b.kind === "fallback" ? "fallback" : `schema:${b.schemaCid}`;
+}
+
+function bindingFromKey(key: string): SystemAppBinding {
+  if (key === "fallback") {
+    return { kind: "fallback" };
+  }
+  if (key.startsWith("schema:")) {
+    return { kind: "schema", schemaCid: key.slice("schema:".length) };
+  }
+  throw new HostError(`Unknown binding key "${key}".`);
 }
 
 export async function readCurrentBindingsMap(
@@ -680,19 +991,157 @@ export async function readCurrentBindingsMap(
 }
 
 export function planBindingChanges(params: {
+  readonly operation: "install" | "upgrade" | "rollback";
   readonly targetBindings: readonly SystemAppBinding[];
-  readonly previousDeclaredBindings: readonly SystemAppBinding[];
   readonly currentBindingsMap: ReadonlyMap<string, string>;
   readonly previousAppCid: string | null;
   readonly targetAppCid: string;
   readonly noBindings: boolean;
   readonly forceBindings: boolean;
+  readonly rollbackSourceReceipt?: SystemAppReceipt;
+  readonly cleanupAddedBindings?: boolean;
+  readonly keepAddedBindings?: boolean;
 }): BindingPlanItem[] {
   const items: BindingPlanItem[] = [];
-  const targetKeys = new Set(params.targetBindings.map(bindingKey));
+  const seenKeys = new Set<string>();
 
+  if (params.operation === "rollback") {
+    const recordedFromB = params.previousAppCid;
+    const recordedToA = params.targetAppCid;
+    const receipt = params.rollbackSourceReceipt;
+    const receiptIncomplete = receipt?.status === "intent";
+
+    const transitionByKey = new Map<string, SystemAppReceiptBindingEntry>();
+    if (receipt) {
+      for (const entry of receipt.bindingTransitions) {
+        transitionByKey.set(bindingKey(entry.binding), entry);
+      }
+    }
+
+    // Collect every currently bound key pointing to B (including non-recommended & fallback)
+    // plus every key recorded in the source receipt.
+    const candidateKeys: string[] = [];
+    for (const [k, v] of params.currentBindingsMap.entries()) {
+      if (recordedFromB !== null && v === recordedFromB && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        candidateKeys.push(k);
+      }
+    }
+    if (receipt) {
+      for (const entry of receipt.bindingTransitions) {
+        const k = bindingKey(entry.binding);
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          candidateKeys.push(k);
+        }
+      }
+    }
+    candidateKeys.sort();
+
+    for (const key of candidateKeys) {
+      const binding = bindingFromKey(key);
+      const route = formatRouteKey(binding);
+      const currentAppCid = params.currentBindingsMap.get(key) ?? null;
+      const receiptEntry = transitionByKey.get(key);
+
+      if (currentAppCid === null) {
+        // Absent stays absent: never resurrect deleted keys on rollback.
+        items.push({
+          binding,
+          route,
+          action: "unchanged",
+          currentAppCid: null,
+          targetAppCid: null,
+          willApply: false,
+          reason: "Route is currently unbound; preserved as absent.",
+        });
+        continue;
+      }
+
+      if (currentAppCid === recordedToA) {
+        items.push({
+          binding,
+          route,
+          action: "unchanged",
+          currentAppCid,
+          targetAppCid: recordedToA,
+          willApply: false,
+        });
+        continue;
+      }
+
+      if (recordedFromB !== null && currentAppCid === recordedFromB) {
+        const isPendingOrAmbiguous =
+          receiptIncomplete || receiptEntry?.outcome === "pending";
+        if (isPendingOrAmbiguous) {
+          items.push({
+            binding,
+            route,
+            action: "ambiguous-receipt",
+            currentAppCid,
+            targetAppCid: null,
+            willApply: false,
+            reason: `Source receipt "${receipt?.receiptId ?? "unknown"}" is incomplete (${receipt?.status ?? "unknown"}); manual reconciliation required.`,
+          });
+          continue;
+        }
+
+        if (receiptEntry?.provenNullToTarget === true) {
+          const allowCleanup =
+            !params.noBindings &&
+            !params.keepAddedBindings &&
+            Boolean(params.cleanupAddedBindings);
+          items.push({
+            binding,
+            route,
+            action: "cleanup-added",
+            currentAppCid,
+            targetAppCid: null,
+            willApply: allowCleanup,
+            requiresSeparateCleanupConfirm:
+              !params.noBindings &&
+              !params.keepAddedBindings &&
+              !params.cleanupAddedBindings,
+            reason: allowCleanup
+              ? "Proven null->target addition from receipt; removing by CAS."
+              : "Proven null->target addition from receipt; kept unless confirmed via --cleanup-added-bindings.",
+          });
+          continue;
+        }
+
+        // Any other route currently pointing to B (recommended, dropped, non-recommended, or fallback)
+        // switches B -> A via CAS.
+        items.push({
+          binding,
+          route,
+          action: "switch-same-app",
+          currentAppCid,
+          targetAppCid: recordedToA,
+          willApply: !params.noBindings,
+        });
+        continue;
+      }
+
+      // Custom / third-party binding C/D is never overwritten during rollback.
+      items.push({
+        binding,
+        route,
+        action: "conflict-other-app",
+        currentAppCid,
+        targetAppCid: recordedToA,
+        willApply: false,
+        reason: `Currently bound to ${currentAppCid}; preserved during rollback.`,
+      });
+    }
+
+    return items;
+  }
+
+  // Install / Upgrade:
+  // 1) Process all target recommended bindings.
   for (const binding of params.targetBindings) {
     const key = bindingKey(binding);
+    seenKeys.add(key);
     const route = formatRouteKey(binding);
     const currentAppCid = params.currentBindingsMap.get(key) ?? null;
 
@@ -721,7 +1170,7 @@ export function planBindingChanges(params: {
       items.push({
         binding,
         route,
-        action: "update-same-app",
+        action: "switch-same-app",
         currentAppCid,
         targetAppCid: params.targetAppCid,
         willApply: !params.noBindings,
@@ -741,22 +1190,28 @@ export function planBindingChanges(params: {
     }
   }
 
-  // Symmetric removal of bindings previously owned by this app that are no longer declared.
-  for (const prevBinding of params.previousDeclaredBindings) {
-    const key = bindingKey(prevBinding);
-    if (targetKeys.has(key)) continue;
-    const currentAppCid = params.currentBindingsMap.get(key) ?? null;
-    if (
-      params.previousAppCid !== null &&
-      currentAppCid === params.previousAppCid
-    ) {
+  // 2) On upgrade (A -> B), inspect ALL current bindings (dropped recommended, non-recommended,
+  //    and fallback). Any route currently pointing to A switches A -> B via CAS; never delete.
+  if (params.operation === "upgrade" && params.previousAppCid !== null) {
+    const extraKeys: string[] = [];
+    for (const [k, v] of params.currentBindingsMap.entries()) {
+      if (v === params.previousAppCid && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        extraKeys.push(k);
+      }
+    }
+    extraKeys.sort();
+    for (const key of extraKeys) {
+      const binding = bindingFromKey(key);
       items.push({
-        binding: prevBinding,
-        route: formatRouteKey(prevBinding),
-        action: "remove-owned",
-        currentAppCid,
-        targetAppCid: null,
+        binding,
+        route: formatRouteKey(binding),
+        action: "switch-same-app",
+        currentAppCid: params.previousAppCid,
+        targetAppCid: params.targetAppCid,
         willApply: !params.noBindings,
+        reason:
+          "Existing route pointing to previous version; switching to new version by CAS.",
       });
     }
   }
@@ -770,10 +1225,10 @@ function formatBindingConfirmationPrompt(
 ): string {
   const lines = [`Apply route bindings for system app "${appName}"?`];
   for (const item of plan) {
-    if (!item.willApply) continue;
+    if (!item.willApply || item.action === "cleanup-added") continue;
     if (item.action === "create") {
       lines.push(`  + ${item.route} -> ${item.targetAppCid}`);
-    } else if (item.action === "update-same-app") {
+    } else if (item.action === "switch-same-app") {
       lines.push(
         `  ~ ${item.route}: ${item.currentAppCid} -> ${item.targetAppCid}`,
       );
@@ -781,118 +1236,267 @@ function formatBindingConfirmationPrompt(
       lines.push(
         `  ! ${item.route}: ${item.currentAppCid} -> ${item.targetAppCid} (--force-bindings)`,
       );
-    } else if (item.action === "remove-owned") {
-      lines.push(`  - ${item.route} (was ${item.currentAppCid})`);
     }
   }
   return lines.join("\n");
 }
 
-async function shouldApplyBindings(
+function formatCleanupConfirmationPrompt(
+  appName: string,
+  cleanupItems: readonly BindingPlanItem[],
+): string {
+  const lines = [
+    `Remove route bindings that were newly added (null -> target) for "${appName}"?`,
+  ];
+  for (const item of cleanupItems) {
+    lines.push(`  - ${item.route} (currently ${item.currentAppCid})`);
+  }
+  return lines.join("\n");
+}
+
+async function resolveBindingExecutionDecisions(
   appName: string,
   plan: readonly BindingPlanItem[],
   options: {
     readonly applyBindings?: boolean;
     readonly noBindings?: boolean;
+    readonly cleanupAddedBindings?: boolean;
+    readonly keepAddedBindings?: boolean;
     readonly yes?: boolean;
     readonly signal?: AbortSignal;
   },
   deps: SystemAppLifecycleDeps,
-): Promise<boolean> {
-  if (options.noBindings) return false;
-  const actionable = plan.filter((p) => p.willApply);
-  if (actionable.length === 0) return false;
-  if (options.applyBindings || options.yes) return true;
-  if (deps.interactive && deps.confirmBindings) {
-    return deps.confirmBindings(
-      formatBindingConfirmationPrompt(appName, plan),
-      options.signal,
-    );
+): Promise<{
+  readonly executeStandard: boolean;
+  readonly executeCleanup: boolean;
+}> {
+  if (options.noBindings) {
+    return { executeStandard: false, executeCleanup: false };
   }
-  syntax(
-    `Applying bindings for "${appName}" requires confirmation in non-interactive mode. Pass --yes, --apply-bindings, or --no-bindings.`,
+
+  const standardActionable = plan.filter(
+    (p) => p.willApply && p.action !== "cleanup-added",
   );
+  let executeStandard = false;
+  if (standardActionable.length > 0) {
+    if (options.applyBindings || options.yes) {
+      executeStandard = true;
+    } else if (deps.interactive && deps.confirmBindings) {
+      executeStandard = await deps.confirmBindings(
+        formatBindingConfirmationPrompt(appName, plan),
+        options.signal,
+      );
+    } else {
+      syntax(
+        `Applying bindings for "${appName}" requires confirmation in non-interactive mode. Pass --yes, --apply-bindings, or --no-bindings.`,
+      );
+    }
+  }
+
+  const cleanupCandidates = plan.filter((p) => p.action === "cleanup-added");
+  let executeCleanup = false;
+  if (cleanupCandidates.length > 0) {
+    if (options.keepAddedBindings) {
+      executeCleanup = false;
+    } else if (options.cleanupAddedBindings) {
+      executeCleanup = true;
+    } else if (deps.interactive && deps.confirmCleanupAddedBindings) {
+      executeCleanup = await deps.confirmCleanupAddedBindings(
+        formatCleanupConfirmationPrompt(appName, cleanupCandidates),
+        options.signal,
+      );
+    } else {
+      // Non-interactive default: keep proven additions and emit executable `ipab binding rm ... --expect <B>`.
+      executeCleanup = false;
+    }
+  }
+
+  return { executeStandard, executeCleanup };
 }
 
-async function applyBindingPlan(
-  client: WorkbenchClient,
-  plan: readonly BindingPlanItem[],
-  execute: boolean,
-  signal?: AbortSignal,
-): Promise<BindingApplyOutcome[]> {
-  const outcomes: BindingApplyOutcome[] = [];
-  const opts = signal ? { signal } : {};
+function buildBindingCommand(
+  binding: SystemAppBinding,
+  kind: "set" | "rm",
+  targetCid: string | null,
+  expectCid: string | null,
+): string {
+  const expectPart = expectCid ? ` --expect ${expectCid}` : "";
+  if (binding.kind === "fallback") {
+    if (kind === "rm") {
+      return `ipab binding fallback rm${expectPart}`;
+    }
+    return `ipab binding fallback set ${targetCid!}${expectPart}`;
+  }
+  if (kind === "rm") {
+    return `ipab binding rm ${binding.schemaCid}${expectPart}`;
+  }
+  return `ipab binding set ${binding.schemaCid} ${targetCid!}${expectPart}`;
+}
 
-  for (const item of plan) {
-    if (!execute || !item.willApply) {
+async function applyBindingPlanWithReceipt(params: {
+  readonly client: WorkbenchClient;
+  readonly stateDir: string;
+  readonly receipt: SystemAppReceipt;
+  readonly plan: readonly BindingPlanItem[];
+  readonly executeStandard: boolean;
+  readonly executeCleanup: boolean;
+  readonly now: () => Date;
+  readonly signal?: AbortSignal;
+}): Promise<{
+  readonly outcomes: BindingApplyOutcome[];
+  readonly receipt: SystemAppReceipt;
+  readonly hasConflictsOrFailures: boolean;
+}> {
+  const {
+    client,
+    stateDir,
+    plan,
+    executeStandard,
+    executeCleanup,
+    now,
+    signal,
+  } = params;
+  const opts = signal ? { signal } : {};
+  const outcomes: BindingApplyOutcome[] = [];
+  const transitions: SystemAppReceiptBindingEntry[] = [
+    ...params.receipt.bindingTransitions,
+  ];
+  let currentReceipt = params.receipt;
+  let hasConflictsOrFailures = false;
+
+  for (let i = 0; i < plan.length; i += 1) {
+    const item = plan[i]!;
+    const shouldRun =
+      item.action === "cleanup-added"
+        ? executeCleanup
+        : executeStandard && item.willApply;
+
+    if (!shouldRun) {
+      const outcome: ReceiptBindingOutcome =
+        item.action === "unchanged" ? "unchanged" : "skipped";
       outcomes.push({
         binding: item.binding,
         route: item.route,
         action: item.action,
+        outcome,
         applied: false,
+        expectedAppCid: item.currentAppCid,
         observedAppCid: item.currentAppCid,
         ...(item.reason ? { reason: item.reason } : {}),
       });
+      transitions[i] = {
+        ...transitions[i]!,
+        outcome,
+        observedAfter: item.currentAppCid,
+        provenNullToTarget: false,
+      };
       continue;
     }
 
-    if (item.action === "remove-owned") {
-      if (item.binding.kind === "schema") {
-        await bindingRm(client, item.binding.schemaCid, {
-          ...opts,
-          ...(item.currentAppCid ? { expect: item.currentAppCid } : {}),
+    try {
+      if (item.action === "cleanup-added") {
+        if (item.binding.kind === "schema") {
+          await bindingRm(client, item.binding.schemaCid, {
+            ...opts,
+            ...(item.currentAppCid ? { expect: item.currentAppCid } : {}),
+          });
+        } else {
+          await bindingFallbackRm(client, {
+            ...opts,
+            ...(item.currentAppCid ? { expect: item.currentAppCid } : {}),
+          });
+        }
+        outcomes.push({
+          binding: item.binding,
+          route: item.route,
+          action: item.action,
+          outcome: "applied",
+          applied: true,
+          expectedAppCid: item.currentAppCid,
+          observedAppCid: null,
         });
+        transitions[i] = {
+          ...transitions[i]!,
+          outcome: "applied",
+          observedAfter: null,
+          provenNullToTarget: false,
+        };
       } else {
-        await bindingFallbackRm(client, {
-          ...opts,
-          ...(item.currentAppCid ? { expect: item.currentAppCid } : {}),
+        const targetCid = item.targetAppCid!;
+        if (item.binding.kind === "schema") {
+          await bindingSet(client, item.binding.schemaCid, targetCid, {
+            ...opts,
+            ...(item.currentAppCid
+              ? { expect: item.currentAppCid }
+              : { replace: false }),
+          });
+        } else {
+          await bindingFallbackSet(client, targetCid, {
+            ...opts,
+            ...(item.currentAppCid
+              ? { expect: item.currentAppCid }
+              : { replace: false }),
+          });
+        }
+        outcomes.push({
+          binding: item.binding,
+          route: item.route,
+          action: item.action,
+          outcome: "applied",
+          applied: true,
+          expectedAppCid: item.currentAppCid,
+          observedAppCid: targetCid,
         });
+        transitions[i] = {
+          ...transitions[i]!,
+          outcome: "applied",
+          observedAfter: targetCid,
+          provenNullToTarget:
+            item.action === "create" && item.currentAppCid === null,
+        };
       }
+    } catch (err) {
+      hasConflictsOrFailures = true;
+      const isConflict = err instanceof HostError && err.code === "CONFLICT";
+      const errMsg = err instanceof Error ? err.message : String(err);
+      let observedAfter: string | null = item.currentAppCid;
+      try {
+        const reread = await readCurrentBindingsMap(client, signal);
+        observedAfter = reread.get(bindingKey(item.binding)) ?? null;
+      } catch {
+        // Keep last known if reread also fails.
+      }
+      const outcome: ReceiptBindingOutcome = isConflict ? "conflict" : "failed";
       outcomes.push({
         binding: item.binding,
         route: item.route,
         action: item.action,
-        applied: true,
-        observedAppCid: null,
+        outcome,
+        applied: false,
+        expectedAppCid: item.currentAppCid,
+        observedAppCid: observedAfter,
+        reason: errMsg,
       });
-      continue;
+      transitions[i] = {
+        ...transitions[i]!,
+        outcome,
+        observedAfter,
+        provenNullToTarget: false,
+        error: errMsg,
+      };
     }
 
-    const targetCid = item.targetAppCid!;
-    if (item.binding.kind === "schema") {
-      await bindingSet(client, item.binding.schemaCid, targetCid, {
-        ...opts,
-        ...(item.currentAppCid
-          ? { expect: item.currentAppCid }
-          : { replace: false }),
-      });
-    } else {
-      await bindingFallbackSet(client, targetCid, {
-        ...opts,
-        ...(item.currentAppCid
-          ? { expect: item.currentAppCid }
-          : { replace: false }),
-      });
-    }
-    outcomes.push({
-      binding: item.binding,
-      route: item.route,
-      action: item.action,
-      applied: true,
-      observedAppCid: targetCid,
-    });
+    // Persist incremental per-key receipt progress so partial outcomes survive crashes.
+    currentReceipt = {
+      ...currentReceipt,
+      updatedAt: now().toISOString(),
+      status: hasConflictsOrFailures ? "partial" : currentReceipt.status,
+      bindingTransitions: [...transitions],
+    };
+    await writeSystemAppReceipt(stateDir, currentReceipt);
   }
 
-  // Post-write reread of bindings to confirm actual Host state.
-  if (execute && outcomes.some((o) => o.applied)) {
-    const reread = await readCurrentBindingsMap(client, signal);
-    return outcomes.map((o) => ({
-      ...o,
-      observedAppCid: reread.get(bindingKey(o.binding)) ?? null,
-    }));
-  }
-
-  return outcomes;
+  return { outcomes, receipt: currentReceipt, hasConflictsOrFailures };
 }
 
 async function evaluateTrustReadOnly(
@@ -934,6 +1538,212 @@ async function lookupRegisteredAppCid(
   }
 }
 
+async function buildPostStateSummary(params: {
+  readonly client: WorkbenchClient;
+  readonly appName: string;
+  readonly previousCid: string | null;
+  readonly targetCid: string;
+  readonly receiptId: string | null;
+  readonly bindingsPlan: readonly BindingPlanItem[];
+  readonly bindingsApplied: readonly BindingApplyOutcome[];
+  readonly isDryOrCheck: boolean;
+  readonly preReadBindingsMap?: ReadonlyMap<string, string>;
+  readonly preReadObservedCid?: string | null;
+  readonly signal?: AbortSignal;
+}): Promise<{
+  readonly observedCid: string | null;
+  readonly rereadStatus: "ok" | "unknown";
+  readonly rereadError?: string;
+  readonly effectiveRoutes: readonly EffectiveOpenRoute[];
+  readonly previousTrust: TrustVerdictSummary | null;
+  readonly targetTrust: TrustVerdictSummary | null;
+  readonly trustByCid: Readonly<Record<string, TrustVerdictSummary>>;
+  readonly nextCommands: readonly string[];
+}> {
+  const {
+    client,
+    appName,
+    previousCid,
+    targetCid,
+    receiptId,
+    bindingsPlan,
+    bindingsApplied,
+    isDryOrCheck,
+    signal,
+  } = params;
+
+  let observedCid: string | null = params.preReadObservedCid ?? null;
+  let bindingsMap: ReadonlyMap<string, string> =
+    params.preReadBindingsMap ?? new Map();
+  let rereadStatus: "ok" | "unknown" = "ok";
+  let rereadError: string | undefined;
+
+  if (!isDryOrCheck) {
+    try {
+      observedCid = await lookupRegisteredAppCid(client, appName, signal);
+      bindingsMap = await readCurrentBindingsMap(client, signal);
+    } catch (err) {
+      rereadStatus = "unknown";
+      rereadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const fallbackCid = bindingsMap.get("fallback") ?? null;
+  const routeKeys = new Set<string>();
+  for (const p of bindingsPlan) routeKeys.add(bindingKey(p.binding));
+  for (const [k, v] of bindingsMap.entries()) {
+    if (
+      v === targetCid ||
+      (previousCid !== null && v === previousCid) ||
+      (observedCid !== null && v === observedCid)
+    ) {
+      routeKeys.add(k);
+    }
+  }
+
+  const effectiveRoutes: EffectiveOpenRoute[] = [];
+  if (rereadStatus === "ok") {
+    for (const key of [...routeKeys].sort()) {
+      const binding = bindingFromKey(key);
+      const route = formatRouteKey(binding);
+      if (binding.kind === "fallback") {
+        const effectiveAppCid = fallbackCid;
+        const matchesRegistered =
+          observedCid !== null && effectiveAppCid === observedCid;
+        const note =
+          observedCid !== null && effectiveAppCid !== observedCid
+            ? `Registered ${observedCid}, but fallback currently routes to ${effectiveAppCid ?? "unbound"}.`
+            : undefined;
+        effectiveRoutes.push({
+          binding,
+          route,
+          exactAppCid: fallbackCid,
+          fallbackAppCid: fallbackCid,
+          effectiveAppCid,
+          effectiveVia: fallbackCid ? "fallback" : "none",
+          matchesRegistered,
+          ...(note ? { note } : {}),
+        });
+      } else {
+        const exactAppCid = bindingsMap.get(key) ?? null;
+        const effectiveAppCid = exactAppCid ?? fallbackCid;
+        const effectiveVia: "exact" | "fallback" | "none" = exactAppCid
+          ? "exact"
+          : fallbackCid
+            ? "fallback"
+            : "none";
+        const matchesRegistered =
+          observedCid !== null && effectiveAppCid === observedCid;
+        const note =
+          observedCid !== null && effectiveAppCid !== observedCid
+            ? `Registered ${observedCid}, but open for ${route} currently routes to ${effectiveAppCid ?? "unbound"} (${effectiveVia}).`
+            : undefined;
+        effectiveRoutes.push({
+          binding,
+          route,
+          exactAppCid,
+          fallbackAppCid: fallbackCid,
+          effectiveAppCid,
+          effectiveVia,
+          matchesRegistered,
+          ...(note ? { note } : {}),
+        });
+      }
+    }
+  }
+
+  // Evaluate Trust independently for previousCid (A), targetCid (B), and any other observed route CID.
+  const cidsToEvaluate = new Set<string>([targetCid]);
+  if (previousCid) cidsToEvaluate.add(previousCid);
+  if (observedCid) cidsToEvaluate.add(observedCid);
+  for (const r of effectiveRoutes) {
+    if (r.effectiveAppCid) cidsToEvaluate.add(r.effectiveAppCid);
+  }
+
+  const trustByCid: Record<string, TrustVerdictSummary> = {};
+  for (const cid of [...cidsToEvaluate].sort()) {
+    trustByCid[cid] = await evaluateTrustReadOnly(client, cid, signal);
+  }
+  const previousTrust = previousCid ? (trustByCid[previousCid] ?? null) : null;
+  const targetTrust = trustByCid[targetCid] ?? null;
+
+  // Build concrete executable next commands.
+  const nextCommands: string[] = [];
+  const seenCommands = new Set<string>();
+  const pushCmd = (cmd: string): void => {
+    if (!seenCommands.has(cmd)) {
+      seenCommands.add(cmd);
+      nextCommands.push(cmd);
+    }
+  };
+
+  if (isDryOrCheck) {
+    for (const item of bindingsPlan) {
+      if (item.action === "unchanged") continue;
+      if (item.action === "cleanup-added") {
+        pushCmd(
+          buildBindingCommand(item.binding, "rm", null, item.currentAppCid),
+        );
+      } else if (item.targetAppCid) {
+        pushCmd(
+          buildBindingCommand(
+            item.binding,
+            "set",
+            item.targetAppCid,
+            item.currentAppCid,
+          ),
+        );
+      }
+    }
+  } else {
+    for (const outcome of bindingsApplied) {
+      if (outcome.applied || outcome.action === "unchanged") continue;
+      const liveCid =
+        rereadStatus === "ok"
+          ? (bindingsMap.get(bindingKey(outcome.binding)) ?? null)
+          : outcome.observedAppCid;
+      if (outcome.action === "cleanup-added") {
+        if (liveCid !== null) {
+          pushCmd(buildBindingCommand(outcome.binding, "rm", null, liveCid));
+        }
+      } else if (outcome.action === "ambiguous-receipt") {
+        if (liveCid !== null) {
+          pushCmd(
+            buildBindingCommand(outcome.binding, "set", targetCid, liveCid),
+          );
+          pushCmd(buildBindingCommand(outcome.binding, "rm", null, liveCid));
+        }
+      } else if (liveCid !== targetCid) {
+        pushCmd(
+          buildBindingCommand(outcome.binding, "set", targetCid, liveCid),
+        );
+      }
+    }
+
+    if (receiptId && previousCid !== null) {
+      pushCmd(`ipab app rollback ${appName} --receipt ${receiptId}`);
+    }
+  }
+
+  for (const cid of [...cidsToEvaluate].sort()) {
+    const verdict = trustByCid[cid];
+    if (verdict?.status === "evaluated" && verdict.trusted === false) {
+      pushCmd(`ipab trust approve ${cid}`);
+    }
+  }
+
+  return {
+    observedCid,
+    rereadStatus,
+    ...(rereadError ? { rereadError } : {}),
+    effectiveRoutes,
+    previousTrust,
+    targetTrust,
+    trustByCid,
+    nextCommands,
+  };
+}
+
 // ── Public Lifecycle Operations ──
 
 export async function installSystemApps(
@@ -952,6 +1762,22 @@ export async function upgradeSystemApps(
   deps: SystemAppLifecycleDeps = {},
 ): Promise<SystemAppOperationResult> {
   return runInstallOrUpgrade("upgrade", client, stateDir, options, deps);
+}
+
+interface PreflightAppPlan {
+  readonly appName: string;
+  readonly entry: ReleaseManifestEntry;
+  readonly compatibility: CompatibilityResult;
+  readonly existingCid: string | null;
+  readonly installedVersion: string | null;
+  readonly installedManifest: SystemAppManifest | null;
+  readonly latestReceipt: SystemAppReceipt | null;
+  readonly alreadyAtTarget: boolean;
+}
+
+interface PreflightVerifiedArtifact {
+  readonly carBytes: Uint8Array;
+  readonly verified: VerifiedSystemAppCar;
 }
 
 async function runInstallOrUpgrade(
@@ -974,10 +1800,14 @@ async function runInstallOrUpgrade(
   if (options.all && options.version) {
     syntax("Cannot combine --all with --version.");
   }
+  if (options.check && operation !== "upgrade") {
+    syntax('--check is only supported on "ipab app upgrade".');
+  }
 
   const hostStatus = await client.hostStatus(
     options.signal ? { signal: options.signal } : undefined,
   );
+  const swarmScope = deriveSwarmScope(hostStatus);
   const hostTarget = extractHostCompatibilityTarget(hostStatus);
   const loaded = await loadReleaseManifest(
     {
@@ -1008,6 +1838,7 @@ async function runInstallOrUpgrade(
           kind: "system-app-lifecycle",
           operation,
           dryRun: Boolean(options.dryRun),
+          checkOnly: Boolean(options.check),
           manifestSource: loaded.source,
           items: [],
         };
@@ -1017,8 +1848,16 @@ async function runInstallOrUpgrade(
     targetNames = [...options.names!];
   }
 
-  const items: SystemAppOperationItemResult[] = [];
-  const now = deps.now ?? (() => new Date());
+  const checkOnly = Boolean(options.check);
+  const dryRun = Boolean(options.dryRun);
+  const isReadOnly = checkOnly || dryRun;
+
+  // ── Phase 1: Full-batch static preflight (zero CAR downloads, zero writes) ──
+  const preflightPlans: PreflightAppPlan[] = [];
+  const batchRouteOwners = new Map<
+    string,
+    { readonly appName: string; readonly cid: string }
+  >();
 
   for (const appName of targetNames) {
     const entries = loaded.manifest.apps[appName];
@@ -1028,7 +1867,7 @@ async function runInstallOrUpgrade(
       );
     }
 
-    const { entry } = selectReleaseManifestEntry(
+    const { entry, compatibility } = selectReleaseManifestEntry(
       appName,
       entries,
       hostTarget,
@@ -1040,7 +1879,11 @@ async function runInstallOrUpgrade(
       appName,
       options.signal,
     );
-    const existingReceipt = await readSystemAppReceipt(stateDir, appName);
+    const latestReceipt = await readLatestSystemAppReceipt(
+      stateDir,
+      swarmScope,
+      appName,
+    );
 
     if (operation === "upgrade" && existingCid === null) {
       throw new HostError(
@@ -1057,153 +1900,494 @@ async function runInstallOrUpgrade(
       );
     }
 
+    let installedManifest: SystemAppManifest | null = null;
+    let installedVersion: string | null = null;
+    if (existingCid !== null) {
+      installedManifest = await readInstalledSystemAppManifest(
+        client,
+        existingCid,
+        options.signal,
+      );
+      if (installedManifest) {
+        installedVersion = installedManifest.version;
+      } else if (latestReceipt?.to.cid === existingCid) {
+        installedVersion = latestReceipt.to.version;
+      } else if (latestReceipt?.from.cid === existingCid) {
+        installedVersion = latestReceipt.from.version;
+      }
+    }
+
+    // WI #117: Prevent downgrade and same-version different-CID substitution on upgrade.
+    if (
+      operation === "upgrade" &&
+      existingCid !== null &&
+      installedVersion !== null
+    ) {
+      const cmp = compareSemver(entry.version, installedVersion);
+      if (cmp < 0) {
+        throw new HostError(
+          `Refusing to downgrade "${appName}" from installed ${installedVersion} (${existingCid}) to ${entry.version} (${entry.cid}). Use "ipab app rollback ${appName} --receipt <id>" to restore a previous version.`,
+        );
+      }
+      if (cmp === 0 && entry.cid !== existingCid) {
+        throw new HostError(
+          `Refusing same-version substitution for "${appName}@${entry.version}": installed CID (${existingCid}) differs from manifest CID (${entry.cid}).`,
+        );
+      }
+    }
+
+    // WI #116: Check cross-app recommended binding conflicts across the whole batch.
+    if (!options.noBindings) {
+      for (const b of entry.bindings) {
+        const key = bindingKey(b);
+        const prior = batchRouteOwners.get(key);
+        if (prior && prior.appName !== appName && prior.cid !== entry.cid) {
+          throw new HostError(
+            `Batch route conflict on ${formatRouteKey(b)}: both "${prior.appName}" (${prior.cid}) and "${appName}" (${entry.cid}) claim this route.`,
+          );
+        }
+        batchRouteOwners.set(key, { appName, cid: entry.cid });
+      }
+    }
+
+    preflightPlans.push({
+      appName,
+      entry,
+      compatibility,
+      existingCid,
+      installedVersion,
+      installedManifest,
+      latestReceipt,
+      alreadyAtTarget: existingCid === entry.cid,
+    });
+  }
+
+  // Read-only --check or --dry-run exits before any CAR download, temp file, or Host write.
+  if (isReadOnly) {
     const currentBindingsMap = await readCurrentBindingsMap(
       client,
       options.signal,
     );
-    const previousDeclaredBindings = existingReceipt?.current.bindings ?? [];
+    const items: SystemAppOperationItemResult[] = [];
+    for (const plan of preflightPlans) {
+      const bindingsPlan = planBindingChanges({
+        operation,
+        targetBindings: plan.entry.bindings,
+        currentBindingsMap,
+        previousAppCid: plan.existingCid,
+        targetAppCid: plan.entry.cid,
+        noBindings: Boolean(options.noBindings),
+        forceBindings: Boolean(options.forceBindings),
+      });
+      const post = await buildPostStateSummary({
+        client,
+        appName: plan.appName,
+        previousCid: plan.existingCid,
+        targetCid: plan.entry.cid,
+        receiptId: null,
+        bindingsPlan,
+        bindingsApplied: [],
+        isDryOrCheck: true,
+        preReadBindingsMap: currentBindingsMap,
+        preReadObservedCid: plan.existingCid,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      items.push({
+        name: plan.appName,
+        operation,
+        status: checkOnly ? "check" : "dry-run",
+        swarmScope,
+        receiptId: null,
+        receiptPath: null,
+        previousVersion: plan.installedVersion,
+        previousCid: plan.existingCid,
+        previousSha256:
+          plan.latestReceipt?.to.cid === plan.existingCid
+            ? plan.latestReceipt.to.sha256
+            : null,
+        targetVersion: plan.entry.version,
+        targetCid: plan.entry.cid,
+        observedCid: post.observedCid,
+        sha256: plan.entry.sha256,
+        compatibility: plan.compatibility,
+        rereadStatus: post.rereadStatus,
+        ...(post.rereadError ? { rereadError: post.rereadError } : {}),
+        bindingsPlan,
+        bindingsApplied: [],
+        effectiveRoutes: post.effectiveRoutes,
+        trust: post.targetTrust,
+        previousTrust: post.previousTrust,
+        targetTrust: post.targetTrust,
+        trustByCid: post.trustByCid,
+        nextCommands: post.nextCommands,
+      });
+    }
+    return {
+      kind: "system-app-lifecycle",
+      operation,
+      dryRun,
+      checkOnly,
+      manifestSource: loaded.source,
+      items,
+    };
+  }
+
+  // ── Phase 2: Download & verify ALL needed CARs in one isolated temp dir before ANY Host write ──
+  const verifiedArtifacts = new Map<string, PreflightVerifiedArtifact>();
+  const needsDownload = preflightPlans.filter((p) => !p.alreadyAtTarget);
+  if (needsDownload.length > 0) {
+    const tempDir = await mkdtemp(join(tmpdir(), "ipab-sysapp-preflight-"));
+    try {
+      for (const plan of needsDownload) {
+        const carBytes = await fetchStrictHttpsBytes(plan.entry.url, {
+          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          allowedHosts: loaded.isOfficial
+            ? OFFICIAL_REDIRECT_ALLOWED_HOSTS
+            : null,
+          timeoutMs: deps.carTimeoutMs ?? DEFAULT_CAR_TIMEOUT_MS,
+          maxBytes: deps.maxCarBytes ?? MAX_CAR_BYTES,
+          label: `CAR for ${plan.appName}@${plan.entry.version}`,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        const stagedPath = join(tempDir, `${plan.appName}.car`);
+        await writeFile(stagedPath, carBytes, { mode: 0o600 });
+        const stagedBytes = await readFile(stagedPath);
+        const verified = await verifySystemAppCarBytes(
+          plan.appName,
+          stagedBytes,
+          {
+            cid: plan.entry.cid,
+            sha256: plan.entry.sha256,
+            releaseEntry: plan.entry,
+          },
+          options.signal,
+        );
+        verifiedArtifacts.set(plan.appName, {
+          carBytes: stagedBytes,
+          verified,
+        });
+      }
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  // Also check interactive/non-interactive binding confirmation up front for the whole batch
+  // before mutating any Host state.
+  const initialBindingsMap = await readCurrentBindingsMap(
+    client,
+    options.signal,
+  );
+  const perAppBindingDecisions = new Map<
+    string,
+    {
+      readonly plan: BindingPlanItem[];
+      readonly executeStandard: boolean;
+      readonly executeCleanup: boolean;
+    }
+  >();
+  for (const plan of preflightPlans) {
     const bindingsPlan = planBindingChanges({
-      targetBindings: entry.bindings,
-      previousDeclaredBindings,
-      currentBindingsMap,
-      previousAppCid: existingCid,
-      targetAppCid: entry.cid,
+      operation,
+      targetBindings: plan.entry.bindings,
+      currentBindingsMap: initialBindingsMap,
+      previousAppCid: plan.existingCid,
+      targetAppCid: plan.entry.cid,
       noBindings: Boolean(options.noBindings),
       forceBindings: Boolean(options.forceBindings),
     });
-
-    if (options.dryRun) {
-      items.push({
-        name: appName,
-        operation,
-        status: "dry-run",
-        previousVersion: existingReceipt?.current.version ?? null,
-        previousCid: existingCid,
-        targetVersion: entry.version,
-        targetCid: entry.cid,
-        observedCid: existingCid,
-        sha256: entry.sha256,
-        bindingsPlan,
-        bindingsApplied: [],
-        trust: null,
-        receiptPath: null,
-      });
-      continue;
-    }
-
-    const alreadyAtTarget = existingCid === entry.cid;
-    const executeBindings = await shouldApplyBindings(
-      appName,
+    const decisions = await resolveBindingExecutionDecisions(
+      plan.appName,
       bindingsPlan,
       options,
       deps,
     );
+    perAppBindingDecisions.set(plan.appName, {
+      plan: bindingsPlan,
+      executeStandard: decisions.executeStandard,
+      executeCleanup: decisions.executeCleanup,
+    });
+  }
 
-    let receiptPath: string | null = existingReceipt
-      ? systemAppReceiptPath(stateDir, appName)
-      : null;
+  // ── Phase 3: Commit per-app with durable intent receipts & old CAR retention ──
+  const items: SystemAppOperationItemResult[] = [];
+  const now = deps.now ?? (() => new Date());
 
-    if (!alreadyAtTarget) {
-      const carBytes = await fetchStrictHttpsBytes(entry.url, {
-        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-        allowedHosts: loaded.isOfficial
-          ? OFFICIAL_REDIRECT_ALLOWED_HOSTS
-          : null,
-        timeoutMs: deps.carTimeoutMs ?? DEFAULT_CAR_TIMEOUT_MS,
-        maxBytes: deps.maxCarBytes ?? MAX_CAR_BYTES,
-        label: `CAR for ${appName}@${entry.version}`,
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
+  for (const plan of preflightPlans) {
+    const currentBindingsMap = await readCurrentBindingsMap(
+      client,
+      options.signal,
+    );
+    const bindingsPlan = planBindingChanges({
+      operation,
+      targetBindings: plan.entry.bindings,
+      currentBindingsMap,
+      previousAppCid: plan.existingCid,
+      targetAppCid: plan.entry.cid,
+      noBindings: Boolean(options.noBindings),
+      forceBindings: Boolean(options.forceBindings),
+    });
+    const decisions = perAppBindingDecisions.get(plan.appName)!;
 
-      const verified = await verifySystemAppCarBytes(
-        appName,
-        carBytes,
-        {
-          cid: entry.cid,
-          sha256: entry.sha256,
-          releaseEntry: entry,
-        },
-        options.signal,
-      );
+    const hasActionableBindings =
+      decisions.executeStandard &&
+      bindingsPlan.some((b) => b.willApply && b.action !== "cleanup-added");
 
-      await uploadCarWithProbe(
+    if (plan.alreadyAtTarget && !hasActionableBindings) {
+      const post = await buildPostStateSummary({
         client,
-        verified.rootCid,
-        verified.blocks,
-        options.signal ? { signal: options.signal } : {},
-      );
-
-      await appSet(client, appName, verified.rootCid.toString(), {
+        appName: plan.appName,
+        previousCid: plan.existingCid,
+        targetCid: plan.entry.cid,
+        receiptId: plan.latestReceipt?.receiptId ?? null,
+        bindingsPlan,
+        bindingsApplied: bindingsPlan.map((b) => ({
+          binding: b.binding,
+          route: b.route,
+          action: b.action,
+          outcome: b.action === "unchanged" ? "unchanged" : "skipped",
+          applied: false,
+          expectedAppCid: b.currentAppCid,
+          observedAppCid: b.currentAppCid,
+          ...(b.reason ? { reason: b.reason } : {}),
+        })),
+        isDryOrCheck: false,
         ...(options.signal ? { signal: options.signal } : {}),
-        ...(existingCid ? { expect: existingCid } : { replace: false }),
       });
-
-      const carPath = await saveRetainedCar(stateDir, entry.sha256, carBytes);
-      const nextCurrent: SystemAppReceiptEntry = {
-        version: entry.version,
-        cid: verified.rootCid.toString(),
-        sha256: entry.sha256,
-        carPath,
-        installedAt: now().toISOString(),
-        manifestSource: loaded.source,
-        bindings: entry.bindings,
-      };
-      const nextHistory: SystemAppReceiptEntry[] = existingReceipt
-        ? [existingReceipt.current, ...existingReceipt.history].slice(
-            0,
-            MAX_RECEIPT_HISTORY,
-          )
-        : [];
-      receiptPath = await writeSystemAppReceipt(stateDir, {
-        format: 1,
-        name: appName,
-        current: nextCurrent,
-        history: nextHistory,
+      items.push({
+        name: plan.appName,
+        operation,
+        status: "up-to-date",
+        swarmScope,
+        receiptId: plan.latestReceipt?.receiptId ?? null,
+        receiptPath: plan.latestReceipt
+          ? systemAppReceiptPath(stateDir, plan.latestReceipt.receiptId)
+          : null,
+        previousVersion: plan.installedVersion,
+        previousCid: plan.existingCid,
+        previousSha256:
+          plan.latestReceipt?.to.cid === plan.existingCid
+            ? plan.latestReceipt.to.sha256
+            : null,
+        targetVersion: plan.entry.version,
+        targetCid: plan.entry.cid,
+        observedCid: post.observedCid,
+        sha256: plan.entry.sha256,
+        compatibility: plan.compatibility,
+        rereadStatus: post.rereadStatus,
+        ...(post.rereadError ? { rereadError: post.rereadError } : {}),
+        bindingsPlan,
+        bindingsApplied: [],
+        effectiveRoutes: post.effectiveRoutes,
+        trust: post.targetTrust,
+        previousTrust: post.previousTrust,
+        targetTrust: post.targetTrust,
+        trustByCid: post.trustByCid,
+        nextCommands: post.nextCommands,
       });
+      continue;
     }
 
-    const bindingsApplied = await applyBindingPlan(
-      client,
-      bindingsPlan,
-      executeBindings,
-      options.signal,
-    );
+    // Retain old CAR locally BEFORE any Host write when upgrading from an existing CID.
+    let fromSnapshot: SystemAppVersionSnapshot = {
+      cid: plan.existingCid,
+      version: plan.installedVersion,
+      sha256: null,
+      carPath: null,
+      manifest: plan.installedManifest,
+    };
+    if (plan.existingCid !== null) {
+      const retainedOld = await retainPreviousCarLocally({
+        client,
+        stateDir,
+        appName: plan.appName,
+        previousCid: plan.existingCid,
+        latestReceipt: plan.latestReceipt,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      fromSnapshot = {
+        cid: plan.existingCid,
+        version: retainedOld.manifest?.version ?? plan.installedVersion ?? null,
+        sha256: retainedOld.sha256,
+        carPath: retainedOld.carPath,
+        manifest: retainedOld.manifest ?? plan.installedManifest,
+      };
+    }
 
-    const observedCid = await lookupRegisteredAppCid(
+    // Retain new CAR locally before Host writes.
+    const verifiedArtifact = verifiedArtifacts.get(plan.appName);
+    let toCarPath: string | null =
+      plan.latestReceipt?.to.cid === plan.entry.cid
+        ? plan.latestReceipt.to.carPath
+        : null;
+    if (verifiedArtifact) {
+      toCarPath = await saveRetainedCar(
+        stateDir,
+        plan.entry.sha256,
+        verifiedArtifact.carBytes,
+      );
+    }
+
+    const beforeHead = await readHeadCid(client, options.signal);
+    const receiptId = generateReceiptId();
+    const createdAt = now().toISOString();
+    let receipt: SystemAppReceipt = {
+      format: 2,
+      receiptId,
+      operation,
+      status: "intent",
+      swarmScope,
+      name: plan.appName,
+      createdAt,
+      updatedAt: createdAt,
+      manifestSource: loaded.source,
+      from: fromSnapshot,
+      to: {
+        cid: plan.entry.cid,
+        version: plan.entry.version,
+        sha256: plan.entry.sha256,
+        carPath: toCarPath,
+        manifest: verifiedArtifact?.verified.systemAppManifest ?? null,
+      },
+      beforeHead,
+      afterRegistrationHead: null,
+      afterHead: null,
+      registrationOutcome: plan.alreadyAtTarget ? "unchanged" : "pending",
+      bindingsPolicy: decisions.executeStandard ? "applied" : "skipped",
+      bindingTransitions: bindingsPlan.map((b) => ({
+        binding: b.binding,
+        route: b.route,
+        before: b.currentAppCid,
+        expected: b.currentAppCid,
+        target: b.targetAppCid,
+        action: b.action,
+        outcome: "pending",
+        observedAfter: b.currentAppCid,
+        provenNullToTarget: false,
+      })),
+    };
+
+    // Persist durable intent receipt BEFORE any Host write.
+    const receiptPath = await writeSystemAppReceipt(stateDir, receipt);
+
+    if (!plan.alreadyAtTarget && verifiedArtifact) {
+      await uploadCarWithProbe(
+        client,
+        verifiedArtifact.verified.rootCid,
+        verifiedArtifact.verified.blocks,
+        options.signal ? { signal: options.signal } : {},
+      );
+      try {
+        await appSet(
+          client,
+          plan.appName,
+          verifiedArtifact.verified.rootCid.toString(),
+          {
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(plan.existingCid
+              ? { expect: plan.existingCid }
+              : { replace: false }),
+          },
+        );
+      } catch (err) {
+        const isConflict = err instanceof HostError && err.code === "CONFLICT";
+        receipt = {
+          ...receipt,
+          status: "failed",
+          updatedAt: now().toISOString(),
+          registrationOutcome: isConflict ? "conflict" : "failed",
+          afterHead: await readHeadCid(client, options.signal),
+        };
+        await writeSystemAppReceipt(stateDir, receipt);
+        throw err;
+      }
+
+      receipt = {
+        ...receipt,
+        updatedAt: now().toISOString(),
+        registrationOutcome: "applied",
+        afterRegistrationHead: await readHeadCid(client, options.signal),
+      };
+      await writeSystemAppReceipt(stateDir, receipt);
+    }
+
+    const applied = await applyBindingPlanWithReceipt({
       client,
-      appName,
-      options.signal,
-    );
-    const trust = await evaluateTrustReadOnly(
+      stateDir,
+      receipt,
+      plan: bindingsPlan,
+      executeStandard: decisions.executeStandard,
+      executeCleanup: decisions.executeCleanup,
+      now,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+
+    const afterHead = await readHeadCid(client, options.signal);
+    const finalStatus: SystemAppReceipt["status"] =
+      applied.hasConflictsOrFailures ? "partial" : "completed";
+    const bindingsPolicy: SystemAppReceipt["bindingsPolicy"] =
+      applied.hasConflictsOrFailures
+        ? "partial"
+        : decisions.executeStandard
+          ? "applied"
+          : "skipped";
+
+    receipt = {
+      ...applied.receipt,
+      status: finalStatus,
+      updatedAt: now().toISOString(),
+      afterHead,
+      bindingsPolicy,
+    };
+    await writeSystemAppReceipt(stateDir, receipt);
+
+    const post = await buildPostStateSummary({
       client,
-      observedCid ?? entry.cid,
-      options.signal,
-    );
+      appName: plan.appName,
+      previousCid: plan.existingCid,
+      targetCid: plan.entry.cid,
+      receiptId,
+      bindingsPlan,
+      bindingsApplied: applied.outcomes,
+      isDryOrCheck: false,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
 
     items.push({
-      name: appName,
+      name: plan.appName,
       operation,
-      status:
-        alreadyAtTarget && !bindingsApplied.some((b) => b.applied)
-          ? "up-to-date"
-          : "applied",
-      previousVersion: existingReceipt?.current.version ?? null,
-      previousCid: existingCid,
-      targetVersion: entry.version,
-      targetCid: entry.cid,
-      observedCid,
-      sha256: entry.sha256,
-      bindingsPlan,
-      bindingsApplied,
-      trust,
+      status: applied.hasConflictsOrFailures ? "partial" : "applied",
+      swarmScope,
+      receiptId,
       receiptPath,
+      previousVersion: fromSnapshot.version,
+      previousCid: fromSnapshot.cid,
+      previousSha256: fromSnapshot.sha256,
+      targetVersion: plan.entry.version,
+      targetCid: plan.entry.cid,
+      observedCid: post.observedCid,
+      sha256: plan.entry.sha256,
+      compatibility: plan.compatibility,
+      rereadStatus: post.rereadStatus,
+      ...(post.rereadError ? { rereadError: post.rereadError } : {}),
+      bindingsPlan,
+      bindingsApplied: applied.outcomes,
+      effectiveRoutes: post.effectiveRoutes,
+      trust: post.targetTrust,
+      previousTrust: post.previousTrust,
+      targetTrust: post.targetTrust,
+      trustByCid: post.trustByCid,
+      nextCommands: post.nextCommands,
     });
   }
 
   return {
     kind: "system-app-lifecycle",
     operation,
-    dryRun: Boolean(options.dryRun),
+    dryRun: false,
+    checkOnly: false,
     manifestSource: loaded.source,
     items,
   };
@@ -1218,44 +2402,122 @@ export async function rollbackSystemApp(
   if (options.applyBindings && options.noBindings) {
     syntax("Cannot pass both --apply-bindings and --no-bindings.");
   }
+  if (options.cleanupAddedBindings && options.keepAddedBindings) {
+    syntax(
+      "Cannot pass both --cleanup-added-bindings and --keep-added-bindings.",
+    );
+  }
+  if (!options.receipt) {
+    syntax(
+      `Rollback requires --receipt <id> (e.g. "ipab app rollback ${options.name} --receipt rcpt_...").`,
+    );
+  }
 
-  const receipt = await readSystemAppReceipt(stateDir, options.name);
-  if (!receipt || receipt.history.length === 0) {
+  const hostStatus = await client.hostStatus(
+    options.signal ? { signal: options.signal } : undefined,
+  );
+  const swarmScope = deriveSwarmScope(hostStatus);
+  const hostTarget = extractHostCompatibilityTarget(hostStatus);
+
+  const sourceReceipt = await readSystemAppReceiptById(
+    stateDir,
+    options.receipt,
+  );
+  if (!sourceReceipt) {
     throw new HostError(
-      `No rollback history recorded locally for system app "${options.name}".`,
+      `System-app receipt "${options.receipt}" was not found locally.`,
+      1,
+      "NOT_FOUND",
+    );
+  }
+  if (sourceReceipt.swarmScope !== swarmScope) {
+    throw new HostError(
+      `Receipt "${options.receipt}" belongs to swarm scope "${sourceReceipt.swarmScope}", not current swarm "${swarmScope}".`,
+    );
+  }
+  if (sourceReceipt.name !== options.name) {
+    throw new HostError(
+      `Receipt "${options.receipt}" belongs to app "${sourceReceipt.name}", not "${options.name}".`,
+    );
+  }
+  if (sourceReceipt.from.cid === null) {
+    throw new HostError(
+      `Receipt "${options.receipt}" recorded an initial install with no previous version to roll back to.`,
     );
   }
 
-  let targetEntry: SystemAppReceiptEntry | undefined;
-  if (options.to) {
-    targetEntry = receipt.history.find(
-      (h) => h.version === options.to || h.cid === options.to,
-    );
-    if (!targetEntry) {
-      const available = receipt.history
-        .map((h) => `${h.version} (${h.cid})`)
-        .join(", ");
-      throw new HostError(
-        `No rollback target matching "${options.to}" for "${options.name}". History: ${available}.`,
-      );
-    }
-  } else {
-    targetEntry = receipt.history[0];
-  }
+  const recordedFromB = sourceReceipt.to.cid;
+  const targetA = sourceReceipt.from;
+  const targetACid = targetA.cid!;
 
-  if (!targetEntry) {
-    throw new HostError(`No rollback entry available for "${options.name}".`);
-  }
-
-  const existingCid = await lookupRegisteredAppCid(
+  // WI #114: Verify current Host registration equals recorded B; NEVER use observed C as CAS.
+  const observedCid = await lookupRegisteredAppCid(
     client,
     options.name,
     options.signal,
   );
-  if (existingCid === null) {
+  if (observedCid !== recordedFromB) {
     throw new HostError(
-      `System app "${options.name}" is not currently registered on Host.`,
+      `Rollback CAS precondition failed for "${options.name}": receipt "${options.receipt}" expects current CID ${recordedFromB}, but Host currently has ${observedCid ?? "not registered"}. Refusing to overwrite unexpected state.`,
+      3,
+      "CONFLICT",
     );
+  }
+
+  // WI #114: Verify target A is recoverable (retained local CAR or Host store) BEFORE any write.
+  let verifiedLocalCar: VerifiedSystemAppCar | null = null;
+  let targetAManifest: SystemAppManifest | null = targetA.manifest;
+  let targetASha256: string = targetA.sha256 ?? "";
+
+  if (targetA.carPath !== null) {
+    try {
+      const carBytes = await readFile(targetA.carPath);
+      verifiedLocalCar = await verifySystemAppCarBytes(
+        options.name,
+        carBytes,
+        {
+          cid: targetACid,
+          ...(targetA.sha256 ? { sha256: targetA.sha256 } : {}),
+        },
+        options.signal,
+      );
+      targetAManifest = verifiedLocalCar.systemAppManifest;
+      targetASha256 = verifiedLocalCar.sha256;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
+  if (!verifiedLocalCar) {
+    const probe = await client.content.probe(
+      { cids: [targetACid] },
+      options.signal ? { signal: options.signal } : undefined,
+    );
+    if (probe.states[0] !== "complete") {
+      throw new HostError(
+        `Cannot roll back "${options.name}" to ${targetA.version ?? targetACid} (${targetACid}): retained CAR is missing and CID is not present in Host content store.`,
+      );
+    }
+    if (!targetAManifest) {
+      targetAManifest = await readInstalledSystemAppManifest(
+        client,
+        targetACid,
+        options.signal,
+      );
+    }
+  }
+
+  // WI #114: Verify target A compatibility against current Host BEFORE any writes.
+  let compatibility: CompatibilityResult = { compatible: true, reasons: [] };
+  if (targetAManifest) {
+    compatibility = evaluateSystemAppCompatibility(targetAManifest, hostTarget);
+    if (!compatibility.compatible) {
+      throw new HostError(
+        `Rollback target "${options.name}@${targetAManifest.version}" (${targetACid}) is incompatible with current Host: ${compatibility.reasons.join("; ")}.`,
+      );
+    }
   }
 
   const currentBindingsMap = await readCurrentBindingsMap(
@@ -1263,146 +2525,244 @@ export async function rollbackSystemApp(
     options.signal,
   );
   const bindingsPlan = planBindingChanges({
-    targetBindings: targetEntry.bindings,
-    previousDeclaredBindings: receipt.current.bindings,
+    operation: "rollback",
+    targetBindings: targetAManifest?.bindings ?? [],
     currentBindingsMap,
-    previousAppCid: existingCid,
-    targetAppCid: targetEntry.cid,
+    previousAppCid: recordedFromB,
+    targetAppCid: targetACid,
     noBindings: Boolean(options.noBindings),
-    forceBindings: Boolean(options.forceBindings),
+    forceBindings: false,
+    rollbackSourceReceipt: sourceReceipt,
+    cleanupAddedBindings: Boolean(options.cleanupAddedBindings),
+    keepAddedBindings: Boolean(options.keepAddedBindings),
   });
 
+  const targetVersion =
+    targetAManifest?.version ?? targetA.version ?? "unknown";
+
   if (options.dryRun) {
+    const post = await buildPostStateSummary({
+      client,
+      appName: options.name,
+      previousCid: recordedFromB,
+      targetCid: targetACid,
+      receiptId: null,
+      bindingsPlan,
+      bindingsApplied: [],
+      isDryOrCheck: true,
+      preReadBindingsMap: currentBindingsMap,
+      preReadObservedCid: observedCid,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
     return {
       kind: "system-app-lifecycle",
       operation: "rollback",
       dryRun: true,
+      checkOnly: false,
       manifestSource: null,
       items: [
         {
           name: options.name,
           operation: "rollback",
           status: "dry-run",
-          previousVersion: receipt.current.version,
-          previousCid: existingCid,
-          targetVersion: targetEntry.version,
-          targetCid: targetEntry.cid,
-          observedCid: existingCid,
-          sha256: targetEntry.sha256,
+          swarmScope,
+          receiptId: null,
+          receiptPath: systemAppReceiptPath(stateDir, sourceReceipt.receiptId),
+          previousVersion: sourceReceipt.to.version,
+          previousCid: recordedFromB,
+          previousSha256: sourceReceipt.to.sha256,
+          targetVersion,
+          targetCid: targetACid,
+          observedCid: post.observedCid,
+          sha256: targetASha256,
+          compatibility,
+          rereadStatus: post.rereadStatus,
+          ...(post.rereadError ? { rereadError: post.rereadError } : {}),
           bindingsPlan,
           bindingsApplied: [],
-          trust: null,
-          receiptPath: systemAppReceiptPath(stateDir, options.name),
+          effectiveRoutes: post.effectiveRoutes,
+          trust: post.targetTrust,
+          previousTrust: post.previousTrust,
+          targetTrust: post.targetTrust,
+          trustByCid: post.trustByCid,
+          nextCommands: post.nextCommands,
         },
       ],
     };
   }
 
-  const executeBindings = await shouldApplyBindings(
+  const decisions = await resolveBindingExecutionDecisions(
     options.name,
     bindingsPlan,
     options,
     deps,
   );
 
-  // Offline rollback: verify retained local CAR if available and ensure blocks exist in Host.
-  let carRestored = false;
-  try {
-    const carBytes = await readFile(targetEntry.carPath);
-    const verified = await verifySystemAppCarBytes(
-      options.name,
-      carBytes,
-      { cid: targetEntry.cid, sha256: targetEntry.sha256 },
-      options.signal,
-    );
-    await uploadCarWithProbe(
-      client,
-      verified.rootCid,
-      verified.blocks,
-      options.signal ? { signal: options.signal } : {},
-    );
-    carRestored = true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw err;
-    }
-  }
-
-  if (!carRestored) {
-    const probe = await client.content.probe(
-      { cids: [targetEntry.cid] },
-      options.signal ? { signal: options.signal } : undefined,
-    );
-    const available = probe.states[0] === "complete";
-    if (!available) {
-      throw new HostError(
-        `Cannot roll back "${options.name}" to ${targetEntry.version} (${targetEntry.cid}): local CAR "${targetEntry.carPath}" is missing and CID is not present in Host content store.`,
-      );
-    }
-  }
-
-  if (existingCid !== targetEntry.cid) {
-    await appSet(client, options.name, targetEntry.cid, {
-      ...(options.signal ? { signal: options.signal } : {}),
-      expect: existingCid,
-    });
-  }
-
-  const bindingsApplied = await applyBindingPlan(
+  // Retain current B CAR locally before writing rollback intent.
+  const retainedB = await retainPreviousCarLocally({
     client,
-    bindingsPlan,
-    executeBindings,
-    options.signal,
-  );
-
-  const now = deps.now ?? (() => new Date());
-  const nextCurrent: SystemAppReceiptEntry = {
-    ...targetEntry,
-    installedAt: now().toISOString(),
-  };
-  const remainingHistory = receipt.history.filter((h) => h !== targetEntry);
-  const nextHistory = [receipt.current, ...remainingHistory].slice(
-    0,
-    MAX_RECEIPT_HISTORY,
-  );
-  const receiptPath = await writeSystemAppReceipt(stateDir, {
-    format: 1,
-    name: options.name,
-    current: nextCurrent,
-    history: nextHistory,
+    stateDir,
+    appName: options.name,
+    previousCid: recordedFromB,
+    latestReceipt: sourceReceipt,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 
-  const observedCid = await lookupRegisteredAppCid(
+  const now = deps.now ?? (() => new Date());
+  const beforeHead = await readHeadCid(client, options.signal);
+  const newReceiptId = generateReceiptId();
+  const createdAt = now().toISOString();
+  let rollbackReceipt: SystemAppReceipt = {
+    format: 2,
+    receiptId: newReceiptId,
+    operation: "rollback",
+    status: "intent",
+    swarmScope,
+    name: options.name,
+    createdAt,
+    updatedAt: createdAt,
+    manifestSource: null,
+    from: {
+      cid: recordedFromB,
+      version: sourceReceipt.to.version ?? retainedB.manifest?.version ?? null,
+      sha256: retainedB.sha256,
+      carPath: retainedB.carPath,
+      manifest: sourceReceipt.to.manifest ?? retainedB.manifest,
+    },
+    to: {
+      cid: targetACid,
+      version: targetVersion,
+      sha256: targetASha256 || null,
+      carPath: targetA.carPath,
+      manifest: targetAManifest,
+    },
+    beforeHead,
+    afterRegistrationHead: null,
+    afterHead: null,
+    registrationOutcome: "pending",
+    bindingsPolicy: decisions.executeStandard ? "applied" : "skipped",
+    bindingTransitions: bindingsPlan.map((b) => ({
+      binding: b.binding,
+      route: b.route,
+      before: b.currentAppCid,
+      expected: b.currentAppCid,
+      target: b.targetAppCid,
+      action: b.action,
+      outcome: "pending",
+      observedAfter: b.currentAppCid,
+      provenNullToTarget: false,
+    })),
+    rollbackOfReceiptId: sourceReceipt.receiptId,
+  };
+
+  // Persist durable rollback intent BEFORE any Host write.
+  const receiptPath = await writeSystemAppReceipt(stateDir, rollbackReceipt);
+
+  if (verifiedLocalCar) {
+    await uploadCarWithProbe(
+      client,
+      verifiedLocalCar.rootCid,
+      verifiedLocalCar.blocks,
+      options.signal ? { signal: options.signal } : {},
+    );
+  }
+
+  // Always pass recorded B as CAS `expect`, NEVER an observed third-party CID.
+  try {
+    await appSet(client, options.name, targetACid, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      expect: recordedFromB,
+    });
+  } catch (err) {
+    const isConflict = err instanceof HostError && err.code === "CONFLICT";
+    rollbackReceipt = {
+      ...rollbackReceipt,
+      status: "failed",
+      updatedAt: now().toISOString(),
+      registrationOutcome: isConflict ? "conflict" : "failed",
+      afterHead: await readHeadCid(client, options.signal),
+    };
+    await writeSystemAppReceipt(stateDir, rollbackReceipt);
+    throw err;
+  }
+
+  rollbackReceipt = {
+    ...rollbackReceipt,
+    updatedAt: now().toISOString(),
+    registrationOutcome: "applied",
+    afterRegistrationHead: await readHeadCid(client, options.signal),
+  };
+  await writeSystemAppReceipt(stateDir, rollbackReceipt);
+
+  const applied = await applyBindingPlanWithReceipt({
     client,
-    options.name,
-    options.signal,
-  );
-  const trust = await evaluateTrustReadOnly(
+    stateDir,
+    receipt: rollbackReceipt,
+    plan: bindingsPlan,
+    executeStandard: decisions.executeStandard,
+    executeCleanup: decisions.executeCleanup,
+    now,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+
+  const afterHead = await readHeadCid(client, options.signal);
+  rollbackReceipt = {
+    ...applied.receipt,
+    status: applied.hasConflictsOrFailures ? "partial" : "completed",
+    updatedAt: now().toISOString(),
+    afterHead,
+    bindingsPolicy: applied.hasConflictsOrFailures
+      ? "partial"
+      : decisions.executeStandard
+        ? "applied"
+        : "skipped",
+  };
+  await writeSystemAppReceipt(stateDir, rollbackReceipt);
+
+  const post = await buildPostStateSummary({
     client,
-    observedCid ?? targetEntry.cid,
-    options.signal,
-  );
+    appName: options.name,
+    previousCid: recordedFromB,
+    targetCid: targetACid,
+    receiptId: newReceiptId,
+    bindingsPlan,
+    bindingsApplied: applied.outcomes,
+    isDryOrCheck: false,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
 
   return {
     kind: "system-app-lifecycle",
     operation: "rollback",
     dryRun: false,
+    checkOnly: false,
     manifestSource: null,
     items: [
       {
         name: options.name,
         operation: "rollback",
-        status: "applied",
-        previousVersion: receipt.current.version,
-        previousCid: existingCid,
-        targetVersion: targetEntry.version,
-        targetCid: targetEntry.cid,
-        observedCid,
-        sha256: targetEntry.sha256,
-        bindingsPlan,
-        bindingsApplied,
-        trust,
+        status: applied.hasConflictsOrFailures ? "partial" : "applied",
+        swarmScope,
+        receiptId: newReceiptId,
         receiptPath,
+        previousVersion: sourceReceipt.to.version,
+        previousCid: recordedFromB,
+        previousSha256: retainedB.sha256,
+        targetVersion,
+        targetCid: targetACid,
+        observedCid: post.observedCid,
+        sha256: targetASha256,
+        compatibility,
+        rereadStatus: post.rereadStatus,
+        ...(post.rereadError ? { rereadError: post.rereadError } : {}),
+        bindingsPlan,
+        bindingsApplied: applied.outcomes,
+        effectiveRoutes: post.effectiveRoutes,
+        trust: post.targetTrust,
+        previousTrust: post.previousTrust,
+        targetTrust: post.targetTrust,
+        trustByCid: post.trustByCid,
+        nextCommands: post.nextCommands,
       },
     ],
   };

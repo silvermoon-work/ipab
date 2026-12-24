@@ -25,6 +25,17 @@ import {
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
 
+function formatTrustLabel(verdict: {
+  readonly status: "evaluated" | "unavailable";
+  readonly trusted?: boolean;
+  readonly reason?: string;
+}): string {
+  if (verdict.status === "evaluated") {
+    return verdict.trusted ? "trusted" : "untrusted";
+  }
+  return `unavailable (${verdict.reason ?? "unknown"})`;
+}
+
 function formatSystemAppResult(result: SystemAppOperationResult): string {
   if (result.items.length === 0) {
     return `No System Apps matched for ${result.operation}.`;
@@ -34,31 +45,67 @@ function formatSystemAppResult(result: SystemAppOperationResult): string {
     const versionPart = item.previousVersion
       ? `${item.previousVersion} → ${item.targetVersion}`
       : item.targetVersion;
+    lines.push(`${printable(item.name)} [${item.status}] ${versionPart}`);
+    lines.push(`  target: ${item.targetCid}`);
+    if (item.previousCid) {
+      lines.push(`  previous: ${item.previousCid}`);
+    }
+    if (item.sha256) {
+      lines.push(`  sha256: ${item.sha256}`);
+    }
     lines.push(
-      `${printable(item.name)} [${item.status}] ${versionPart} (${shortCid(item.targetCid)})`,
+      `  compatibility: ${item.compatibility.compatible ? "compatible" : `incompatible (${item.compatibility.reasons.join("; ")})`}`,
     );
+    if (item.receiptId) {
+      lines.push(`  receipt: ${item.receiptId}`);
+    }
+    if (item.rereadStatus === "unknown") {
+      lines.push(
+        `  reread: unknown (${item.rereadError ?? "post-write reread failed"})`,
+      );
+    } else if (item.observedCid !== null) {
+      lines.push(`  registered: ${item.observedCid}`);
+    }
     if (item.bindingsPlan.length > 0) {
       for (const b of item.bindingsPlan) {
         const applied = item.bindingsApplied.find((a) => a.route === b.route);
         const tag =
-          item.status === "dry-run"
+          item.status === "dry-run" || item.status === "check"
             ? b.willApply
               ? "would-apply"
               : "skip"
-            : applied?.applied
-              ? "applied"
-              : "skipped";
+            : (applied?.outcome ?? "skipped");
         lines.push(
-          `  binding ${b.route}: ${b.action} (${tag})${b.reason ? ` — ${b.reason}` : ""}`,
+          `  binding ${b.route}: ${b.action} (${tag})${applied?.reason ? ` — ${applied.reason}` : b.reason ? ` — ${b.reason}` : ""}`,
         );
       }
     }
-    if (item.trust) {
+    if (item.effectiveRoutes.length > 0) {
+      for (const r of item.effectiveRoutes) {
+        lines.push(
+          `  open ${r.route}: ${r.effectiveAppCid ?? "unbound"} (${r.effectiveVia})${r.note ? ` — ${r.note}` : ""}`,
+        );
+      }
+    }
+    if (item.previousCid && item.previousTrust) {
       lines.push(
-        item.trust.status === "evaluated"
-          ? `  trust: ${item.trust.trusted ? "trusted" : "untrusted"}`
-          : `  trust: unavailable (${item.trust.reason ?? "unknown"})`,
+        `  trust (${item.previousCid}): ${formatTrustLabel(item.previousTrust)}`,
       );
+    }
+    if (item.targetTrust) {
+      lines.push(
+        `  trust (${item.targetCid}): ${formatTrustLabel(item.targetTrust)}`,
+      );
+    }
+    for (const [cid, verdict] of Object.entries(item.trustByCid)) {
+      if (cid === item.targetCid || cid === item.previousCid) continue;
+      lines.push(`  trust (${cid}): ${formatTrustLabel(verdict)}`);
+    }
+    if (item.nextCommands.length > 0) {
+      lines.push("  next:");
+      for (const cmd of item.nextCommands) {
+        lines.push(`    ${cmd}`);
+      }
     }
   }
   return lines.join("\n");
@@ -168,6 +215,9 @@ export async function runCatalogCommand(
       names: parsed.positional,
       all: Boolean(parsed.options.all),
       ...(version !== undefined ? { version } : {}),
+      ...(parsed.path === "app upgrade"
+        ? { check: Boolean(parsed.options.check) }
+        : {}),
       ...(manifestUrl !== undefined ? { manifestUrl } : {}),
       ...(manifestFile !== undefined ? { manifestFile } : {}),
       applyBindings: Boolean(parsed.options["apply-bindings"]),
@@ -192,18 +242,23 @@ export async function runCatalogCommand(
 
   if (parsed.path === "app rollback") {
     const stateDir = ctx.resolveLocalStateDir();
-    const to =
-      typeof parsed.options.to === "string" ? parsed.options.to : undefined;
+    const receipt =
+      typeof parsed.options.receipt === "string"
+        ? parsed.options.receipt
+        : undefined;
     const result = await withWorkbench((client) =>
       rollbackSystemApp(
         client,
         stateDir,
         {
           name: first!,
-          ...(to !== undefined ? { to } : {}),
+          ...(receipt !== undefined ? { receipt } : {}),
           applyBindings: Boolean(parsed.options["apply-bindings"]),
           noBindings: Boolean(parsed.options["no-bindings"]),
-          forceBindings: Boolean(parsed.options["force-bindings"]),
+          cleanupAddedBindings: Boolean(
+            parsed.options["cleanup-added-bindings"],
+          ),
+          keepAddedBindings: Boolean(parsed.options["keep-added-bindings"]),
           yes: Boolean(parsed.options.yes),
           dryRun: Boolean(parsed.options["dry-run"]),
         },
@@ -211,6 +266,10 @@ export async function runCatalogCommand(
           interactive: ctx.io.tty && !parsed.flags.json,
           confirmBindings: (summary: string, signal?: AbortSignal) =>
             ctx.io.confirm(summary, signal),
+          confirmCleanupAddedBindings: (
+            summary: string,
+            signal?: AbortSignal,
+          ) => ctx.io.confirm(summary, signal),
         },
       ),
     );

@@ -17,6 +17,7 @@ import {
 } from "../src/cli/doctor-system-apps.js";
 import {
   OFFICIAL_RELEASE_DOWNLOAD_PREFIX,
+  OFFICIAL_SYSTEM_APP_NAMES,
   type SystemAppBinding,
 } from "../src/system-app-manifest.js";
 import {
@@ -26,6 +27,8 @@ import {
 
 const SCHEMA_A = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 const SCHEMA_B = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const SCHEMA_C = "bafyreigbtj4x7ip5legnfznufuopl4sg4knzc2cof6duas4b3q2fy6swua";
+const SCHEMA_D = "bafyreia2j7b7p3r2w4c3y6n7l4x2h5k3m7q2z5v2b4n6c7x2z3w5e7r4tu";
 
 function createMemoryIO(confirmResult = true): {
   readonly io: IO;
@@ -196,7 +199,64 @@ describe(
           const compatKernelAbi = "^1.0.0";
           const incompatKernelAbi = "^99.0.0";
 
-          // 3. Build v0.1.0, v0.2.0, and an incompatible v2.0.0 CAR
+          const fetchInputUrl = (input: Parameters<typeof fetch>[0]): string =>
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+
+          // 2b. WI #119: Fresh Host offline doctor & doctor --fix with external network blocked
+          fetchSpy.mockImplementation(async (input, init) => {
+            const url = fetchInputUrl(input);
+            if (url.startsWith("https://")) {
+              throw new Error("Network must not be called during doctor");
+            }
+            return origFetch(input, init);
+          });
+          const freshDocIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "doctor"],
+              freshDocIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+          const freshDoc = JSON.parse(freshDocIo.stdout.join("")) as {
+            readonly ready: boolean;
+            readonly systemApps?: {
+              readonly status: string;
+              readonly offlineOnly: boolean;
+              readonly apps: ReadonlyArray<{
+                readonly name: string;
+                readonly status: string;
+                readonly suggestedCommands: readonly string[];
+              }>;
+            };
+          };
+          expect(freshDoc.ready).toBe(true);
+          expect(freshDoc.systemApps?.status).toBe("ok");
+          expect(freshDoc.systemApps?.offlineOnly).toBe(true);
+          for (const officialName of OFFICIAL_SYSTEM_APP_NAMES) {
+            const entry = freshDoc.systemApps?.apps.find(
+              (a) => a.name === officialName,
+            );
+            expect(entry?.status).toBe("missing");
+            expect(entry?.suggestedCommands).toContain(
+              `ipab app install ${officialName}`,
+            );
+          }
+
+          const freshFixIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "doctor", "--fix"],
+              freshFixIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          // 3. Build v0.1.0, v0.2.0, v0.2.0-alt (same-version substitution), and other-app CARs
           const v1Bindings: SystemAppBinding[] = [
             { kind: "schema", schemaCid: SCHEMA_A },
             { kind: "fallback" },
@@ -204,6 +264,7 @@ describe(
           const v2Bindings: SystemAppBinding[] = [
             { kind: "schema", schemaCid: SCHEMA_A },
             { kind: "schema", schemaCid: SCHEMA_B },
+            { kind: "schema", schemaCid: SCHEMA_D },
           ];
           const carV1 = await buildSystemAppCar({
             name: "console",
@@ -221,6 +282,14 @@ describe(
             bindings: v2Bindings,
             marker: "v2",
           });
+          const carV2Alt = await buildSystemAppCar({
+            name: "console",
+            version: "0.2.0",
+            kernelAbi: compatKernelAbi,
+            l1ApiVersion: "^1.0.0",
+            bindings: v2Bindings,
+            marker: "v2-alt-substitution",
+          });
           const carOther = await buildSystemAppCar({
             name: "other-app",
             version: "0.1.0",
@@ -231,6 +300,7 @@ describe(
 
           const urlV1 = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.1.0/console.car`;
           const urlV2 = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.2.0/console.car`;
+          const urlV2Alt = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.2.0-alt/console.car`;
           const urlBadHash = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v0.1.1/console.car`;
           const urlIncompat = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}console-v2.0.0/console.car`;
 
@@ -280,6 +350,47 @@ describe(
                       bindings: v2Bindings,
                     },
                   ],
+                  "broken-app": [
+                    {
+                      version: "0.1.0",
+                      cid: carOther.cid,
+                      sha256: "e".repeat(64),
+                      url: urlBadHash,
+                      kernelAbi: compatKernelAbi,
+                      l1ApiVersion: "^1.0.0",
+                      bindings: [],
+                    },
+                  ],
+                },
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+
+          const sameVersionSubManifestPath = path.join(
+            workDir,
+            "same-version-sub-manifest.json",
+          );
+          await writeFile(
+            sameVersionSubManifestPath,
+            JSON.stringify(
+              {
+                format: 1,
+                generatedAt: "2026-04-20T00:00:00.000Z",
+                apps: {
+                  console: [
+                    {
+                      version: "0.2.0",
+                      cid: carV2Alt.cid,
+                      sha256: carV2Alt.sha256,
+                      url: urlV2Alt,
+                      kernelAbi: compatKernelAbi,
+                      l1ApiVersion: "^1.0.0",
+                      bindings: v2Bindings,
+                    },
+                  ],
                 },
               },
               null,
@@ -291,15 +402,9 @@ describe(
           const assetMap = new Map<string, Uint8Array>([
             [urlV1, carV1.bytes],
             [urlV2, carV2.bytes],
+            [urlV2Alt, carV2Alt.bytes],
             [urlBadHash, carV1.bytes],
           ]);
-
-          const fetchInputUrl = (input: Parameters<typeof fetch>[0]): string =>
-            typeof input === "string"
-              ? input
-              : input instanceof URL
-                ? input.href
-                : input.url;
 
           fetchSpy.mockImplementation(async (input, init) => {
             const url = fetchInputUrl(input);
@@ -397,6 +502,44 @@ describe(
           ).toBe(1);
           expect(await listSystemAppReceipts(stateDir)).toEqual([]);
 
+          // 6b. WI #116: Batch preflight fails whole batch before importing earlier valid app
+          const batchFailIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "install",
+                "console",
+                "broken-app",
+                "--version",
+                "0.1.0",
+                "--manifest-file",
+                manifestPath,
+                "--yes",
+              ],
+              batchFailIo.io,
+              process.env,
+            ),
+          ).toBe(1);
+          expect(await listSystemAppReceipts(stateDir)).toEqual([]);
+          const listAfterBatchFailIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "app", "list"],
+              listAfterBatchFailIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+          const listAfterBatchFail = JSON.parse(
+            listAfterBatchFailIo.stdout.join(""),
+          ) as { readonly apps: ReadonlyArray<{ readonly name: string }> };
+          expect(
+            listAfterBatchFail.apps.some((a) => a.name === "console"),
+          ).toBe(false);
+
           // 7. Real install v0.1.0 with bindings
           const installIo = createMemoryIO();
           expect(
@@ -425,19 +568,38 @@ describe(
               readonly status: string;
               readonly targetCid: string;
               readonly targetVersion: string;
+              readonly receiptId: string | null;
+              readonly compatibility: { readonly compatible: boolean };
+              readonly effectiveRoutes: ReadonlyArray<{
+                readonly route: string;
+                readonly effectiveAppCid: string | null;
+              }>;
+              readonly targetTrust: {
+                readonly status: string;
+                readonly trusted?: boolean;
+              } | null;
+              readonly nextCommands: readonly string[];
             }>;
           };
           expect(installJson.items[0]?.status).toBe("applied");
           expect(installJson.items[0]?.targetCid).toBe(carV1.cid);
+          expect(installJson.items[0]?.receiptId).toMatch(/^rcpt_/);
+          expect(installJson.items[0]?.compatibility.compatible).toBe(true);
+          expect(installJson.items[0]?.targetTrust?.status).toBe("evaluated");
+          expect(installJson.items[0]?.targetTrust?.trusted).toBe(false);
+          expect(installJson.items[0]?.nextCommands).toContain(
+            `ipab trust approve ${carV1.cid}`,
+          );
 
           const receiptsAfterInstall = await listSystemAppReceipts(stateDir);
           expect(receiptsAfterInstall).toHaveLength(1);
           const firstReceipt: SystemAppReceipt = receiptsAfterInstall[0]!;
-          expect(firstReceipt.current.version).toBe("0.1.0");
-          expect(firstReceipt.current.cid).toBe(carV1.cid);
-          expect((await stat(firstReceipt.current.carPath)).isFile()).toBe(
-            true,
-          );
+          expect(firstReceipt.format).toBe(2);
+          expect(firstReceipt.status).toBe("completed");
+          expect(firstReceipt.to.version).toBe("0.1.0");
+          expect(firstReceipt.to.cid).toBe(carV1.cid);
+          expect(firstReceipt.to.carPath).not.toBeNull();
+          expect((await stat(firstReceipt.to.carPath!)).isFile()).toBe(true);
 
           // 8. Offline ipab doctor --json & human-readable (MUST NOT call external HTTPS fetch)
           fetchSpy.mockClear();
@@ -494,7 +656,52 @@ describe(
           ).toBe(0);
           expect(docTextIo.stdout.join("\n")).toContain("System Apps");
 
-          // 9. Upgrade v0.1.0 -> v0.2.0 (also test binding conflict handling by pre-binding SCHEMA_B to other-app)
+          // 8b. WI #117: upgrade --check performs zero CAR downloads and zero writes
+          fetchSpy.mockClear();
+          const checkIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "upgrade",
+                "console",
+                "--check",
+                "--manifest-file",
+                manifestPath,
+              ],
+              checkIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+          expect(
+            fetchSpy.mock.calls.filter(([u]) =>
+              fetchInputUrl(u).startsWith("https://"),
+            ),
+          ).toHaveLength(0);
+          const checkJson = JSON.parse(checkIo.stdout.join("")) as {
+            readonly checkOnly: boolean;
+            readonly items: ReadonlyArray<{
+              readonly status: string;
+              readonly previousVersion: string | null;
+              readonly targetVersion: string;
+              readonly receiptId: string | null;
+            }>;
+          };
+          expect(checkJson.checkOnly).toBe(true);
+          expect(checkJson.items[0]?.status).toBe("check");
+          expect(checkJson.items[0]?.previousVersion).toBe("0.1.0");
+          expect(checkJson.items[0]?.targetVersion).toBe("0.2.0");
+          expect(checkJson.items[0]?.receiptId).toBeNull();
+          expect(await listSystemAppReceipts(stateDir)).toHaveLength(1);
+
+          // 9. Upgrade v0.1.0 -> v0.2.0:
+          //    - pre-bind SCHEMA_B to other-app (custom route, must stay untouched)
+          //    - pre-bind non-recommended SCHEMA_C to console v0.1.0 (must switch A -> B per WI #115)
+          //    - fallback was recommended in v0.1.0 and dropped in v0.2.0 (must switch A -> B, NOT delete, per WI #115)
+          //    - SCHEMA_D is absent (must transition null -> B as a proven addition)
           const otherCarPath = path.join(workDir, "other-app.car");
           await writeFile(otherCarPath, carOther.bytes);
           const otherSetIo = createMemoryIO();
@@ -529,8 +736,23 @@ describe(
               process.env,
             ),
           ).toBe(0);
+          const bindCustomSourceIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "binding",
+                "set",
+                SCHEMA_C,
+                carV1.cid,
+              ],
+              bindCustomSourceIo.io,
+              process.env,
+            ),
+          ).toBe(0);
 
-          // Upgrade without --force-bindings: succeeds, updates SCHEMA_A, removes fallback, leaves SCHEMA_B conflicted
           const upgradeIo = createMemoryIO();
           expect(
             await runCli(
@@ -555,25 +777,120 @@ describe(
               readonly status: string;
               readonly targetVersion: string;
               readonly targetCid: string;
+              readonly receiptId: string | null;
               readonly bindingsPlan: ReadonlyArray<{
+                readonly route: string;
                 readonly action: string;
                 readonly willApply: boolean;
               }>;
+              readonly effectiveRoutes: ReadonlyArray<{
+                readonly route: string;
+                readonly effectiveAppCid: string | null;
+              }>;
+              readonly previousTrust: { readonly status: string } | null;
+              readonly targetTrust: { readonly status: string } | null;
+              readonly nextCommands: readonly string[];
             }>;
           };
-          expect(upgradeJson.items[0]?.status).toBe("applied");
-          expect(upgradeJson.items[0]?.targetVersion).toBe("0.2.0");
-          expect(upgradeJson.items[0]?.targetCid).toBe(carV2.cid);
+          const upgradedItem = upgradeJson.items[0]!;
+          expect(upgradedItem.status).toBe("applied");
+          expect(upgradedItem.targetVersion).toBe("0.2.0");
+          expect(upgradedItem.targetCid).toBe(carV2.cid);
+          expect(upgradedItem.receiptId).toMatch(/^rcpt_/);
+          const upgradeReceiptId = upgradedItem.receiptId!;
+          // WI #115: conflict on SCHEMA_B preserved; dropped fallback & non-recommended SCHEMA_C switched A -> B (never deleted)
           expect(
-            upgradeJson.items[0]?.bindingsPlan.some(
-              (b) => b.action === "conflict-other-app" && !b.willApply,
+            upgradedItem.bindingsPlan.some(
+              (b) =>
+                b.route === `schema(${SCHEMA_B})` &&
+                b.action === "conflict-other-app" &&
+                !b.willApply,
             ),
           ).toBe(true);
           expect(
-            upgradeJson.items[0]?.bindingsPlan.some(
-              (b) => b.action === "remove-owned" && b.willApply,
+            upgradedItem.bindingsPlan.some(
+              (b) =>
+                b.route === "fallback" &&
+                b.action === "switch-same-app" &&
+                b.willApply,
             ),
           ).toBe(true);
+          expect(
+            upgradedItem.bindingsPlan.some(
+              (b) =>
+                b.route === `schema(${SCHEMA_C})` &&
+                b.action === "switch-same-app" &&
+                b.willApply,
+            ),
+          ).toBe(true);
+          expect(
+            upgradedItem.bindingsPlan.some(
+              (b) =>
+                b.route === `schema(${SCHEMA_D})` &&
+                b.action === "create" &&
+                b.willApply,
+            ),
+          ).toBe(true);
+          // WI #118: independent A/B trust, effective routes, CAS + rollback commands
+          expect(upgradedItem.previousTrust?.status).toBe("evaluated");
+          expect(upgradedItem.targetTrust?.status).toBe("evaluated");
+          expect(
+            upgradedItem.effectiveRoutes.find(
+              (r) => r.route === `schema(${SCHEMA_C})`,
+            )?.effectiveAppCid,
+          ).toBe(carV2.cid);
+          expect(
+            upgradedItem.effectiveRoutes.find((r) => r.route === "fallback")
+              ?.effectiveAppCid,
+          ).toBe(carV2.cid);
+          expect(upgradedItem.nextCommands).toContain(
+            `ipab app rollback console --receipt ${upgradeReceiptId}`,
+          );
+          expect(upgradedItem.nextCommands).toContain(
+            `ipab binding set ${SCHEMA_B} ${carV2.cid} --expect ${carOther.cid}`,
+          );
+
+          // 9b. WI #117: Downgrade and same-version substitution are rejected without writes
+          const downgradeIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "upgrade",
+                "console",
+                "--version",
+                "0.1.0",
+                "--manifest-file",
+                manifestPath,
+                "--yes",
+              ],
+              downgradeIo.io,
+              process.env,
+            ),
+          ).toBe(1);
+          const sameVerSubIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "upgrade",
+                "console",
+                "--version",
+                "0.2.0",
+                "--manifest-file",
+                sameVersionSubManifestPath,
+                "--yes",
+              ],
+              sameVerSubIo.io,
+              process.env,
+            ),
+          ).toBe(1);
 
           // 10. Doctor now detects binding drift on SCHEMA_B, while keeping ready=true and exit 0
           const driftDocIo = createMemoryIO();
@@ -606,7 +923,7 @@ describe(
             consoleDrift?.bindings.some((b) => b.state === "other-app"),
           ).toBe(true);
 
-          // 11. Offline rollback v0.2.0 -> v0.1.0: external HTTPS fetch MUST NOT be called
+          // 11. WI #114 & WI #115: Offline rollback requires --receipt, rejects CAS conflict, and separates proven-addition cleanup
           fetchSpy.mockImplementation(async (input, init) => {
             const url = fetchInputUrl(input);
             if (url.startsWith("https://")) {
@@ -614,6 +931,85 @@ describe(
             }
             return origFetch(input, init);
           });
+
+          // 11a. Missing --receipt is rejected
+          const noReceiptIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "rollback",
+                "console",
+                "--yes",
+              ],
+              noReceiptIo.io,
+              process.env,
+            ),
+          ).toBe(2);
+
+          // 11b. WI #114 CAS conflict: if /ipab/apps/console was changed to C (carOther.cid), rollback with receipt (expecting B) MUST fail with CONFLICT (exit 3) and NEVER overwrite C
+          const tamperIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "set",
+                "console",
+                carOther.cid,
+                "--replace",
+              ],
+              tamperIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+          const conflictRollbackIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "rollback",
+                "console",
+                "--receipt",
+                upgradeReceiptId,
+                "--apply-bindings",
+                "--yes",
+              ],
+              conflictRollbackIo.io,
+              process.env,
+            ),
+          ).toBe(3);
+
+          // Restore /ipab/apps/console back to B (carV2.cid) so rollback can proceed
+          const restoreBIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "set",
+                "console",
+                carV2.cid,
+                "--replace",
+              ],
+              restoreBIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          // 11c. Rollback with --receipt (without --cleanup-added-bindings):
+          //      switches SCHEMA_A, SCHEMA_C, and fallback back B -> A, preserves SCHEMA_B (other-app),
+          //      keeps proven null->B addition SCHEMA_D and emits explicit CAS rm command!
           const rollbackIo = createMemoryIO();
           expect(
             await runCli(
@@ -624,8 +1020,8 @@ describe(
                 "app",
                 "rollback",
                 "console",
-                "--to",
-                "0.1.0",
+                "--receipt",
+                upgradeReceiptId,
                 "--apply-bindings",
                 "--yes",
               ],
@@ -639,12 +1035,41 @@ describe(
               readonly status: string;
               readonly targetVersion: string;
               readonly targetCid: string;
+              readonly effectiveRoutes: ReadonlyArray<{
+                readonly route: string;
+                readonly effectiveAppCid: string | null;
+              }>;
+              readonly nextCommands: readonly string[];
             }>;
           };
           expect(rollbackJson.operation).toBe("rollback");
-          expect(rollbackJson.items[0]?.status).toBe("applied");
-          expect(rollbackJson.items[0]?.targetVersion).toBe("0.1.0");
-          expect(rollbackJson.items[0]?.targetCid).toBe(carV1.cid);
+          const rbItem = rollbackJson.items[0]!;
+          expect(rbItem.status).toBe("applied");
+          expect(rbItem.targetVersion).toBe("0.1.0");
+          expect(rbItem.targetCid).toBe(carV1.cid);
+          expect(
+            rbItem.effectiveRoutes.find(
+              (r) => r.route === `schema(${SCHEMA_A})`,
+            )?.effectiveAppCid,
+          ).toBe(carV1.cid);
+          expect(
+            rbItem.effectiveRoutes.find(
+              (r) => r.route === `schema(${SCHEMA_C})`,
+            )?.effectiveAppCid,
+          ).toBe(carV1.cid);
+          expect(
+            rbItem.effectiveRoutes.find((r) => r.route === "fallback")
+              ?.effectiveAppCid,
+          ).toBe(carV1.cid);
+          // SCHEMA_D (proven null -> B) was kept by default and has explicit rm --expect command
+          expect(
+            rbItem.effectiveRoutes.find(
+              (r) => r.route === `schema(${SCHEMA_D})`,
+            )?.effectiveAppCid,
+          ).toBe(carV2.cid);
+          expect(rbItem.nextCommands).toContain(
+            `ipab binding rm ${SCHEMA_D} --expect ${carV2.cid}`,
+          );
 
           // Doctor after rollback reports console back to ok
           const postRollbackDocIo = createMemoryIO();

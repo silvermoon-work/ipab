@@ -77,9 +77,10 @@ ipab app list --json
 ipab app inspect md-editor --json
 ipab app set md-editor ./md-editor.car --replace --json
 ipab app rm md-editor --expect <OLD_CID> --json
-ipab app install console --manifest-file ./release-manifest.json --apply-bindings --json
+ipab app install system-console --manifest-file ./release-manifest.json --apply-bindings --json
+ipab app upgrade --all --check --manifest-url https://.../release-manifest.json --json
 ipab app upgrade --all --manifest-url https://.../release-manifest.json --yes --json
-ipab app rollback console --to 0.1.0 --apply-bindings --json
+ipab app rollback system-console --receipt rcpt_... --apply-bindings --json
 
 ipab binding list --json
 ipab binding inspect <SCHEMA_CID> --json
@@ -94,12 +95,16 @@ ipab binding rm <SCHEMA_CID> --expect <OLD_CID> --json
   周期管理：
   - 支持 `NAME...` 或 `--all`、`--version SPEC`、`--manifest-url URL`、
     `--manifest-file PATH`、`--apply-bindings` / `--no-bindings`、
-    `--force-bindings`、`--yes`、`--dry-run`（回滚支持 `--to VERSION_OR_CID`）。
-    远端拉取强制仅允许 HTTPS（重定向白名单、禁用凭证转发并限制响应体大小）。
-  - 所有写入前完成 CAR SHA-256、单根 CID、`resources/system-app.json` 与
-    manifest 元数据一致性、宿主 `kernelAbiVersion`/`kernelVersion`/
-    `l1ApiVersion` 兼容性以及 Trust 裁决预检；绑定变更使用 CAS 保护，并在
-    `<stateDir>/system-apps/` 下原子写入收据与历史 `.car` 以支持离线回滚。
+    `--force-bindings`、`--yes`、`--dry-run`（升级支持 `--check` 只读检查；
+    回滚必须传 `--receipt ID`，并支持 `--cleanup-added-bindings` /
+    `--keep-added-bindings`）。远端拉取强制仅允许 HTTPS（重定向白名单、禁用
+    凭证转发并限制响应体大小）。
+  - 整批预检通过前不写入或导入任何内容（CAR SHA-256、单根 CID、
+    `resources/system-app.json` 一致性、宿主 `kernelAbiVersion`/
+    `kernelVersion`/`l1ApiVersion` 兼容性、降级/同版本替换拦截）；写入前先本
+    地保留旧版 `.car` 并持久化 `intent` 收据至
+    `<stateDir>/system-apps/receipts/<RECEIPT_ID>.json`，
+    全部绑定变更使用精确 CAS 保护并记录部分结果。
 
 ## L1 宿主、配置与诊断（`host` / `config` / `doctor`）
 

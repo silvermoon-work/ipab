@@ -3,6 +3,14 @@ import { CID } from "multiformats/cid";
 export const DEFAULT_RELEASE_MANIFEST_URL =
   "https://github.com/silvermoon-work/ipab-apps/releases/download/system-apps-index/release-manifest.json";
 
+export const OFFICIAL_SYSTEM_APP_NAMES = [
+  "bundle-inspector",
+  "system-console",
+  "template-viewer",
+  "webapp-viewer",
+  "wiki-viewer",
+] as const;
+
 export const OFFICIAL_RELEASE_DOWNLOAD_PREFIX =
   "https://github.com/silvermoon-work/ipab-apps/releases/download/";
 
@@ -880,6 +888,7 @@ export function evaluateSystemAppCompatibility(
 export interface SelectReleaseEntryResult {
   readonly entry: ReleaseManifestEntry;
   readonly considered: number;
+  readonly compatibility: CompatibilityResult;
 }
 
 export function selectReleaseManifestEntry(
@@ -948,7 +957,11 @@ export function selectReleaseManifestEntry(
     );
   }
 
-  return { entry: compatible[0]!, considered: entries.length };
+  return {
+    entry: compatible[0]!,
+    considered: entries.length,
+    compatibility: evaluateSystemAppCompatibility(compatible[0]!, host),
+  };
 }
 
 export function bindingsEqual(

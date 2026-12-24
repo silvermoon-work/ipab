@@ -43,18 +43,24 @@ L1 宿主壳** 双层架构：
 
 - **系统应用生命周期（`app install` / `app upgrade` / `app rollback`）**：
   - `ipab app install [NAME... | --all] [--version SPEC] [--manifest-url URL | --manifest-file PATH] [--apply-bindings | --no-bindings] [--force-bindings] [--yes] [--dry-run] [--json]`
-    与 `ipab app upgrade` 支持基于发布清单（`release-manifest.json`）安装/升
-    级官方系统应用：在写入任何状态前完成 CAR SHA-256 与单根 CID 校验、Bundle
-    内 `resources/system-app.json` 与清单元数据一致核验、宿主
+    与 `ipab app upgrade ... [--check]` 支持基于发布清单
+    （`release-manifest.json`）安装/升级官方系统应用：整批预检通过前不发起任何
+    写入或导入（`upgrade --check` 仅做只读预检，不下载 CAR、不落盘）；升级拒
+    绝降级或同版本替换；在写入前完成 CAR SHA-256 与单根 CID 校验、Bundle 内
+    `resources/system-app.json` 与清单元数据一致核验以及宿主
     `kernelAbiVersion` / `kernelVersion` / `l1ApiVersion` SemVer 范围兼容性检
-    查以及 L0 Trust 评估；随后按 CAS 写入 `/ipab/apps/<NAME>` 与类型/fallback
-    绑定，并在 `<stateDir>/system-apps/receipts/<NAME>.json` 与 `cars/` 原子
-    落盘收据与历史 `.car`。
-  - `ipab app rollback NAME [--to VERSION_OR_CID] [--apply-bindings | --no-bindings] [--force-bindings] [--yes] [--dry-run] [--json]`
-    基于本地收据与保留的 `.car`（或宿主内容库中已有块）离线回滚到前一版本或
-    指定版本，并同步恢复类型绑定差异。
+    查；先在本地保留旧版 `.car` 并写入带作用域的 `intent` 收据
+    （`<stateDir>/system-apps/receipts/<RECEIPT_ID>.json`），再按 CAS 写入
+    `/ipab/apps/<NAME>` 与所有关联路由（含 `fallback` 与非推荐自定义键，绝不删
+    除已下线推荐路由），并输出实际生效路由、新旧版本独立 Trust 状态及可执行
+    后续命令。
+  - `ipab app rollback NAME --receipt ID [--apply-bindings | --no-bindings] [--cleanup-added-bindings | --keep-added-bindings] [--yes] [--dry-run] [--json]`
+    基于指定收据 ID 与保留的旧版 `.car`（或宿主内容库中已有块）离线回滚：严格
+    校验作用域、当前注册 CID 与目标兼容性，始终使用收据记录的 `B` 作为 CAS
+    期望值；仅对已证实的 `null -> B` 新增路由在单独确认后清理。
   - `ipab doctor --json` 在宿主已运行时附加只读、纯离线、信息性的
-    `systemApps` 区块（不发起任何公网请求，不影响 `ready` 与退出码）。
+    `systemApps` 区块（内置 5 个官方系统应用清单以在全新宿主上给出安装引导，
+    绝不发起公网请求，也不影响 `ready` 与退出码）。
 
 - **直接路径绑定与 CAS 写入**：`ipab fs set PATH SOURCE_OR_CID` 支持本地文件、
   目录、`.car` 或已有 CID；覆写已有路径须传 `--expect OLD_CID`（精确路径

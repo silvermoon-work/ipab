@@ -186,8 +186,12 @@ export const WEB_HOST_SHELL_JS = `(() => {
   }
 
   let frameGeneration = 0;
+  let bootstrapGeneration = 0;
+  let bootstrapInFlight = false;
+  let frameLoading = false;
   let tabId = null;
   let attachAbort = null;
+  let attachState = "idle";
   let terminated = false;
   let eventQueue = Promise.resolve();
 
@@ -196,7 +200,31 @@ export const WEB_HOST_SHELL_JS = `(() => {
     statusPill.className = "shell-pill shell-pill-" + tone;
   }
 
+  function syncLivePill() {
+    if (terminated || !statusPanel.hidden) return;
+    if (bootstrapInFlight || frameLoading) {
+      setPill("Loading", "pending");
+      return;
+    }
+    if (attachState === "connected") {
+      setPill("Connected", "ok");
+    } else if (attachState === "reconnecting") {
+      setPill("Reconnecting", "pending");
+    } else if (attachState === "connecting") {
+      setPill("Connecting", "pending");
+    }
+  }
+
+  function markFrameReady(gen) {
+    if (terminated || bootstrapInFlight || gen !== frameGeneration || appFrame.hidden) return;
+    if (!frameLoading) return;
+    frameLoading = false;
+    syncLivePill();
+  }
+
   function showStatus(heading, message, canRetry) {
+    frameGeneration += 1;
+    frameLoading = false;
     appFrame.hidden = true;
     appFrame.removeAttribute("src");
     statusPanel.hidden = false;
@@ -208,17 +236,21 @@ export const WEB_HOST_SHELL_JS = `(() => {
   function showFrame(sandboxUrl) {
     statusPanel.hidden = true;
     frameGeneration += 1;
+    frameLoading = true;
     appFrame.hidden = false;
     appFrame.src = sandboxUrl;
   }
 
   function teardown(reason) {
     terminated = true;
+    bootstrapInFlight = false;
+    frameLoading = false;
     frameGeneration += 1;
     if (attachAbort) {
       attachAbort.abort();
       attachAbort = null;
     }
+    attachState = "idle";
     setPill("Terminated", "err");
     showStatus(
       "Activity Ended",
@@ -257,6 +289,9 @@ export const WEB_HOST_SHELL_JS = `(() => {
     }
     const controller = new AbortController();
     attachAbort = controller;
+    if (attachState !== "reconnecting") {
+      attachState = "connecting";
+    }
     try {
       const res = await fetch("/api/a/" + encodeURIComponent(activityId) + "/attach", {
         method: "POST",
@@ -272,6 +307,10 @@ export const WEB_HOST_SHELL_JS = `(() => {
       });
       if (!res.ok || !res.body) {
         if (res.status === 403 || res.status === 404) {
+          if (attachAbort === controller) {
+            attachAbort = null;
+          }
+          attachState = "unavailable";
           setPill("Unavailable", "err");
           showStatus("Activity Unavailable", "This link is invalid, expired, or from a previous Host session.", false);
           return;
@@ -294,7 +333,8 @@ export const WEB_HOST_SHELL_JS = `(() => {
           try { frame = JSON.parse(line); } catch { continue; }
           if (frame.type === "ready") {
             tabId = frame.tabId || null;
-            setPill("Connected", "ok");
+            attachState = "connected";
+            syncLivePill();
           } else if (frame.type === "terminal") {
             teardown(frame.reason);
             return;
@@ -302,32 +342,43 @@ export const WEB_HOST_SHELL_JS = `(() => {
         }
       }
       if (!terminated && attachAbort === controller) {
-        setPill("Reconnecting", "pending");
+        attachState = "reconnecting";
+        syncLivePill();
         setTimeout(() => { void startAttachStream(); }, 500);
       }
     } catch (err) {
       if (terminated || controller.signal.aborted) return;
-      setPill("Reconnecting", "pending");
+      attachState = "reconnecting";
+      syncLivePill();
       setTimeout(() => { void startAttachStream(); }, 500);
     }
   }
 
   async function bootstrap(resourceUri) {
+    if (terminated) return;
     if (!activityId || !cap) {
       setPill("Unavailable", "err");
       showStatus("Activity Unavailable", "Missing activity identifier or capability token.", false);
       return;
     }
+    bootstrapGeneration += 1;
+    const myBootstrap = bootstrapGeneration;
+    bootstrapInFlight = true;
+    frameLoading = true;
     setPill("Loading", "pending");
     try {
       const payload = resourceUri ? { resourceUri } : {};
       const res = await apiPost("bootstrap", payload);
+      if (myBootstrap !== bootstrapGeneration || terminated) return;
+      bootstrapInFlight = false;
       if (res.status === 403 || res.status === 404) {
+        frameLoading = false;
         setPill("Unavailable", "err");
         showStatus("Activity Unavailable", "This link is invalid, expired, or from a previous Host session.", false);
         return;
       }
       if (!res.ok || !res.data) {
+        frameLoading = false;
         setPill("Error", "err");
         showStatus("Connection Error", (res.data && res.data.error) || "Failed to load activity.", true);
         return;
@@ -338,6 +389,7 @@ export const WEB_HOST_SHELL_JS = `(() => {
         return;
       }
       if (info.status === "no_ui" || info.status === "non_mcp" || info.status === "protocol_error") {
+        frameLoading = false;
         setPill(info.status === "no_ui" ? "No UI" : "Unavailable", "pending");
         showStatus(
           info.status === "no_ui" ? "No UI Declared" : info.status === "non_mcp" ? "Non-MCP Session" : "Protocol Error",
@@ -368,10 +420,14 @@ export const WEB_HOST_SHELL_JS = `(() => {
           void startAttachStream();
         }
       } else {
+        frameLoading = false;
         setPill("No UI", "pending");
         showStatus("No UI Available", "No HTML UI resource could be loaded.", true);
       }
     } catch (err) {
+      if (myBootstrap !== bootstrapGeneration || terminated) return;
+      bootstrapInFlight = false;
+      frameLoading = false;
       setPill("Disconnected", "err");
       showStatus("Host Unreachable", "Could not reach the local IPAB Host. Ensure 'ipab host run' is active and reopen the activity.", true);
     }
@@ -427,6 +483,7 @@ export const WEB_HOST_SHELL_JS = `(() => {
     const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
 
     if (msg.method === "ui/initialize") {
+      markFrameReady(gen);
       const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
       if (hasId) {
         replyResult(gen, msg.id, {
@@ -448,6 +505,7 @@ export const WEB_HOST_SHELL_JS = `(() => {
     }
 
     if (msg.method === "ui/notifications/initialized") {
+      markFrameReady(gen);
       return;
     }
 
@@ -497,6 +555,12 @@ export const WEB_HOST_SHELL_JS = `(() => {
 
     if (hasId) {
       replyError(gen, msg.id, -32601, "Method not allowed: " + msg.method);
+    }
+  });
+
+  appFrame.addEventListener("load", () => {
+    if (!appFrame.hidden && appFrame.getAttribute("src")) {
+      markFrameReady(frameGeneration);
     }
   });
 

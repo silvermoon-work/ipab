@@ -2,10 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { L1ActivityEventLog } from "../src/l1-activity-event-log.js";
 import { createL1HostApi } from "../src/l1-host-api.js";
 import { L1Store } from "../src/l1-store.js";
+import { WEB_HOST_SHELL_JS } from "../src/l1-web-host-assets.js";
 import { L1WebHost, WebHostError } from "../src/l1-web-host.js";
 
 function b64(obj: unknown): string {
@@ -816,5 +818,377 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       /^http:\/\/127\.0\.0\.1:\d+\/a\/act-1#v1\./,
     );
     expect(ensureSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the Loading badge after Reload, ui/initialize, resource switch, and overlapping reloads", async () => {
+    seedRunningActivity();
+    const baseHandler = rpcHandler;
+    rpcHandler = (activityId, rpc) => {
+      if (rpc.method === "resources/list") {
+        return {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            resources: [
+              {
+                uri: "ui://demo/editor.html",
+                name: "Demo Editor",
+                mimeType: "text/html;profile=mcp-app",
+              },
+              {
+                uri: "ui://demo/settings.html",
+                name: "Settings",
+                mimeType: "text/html;profile=mcp-app",
+              },
+            ],
+          },
+        };
+      }
+      if (rpc.method === "resources/read") {
+        const uri =
+          (rpc.params as { uri?: string } | undefined)?.uri ??
+          "ui://demo/editor.html";
+        return {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: "text/html;profile=mcp-app",
+                text: `<html><body><h1>${uri}</h1></body></html>`,
+              },
+            ],
+          },
+        };
+      }
+      return baseHandler(activityId, rpc);
+    };
+
+    await webHost.ensureStarted();
+    const webUrl = webHost.issueUrl("act-1", "run-1");
+    const parsedUrl = new URL(webUrl);
+
+    type Listener = (event: unknown) => void;
+    interface MockElement {
+      textContent: string;
+      className: string;
+      hidden: boolean;
+      value: string;
+      innerHTML: string;
+      selected?: boolean;
+      children: MockElement[];
+      src: string;
+      contentWindow: {
+        postMessage: (msg: unknown, targetOrigin: string) => void;
+      };
+      addEventListener: (type: string, fn: Listener) => void;
+      dispatch: (type: string, event?: unknown) => void;
+      appendChild: (child: MockElement) => MockElement;
+      getAttribute: (name: string) => string | null;
+      removeAttribute: (name: string) => void;
+    }
+
+    const postedToFrame: unknown[] = [];
+    const makeEl = (): MockElement => {
+      const listeners = new Map<string, Listener[]>();
+      let srcAttr: string | null = null;
+      const el: MockElement = {
+        textContent: "",
+        className: "",
+        hidden: false,
+        value: "",
+        innerHTML: "",
+        children: [],
+        get src() {
+          return srcAttr ?? "";
+        },
+        set src(v: string) {
+          srcAttr = v;
+        },
+        contentWindow: {
+          postMessage(msg: unknown) {
+            postedToFrame.push(msg);
+          },
+        },
+        addEventListener(type: string, fn: Listener) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        dispatch(type: string, event?: unknown) {
+          for (const fn of listeners.get(type) ?? []) {
+            fn(event ?? {});
+          }
+        },
+        appendChild(child: MockElement) {
+          el.children.push(child);
+          if (child.selected) {
+            el.value = child.value;
+          }
+          return child;
+        },
+        getAttribute(name: string) {
+          return name === "src" ? srcAttr : null;
+        },
+        removeAttribute(name: string) {
+          if (name === "src") {
+            srcAttr = null;
+          }
+        },
+      };
+      return el;
+    };
+
+    const elements: Record<string, MockElement> = {
+      "status-pill": makeEl(),
+      "resource-select": makeEl(),
+      "reload-btn": makeEl(),
+      "retry-btn": makeEl(),
+      "app-frame": makeEl(),
+      "status-panel": makeEl(),
+      "status-heading": makeEl(),
+      "status-message": makeEl(),
+    };
+    elements["status-panel"]!.hidden = true;
+    elements["resource-select"]!.hidden = true;
+    elements["retry-btn"]!.hidden = true;
+
+    const windowListeners = new Map<string, Listener[]>();
+    const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
+    let attachFetchCount = 0;
+    let bootstrapInterceptor:
+      ((run: () => Promise<Response>) => Promise<Response>) | null = null;
+    let activeAttachCancel: (() => void) | null = null;
+
+    const shellFetch = (
+      input: string | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const rawUrl = typeof input === "string" ? input : input.toString();
+      const targetUrl = rawUrl.startsWith("/")
+        ? `${parsedUrl.origin}${rawUrl}`
+        : rawUrl;
+      const headers = new Headers(init?.headers);
+      headers.set("Origin", parsedUrl.origin);
+      const run = () => fetch(targetUrl, { ...init, headers });
+
+      if (rawUrl.endsWith("/bootstrap") && bootstrapInterceptor) {
+        const interceptor = bootstrapInterceptor;
+        bootstrapInterceptor = null;
+        return interceptor(run);
+      }
+
+      if (rawUrl.endsWith("/attach")) {
+        attachFetchCount += 1;
+        return run().then((res) => {
+          if (!res.body) return res;
+          const upstream = res.body.getReader();
+          const stream = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              try {
+                const chunk = (await upstream.read()) as {
+                  done: boolean;
+                  value?: Uint8Array;
+                };
+                if (chunk.done || !chunk.value) {
+                  controller.close();
+                  return;
+                }
+                controller.enqueue(chunk.value);
+              } catch {
+                try {
+                  controller.close();
+                } catch {
+                  // already closed
+                }
+              }
+            },
+            cancel() {
+              void upstream.cancel();
+            },
+          });
+          activeAttachCancel = () => {
+            void upstream.cancel();
+          };
+          return new Response(stream, {
+            status: res.status,
+            headers: res.headers,
+          });
+        });
+      }
+
+      return run();
+    };
+
+    const waitFor = async (
+      predicate: () => boolean,
+      timeoutMs = 2000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error(
+            `Timed out waiting for condition (pill=${elements["status-pill"]!.textContent})`,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const locationObj = {
+      pathname: parsedUrl.pathname,
+      hash: parsedUrl.hash,
+    };
+
+    const context = {
+      window: {
+        location: locationObj,
+        matchMedia: () => ({ matches: false }),
+        addEventListener(type: string, fn: Listener) {
+          const list = windowListeners.get(type) ?? [];
+          list.push(fn);
+          windowListeners.set(type, list);
+        },
+      },
+      document: {
+        getElementById(id: string) {
+          return elements[id] ?? null;
+        },
+        createElement() {
+          return makeEl();
+        },
+      },
+      history: {
+        replaceState(_s: unknown, _t: string, url: string) {
+          locationObj.pathname = url;
+          locationObj.hash = "";
+        },
+      },
+      fetch: shellFetch,
+      AbortController,
+      TextDecoder,
+      encodeURIComponent,
+      setTimeout: (fn: () => void, ms?: number) => {
+        const t = setTimeout(() => {
+          pendingTimers.delete(t);
+          fn();
+        }, ms);
+        pendingTimers.add(t);
+        return t;
+      },
+      clearTimeout: (t: ReturnType<typeof setTimeout>) => {
+        pendingTimers.delete(t);
+        clearTimeout(t);
+      },
+    };
+
+    try {
+      vm.runInNewContext(WEB_HOST_SHELL_JS, context);
+
+      // 1. Initial load: bootstrap -> showFrame -> attach ready + iframe load -> Connected
+      await waitFor(() => elements["app-frame"]!.src.startsWith("/sandbox/"));
+      const initialSrc = elements["app-frame"]!.src;
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      elements["app-frame"]!.dispatch("load");
+      await waitFor(() => elements["status-pill"]!.textContent === "Connected");
+      expect(elements["status-pill"]!.className).toBe(
+        "shell-pill shell-pill-ok",
+      );
+      expect(attachFetchCount).toBe(1);
+
+      // 2. Click Reload while attached: pill goes Loading -> Connected after iframe load (no second /attach)
+      elements["reload-btn"]!.dispatch("click");
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      await waitFor(
+        () =>
+          elements["app-frame"]!.src.startsWith("/sandbox/") &&
+          elements["app-frame"]!.src !== initialSrc,
+      );
+      const reloadedSrc1 = elements["app-frame"]!.src;
+      expect(attachFetchCount).toBe(1);
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      elements["app-frame"]!.dispatch("load");
+      expect(elements["status-pill"]!.textContent).toBe("Connected");
+      expect(elements["status-pill"]!.className).toBe(
+        "shell-pill shell-pill-ok",
+      );
+
+      // 3. Second Reload: MCP App ui/initialize also clears Loading -> Connected
+      elements["reload-btn"]!.dispatch("click");
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      await waitFor(
+        () =>
+          elements["app-frame"]!.src.startsWith("/sandbox/") &&
+          elements["app-frame"]!.src !== reloadedSrc1,
+      );
+      const reloadedSrc2 = elements["app-frame"]!.src;
+      for (const fn of windowListeners.get("message") ?? []) {
+        fn({
+          source: elements["app-frame"]!.contentWindow,
+          data: { jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} },
+        });
+      }
+      expect(elements["status-pill"]!.textContent).toBe("Connected");
+      expect(postedToFrame).toHaveLength(1);
+
+      // 4. Switching resourceSelect clears Loading -> Connected on iframe load
+      elements["resource-select"]!.value = "ui://demo/settings.html";
+      elements["resource-select"]!.dispatch("change");
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      await waitFor(
+        () =>
+          elements["app-frame"]!.src.startsWith("/sandbox/") &&
+          elements["app-frame"]!.src !== reloadedSrc2,
+      );
+      const switchedSrc = elements["app-frame"]!.src;
+      elements["app-frame"]!.dispatch("load");
+      expect(elements["status-pill"]!.textContent).toBe("Connected");
+
+      // 5. Overlapping Reload clicks: stale first bootstrap response is ignored
+      let releaseFirstBootstrap: (() => void) | null = null;
+      const firstBootstrapGate = new Promise<void>((resolve) => {
+        releaseFirstBootstrap = resolve;
+      });
+      bootstrapInterceptor = async (run) => {
+        const res = await run();
+        await firstBootstrapGate;
+        return res;
+      };
+      elements["reload-btn"]!.dispatch("click");
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      elements["reload-btn"]!.dispatch("click");
+      await waitFor(
+        () =>
+          elements["app-frame"]!.src.startsWith("/sandbox/") &&
+          elements["app-frame"]!.src !== switchedSrc,
+      );
+      const newerSrc = elements["app-frame"]!.src;
+      releaseFirstBootstrap!();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(elements["app-frame"]!.src).toBe(newerSrc);
+      expect(elements["status-pill"]!.textContent).toBe("Loading");
+      elements["app-frame"]!.dispatch("load");
+      expect(elements["status-pill"]!.textContent).toBe("Connected");
+
+      // 6. Attach stream disconnect shows Reconnecting, then recovers to Connected
+      activeAttachCancel!();
+      await waitFor(
+        () => elements["status-pill"]!.textContent === "Reconnecting",
+      );
+      await waitFor(
+        () =>
+          attachFetchCount >= 2 &&
+          elements["status-pill"]!.textContent === "Connected",
+      );
+    } finally {
+      for (const t of pendingTimers) {
+        clearTimeout(t);
+      }
+      for (const fn of windowListeners.get("pagehide") ?? []) {
+        fn({});
+      }
+    }
   });
 });

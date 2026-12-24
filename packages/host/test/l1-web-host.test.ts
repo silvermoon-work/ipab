@@ -7,7 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { L1ActivityEventLog } from "../src/l1-activity-event-log.js";
 import { createL1HostApi } from "../src/l1-host-api.js";
 import { L1Store } from "../src/l1-store.js";
-import { WEB_HOST_SHELL_JS } from "../src/l1-web-host-assets.js";
+import {
+  WEB_HOST_SHELL_CSS,
+  WEB_HOST_SHELL_HTML,
+  WEB_HOST_SHELL_JS,
+} from "../src/l1-web-host-assets.js";
 import { L1WebHost, WebHostError } from "../src/l1-web-host.js";
 
 function b64(obj: unknown): string {
@@ -879,12 +883,14 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       selected?: boolean;
       children: MockElement[];
       src: string;
+      attrs: Record<string, string>;
       contentWindow: {
         postMessage: (msg: unknown, targetOrigin: string) => void;
       };
       addEventListener: (type: string, fn: Listener) => void;
       dispatch: (type: string, event?: unknown) => void;
       appendChild: (child: MockElement) => MockElement;
+      setAttribute: (name: string, value: string) => void;
       getAttribute: (name: string) => string | null;
       removeAttribute: (name: string) => void;
     }
@@ -900,6 +906,7 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
         value: "",
         innerHTML: "",
         children: [],
+        attrs: {},
         get src() {
           return srcAttr ?? "";
         },
@@ -928,12 +935,18 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
           }
           return child;
         },
+        setAttribute(name: string, value: string) {
+          el.attrs[name] = value;
+        },
         getAttribute(name: string) {
-          return name === "src" ? srcAttr : null;
+          if (name === "src") return srcAttr;
+          return el.attrs[name] ?? null;
         },
         removeAttribute(name: string) {
           if (name === "src") {
             srcAttr = null;
+          } else {
+            delete el.attrs[name];
           }
         },
       };
@@ -941,7 +954,13 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     };
 
     const elements: Record<string, MockElement> = {
+      "status-banner": makeEl(),
       "status-pill": makeEl(),
+      "banner-message": makeEl(),
+      "banner-reload-btn": makeEl(),
+      "resource-switcher": makeEl(),
+      "switcher-toggle": makeEl(),
+      "switcher-drawer": makeEl(),
       "resource-select": makeEl(),
       "reload-btn": makeEl(),
       "retry-btn": makeEl(),
@@ -950,11 +969,16 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       "status-heading": makeEl(),
       "status-message": makeEl(),
     };
+    elements["banner-message"]!.hidden = true;
+    elements["banner-reload-btn"]!.hidden = true;
+    elements["resource-switcher"]!.hidden = true;
+    elements["switcher-drawer"]!.hidden = true;
     elements["status-panel"]!.hidden = true;
     elements["resource-select"]!.hidden = true;
     elements["retry-btn"]!.hidden = true;
 
     const windowListeners = new Map<string, Listener[]>();
+    const documentListeners = new Map<string, Listener[]>();
     const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
     let attachFetchCount = 0;
@@ -1059,6 +1083,11 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
         createElement() {
           return makeEl();
         },
+        addEventListener(type: string, fn: Listener) {
+          const list = documentListeners.get(type) ?? [];
+          list.push(fn);
+          documentListeners.set(type, list);
+        },
       },
       history: {
         replaceState(_s: unknown, _t: string, url: string) {
@@ -1091,16 +1120,36 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       await waitFor(() => elements["app-frame"]!.src.startsWith("/sandbox/"));
       const initialSrc = elements["app-frame"]!.src;
       expect(elements["status-pill"]!.textContent).toBe("Loading");
+      expect(elements["status-banner"]!.hidden).toBe(false);
+      expect(elements["resource-switcher"]!.hidden).toBe(false);
+      expect(elements["switcher-drawer"]!.hidden).toBe(true);
+      expect(elements["switcher-toggle"]!.textContent).toBe("Views (2)");
       elements["app-frame"]!.dispatch("load");
       await waitFor(() => elements["status-pill"]!.textContent === "Connected");
       expect(elements["status-pill"]!.className).toBe(
         "shell-pill shell-pill-ok",
       );
+      expect(elements["status-banner"]!.hidden).toBe(true);
       expect(attachFetchCount).toBe(1);
+
+      // Collapsible switcher expands on toggle click and collapses on Escape
+      elements["switcher-toggle"]!.dispatch("click");
+      expect(elements["switcher-drawer"]!.hidden).toBe(false);
+      expect(elements["switcher-toggle"]!.getAttribute("aria-expanded")).toBe(
+        "true",
+      );
+      for (const fn of documentListeners.get("keydown") ?? []) {
+        fn({ key: "Escape" });
+      }
+      expect(elements["switcher-drawer"]!.hidden).toBe(true);
+      expect(elements["switcher-toggle"]!.getAttribute("aria-expanded")).toBe(
+        "false",
+      );
 
       // 2. Click Reload while attached: pill goes Loading -> Connected after iframe load (no second /attach)
       elements["reload-btn"]!.dispatch("click");
       expect(elements["status-pill"]!.textContent).toBe("Loading");
+      expect(elements["status-banner"]!.hidden).toBe(false);
       await waitFor(
         () =>
           elements["app-frame"]!.src.startsWith("/sandbox/") &&
@@ -1114,6 +1163,7 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       expect(elements["status-pill"]!.className).toBe(
         "shell-pill shell-pill-ok",
       );
+      expect(elements["status-banner"]!.hidden).toBe(true);
 
       // 3. Second Reload: MCP App ui/initialize also clears Loading -> Connected
       elements["reload-btn"]!.dispatch("click");
@@ -1131,11 +1181,15 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
         });
       }
       expect(elements["status-pill"]!.textContent).toBe("Connected");
+      expect(elements["status-banner"]!.hidden).toBe(true);
       expect(postedToFrame).toHaveLength(1);
 
-      // 4. Switching resourceSelect clears Loading -> Connected on iframe load
+      // 4. Switching resourceSelect collapses drawer and clears Loading -> Connected on iframe load
+      elements["switcher-toggle"]!.dispatch("click");
+      expect(elements["switcher-drawer"]!.hidden).toBe(false);
       elements["resource-select"]!.value = "ui://demo/settings.html";
       elements["resource-select"]!.dispatch("change");
+      expect(elements["switcher-drawer"]!.hidden).toBe(true);
       expect(elements["status-pill"]!.textContent).toBe("Loading");
       await waitFor(
         () =>
@@ -1145,6 +1199,7 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       const switchedSrc = elements["app-frame"]!.src;
       elements["app-frame"]!.dispatch("load");
       expect(elements["status-pill"]!.textContent).toBe("Connected");
+      expect(elements["status-banner"]!.hidden).toBe(true);
 
       // 5. Overlapping Reload clicks: stale first bootstrap response is ignored
       let releaseFirstBootstrap: (() => void) | null = null;
@@ -1171,23 +1226,207 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       expect(elements["status-pill"]!.textContent).toBe("Loading");
       elements["app-frame"]!.dispatch("load");
       expect(elements["status-pill"]!.textContent).toBe("Connected");
+      expect(elements["status-banner"]!.hidden).toBe(true);
 
-      // 6. Attach stream disconnect shows Reconnecting, then recovers to Connected
+      // 6. Attach stream disconnect shows Host Reconnecting banner with Reload, then hides on recovery
       activeAttachCancel!();
       await waitFor(
         () => elements["status-pill"]!.textContent === "Reconnecting",
       );
+      expect(elements["status-banner"]!.hidden).toBe(false);
+      expect(elements["banner-reload-btn"]!.hidden).toBe(false);
       await waitFor(
         () =>
           attachFetchCount >= 2 &&
           elements["status-pill"]!.textContent === "Connected",
       );
+      expect(elements["status-banner"]!.hidden).toBe(true);
+      expect(elements["banner-reload-btn"]!.hidden).toBe(true);
     } finally {
       for (const t of pendingTimers) {
         clearTimeout(t);
       }
       for (const fn of windowListeners.get("pagehide") ?? []) {
         fn({});
+      }
+    }
+  });
+
+  it("renders chromeless full-bleed shell for single-resource apps and shows Host banner/panel on termination", async () => {
+    // Verify Option C markup & CSS invariants
+    expect(WEB_HOST_SHELL_HTML).not.toContain('class="shell-bar"');
+    expect(WEB_HOST_SHELL_HTML).toContain('id="status-banner"');
+    expect(WEB_HOST_SHELL_HTML).toContain('id="resource-switcher"');
+    expect(WEB_HOST_SHELL_HTML).toContain('sandbox="allow-scripts"');
+    expect(WEB_HOST_SHELL_CSS).toContain(
+      "[hidden] { display: none !important; }",
+    );
+
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const webUrl = webHost.issueUrl("act-1", "run-1");
+    const parsedUrl = new URL(webUrl);
+
+    type Listener = (event: unknown) => void;
+    interface MockEl {
+      textContent: string;
+      className: string;
+      hidden: boolean;
+      value: string;
+      innerHTML: string;
+      src: string;
+      attrs: Record<string, string>;
+      contentWindow: { postMessage: () => void };
+      addEventListener: (type: string, fn: Listener) => void;
+      dispatch: (type: string, event?: unknown) => void;
+      appendChild: (child: MockEl) => MockEl;
+      setAttribute: (name: string, value: string) => void;
+      getAttribute: (name: string) => string | null;
+      removeAttribute: (name: string) => void;
+    }
+
+    const makeEl = (): MockEl => {
+      const listeners = new Map<string, Listener[]>();
+      let srcAttr: string | null = null;
+      const el: MockEl = {
+        textContent: "",
+        className: "",
+        hidden: false,
+        value: "",
+        innerHTML: "",
+        attrs: {},
+        get src() {
+          return srcAttr ?? "";
+        },
+        set src(v: string) {
+          srcAttr = v;
+        },
+        contentWindow: { postMessage: () => undefined },
+        addEventListener(type: string, fn: Listener) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        dispatch(type: string, event?: unknown) {
+          for (const fn of listeners.get(type) ?? []) {
+            fn(event ?? {});
+          }
+        },
+        appendChild(child: MockEl) {
+          return child;
+        },
+        setAttribute(name: string, value: string) {
+          el.attrs[name] = value;
+        },
+        getAttribute(name: string) {
+          return name === "src" ? srcAttr : (el.attrs[name] ?? null);
+        },
+        removeAttribute(name: string) {
+          if (name === "src") srcAttr = null;
+        },
+      };
+      return el;
+    };
+
+    const elements: Record<string, MockEl> = {
+      "status-banner": makeEl(),
+      "status-pill": makeEl(),
+      "banner-message": makeEl(),
+      "banner-reload-btn": makeEl(),
+      "resource-switcher": makeEl(),
+      "switcher-toggle": makeEl(),
+      "switcher-drawer": makeEl(),
+      "resource-select": makeEl(),
+      "reload-btn": makeEl(),
+      "retry-btn": makeEl(),
+      "app-frame": makeEl(),
+      "status-panel": makeEl(),
+      "status-heading": makeEl(),
+      "status-message": makeEl(),
+    };
+    elements["banner-message"]!.hidden = true;
+    elements["banner-reload-btn"]!.hidden = true;
+    elements["resource-switcher"]!.hidden = true;
+    elements["switcher-drawer"]!.hidden = true;
+    elements["status-panel"]!.hidden = true;
+    elements["resource-select"]!.hidden = true;
+    elements["retry-btn"]!.hidden = true;
+
+    const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+    const waitFor = async (predicate: () => boolean, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error(
+            `Timed out (pill=${elements["status-pill"]!.textContent})`,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const context = {
+      window: {
+        location: { pathname: parsedUrl.pathname, hash: parsedUrl.hash },
+        matchMedia: () => ({ matches: false }),
+        addEventListener: () => undefined,
+      },
+      document: {
+        getElementById: (id: string) => elements[id] ?? null,
+        createElement: () => makeEl(),
+        addEventListener: () => undefined,
+      },
+      fetch: (input: string | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === "string" ? input : input.toString();
+        const targetUrl = rawUrl.startsWith("/")
+          ? `${parsedUrl.origin}${rawUrl}`
+          : rawUrl;
+        const headers = new Headers(init?.headers);
+        headers.set("Origin", parsedUrl.origin);
+        return fetch(targetUrl, { ...init, headers });
+      },
+      AbortController,
+      TextDecoder,
+      encodeURIComponent,
+      setTimeout: (fn: () => void, ms?: number) => {
+        const t = setTimeout(() => {
+          pendingTimers.delete(t);
+          fn();
+        }, ms);
+        pendingTimers.add(t);
+        return t;
+      },
+      clearTimeout: (t: ReturnType<typeof setTimeout>) => {
+        pendingTimers.delete(t);
+        clearTimeout(t);
+      },
+    };
+
+    try {
+      vm.runInNewContext(WEB_HOST_SHELL_JS, context);
+
+      // Single-resource app: frame loads -> Connected -> both status-banner and resource-switcher hidden
+      await waitFor(() => elements["app-frame"]!.src.startsWith("/sandbox/"));
+      elements["app-frame"]!.dispatch("load");
+      await waitFor(() => elements["status-pill"]!.textContent === "Connected");
+      expect(elements["status-banner"]!.hidden).toBe(true);
+      expect(elements["resource-switcher"]!.hidden).toBe(true);
+      expect(elements["app-frame"]!.hidden).toBe(false);
+
+      // Activity termination -> Host banner + status panel shown, iframe hidden & cleared
+      webHost.onActivityTerminated("act-1", "exited");
+      await waitFor(
+        () => elements["status-pill"]!.textContent === "Terminated",
+      );
+      expect(elements["status-banner"]!.hidden).toBe(false);
+      expect(elements["status-panel"]!.hidden).toBe(false);
+      expect(elements["status-heading"]!.textContent).toBe("Activity Ended");
+      expect(elements["status-message"]!.textContent).toContain("exited");
+      expect(elements["app-frame"]!.hidden).toBe(true);
+      expect(elements["app-frame"]!.getAttribute("src")).toBeNull();
+    } finally {
+      for (const t of pendingTimers) {
+        clearTimeout(t);
       }
     }
   });

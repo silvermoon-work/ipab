@@ -141,7 +141,7 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
     组成；纯类型编码为 canonical DAG-CBOR（上限 1 MiB，CIDv1/SHA-256），
     Ajv2020 校验 meta-schema、TypeBox Check 解释执行数据校验；CAR 构建参数
     对齐 `ipab-kernel` ABI §4.1。详见
-    [packages/bundle/README.md](../packages/bundle/README.md)。
+    [`@ipab/bundle` README](https://github.com/silvermoon-work/ipab-kernel/blob/main/packages/bundle/README.md)。
   - `fs set` 执行统一直接路径绑定（支持 `--expect` / `--expected-head` CAS
     与 `--replace`），内核不实现或特判 Artifact 版本链包装。
   - IPAB 不是安全沙箱；子进程 App 拥有当前用户权限，仅运行受信任应用。
@@ -169,7 +169,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   [schedule.json](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)，
   最高稳定 LTS Lithium，v26 支持至 2029-04-30）。升级 `.node-version` 前必须
   重新获取 1 小时内的新鲜官方证据。
-- **消费者最低 Node**：根 `package.json` 与全部 6 个代码包的 `engines.node`
+- **消费者最低 Node**：根 `package.json` 与全部 4 个代码包（`@ipab/host`、
+  `@ipab/host-client`、`@ipab/gateway`、`@ipab/cli`）的 `engines.node`
   统一为 `>=22.20.0`；不得未经授权自动提高消费者最低版本。
 - **pnpm 与依赖管理**：使用根 `packageManager`（`pnpm@12.29.0`）；共享第三方
   依赖放入 `pnpm-workspace.yaml` 的 `catalog`，内部跨包依赖使用 `workspace:*`；

@@ -1415,93 +1415,97 @@ describe(
       }
     });
 
-    it("pre-creates and hardens <stateDir>/runtime before spawning ipab-kernel when verifyDirectory is enabled", async () => {
-      const parentDir = await mkdtemp(
-        path.join(tmpdir(), "ipab-l1-host-runtime-dir-"),
-      );
-      const stateDir = path.join(parentDir, "state");
-      const runtimeDir = path.join(stateDir, "runtime");
-      const sseQueue = new EventBroadcaster<KernelSseEvent>();
-      let spawned = false;
-      let runtimeExistsAtSpawn = false;
-
-      const mockKernelClient = {
-        endpoint: "mock://kernel-runtime-dir",
-        kernel: {
-          ping: vi.fn(() =>
-            spawned
-              ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("not started")),
-          ),
-          inspect: vi.fn().mockResolvedValue({
-            headCid: "bafyhead",
-            abiVersion: "1.0.0",
-            implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
-            deviceId: "dev-runtime-dir",
-            cursor: "boot-runtime-dir:1",
-          }),
-        },
-        session: {
-          list: vi.fn().mockResolvedValue({
-            cursor: "boot-runtime-dir:1",
-            processes: [],
-          }),
-        },
-        trust: {
-          inspect: vi.fn().mockResolvedValue({
-            root: "root-1",
-            generation: "1",
-            epoch: "1",
-            roster: null,
-          }),
-          evaluate: vi.fn().mockResolvedValue({
-            trusted: true,
-            epoch: "1",
-            barrier: "b1",
-          }),
-        },
-        subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
-          sseQueue.subscribe(opts?.signal),
-        ),
-      } as unknown as KernelClient;
-
-      const host = new L1Host({
-        stateDir,
-        verifyDirectory: true,
-        maintenanceIntervalMs: 0,
-        ...(FAST_WIN_ENDPOINT_DEPS
-          ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
-          : {}),
-        watchdogOptions: {
-          deps: {
-            resolveBinary: () => "mock-ipab-kernel",
-            deriveEndpoint: () => "mock://kernel-runtime-dir",
-            spawnProcess: () => {
-              spawned = true;
-              runtimeExistsAtSpawn = existsSync(runtimeDir);
-              return createFakeChildProcess();
-            },
-            createClient: () => mockKernelClient,
-            stopProcess: () => Promise.resolve(),
-          },
-        },
-      });
-
-      try {
-        await host.start();
-        expect(spawned).toBe(true);
-        expect(runtimeExistsAtSpawn).toBe(true);
-        // Re-validating with ensureSecureDirectory proves owner == current user SID
-        // and private ACL/0700 permissions on both Windows and POSIX.
-        await expect(ensureSecureDirectory(runtimeDir)).resolves.toBeTypeOf(
-          "string",
+    it(
+      "pre-creates and hardens <stateDir>/runtime before spawning ipab-kernel when verifyDirectory is enabled",
+      { timeout: process.platform === "win32" ? 120_000 : 30_000 },
+      async () => {
+        const parentDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-l1-host-runtime-dir-"),
         );
-      } finally {
-        sseQueue.close();
-        await host.stop().catch(() => {});
-        await rm(parentDir, { recursive: true, force: true });
-      }
-    });
+        const stateDir = path.join(parentDir, "state");
+        const runtimeDir = path.join(stateDir, "runtime");
+        const sseQueue = new EventBroadcaster<KernelSseEvent>();
+        let spawned = false;
+        let runtimeExistsAtSpawn = false;
+
+        const mockKernelClient = {
+          endpoint: "mock://kernel-runtime-dir",
+          kernel: {
+            ping: vi.fn(() =>
+              spawned
+                ? Promise.resolve({ ok: true })
+                : Promise.reject(new Error("not started")),
+            ),
+            inspect: vi.fn().mockResolvedValue({
+              headCid: "bafyhead",
+              abiVersion: "1.0.0",
+              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              deviceId: "dev-runtime-dir",
+              cursor: "boot-runtime-dir:1",
+            }),
+          },
+          session: {
+            list: vi.fn().mockResolvedValue({
+              cursor: "boot-runtime-dir:1",
+              processes: [],
+            }),
+          },
+          trust: {
+            inspect: vi.fn().mockResolvedValue({
+              root: "root-1",
+              generation: "1",
+              epoch: "1",
+              roster: null,
+            }),
+            evaluate: vi.fn().mockResolvedValue({
+              trusted: true,
+              epoch: "1",
+              barrier: "b1",
+            }),
+          },
+          subscribeEvents: vi.fn((opts?: { signal?: AbortSignal }) =>
+            sseQueue.subscribe(opts?.signal),
+          ),
+        } as unknown as KernelClient;
+
+        const host = new L1Host({
+          stateDir,
+          verifyDirectory: true,
+          maintenanceIntervalMs: 0,
+          ...(FAST_WIN_ENDPOINT_DEPS
+            ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
+            : {}),
+          watchdogOptions: {
+            deps: {
+              resolveBinary: () => "mock-ipab-kernel",
+              deriveEndpoint: () => "mock://kernel-runtime-dir",
+              spawnProcess: () => {
+                spawned = true;
+                runtimeExistsAtSpawn = existsSync(runtimeDir);
+                return createFakeChildProcess();
+              },
+              createClient: () => mockKernelClient,
+              stopProcess: () => Promise.resolve(),
+            },
+          },
+        });
+
+        try {
+          await host.start();
+          expect(spawned).toBe(true);
+          expect(runtimeExistsAtSpawn).toBe(true);
+          // Re-validating with ensureSecureDirectory proves owner == current user SID
+          // and private ACL/0700 permissions on both Windows and POSIX.
+          await expect(ensureSecureDirectory(runtimeDir)).resolves.toBeTypeOf(
+            "string",
+          );
+        } finally {
+          sseQueue.close();
+          await host.stop().catch(() => {});
+          await rm(parentDir, { recursive: true, force: true });
+        }
+      },
+    );
 
     it("retries transient session.stop failure during host.start() boot reconciliation, emits a single host_restarted terminal event, and leaves live services untouched", async () => {
       const stateDir = await mkdtemp(

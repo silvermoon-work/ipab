@@ -682,6 +682,65 @@ describe("@ipab/host Gateway integration (GW-25..GW-28)", () => {
     await lifecycle.stop();
   });
 
+  it("WI102: GatewayLifecycle sanitizes and preserves remote member connection and lastSuccessAt projection", async () => {
+    const dir = await makeTempDir();
+    await writeFile(
+      join(dir, "config.json"),
+      JSON.stringify({
+        "gateway.enabled": true,
+        "gateway.host": "127.0.0.1",
+        "gateway.port": 8443,
+        "gateway.identityRef": "ref:host-a",
+      }),
+      "utf8",
+    );
+
+    const lifecycle = new GatewayLifecycle({
+      controller: {
+        start: () => Promise.resolve(),
+        status: () => ({
+          enabled: true,
+          state: "listening",
+          reason: null,
+          listening: true,
+          endpoint: "https://127.0.0.1:8443",
+          lastSuccessAt: "2026-04-20T00:00:00.000Z",
+          members: [
+            {
+              deviceId: "dev-peer-1",
+              authorized: true,
+              connected: true,
+              activeConnections: 1,
+              activeStreams: 0,
+              lastSuccessAt: "2026-04-20T00:00:00.000Z",
+            },
+            // Malformed entry should be stripped by sanitizeControllerStatus
+            { deviceId: "" } as unknown as NonNullable<
+              ReturnType<GatewayLifecycle["getStatus"]>["members"]
+            >[number],
+          ],
+        }),
+        stop: () => Promise.resolve(),
+      },
+    });
+
+    await lifecycle.startAsync(dir);
+    const st = lifecycle.getStatus();
+    expect(st.listening).toBe(true);
+    expect(st.lastSuccessAt).toBe("2026-04-20T00:00:00.000Z");
+    expect(st.members).toEqual([
+      {
+        deviceId: "dev-peer-1",
+        authorized: true,
+        connected: true,
+        activeConnections: 1,
+        activeStreams: 0,
+        lastSuccessAt: "2026-04-20T00:00:00.000Z",
+      },
+    ]);
+    await lifecycle.stop();
+  });
+
   it("GW-28b: diagnoseGatewayConfig and GatewayLifecycle cover missing port/identity, timeout, and failure degradation", async () => {
     const dir = await makeTempDir();
 

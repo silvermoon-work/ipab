@@ -845,6 +845,59 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     }
   });
 
+  it("WI102: getStatus exposes read-only remote member connection state and lastSuccessAt without initiating connections", async () => {
+    const { dir, server } = await setupMtlsPair();
+
+    // Before any remote client connects, authorized remote member is visible as idle with null lastSuccessAt
+    const before = server.getStatus();
+    expect(before.lastSuccessAt).toBeNull();
+    expect(before.members).toEqual([
+      {
+        deviceId: "dev-client",
+        authorized: true,
+        connected: false,
+        activeConnections: 0,
+        activeStreams: 0,
+        lastSuccessAt: null,
+      },
+    ]);
+
+    const conn = await connectRemoteHost({
+      descriptor: {
+        name: "srv",
+        origin: server.origin,
+        deviceId: "dev-server",
+        identityRef: "cli",
+      },
+      credentialsDir: dir,
+    });
+
+    try {
+      await conn.client.hostStatus();
+      const during = server.getStatus();
+      expect(typeof during.lastSuccessAt).toBe("string");
+      expect(during.members).toHaveLength(1);
+      expect(during.members?.[0]).toMatchObject({
+        deviceId: "dev-client",
+        authorized: true,
+        connected: true,
+      });
+      expect(during.members?.[0]?.activeConnections).toBeGreaterThanOrEqual(1);
+      expect(typeof during.members?.[0]?.lastSuccessAt).toBe("string");
+    } finally {
+      conn.close();
+    }
+
+    // After disconnect, lastSuccessAt is preserved while connected drops to false
+    await new Promise((r) => setTimeout(r, 50));
+    const after = server.getStatus();
+    expect(typeof after.lastSuccessAt).toBe("string");
+    expect(after.members?.[0]?.deviceId).toBe("dev-client");
+    expect(after.members?.[0]?.connected).toBe(false);
+    expect(after.members?.[0]?.activeConnections).toBe(0);
+    expect(typeof after.members?.[0]?.lastSuccessAt).toBe("string");
+  });
+
   it("GW-32: full HostApi route & client roundtrip over mTLS", async () => {
     const { dir, server } = await setupMtlsPair();
     const conn = await connectRemoteHost({

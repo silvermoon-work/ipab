@@ -551,10 +551,21 @@ export interface L1WatchdogStatus {
 export type GatewayState =
   "disabled" | "starting" | "listening" | "unavailable" | "stopping";
 
+export interface GatewayMemberStatus {
+  readonly deviceId: string;
+  readonly authorized: boolean;
+  readonly connected: boolean;
+  readonly activeConnections: number;
+  readonly activeStreams: number;
+  readonly lastSuccessAt: string | null;
+}
+
 export interface GatewayStatus {
   readonly enabled: boolean | null;
   readonly state: GatewayState;
   readonly reason: string | null;
   readonly listening: boolean;
   readonly endpoint?: string | null;
+  readonly lastSuccessAt?: string | null;
+  readonly members?: readonly GatewayMemberStatus[];
 }

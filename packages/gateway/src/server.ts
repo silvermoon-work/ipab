@@ -131,6 +131,8 @@ export async function startGatewayServer(
         reason: currentReason,
         listening: currentState === "listening",
         endpoint: origin,
+        lastSuccessAt: connections.getLastSuccessAt(),
+        members: connections.getMemberStatuses(),
       };
     },
     getSnapshot() {

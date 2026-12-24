@@ -534,6 +534,9 @@ async function handleGatewayRequest(
 
     const ctx = makeRemoteContext(principal, tracked.controller.signal);
     await handler(req, res, rawSearch, options.hostApi, ctx, tracked);
+    if (!tracked.controller.signal.aborted && res.statusCode < 400) {
+      options.connections.recordMemberSuccess(principal.deviceId);
+    }
   } finally {
     res.off("close", onResClose);
     release();

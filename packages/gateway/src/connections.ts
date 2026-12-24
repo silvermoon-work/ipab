@@ -3,6 +3,7 @@ import type https from "node:https";
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import type {
+  GatewayMemberStatus,
   GatewayMembershipSnapshot,
   MembershipSource,
   RemotePrincipal,
@@ -112,6 +113,8 @@ export class GatewayConnectionManager {
   private readonly activeRequests = new Set<TrackedRequest>();
   private readonly memberStreamCount = new Map<string, number>();
   private readonly memberSseCount = new Map<string, number>();
+  private readonly memberLastSuccessAt = new Map<string, string>();
+  private lastSuccessAt: string | null = null;
 
   constructor(options: GatewayConnectionManagerOptions) {
     this.identity = options.identity;
@@ -180,6 +183,7 @@ export class GatewayConnectionManager {
         this.memberSockets.set(member.deviceId, set);
       }
       set.add(tlsSocket);
+      this.recordMemberSuccess(member.deviceId);
       tlsSocket.once("close", () => {
         this.tlsSocketMember.delete(tlsSocket);
         const s = this.memberSockets.get(member.deviceId);
@@ -212,6 +216,59 @@ export class GatewayConnectionManager {
 
   getUnavailableReason(): string | null {
     return this.unavailableReason;
+  }
+
+  recordMemberSuccess(deviceId: string): void {
+    const at = new Date(this.nowFn()).toISOString();
+    this.lastSuccessAt = at;
+    this.memberLastSuccessAt.set(deviceId, at);
+    if (this.memberLastSuccessAt.size > 256) {
+      for (const key of this.memberLastSuccessAt.keys()) {
+        if (
+          !this.authorizedByDeviceId.has(key) &&
+          !this.memberSockets.has(key)
+        ) {
+          this.memberLastSuccessAt.delete(key);
+          if (this.memberLastSuccessAt.size <= 256) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  getLastSuccessAt(): string | null {
+    return this.lastSuccessAt;
+  }
+
+  getMemberStatuses(): readonly GatewayMemberStatus[] {
+    const ids = new Set<string>();
+    for (const id of this.authorizedByDeviceId.keys()) {
+      ids.add(id);
+    }
+    for (const id of this.memberSockets.keys()) {
+      ids.add(id);
+    }
+    for (const id of this.memberLastSuccessAt.keys()) {
+      ids.add(id);
+    }
+    if (this.selfDeviceId !== undefined) {
+      ids.delete(this.selfDeviceId);
+    }
+    return [...ids].sort().map((deviceId): GatewayMemberStatus => {
+      const activeConnections = this.memberSockets.get(deviceId)?.size ?? 0;
+      const activeStreams =
+        (this.memberStreamCount.get(deviceId) ?? 0) +
+        (this.memberSseCount.get(deviceId) ?? 0);
+      return {
+        deviceId,
+        authorized: this.authorizedByDeviceId.has(deviceId),
+        connected: activeConnections > 0,
+        activeConnections,
+        activeStreams,
+        lastSuccessAt: this.memberLastSuccessAt.get(deviceId) ?? null,
+      };
+    });
   }
 
   /**

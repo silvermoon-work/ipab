@@ -4,6 +4,7 @@ import {
   defaults,
   diagnoseUserConfig,
   type GatewayController as EmbeddedController,
+  type GatewayMemberStatus,
   type GatewayState,
   type GatewayStatus,
   type HostApi,
@@ -134,6 +135,38 @@ const ALLOWED_STATES: ReadonlySet<GatewayState> = new Set([
   "stopping",
 ]);
 
+function sanitizeMemberStatus(raw: unknown): GatewayMemberStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const entry = raw as Record<string, unknown>;
+  if (
+    typeof entry.deviceId !== "string" ||
+    entry.deviceId.trim().length === 0
+  ) {
+    return null;
+  }
+  return {
+    deviceId: entry.deviceId,
+    authorized: entry.authorized === true,
+    connected: entry.connected === true,
+    activeConnections:
+      typeof entry.activeConnections === "number" &&
+      Number.isSafeInteger(entry.activeConnections) &&
+      entry.activeConnections >= 0
+        ? entry.activeConnections
+        : 0,
+    activeStreams:
+      typeof entry.activeStreams === "number" &&
+      Number.isSafeInteger(entry.activeStreams) &&
+      entry.activeStreams >= 0
+        ? entry.activeStreams
+        : 0,
+    lastSuccessAt:
+      typeof entry.lastSuccessAt === "string" ? entry.lastSuccessAt : null,
+  };
+}
+
 function sanitizeControllerStatus(raw?: GatewayStatus): GatewayStatus {
   if (!raw) {
     return {
@@ -147,6 +180,15 @@ function sanitizeControllerStatus(raw?: GatewayStatus): GatewayStatus {
     ? raw.state
     : "unavailable";
   const listening = state === "listening" && raw.listening === true;
+  const members = Array.isArray(raw.members)
+    ? raw.members
+        .map((entry) => sanitizeMemberStatus(entry))
+        .filter((entry): entry is GatewayMemberStatus => entry !== null)
+    : undefined;
+  const lastSuccessAt =
+    typeof raw.lastSuccessAt === "string" || raw.lastSuccessAt === null
+      ? raw.lastSuccessAt
+      : undefined;
   return {
     enabled: raw.enabled,
     state,
@@ -155,6 +197,8 @@ function sanitizeControllerStatus(raw?: GatewayStatus): GatewayStatus {
     ...(listening && typeof raw.endpoint === "string"
       ? { endpoint: raw.endpoint }
       : {}),
+    ...(lastSuccessAt !== undefined ? { lastSuccessAt } : {}),
+    ...(members !== undefined ? { members } : {}),
   };
 }
 

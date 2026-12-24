@@ -252,33 +252,76 @@ async function inspectSingleSystemApp(
   }
 
   if (!manifest) {
-    // Not a System App unless a local receipt claims it is.
-    if (!receipt) {
+    // Not a System App unless a local receipt claims it is or it uses an official System App name.
+    const isOfficial = OFFICIAL_SYSTEM_APP_SET.has(name);
+    if (!receipt && !isOfficial) {
       return null;
     }
-    issues.push(
-      `Registered bundle at /ipab/apps/${name} is missing resources/system-app.json.`,
-    );
-    if (receipt.from.cid !== null) {
-      suggestedCommands.push(
-        `ipab app rollback ${name} --receipt ${receipt.receiptId}`,
+
+    let trustDecision: string | null;
+    try {
+      const verdict = await client.trustEvaluate(
+        { appCid: hostCid },
+        { signal },
       );
-    } else {
-      suggestedCommands.push(`ipab app install ${name}`);
+      trustDecision = verdict.trusted ? "trusted" : "untrusted";
+      if (!verdict.trusted) {
+        issues.push("Trust verdict is untrusted.");
+        suggestedCommands.push(`ipab trust approve ${hostCid}`);
+      }
+    } catch {
+      trustDecision = null;
     }
+
+    if (receipt) {
+      issues.push(
+        `Registered bundle at /ipab/apps/${name} is missing resources/system-app.json; compatibility with current Host is unknown.`,
+      );
+      if (receipt.from.cid !== null) {
+        suggestedCommands.push(
+          `ipab app rollback ${name} --receipt ${receipt.receiptId}`,
+        );
+      } else {
+        suggestedCommands.push(`ipab app install ${name}`);
+      }
+      suggestedCommands.push(`ipab app inspect ${name}`);
+      return {
+        name,
+        status: "warning",
+        cid: hostCid,
+        version: null,
+        receiptVersion: receipt.to.version,
+        receiptCid: receipt.to.cid,
+        retainedCarPresent: checkRetainedCarPresent(stateDir, receipt),
+        compatibility: null,
+        bindings: [],
+        trustDecision,
+        issues,
+        suggestedCommands: [...new Set(suggestedCommands)],
+      };
+    }
+
+    // WI #121: Registered official System App without resources/system-app.json or local receipt.
+    issues.push(
+      `Official System App "${name}" is registered at /ipab/apps/${name} without resources/system-app.json or a local lifecycle receipt; compatibility with current Host is unknown.`,
+    );
+    suggestedCommands.push(
+      `ipab app inspect ${name}`,
+      `ipab app upgrade ${name} --check`,
+    );
     return {
       name,
       status: "warning",
       cid: hostCid,
       version: null,
-      receiptVersion: receipt.to.version,
-      receiptCid: receipt.to.cid,
-      retainedCarPresent: checkRetainedCarPresent(stateDir, receipt),
+      receiptVersion: null,
+      receiptCid: null,
+      retainedCarPresent: null,
       compatibility: null,
       bindings: [],
-      trustDecision: null,
+      trustDecision,
       issues,
-      suggestedCommands,
+      suggestedCommands: [...new Set(suggestedCommands)],
     };
   }
 

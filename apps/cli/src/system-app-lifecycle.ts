@@ -2116,20 +2116,10 @@ async function runInstallOrUpgrade(
   const now = deps.now ?? (() => new Date());
 
   for (const plan of preflightPlans) {
-    const currentBindingsMap = await readCurrentBindingsMap(
-      client,
-      options.signal,
-    );
-    const bindingsPlan = planBindingChanges({
-      operation,
-      targetBindings: plan.entry.bindings,
-      currentBindingsMap,
-      previousAppCid: plan.existingCid,
-      targetAppCid: plan.entry.cid,
-      noBindings: Boolean(options.noBindings),
-      forceBindings: Boolean(options.forceBindings),
-    });
+    // WI #120: Execute strictly the confirmed binding plan with its original
+    // CAS expectations; never replan from unconfirmed live binding state.
     const decisions = perAppBindingDecisions.get(plan.appName)!;
+    const bindingsPlan = decisions.plan;
 
     const hasActionableBindings =
       decisions.executeStandard &&

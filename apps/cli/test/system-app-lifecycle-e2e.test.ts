@@ -58,6 +58,7 @@ async function buildSystemAppCar(params: {
   readonly l1ApiVersion?: string;
   readonly bindings: readonly SystemAppBinding[];
   readonly marker: string;
+  readonly omitSystemAppManifest?: boolean;
 }): Promise<{
   readonly cid: string;
   readonly sha256: string;
@@ -75,46 +76,43 @@ async function buildSystemAppCar(params: {
     bindings: params.bindings,
   };
 
-  const encoded = await encodeBundleCar(
-    memoryTree(
-      new Map([
-        [
-          ".bundle.yaml",
-          new TextEncoder().encode(
-            JSON.stringify({
-              title: `${params.name} ${params.version}`,
-              entry: "app.json",
-              type: ".bundle-type.yaml",
-            }),
-          ),
-        ],
-        [
-          ".bundle-type.yaml",
-          new TextEncoder().encode(JSON.stringify(appSchema)),
-        ],
-        [
-          "app.json",
-          new TextEncoder().encode(
-            JSON.stringify({
-              name: params.name,
-              version: params.version,
-              entry: "resources/app.cjs",
-            }),
-          ),
-        ],
-        [
-          "resources/app.cjs",
-          new TextEncoder().encode(
-            `module.exports = { marker: ${JSON.stringify(params.marker)} };\n`,
-          ),
-        ],
-        [
-          "resources/system-app.json",
-          new TextEncoder().encode(JSON.stringify(systemAppManifest, null, 2)),
-        ],
-      ]),
-    ),
-  );
+  const entries = new Map<string, Uint8Array>([
+    [
+      ".bundle.yaml",
+      new TextEncoder().encode(
+        JSON.stringify({
+          title: `${params.name} ${params.version}`,
+          entry: "app.json",
+          type: ".bundle-type.yaml",
+        }),
+      ),
+    ],
+    [".bundle-type.yaml", new TextEncoder().encode(JSON.stringify(appSchema))],
+    [
+      "app.json",
+      new TextEncoder().encode(
+        JSON.stringify({
+          name: params.name,
+          version: params.version,
+          entry: "resources/app.cjs",
+        }),
+      ),
+    ],
+    [
+      "resources/app.cjs",
+      new TextEncoder().encode(
+        `module.exports = { marker: ${JSON.stringify(params.marker)} };\n`,
+      ),
+    ],
+  ]);
+  if (!params.omitSystemAppManifest) {
+    entries.set(
+      "resources/system-app.json",
+      new TextEncoder().encode(JSON.stringify(systemAppManifest, null, 2)),
+    );
+  }
+
+  const encoded = await encodeBundleCar(memoryTree(entries));
 
   const chunks: Uint8Array[] = [];
   try {
@@ -1123,6 +1121,508 @@ describe(
         expect(stoppedDoc.systemApps?.status).toBe("skipped");
 
         await rm(workDir, { recursive: true, force: true });
+      },
+    );
+
+    it(
+      "WI #120 regression: upgrade executes strictly confirmed binding plan with original CAS and reports concurrent delete/replace drift as conflict",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-sysapp-wi120-e2e-"),
+        );
+        const stateDir = path.join(workDir, "state");
+
+        const trustInitIo = createMemoryIO();
+        expect(
+          await runCli(
+            ["--state-dir", stateDir, "--json", "trust", "init"],
+            trustInitIo.io,
+            process.env,
+          ),
+        ).toBe(0);
+        const trustInit = JSON.parse(trustInitIo.stdout.join("")) as {
+          readonly trustRoot: string;
+        };
+
+        const host = new L1Host({
+          stateDir,
+          trustRoot: trustInit.trustRoot,
+          initTrust: true,
+        });
+        await host.start();
+        const originalFetch = globalThis.fetch.bind(globalThis);
+        const carByUrl = new Map<string, Uint8Array>();
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementation((input, init) => {
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.href
+                  : input.url;
+            if (!url.startsWith("https://")) {
+              return originalFetch(input, init);
+            }
+            const car = carByUrl.get(url);
+            if (car) {
+              return Promise.resolve(
+                new Response(Buffer.from(car), {
+                  status: 200,
+                  headers: { "content-type": "application/octet-stream" },
+                }),
+              );
+            }
+            return Promise.resolve(new Response("not found", { status: 404 }));
+          });
+
+        try {
+          const enrollIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "trust", "enroll"],
+              enrollIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          const carV1 = await buildSystemAppCar({
+            name: "console",
+            version: "0.1.0",
+            kernelAbi: "^1.0.0",
+            bindings: [
+              { kind: "schema", schemaCid: SCHEMA_A },
+              { kind: "schema", schemaCid: SCHEMA_B },
+            ],
+            marker: "v1-wi120",
+          });
+          const carV2 = await buildSystemAppCar({
+            name: "console",
+            version: "0.2.0",
+            kernelAbi: "^1.0.0",
+            bindings: [
+              { kind: "schema", schemaCid: SCHEMA_A },
+              { kind: "schema", schemaCid: SCHEMA_B },
+            ],
+            marker: "v2-wi120",
+          });
+          const carOther = await buildSystemAppCar({
+            name: "other-app",
+            version: "1.0.0",
+            kernelAbi: "^1.0.0",
+            bindings: [],
+            marker: "other-wi120",
+          });
+
+          const v1Url = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}v0.1.0/console-0.1.0.car`;
+          const v2Url = `${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}v0.2.0/console-0.2.0.car`;
+          carByUrl.set(v1Url, carV1.bytes);
+          carByUrl.set(v2Url, carV2.bytes);
+
+          const manifestPath = path.join(workDir, "release-manifest.json");
+          await writeFile(
+            manifestPath,
+            JSON.stringify({
+              format: 1,
+              generatedAt: "2026-12-25T00:00:00.000Z",
+              apps: {
+                console: [
+                  {
+                    version: "0.1.0",
+                    cid: carV1.cid,
+                    sha256: carV1.sha256,
+                    url: v1Url,
+                    kernelAbi: "^1.0.0",
+                    bindings: [
+                      { kind: "schema", schemaCid: SCHEMA_A },
+                      { kind: "schema", schemaCid: SCHEMA_B },
+                    ],
+                  },
+                  {
+                    version: "0.2.0",
+                    cid: carV2.cid,
+                    sha256: carV2.sha256,
+                    url: v2Url,
+                    kernelAbi: "^1.0.0",
+                    bindings: [
+                      { kind: "schema", schemaCid: SCHEMA_A },
+                      { kind: "schema", schemaCid: SCHEMA_B },
+                    ],
+                  },
+                ],
+              },
+            }),
+          );
+
+          // Install v0.1.0 with bindings SCHEMA_A -> A and SCHEMA_B -> A.
+          const installIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "install",
+                "console",
+                "--version",
+                "0.1.0",
+                "--manifest-file",
+                manifestPath,
+                "--apply-bindings",
+                "--yes",
+              ],
+              installIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          // Register other-app (C) so we can concurrently point SCHEMA_B -> C.
+          const otherCarPath = path.join(workDir, "other-app.car");
+          await writeFile(otherCarPath, carOther.bytes);
+          const otherSetIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "set",
+                "other-app",
+                otherCarPath,
+              ],
+              otherSetIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          // Upgrade v0.1.0 -> v0.2.0 interactively with --force-bindings.
+          // During confirmation of the previewed switch (SCHEMA_A: A -> B, SCHEMA_B: A -> B),
+          // concurrently delete SCHEMA_A and replace SCHEMA_B with C.
+          const upgradeStdout: string[] = [];
+          const upgradeStderr: string[] = [];
+          let confirmCalls = 0;
+          const interactiveIo: IO = {
+            out: (text: string) => upgradeStdout.push(text),
+            err: (text: string) => upgradeStderr.push(text),
+            tty: true,
+            stdoutIsTty: false,
+            confirm: async () => {
+              confirmCalls += 1;
+              const rmIo = createMemoryIO();
+              expect(
+                await runCli(
+                  [
+                    "--state-dir",
+                    stateDir,
+                    "--json",
+                    "binding",
+                    "rm",
+                    SCHEMA_A,
+                  ],
+                  rmIo.io,
+                  process.env,
+                ),
+              ).toBe(0);
+              const replaceIo = createMemoryIO();
+              expect(
+                await runCli(
+                  [
+                    "--state-dir",
+                    stateDir,
+                    "--json",
+                    "binding",
+                    "set",
+                    SCHEMA_B,
+                    carOther.cid,
+                    "--replace",
+                  ],
+                  replaceIo.io,
+                  process.env,
+                ),
+              ).toBe(0);
+              return true;
+            },
+          };
+
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "app",
+                "upgrade",
+                "console",
+                "--manifest-file",
+                manifestPath,
+                "--force-bindings",
+              ],
+              interactiveIo,
+              process.env,
+            ),
+          ).toBe(0);
+
+          expect(confirmCalls).toBe(1);
+          const upgradeText = upgradeStdout.join("\n");
+          expect(upgradeText).toContain("partial");
+          expect(upgradeText).toContain("conflict");
+
+          const receipts = await listSystemAppReceipts(stateDir);
+          const latestReceipt = receipts[0]!;
+          expect(latestReceipt.operation).toBe("upgrade");
+          expect(latestReceipt.status).toBe("partial");
+          expect(latestReceipt.to.cid).toBe(carV2.cid);
+
+          const appliedA = latestReceipt.bindingTransitions.find(
+            (b) => b.route === `schema(${SCHEMA_A})`,
+          );
+          expect(appliedA).toMatchObject({
+            action: "switch-same-app",
+            outcome: "conflict",
+            expected: carV1.cid,
+            target: carV2.cid,
+            observedAfter: null,
+          });
+
+          const appliedB = latestReceipt.bindingTransitions.find(
+            (b) => b.route === `schema(${SCHEMA_B})`,
+          );
+          expect(appliedB).toMatchObject({
+            action: "switch-same-app",
+            outcome: "conflict",
+            expected: carV1.cid,
+            target: carV2.cid,
+            observedAfter: carOther.cid,
+          });
+
+          // Verify live Host bindings were NOT mutated: SCHEMA_A stays deleted and SCHEMA_B stays C.
+          const listIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "binding", "list"],
+              listIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+          const liveBindings = (
+            JSON.parse(listIo.stdout.join("")) as {
+              readonly bindings: ReadonlyArray<{
+                readonly schemaCid: string;
+                readonly appCid: string;
+              }>;
+            }
+          ).bindings;
+          expect(
+            liveBindings.find((b) => b.schemaCid === SCHEMA_A),
+          ).toBeUndefined();
+          expect(
+            liveBindings.find((b) => b.schemaCid === SCHEMA_B)?.appCid,
+          ).toBe(carOther.cid);
+        } finally {
+          fetchSpy.mockRestore();
+          await host.stop();
+          await rm(workDir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "WI #121 regression: offline doctor keeps registered official System Apps without resources/system-app.json or receipt visible with unknown compatibility while filtering third-party apps",
+      { timeout: 60_000 },
+      async () => {
+        const workDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-sysapp-wi121-e2e-"),
+        );
+        const stateDir = path.join(workDir, "state");
+
+        const trustInitIo = createMemoryIO();
+        expect(
+          await runCli(
+            ["--state-dir", stateDir, "--json", "trust", "init"],
+            trustInitIo.io,
+            process.env,
+          ),
+        ).toBe(0);
+        const trustInit = JSON.parse(trustInitIo.stdout.join("")) as {
+          readonly trustRoot: string;
+        };
+
+        const host = new L1Host({
+          stateDir,
+          trustRoot: trustInit.trustRoot,
+          initTrust: true,
+        });
+        await host.start();
+        const originalFetch = globalThis.fetch.bind(globalThis);
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementation((input, init) => {
+            const url =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.href
+                  : input.url;
+            if (!url.startsWith("https://")) {
+              return originalFetch(input, init);
+            }
+            return Promise.reject(
+              new Error(
+                `Unexpected network call during offline doctor: ${url}`,
+              ),
+            );
+          });
+
+        try {
+          const enrollIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "trust", "enroll"],
+              enrollIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          const legacyConsoleCar = await buildSystemAppCar({
+            name: "system-console",
+            version: "0.0.1",
+            kernelAbi: "^1.0.0",
+            bindings: [],
+            marker: "legacy-console-no-manifest",
+            omitSystemAppManifest: true,
+          });
+          const thirdPartyCar = await buildSystemAppCar({
+            name: "third-party-tool",
+            version: "1.0.0",
+            kernelAbi: "^1.0.0",
+            bindings: [],
+            marker: "third-party-no-manifest",
+            omitSystemAppManifest: true,
+          });
+
+          const legacyConsolePath = path.join(workDir, "legacy-console.car");
+          const thirdPartyPath = path.join(workDir, "third-party-tool.car");
+          await writeFile(legacyConsolePath, legacyConsoleCar.bytes);
+          await writeFile(thirdPartyPath, thirdPartyCar.bytes);
+
+          // Register both directly via `ipab app set` (no lifecycle receipt, no resources/system-app.json).
+          const setConsoleIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "set",
+                "system-console",
+                legacyConsolePath,
+              ],
+              setConsoleIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          const setThirdPartyIo = createMemoryIO();
+          expect(
+            await runCli(
+              [
+                "--state-dir",
+                stateDir,
+                "--json",
+                "app",
+                "set",
+                "third-party-tool",
+                thirdPartyPath,
+              ],
+              setThirdPartyIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          // Offline doctor --json must keep `system-console` visible with unknown compatibility
+          // and must still omit `third-party-tool`.
+          const docJsonIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "--json", "doctor"],
+              docJsonIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+
+          const docJson = JSON.parse(docJsonIo.stdout.join("")) as {
+            readonly ready: boolean;
+            readonly systemApps?: {
+              readonly status: string;
+              readonly apps: ReadonlyArray<{
+                readonly name: string;
+                readonly status: string;
+                readonly cid: string | null;
+                readonly version: string | null;
+                readonly receiptVersion: string | null;
+                readonly receiptCid: string | null;
+                readonly compatibility: { readonly compatible: boolean } | null;
+                readonly issues: readonly string[];
+                readonly suggestedCommands: readonly string[];
+              }>;
+            };
+          };
+          expect(docJson.ready).toBe(true);
+          expect(docJson.systemApps?.status).toBe("ok");
+
+          const consoleItem = docJson.systemApps?.apps.find(
+            (a) => a.name === "system-console",
+          );
+          expect(consoleItem).toBeDefined();
+          expect(consoleItem?.status).toBe("warning");
+          expect(consoleItem?.cid).toBe(legacyConsoleCar.cid);
+          expect(consoleItem?.version).toBeNull();
+          expect(consoleItem?.receiptVersion).toBeNull();
+          expect(consoleItem?.receiptCid).toBeNull();
+          expect(consoleItem?.compatibility).toBeNull();
+          expect(
+            consoleItem?.issues.some(
+              (i) =>
+                i.includes("resources/system-app.json") &&
+                i.toLowerCase().includes("unknown"),
+            ),
+          ).toBe(true);
+          expect(consoleItem?.suggestedCommands).toContain(
+            "ipab app inspect system-console",
+          );
+          expect(consoleItem?.suggestedCommands).toContain(
+            "ipab app upgrade system-console --check",
+          );
+
+          // Ordinary third-party app without declaration or receipt remains filtered out.
+          expect(
+            docJson.systemApps?.apps.find((a) => a.name === "third-party-tool"),
+          ).toBeUndefined();
+
+          // Offline doctor --fix prints actionable guidance without network calls.
+          const docFixIo = createMemoryIO();
+          expect(
+            await runCli(
+              ["--state-dir", stateDir, "doctor", "--fix"],
+              docFixIo.io,
+              process.env,
+            ),
+          ).toBe(0);
+          const docFixText = docFixIo.stdout.join("\n");
+          expect(docFixText).toContain("[WARNING] system-console (unknown");
+          expect(docFixText).toContain("ipab app inspect system-console");
+          expect(docFixText).toContain(
+            "ipab app upgrade system-console --check",
+          );
+          expect(docFixText).not.toContain("third-party-tool");
+        } finally {
+          fetchSpy.mockRestore();
+          await host.stop();
+          await rm(workDir, { recursive: true, force: true });
+        }
       },
     );
   },

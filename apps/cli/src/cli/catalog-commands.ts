@@ -16,8 +16,53 @@ import {
   KERNEL_APPS_PATH,
   KERNEL_BINDINGS_PATH,
 } from "../kernel-content.js";
+import {
+  installSystemApps,
+  rollbackSystemApp,
+  upgradeSystemApps,
+  type SystemAppOperationResult,
+} from "../system-app-lifecycle.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
+
+function formatSystemAppResult(result: SystemAppOperationResult): string {
+  if (result.items.length === 0) {
+    return `No System Apps matched for ${result.operation}.`;
+  }
+  const lines: string[] = [];
+  for (const item of result.items) {
+    const versionPart = item.previousVersion
+      ? `${item.previousVersion} → ${item.targetVersion}`
+      : item.targetVersion;
+    lines.push(
+      `${printable(item.name)} [${item.status}] ${versionPart} (${shortCid(item.targetCid)})`,
+    );
+    if (item.bindingsPlan.length > 0) {
+      for (const b of item.bindingsPlan) {
+        const applied = item.bindingsApplied.find((a) => a.route === b.route);
+        const tag =
+          item.status === "dry-run"
+            ? b.willApply
+              ? "would-apply"
+              : "skip"
+            : applied?.applied
+              ? "applied"
+              : "skipped";
+        lines.push(
+          `  binding ${b.route}: ${b.action} (${tag})${b.reason ? ` — ${b.reason}` : ""}`,
+        );
+      }
+    }
+    if (item.trust) {
+      lines.push(
+        item.trust.status === "evaluated"
+          ? `  trust: ${item.trust.trusted ? "trusted" : "untrusted"}`
+          : `  trust: unavailable (${item.trust.reason ?? "unknown"})`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
 
 export async function runCatalogCommand(
   ctx: CliCommandContext,
@@ -102,6 +147,74 @@ export async function runCatalogCommand(
     if (result.warning) {
       ctx.io.err(`Warning: ${result.warning}`);
     }
+    return 0;
+  }
+
+  if (parsed.path === "app install" || parsed.path === "app upgrade") {
+    const version =
+      typeof parsed.options.version === "string"
+        ? parsed.options.version
+        : undefined;
+    const manifestUrl =
+      typeof parsed.options["manifest-url"] === "string"
+        ? parsed.options["manifest-url"]
+        : undefined;
+    const manifestFile =
+      typeof parsed.options["manifest-file"] === "string"
+        ? parsed.options["manifest-file"]
+        : undefined;
+    const stateDir = ctx.resolveLocalStateDir();
+    const opts = {
+      names: parsed.positional,
+      all: Boolean(parsed.options.all),
+      ...(version !== undefined ? { version } : {}),
+      ...(manifestUrl !== undefined ? { manifestUrl } : {}),
+      ...(manifestFile !== undefined ? { manifestFile } : {}),
+      applyBindings: Boolean(parsed.options["apply-bindings"]),
+      noBindings: Boolean(parsed.options["no-bindings"]),
+      forceBindings: Boolean(parsed.options["force-bindings"]),
+      yes: Boolean(parsed.options.yes),
+      dryRun: Boolean(parsed.options["dry-run"]),
+    };
+    const deps = {
+      interactive: ctx.io.tty && !parsed.flags.json,
+      confirmBindings: (summary: string, signal?: AbortSignal) =>
+        ctx.io.confirm(summary, signal),
+    };
+    const result = await withWorkbench((client) =>
+      parsed.path === "app install"
+        ? installSystemApps(client, stateDir, opts, deps)
+        : upgradeSystemApps(client, stateDir, opts, deps),
+    );
+    emit(result, formatSystemAppResult(result));
+    return 0;
+  }
+
+  if (parsed.path === "app rollback") {
+    const stateDir = ctx.resolveLocalStateDir();
+    const to =
+      typeof parsed.options.to === "string" ? parsed.options.to : undefined;
+    const result = await withWorkbench((client) =>
+      rollbackSystemApp(
+        client,
+        stateDir,
+        {
+          name: first!,
+          ...(to !== undefined ? { to } : {}),
+          applyBindings: Boolean(parsed.options["apply-bindings"]),
+          noBindings: Boolean(parsed.options["no-bindings"]),
+          forceBindings: Boolean(parsed.options["force-bindings"]),
+          yes: Boolean(parsed.options.yes),
+          dryRun: Boolean(parsed.options["dry-run"]),
+        },
+        {
+          interactive: ctx.io.tty && !parsed.flags.json,
+          confirmBindings: (summary: string, signal?: AbortSignal) =>
+            ctx.io.confirm(summary, signal),
+        },
+      ),
+    );
+    emit(result, formatSystemAppResult(result));
     return 0;
   }
 

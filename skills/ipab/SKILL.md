@@ -41,6 +41,21 @@ L1 宿主壳** 双层架构：
     `terminated`）的 `activityId` 永不复用或恢复，再次打开同一目标会创建全新
     `activityId`。
 
+- **系统应用生命周期（`app install` / `app upgrade` / `app rollback`）**：
+  - `ipab app install [NAME... | --all] [--version SPEC] [--manifest-url URL | --manifest-file PATH] [--apply-bindings | --no-bindings] [--force-bindings] [--yes] [--dry-run] [--json]`
+    与 `ipab app upgrade` 支持基于发布清单（`release-manifest.json`）安装/升
+    级官方系统应用：在写入任何状态前完成 CAR SHA-256 与单根 CID 校验、Bundle
+    内 `resources/system-app.json` 与清单元数据一致核验、宿主
+    `kernelAbiVersion` / `kernelVersion` / `l1ApiVersion` SemVer 范围兼容性检
+    查以及 L0 Trust 评估；随后按 CAS 写入 `/ipab/apps/<NAME>` 与类型/fallback
+    绑定，并在 `<stateDir>/system-apps/receipts/<NAME>.json` 与 `cars/` 原子
+    落盘收据与历史 `.car`。
+  - `ipab app rollback NAME [--to VERSION_OR_CID] [--apply-bindings | --no-bindings] [--force-bindings] [--yes] [--dry-run] [--json]`
+    基于本地收据与保留的 `.car`（或宿主内容库中已有块）离线回滚到前一版本或
+    指定版本，并同步恢复类型绑定差异。
+  - `ipab doctor --json` 在宿主已运行时附加只读、纯离线、信息性的
+    `systemApps` 区块（不发起任何公网请求，不影响 `ready` 与退出码）。
+
 - **直接路径绑定与 CAS 写入**：`ipab fs set PATH SOURCE_OR_CID` 支持本地文件、
   目录、`.car` 或已有 CID；覆写已有路径须传 `--expect OLD_CID`（精确路径
   CAS）或 `--replace`，亦可传 `--expected-head HEAD_CID` 校验树头（CAS 冲突

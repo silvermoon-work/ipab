@@ -475,11 +475,38 @@ export async function run(ctx) {
     assert.equal(suspended.activity.processState, "exited");
     assert.equal(suspended.activeRun, null);
 
-    // Collect pre-stop business evidence while Host is running
-    const listPreStopRes = await ctx.execIpab(["session", "list", "--json"]);
+    // Collect pre-stop business evidence while Host is running.
+    // Default `session list` hides cleanly stopped sessions; `--all` includes history.
+    const defaultListPreStopRes = await ctx.execIpab([
+      "session",
+      "list",
+      "--json",
+    ]);
+    assert.equal(
+      defaultListPreStopRes.exitCode,
+      0,
+      `default session list failed: ${defaultListPreStopRes.stderr || defaultListPreStopRes.stdout}`,
+    );
+    const defaultActivitiesPreStop =
+      parseJsonStdout(defaultListPreStopRes, "pre-stop default session list")
+        .activities ?? [];
+    assert.equal(
+      defaultActivitiesPreStop.some(
+        (entry) => entry.activity?.activityId === open1.activityId,
+      ),
+      false,
+      `Expected cleanly stopped activity ${open1.activityId} to be hidden from default session list`,
+    );
+
+    const listPreStopRes = await ctx.execIpab([
+      "session",
+      "list",
+      "--all",
+      "--json",
+    ]);
     const activitiesPreStop =
       listPreStopRes.exitCode === 0
-        ? (parseJsonStdout(listPreStopRes, "pre-stop session list")
+        ? (parseJsonStdout(listPreStopRes, "pre-stop session list --all")
             .activities ?? [])
         : [];
     const targetPreStop =

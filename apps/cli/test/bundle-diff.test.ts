@@ -407,7 +407,11 @@ describe("bundle diff", { tags: ["unit"] }, () => {
       });
       expect(await cli([base, target, "--help"], json)).toMatchObject({
         code: 0,
-        out: [expect.stringContaining("Exit codes: 0")],
+        out: [
+          expect.stringMatching(
+            /Exit codes: 0[\s\S]*--state-dir PATH[\s\S]*--json/u,
+          ),
+        ],
       });
     }
     await expect(

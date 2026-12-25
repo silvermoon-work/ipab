@@ -364,8 +364,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: [
       "BASE TARGET  Compare old to new: local Bundle root CID, Bundle directory, or .car (mix freely)",
-      "CID reads use the selected --state-dir; directory and CAR reads need no store",
       "Exit codes: 0 comparison complete, 1 input or runtime failure, 2 syntax error",
+    ],
+    options: [
+      "--state-dir PATH  Select the local store for CID reads; directory and CAR reads need no store",
+      "--json            Emit versioned JSON with patches and binary summaries",
     ],
     examples: [
       "ipab --state-dir ./state bundle diff <baseCid> <targetCid>",

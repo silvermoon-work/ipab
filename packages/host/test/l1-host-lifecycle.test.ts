@@ -710,7 +710,7 @@ describe(
       const host1 = makeHost();
       let host2: L1Host | null = null;
       try {
-        await host1.start();
+        const previousHostStatus = await host1.start();
         const client1 = new L1IpcClient({ endpoint: host1.getEndpoint() });
 
         // Register + enable two services:
@@ -866,8 +866,24 @@ describe(
         );
 
         // ISS-012: host.waitForStop() resolves cleanly when IPC hostShutdown() is called
+        const status = await client3.hostStatus();
+        expect(status.capabilities?.shutdownExpectedWorkbenchRunId).toBe(true);
+        await expect(
+          client3.hostShutdown({
+            expectedWorkbenchRunId: previousHostStatus.workbenchRunId,
+          }),
+        ).rejects.toMatchObject({ code: "CONFLICT", statusCode: 409 });
+        await expect(
+          client3.hostShutdown({ expectedWorkbenchRunId: "" }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT", statusCode: 400 });
+        await expect(client3.hostStatus()).resolves.toMatchObject({
+          workbenchRunId: status.workbenchRunId,
+          shutdownFence: false,
+        });
         const stopWaiter = host2.waitForStop();
-        const shutdownRes = await client3.hostShutdown();
+        const shutdownRes = await client3.hostShutdown({
+          expectedWorkbenchRunId: status.workbenchRunId,
+        });
         expect(shutdownRes).toEqual({ stopping: true });
         await stopWaiter;
         // Calling waitForStop() when already stopped resolves immediately

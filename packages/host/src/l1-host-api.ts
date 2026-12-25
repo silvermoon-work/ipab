@@ -114,7 +114,9 @@ export function mapDomainError(err: unknown): never {
 
 export interface L1HostApiDeps {
   readonly getStatus: () => L1HostStatusResponse;
-  readonly requestShutdown: () => void;
+  readonly requestShutdown: (
+    expectedWorkbenchRunId?: string,
+  ) => void | Promise<void>;
   readonly isStopping: () => boolean;
   readonly getKernelClient: () => KernelClient;
   readonly getDeviceId: () => string;
@@ -200,10 +202,10 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
   return {
     host: {
       status: () => guard(() => deps.getStatus()),
-      shutdown: (ctx) =>
-        guard(() => {
+      shutdown: (ctx, expectedWorkbenchRunId) =>
+        guard(async () => {
           assertLocalOnly(ctx, "host.shutdown");
-          deps.requestShutdown();
+          await deps.requestShutdown(expectedWorkbenchRunId);
           return { stopping: true as const };
         }),
     },

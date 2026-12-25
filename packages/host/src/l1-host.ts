@@ -1,5 +1,6 @@
 import path, { join } from "node:path";
 import {
+  HostApiError,
   HostError,
   isL1TransportUnavailableError,
   L1_API_VERSION,
@@ -488,7 +489,17 @@ export class L1Host {
 
       const hostApi = createL1HostApi({
         getStatus: () => this.getStatus(),
-        requestShutdown: () => {
+        requestShutdown: (expectedWorkbenchRunId) => {
+          if (
+            expectedWorkbenchRunId !== undefined &&
+            this.lock?.workbenchRunId !== expectedWorkbenchRunId
+          ) {
+            throw new HostApiError(
+              "CONFLICT",
+              "Host changed before shutdown; no stop was requested.",
+              409,
+            );
+          }
           setImmediate(() => {
             void this.stop();
           });
@@ -599,6 +610,7 @@ export class L1Host {
       },
       capabilities: {
         activityExpectedSessionId: true,
+        shutdownExpectedWorkbenchRunId: true,
       },
     };
   }

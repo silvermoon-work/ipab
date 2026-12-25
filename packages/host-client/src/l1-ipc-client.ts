@@ -172,8 +172,15 @@ export class L1IpcClient {
     return this.requestJson("GET", "/v1/host/status", undefined, opts);
   }
 
-  hostShutdown(opts?: L1IpcCallOptions): Promise<{ stopping: true }> {
-    return this.requestJson("POST", "/v1/host/shutdown", {}, opts);
+  hostShutdown(
+    opts?: L1IpcCallOptions & { readonly expectedWorkbenchRunId?: string },
+  ): Promise<{ stopping: true }> {
+    return this.requestJson(
+      "POST",
+      "/v1/host/shutdown",
+      { expectedWorkbenchRunId: opts?.expectedWorkbenchRunId },
+      opts,
+    );
   }
 
   // ── Services ──

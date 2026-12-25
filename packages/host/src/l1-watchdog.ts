@@ -86,6 +86,7 @@ export interface L1WatchdogDeps {
 
 export interface L1WatchdogOptions extends KernelProcessArgsOptions {
   readonly binaryPath?: string;
+  readonly supervised?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly expectedDeviceId?: string;
   readonly persistedKernel?: PersistedKernelBinding | null;
@@ -538,6 +539,17 @@ export class L1KernelWatchdog {
       timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
     });
+    if (this.options.supervised && (signal?.aborted || this.shutdownFence)) {
+      throw new Error("Kernel startup aborted.");
+    }
+    if (
+      this.options.supervised &&
+      (initialProbe.state === "healthy" || initialProbe.state === "busy")
+    ) {
+      throw new Error(
+        "A kernel already owns this workbench. Stop the existing kernel before starting the supervised host.",
+      );
+    }
     if (initialProbe.state === "healthy") {
       const info = await this.verifyIdentity(client, signal);
       this.inheritAttachedPid(info);
@@ -563,12 +575,12 @@ export class L1KernelWatchdog {
     });
 
     const child = this.spawnProcess(binaryPath, args, {
-      detached: true,
+      detached: !this.options.supervised,
       stdio: "ignore",
       windowsHide: true,
       env,
     });
-    if (typeof child.unref === "function") {
+    if (!this.options.supervised && typeof child.unref === "function") {
       child.unref();
     }
     this.child = child;

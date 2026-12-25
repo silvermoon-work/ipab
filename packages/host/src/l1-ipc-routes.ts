@@ -263,8 +263,13 @@ const ROUTE_TABLE: Readonly<
     },
   },
   "/v1/host/shutdown": {
-    POST: jsonPostRoute(false, (_body, hostApi, ctx) =>
-      hostApi.host.shutdown(ctx),
+    POST: jsonPostRoute(false, (body, hostApi, ctx) =>
+      hostApi.host.shutdown(
+        ctx,
+        Object.hasOwn(body, "expectedWorkbenchRunId")
+          ? reqStr(body, "expectedWorkbenchRunId")
+          : undefined,
+      ),
     ),
   },
 

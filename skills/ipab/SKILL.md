@@ -69,6 +69,10 @@ L1 宿主壳** 双层架构：
 - **全局选项**：`--state-dir PATH`（或环境变量 `IPAB_STATE_DIR`）、
   `--remote NAME`（与 `--state-dir` 互斥，指向已配置远端工作台）、`--json`
   （`fs cat` 与 `mcp` 除外）、`-h/--help`、`-V/--version`。
+- **离线 Bundle 对比**：`ipab bundle diff BASE TARGET --json` 支持任意混用本地
+  Bundle 根 CID、目录与 `.car`；不依赖运行中的 L1 Host，不修改输入或内容绑定。
+  CID 仅从选定 `--state-dir` 读取，不联网或换库。比较完成（含无差异）退出 `0`，
+  读取或校验失败退出 `1`，语法错误退出 `2`。
 - **MCP 控制壳（`ipab mcp`）**：默认暴露全部 **21 个静态工具**（16 个 L1 控制
   工具 `host_status`、`service_*`、`session_*`、`trust_*` + 5 个 L0 内容/应用工
   具 `app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`），并在 Host 具备

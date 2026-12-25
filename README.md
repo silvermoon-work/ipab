@@ -87,7 +87,7 @@ ipab host service-spec --platform win32 --account .\alice
 ### 3. 单机单树内容面与接入 MCP
 
 宿主运行后即可读写内容树、导入 Bundle 或接入 MCP（离线构建 `bundle build` 与诊断
-`doctor` 不依赖运行中宿主）：
+`bundle diff`、`doctor` 不依赖运行中宿主）：
 
 ```sh
 # 写入并查看内容树
@@ -99,6 +99,16 @@ ipab fs stat /notes/welcome
 ipab bundle build ./my-bundle --output ./my-bundle.car
 ipab bundle inspect ./my-bundle.car --json
 ```
+
+比较已保存的两个 Bundle 根 CID，或任意混用本地 Bundle 目录与 CAR，无需先启动
+L1 Host。CID 仅从 `--state-dir` 选中的本地库读取：
+
+```sh
+ipab bundle diff ./before ./after.car --json
+```
+
+默认显示文本补丁和二进制摘要；机器输出与退出码见
+[Bundle 对比参考](docs/reference.md#bundle-diff--离线版本对比)。
 
 将以下配置加入支持 MCP 的宿主（如 VS Code Copilot、Claude
 Code、Cursor），接入前请先确保 `ipab host run` 已在对应 `--state-dir` 运行：

@@ -978,6 +978,244 @@ describe("checkDoctorTrust", () => {
   });
 });
 
+describe("doctor trust failure diagnostics", { tags: ["mock"] }, () => {
+  const validStatus = { deviceId: "dev-1", trustUnavailable: false };
+  const privateDetail = "INTERNAL_PROBE_DETAIL";
+
+  it.each([
+    [
+      "connection refused",
+      Object.assign(new Error(privateDetail), { code: "ECONNREFUSED" }),
+      "missing",
+      "not running",
+    ],
+    [
+      "structured not-running",
+      new HostError(privateDetail, 1, "HOST_NOT_RUNNING", "state"),
+      "missing",
+      "not running",
+    ],
+    [
+      "aborted",
+      new DOMException(privateDetail, "AbortError"),
+      "invalid",
+      "status probe timed out",
+    ],
+    [
+      "unexpected failure",
+      new Error(privateDetail),
+      "invalid",
+      "status probe failed",
+    ],
+  ] as const)(
+    "classifies a %s initial connection probe without exposing details",
+    async (_label, error, status, reason) => {
+      const stateDir = await makeTempDir();
+      const trustInspect = vi.fn<() => Promise<Authority>>();
+      const check = await checkDoctorTrust({
+        stateDir,
+        baseChecks: OK_BASE_CHECKS,
+        createLocalClient: () =>
+          makeMockClient({
+            hostStatus: () => Promise.reject(error),
+            trustInspect,
+          }),
+      });
+      expect(check.status).toBe(status);
+      expect(`${check.summary} ${check.detail ?? ""}`).toContain(reason);
+      expect(check.detail).not.toContain(privateDetail);
+      expect(trustInspect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "host disappeared",
+      new HostError(privateDetail, 1, "HOST_NOT_RUNNING", "state"),
+      "missing",
+      "not running",
+    ],
+    [
+      "transport closed",
+      Object.assign(new Error(privateDetail), { code: "ECONNREFUSED" }),
+      "missing",
+      "not running",
+    ],
+    [
+      "status aborted",
+      new DOMException(privateDetail, "AbortError"),
+      "invalid",
+      "status probe timed out",
+    ],
+    ["non-Error rejection", privateDetail, "invalid", "status probe failed"],
+  ] as const)(
+    "classifies %s after the local client initially connected",
+    async (_label, error, status, reason) => {
+      const stateDir = await makeTempDir();
+      const hostStatus = vi
+        .fn<NonNullable<Parameters<typeof makeMockClient>[0]["hostStatus"]>>()
+        .mockResolvedValueOnce(validStatus)
+        .mockRejectedValueOnce(error);
+      const trustInspect = vi.fn<() => Promise<Authority>>();
+      const check = await checkDoctorTrust({
+        stateDir,
+        baseChecks: OK_BASE_CHECKS,
+        createLocalClient: () => makeMockClient({ hostStatus, trustInspect }),
+      });
+      expect(check.status).toBe(status);
+      expect(`${check.summary} ${check.detail ?? ""}`).toContain(reason);
+      expect(check.detail).not.toContain(privateDetail);
+      expect(trustInspect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "malformed external JWS",
+      { roster: "bad-roster" },
+      "invalid structure or header",
+    ],
+    [
+      "invalid authority epoch",
+      { epoch: "not-an-epoch" },
+      "malformed or inconsistent",
+    ],
+    ["non-string roster", { roster: 42 }, "roster field has invalid type"],
+  ] as const)(
+    "does not mistake %s for missing enrollment",
+    async (_label, fields, reason) => {
+      const stateDir = await makeTempDir();
+      const authority = {
+        root: "external-root",
+        generation: "1",
+        epoch: "1",
+        roster: null,
+        ...fields,
+      } as Authority;
+      const check = await checkDoctorTrust({
+        stateDir,
+        baseChecks: OK_BASE_CHECKS,
+        createLocalClient: () =>
+          makeMockClient({
+            hostStatus: () => Promise.resolve(validStatus),
+            trustInspect: () => Promise.resolve(authority),
+          }),
+      });
+      expect(check.status).toBe("invalid");
+      expect(check.detail).toContain(reason);
+      expect(check.detail).toContain("trust inspect");
+      expect(check.detail).not.toContain("bad-roster");
+      expect(check.detail).not.toContain("not-an-epoch");
+    },
+  );
+
+  it("reports a generic trustInspect failure without treating the host as absent", async () => {
+    const stateDir = await makeTempDir();
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () => Promise.resolve(validStatus),
+          trustInspect: () => Promise.reject(new Error(privateDetail)),
+        }),
+    });
+    expect(check.status).toBe("invalid");
+    expect(check.detail).toContain("trustInspect probe failed");
+    expect(check.detail).not.toContain(privateDetail);
+  });
+
+  it("reports an external roster with a malformed member key as invalid", async () => {
+    const stateDir = await makeTempDir();
+    const root = generateEd25519Keypair();
+    const member = generateEd25519Keypair();
+    const invalidKey = { ...member.publicJwk, x: privateDetail };
+    const authority = makeSignedRoster(root, [
+      { deviceId: validStatus.deviceId, key: invalidKey },
+    ]);
+    const check = await checkDoctorTrust({
+      stateDir,
+      baseChecks: OK_BASE_CHECKS,
+      createLocalClient: () =>
+        makeMockClient({
+          hostStatus: () => Promise.resolve(validStatus),
+          trustInspect: () => Promise.resolve(authority),
+        }),
+    });
+    expect(check.status).toBe("invalid");
+    expect(check.detail).toContain(
+      "roster payload is malformed or inconsistent",
+    );
+    expect(check.detail).not.toContain(privateDetail);
+    expect(check.detail).not.toContain(authority.roster);
+  });
+
+  it.each([
+    [
+      "unsafe directory",
+      "INSECURE_STATE_DIR",
+      "directory has unsafe permissions",
+    ],
+    [
+      "unsafe file",
+      "LOCAL_TRUST_INSECURE_FILE",
+      "root.jwk.json has unsafe permissions",
+    ],
+    [
+      "unknown structured failure",
+      "UNEXPECTED",
+      "configuration could not be verified",
+    ],
+    [
+      "non-HostError filesystem failure",
+      null,
+      "configuration could not be verified",
+    ],
+  ] as const)(
+    "describes %s when local trust verification fails without exposing error text",
+    async (_label, code, reason) => {
+      const stateDir = await makeTempDir();
+      const trustDir = localTrustDirPath(stateDir);
+      await mkdir(trustDir);
+      const verifyWindowsDirAcl = () =>
+        code === "LOCAL_TRUST_INSECURE_FILE"
+          ? Promise.resolve()
+          : Promise.reject(
+              code
+                ? new HostError(privateDetail, 1, code, "state")
+                : new Error(privateDetail),
+            );
+      if (code === "LOCAL_TRUST_INSECURE_FILE") {
+        await writeFile(path.join(trustDir, ROOT_PUBLIC_FILENAME), "{}");
+      }
+      const check = await checkDoctorTrust({
+        stateDir,
+        baseChecks: OK_BASE_CHECKS,
+        createLocalClient: makeNotRunningClientFactory(),
+        localTrustDeps: {
+          platform: "win32",
+          verifyWindowsDirAcl,
+          verifyWindowsFileAcl: () =>
+            Promise.reject(
+              new HostError(
+                privateDetail,
+                1,
+                "LOCAL_TRUST_INSECURE_FILE",
+                "state",
+              ),
+            ),
+        },
+      });
+      expect(check.status).toBe("invalid");
+      expect(check.detail).toContain(reason);
+      expect(check.detail).toContain(
+        "preserve any intact root or hot private keys",
+      );
+      expect(check.detail).not.toContain(privateDetail);
+    },
+  );
+});
+
 describe("shared roster helpers in local-trust-crypto", () => {
   it("verifyInstalledRoster and parseInstalledRosterUnverified validate metadata consistency", () => {
     const root = generateEd25519Keypair();

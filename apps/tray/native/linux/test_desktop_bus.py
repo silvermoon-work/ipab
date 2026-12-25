@@ -138,6 +138,12 @@ class DesktopBusTest(unittest.TestCase):
 
     def test_existing_bus_required(self):
         self.assert_degraded(self.run_tray(DBUS_SESSION_BUS_ADDRESS=""), "No existing local Unix")
+        self.assert_recorded("LINUX_NO_SESSION_BUS", "--state-dir", str(self.root))
+
+    def test_invalid_bus_address_is_rejected_before_graphics_initialization(self):
+        self.assert_degraded(self.run_tray(DBUS_SESSION_BUS_ADDRESS="autolaunch:", DISPLAY="invalid"),
+                             "No existing local Unix")
+        self.assert_recorded("LINUX_NO_SESSION_BUS", "--state-dir", str(self.root))
 
     def test_missing_python_graphics_dependency(self):
         start = time.monotonic()

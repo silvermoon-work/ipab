@@ -843,14 +843,18 @@ def main(args):
     try:
         import gi
         gi.require_version("Gtk", "3.0")
+    except (ImportError, ValueError):
+        return degraded("Python PyGObject or GTK3 is unavailable", "LINUX_MISSING_DEPENDENCIES")
+    # PyGObject's Gtk import initializes GTK and may autolaunch a session bus.
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if not re.fullmatch(r"unix:(?:path|abstract)=[^;]+", address):
+        return degraded("No existing local Unix session bus", "LINUX_NO_SESSION_BUS")
+    try:
         from gi.repository import Gio, GLib, Gtk
     except (ImportError, ValueError):
         return degraded("Python PyGObject or GTK3 is unavailable", "LINUX_MISSING_DEPENDENCIES")
     if not Gtk.init_check()[0]:
         return degraded("Cannot initialize the graphical session", "LINUX_NO_GRAPHICS")
-    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
-    if not re.fullmatch(r"unix:(?:path|abstract)=[^;]+", address):
-        return degraded("No existing local Unix session bus", "LINUX_NO_SESSION_BUS")
     try:
         installation = preflight(executable, deadline)
     except RuntimeError as error:

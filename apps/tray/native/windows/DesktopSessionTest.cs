@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
@@ -51,7 +52,7 @@ internal static class DesktopSessionTest
     private static void Session(string root)
     {
         var exe = typeof(DesktopSessionTest).Assembly.Location;
-        var scope = Path.Combine(root, "\u5de5\u4f5c\u53f0 with spaces");
+        var scope = Path.Combine(root, "\u5de5\u4f5c\u53f0 \U0001f680 with spaces");
         using (var desktop = new DesktopSession(exe, scope, root))
         {
             Assert(desktop.Acquired && !desktop.Enabled(), "Initial login is off");
@@ -91,6 +92,14 @@ internal static class DesktopSessionTest
                     }
                 }
             }
+            var otherStartup = Directory.CreateDirectory(Path.Combine(root, "other-startup")).FullName;
+            using (var other = new DesktopSession(exe, Path.Combine(root, "other"), otherStartup))
+                Assert(other.Toggle(), "Create an owned shortcut with different arguments");
+            var foreign = File.ReadAllBytes(Directory.GetFiles(otherStartup, "*.lnk")[0]);
+            File.WriteAllBytes(entry, foreign);
+            Rejected(delegate { desktop.Toggle(); }, "Conflicting tray startup entry");
+            Assert(File.ReadAllBytes(entry).SequenceEqual(foreign),
+                "A shortcut for a different workbench must remain intact");
             var conflict = new byte[] { 1, 2, 3 };
             File.WriteAllBytes(entry, conflict);
             var rejected = false;

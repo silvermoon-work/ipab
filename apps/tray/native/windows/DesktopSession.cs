@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -44,11 +45,21 @@ internal sealed class DesktopSession : IDisposable
         if ((flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
             !user.Equals(File.GetAccessControl(entry, AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))))
             throw new UnauthorizedAccessException("Unexpected tray startup entry");
-        return WithLink(entry, delegate(dynamic link) {
-            if (!String.Equals((string)link.TargetPath, executable, StringComparison.OrdinalIgnoreCase) ||
-                !String.Equals((string)link.Arguments, arguments, StringComparison.Ordinal))
+        VerifyLink(entry);
+        return true;
+    }
+
+    private void VerifyLink(string path)
+    {
+        WithLink(delegate(IShellLinkW link, IPersistFile file) {
+            file.Load(path, 0); // STGM_READ
+            var target = new StringBuilder(32768);
+            var savedArguments = new StringBuilder(32768);
+            link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+            link.GetArguments(savedArguments, savedArguments.Capacity);
+            if (!String.Equals(target.ToString(), executable, StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(savedArguments.ToString(), arguments, StringComparison.Ordinal))
                 throw new UnauthorizedAccessException("Conflicting tray startup entry");
-            return true;
         });
     }
 
@@ -63,20 +74,20 @@ internal sealed class DesktopSession : IDisposable
         var temporary = Path.Combine(directory, ".ipab-tray-" + Guid.NewGuid().ToString("N") + ".lnk");
         try
         {
-            WithLink(temporary, delegate(dynamic link) {
-                link.TargetPath = executable;
-                link.Arguments = arguments;
-                link.WorkingDirectory = Path.GetDirectoryName(executable);
-                link.Description = "IPAB Tray";
-                link.Save();
-                return true;
+            WithLink(delegate(IShellLinkW link, IPersistFile file) {
+                link.SetPath(executable);
+                link.SetArguments(arguments);
+                link.SetWorkingDirectory(Path.GetDirectoryName(executable));
+                link.SetDescription("IPAB Tray");
+                file.Save(temporary, true);
             });
             // An elevated token can default to Administrators rather than the current user's SID.
             var owner = File.GetAccessControl(temporary, AccessControlSections.Owner);
             owner.SetOwner(user);
             File.SetAccessControl(temporary, owner);
+            VerifyLink(temporary);
             File.Move(temporary, entry);
-            return Enabled();
+            return true;
         }
         finally { File.Delete(temporary); }
     }
@@ -88,17 +99,39 @@ internal sealed class DesktopSession : IDisposable
             throw new IOException("Startup directory unavailable");
     }
 
-    private static bool WithLink(string path, Func<dynamic, bool> action)
+    private static void WithLink(Action<IShellLinkW, IPersistFile> action)
     {
-        var type = Type.GetTypeFromProgID("WScript.Shell", true);
-        dynamic shell = Activator.CreateInstance(type);
-        try
-        {
-            dynamic link = shell.CreateShortcut(path);
-            try { return action(link); }
-            finally { Marshal.FinalReleaseComObject(link); }
-        }
-        finally { Marshal.FinalReleaseComObject(shell); }
+        var link = new ShellLink();
+        try { action((IShellLinkW)link, (IPersistFile)link); }
+        finally { Marshal.FinalReleaseComObject(link); }
+    }
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink { }
+
+    // Use the Unicode interface directly; WScript.Shell can lose characters in the arguments.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+        InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int length, IntPtr findData, uint flags);
+        void GetIDList(out IntPtr idList);
+        void SetIDList(IntPtr idList);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder description, int length);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int length);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int length);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out short hotkey);
+        void SetHotkey(short hotkey);
+        void GetShowCmd(out int command);
+        void SetShowCmd(int command);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int length, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr window, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
     }
 
     public void Dispose()

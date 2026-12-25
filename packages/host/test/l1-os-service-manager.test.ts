@@ -609,9 +609,10 @@ describe(
 
     it("keeps an uninstall tombstone and diagnoses a live managed lock until retry", async () => {
       await installHostService(input);
-      system.shutdown.mockImplementationOnce(async () => {
+      system.shutdown.mockImplementationOnce(() => {
         running = false;
         mode = "inactive";
+        return Promise.resolve();
       });
       system.inspectLock.mockResolvedValue({
         status: "live",
@@ -619,8 +620,9 @@ describe(
       });
       let now = 0;
       vi.spyOn(performance, "now").mockImplementation(() => now);
-      system.delay.mockImplementation(async (ms) => {
+      system.delay.mockImplementation((ms) => {
         now += ms;
+        return Promise.resolve();
       });
 
       await expect(uninstallHostService(input)).rejects.toMatchObject({

@@ -8,6 +8,7 @@ import {
   realpath,
   rename,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -189,6 +190,9 @@ let held = false;
 let unsafeDirectory: string | undefined;
 let managerOutput: string | undefined;
 let shellAction: string | undefined;
+let shellReadback: string | undefined;
+let shellOverride:
+  { action: "inspect" | "register" | "remove"; output: string } | undefined;
 let malformedPe: boolean;
 
 const file = (name: string) => path.join(directory, name);
@@ -292,7 +296,8 @@ describe(
       loaded = running = enabled = failed = held = false;
       mode = failStep = fragment = undefined;
       unsafeDirectory = undefined;
-      managerOutput = shellAction = undefined;
+      managerOutput = shellAction = shellReadback = undefined;
+      shellOverride = undefined;
       malformedPe = false;
       startup = "absent";
       legacy = "";
@@ -425,6 +430,12 @@ describe(
               throw Object.assign(new Error("Shell Link access denied"), {
                 code: 5,
               });
+            if (shellReadback !== undefined) return { stdout: shellReadback };
+            if (
+              shellOverride &&
+              shellOverride.action === options.env?.IPAB_NATIVE_ACTION
+            )
+              return { stdout: shellOverride.output };
             switch (options.env?.IPAB_NATIVE_ACTION) {
               case "inspect":
                 output = startup;
@@ -463,6 +474,7 @@ describe(
       vi.useRealTimers();
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
       Object.defineProperty(process, "platform", originalPlatform);
       for (const [name, descriptor] of [
         ["getuid", uidDescriptor],
@@ -538,6 +550,139 @@ describe(
         );
       },
     );
+
+    it.each(["linux", "win32"] as const)(
+      "finds a %s registration in the platform default user directories",
+      async (target) => {
+        configure(target);
+        input = { ...input, env: {} };
+        const root =
+          target === "linux"
+            ? path.join(home, ".local", "state")
+            : path.join(home, "AppData", "Local");
+        directory = path.join(root, "ipab", "host-services", key);
+        if (target === "linux") {
+          artifact = path.join(
+            home,
+            ".config",
+            "systemd",
+            "user",
+            path.basename(artifact),
+          );
+        } else {
+          vi.stubEnv("SystemRoot", undefined);
+        }
+        await expect(installHostService(input)).resolves.toMatchObject({
+          ready: true,
+        });
+        await expect(get("manifest.json")).resolves.toMatchObject({
+          stateDir: input.stateDir,
+        });
+        await expect(inspectHostService(input)).resolves.toMatchObject({
+          ready: true,
+        });
+        await expect(uninstallHostService(input)).resolves.toMatchObject({
+          registration: "absent",
+        });
+      },
+    );
+
+    it("rejects disconnected ambiguous registrations instead of removing either", async () => {
+      configure("win32");
+      await installHostService(input);
+      const manifest = await get("manifest.json");
+      const otherKey = "b".repeat(32);
+      const other = path.join(path.dirname(directory), otherKey);
+      await mkdir(other, { mode: 0o700 });
+      await writeFile(
+        path.join(other, "manifest.json"),
+        JSON.stringify({ ...manifest, key: otherKey }),
+      );
+      await mkdir(path.join(path.dirname(directory), "unrelated"));
+      await rename(input.stateDir, path.join(home, "moved-workbench"));
+      await expect(uninstallHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Locate registration" },
+      });
+      expect(startup).toBe("owned");
+      expect(system.shutdown).not.toHaveBeenCalled();
+      await expect(get("intent.json")).resolves.toMatchObject({
+        desired: "enabled",
+      });
+    });
+
+    it("checks the Startup link again after each ownership-sensitive mutation", async () => {
+      configure("win32");
+      shellOverride = { action: "register", output: "foreign" };
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Install Startup link" },
+      });
+      expect(system.spawn).not.toHaveBeenCalled();
+      shellOverride = undefined;
+      await expect(installHostService(input)).resolves.toMatchObject({
+        ready: true,
+      });
+      shellOverride = { action: "remove", output: "foreign" };
+      await expect(uninstallHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Remove Startup link" },
+      });
+      expect(system.shutdown).not.toHaveBeenCalled();
+      expect(startup).toBe("owned");
+      shellOverride = undefined;
+      await expect(uninstallHostService(input)).resolves.toMatchObject({
+        registration: "absent",
+      });
+    });
+
+    it("retains a modified staged Windows compiler output for explicit inspection", async () => {
+      configure("win32");
+      shellAction = "register";
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+      });
+      const { generation } = await get("manifest.json");
+      const staging = file(`${String(generation)}.exe`);
+      const binary = file(SUPERVISOR_EXE);
+      await rename(binary, staging);
+      const original = await readFile(staging);
+      await writeFile(staging, "changed");
+      await expect(uninstallHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Remove staged supervisor" },
+      });
+      expect(await readFile(staging, "utf8")).toBe("changed");
+      await writeFile(staging, original);
+      await expect(uninstallHostService(input)).resolves.toMatchObject({
+        registration: "absent",
+      });
+      await expect(readFile(staging)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
+    it("uses the recorded Windows child PID to stop a managed generation during startup", async () => {
+      configure("win32");
+      await installHostService(input);
+      const { generation } = await get("manifest.json");
+      await unlink(file("run.json"));
+      await writeFile(file("windows-child.txt"), `${String(generation)}:54`);
+      system.inspectLock.mockResolvedValue({
+        status: "live",
+        metadata: { pid: 54, workbenchRunId: "not-yet-published" },
+      });
+      system.delay.mockImplementationOnce(() => {
+        running = false;
+        system.inspectLock.mockResolvedValue({ status: "missing" });
+        return Promise.resolve();
+      });
+      await expect(stopHostService(input)).resolves.toBe(true);
+      expect(system.shutdown).not.toHaveBeenCalled();
+      await expect(get("intent.json")).resolves.toMatchObject({
+        pausedSession: session,
+      });
+    });
 
     it.each(["linux", "darwin"] as const)(
       "keeps the pause during a slow %s shutdown, records timeout, then confirms exit",
@@ -1513,5 +1658,331 @@ describe(
         `ipab-host-${key}.service`,
       ]);
     });
+
+    it("does not overwrite a new start epoch when an old managed IPC shutdown is in flight", async () => {
+      await installHostService(input);
+      const generation = await managed();
+      let shutdown: (() => Promise<void>) | undefined;
+      system.start.mockImplementationOnce(async (options) => {
+        shutdown = options.managedStart?.beforeShutdown;
+        await options.managedStart?.afterLock();
+        await options.managedStart?.beforeKernel();
+      });
+      const laterEpoch = "2".repeat(36);
+      system.waitForStop.mockImplementationOnce(async () => {
+        const intent = await get("intent.json");
+        system.lock.mockImplementationOnce(async () => {
+          await put("intent.json", { ...intent, startEpoch: laterEpoch });
+          return { release: () => {} };
+        });
+        await shutdown?.();
+      });
+      await expect(runManagedHost(input, generation)).resolves.toBe(0);
+      const intent = await get("intent.json");
+      expect(intent.startEpoch).toBe(laterEpoch);
+      expect(intent).not.toHaveProperty("pausedSession");
+    });
+
+    it("records unexpected startup errors while preserving the original failure", async () => {
+      await installHostService(input);
+      const generation = await managed();
+      const startupFailure = new Error("kernel creation failed");
+      system.start.mockRejectedValueOnce(startupFailure);
+      await expect(runManagedHost(input, generation)).rejects.toBe(
+        startupFailure,
+      );
+      expect(system.stop).toHaveBeenCalledOnce();
+      await expect(get("run.json")).resolves.toMatchObject({
+        phase: "failed",
+        code: "HOST_START_FAILED",
+      });
+      running = false;
+      await expect(inspectHostService(input)).resolves.toMatchObject({
+        phase: "failed",
+        error: { code: "MANAGED_HOST_FAILED" },
+      });
+    });
+
+    it("records unexpected IPC shutdown errors without claiming a stopped host", async () => {
+      await installHostService(input);
+      const denied = new HostError("denied", 1, "CONFLICT", "host-service");
+      system.shutdown.mockRejectedValueOnce(denied);
+      await expect(stopHostService(input)).rejects.toBe(denied);
+      await expect(inspectHostService(input)).resolves.toMatchObject({
+        phase: "stopping",
+        ready: false,
+      });
+      await expect(stopHostService(input)).resolves.toBe(true);
+      await expect(inspectHostService(input)).resolves.toMatchObject({
+        phase: "stopped",
+      });
+    });
+
+    it("does not publish Linux configuration through an aliased manager directory", async () => {
+      const realDirectory = path.join(home, "other-services");
+      const unitDirectory = path.dirname(artifact);
+      await mkdir(realDirectory);
+      await mkdir(path.dirname(unitDirectory), { recursive: true });
+      await symlink(realDirectory, unitDirectory, "junction");
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Install configuration" },
+      });
+      await expect(
+        readFile(path.join(realDirectory, path.basename(artifact))),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      expect(commands()).toEqual([]);
+      await unlink(unitDirectory);
+      await expect(installHostService(input)).resolves.toMatchObject({
+        ready: true,
+      });
+    });
+
+    it("does not enter a generation when the managed working directory has no manifest", async () => {
+      await mkdir(directory, { recursive: true });
+      vi.spyOn(process, "cwd").mockReturnValue(directory);
+      await expect(runManagedHost(input, "1".repeat(36))).rejects.toMatchObject(
+        {
+          code: "CONFLICT",
+          details: { step: "Enter managed host" },
+        },
+      );
+      expect(system.start).not.toHaveBeenCalled();
+      expect(system.exec).not.toHaveBeenCalled();
+    });
+
+    it("refuses an existing Windows shortcut or executable before claiming it", async () => {
+      configure("win32");
+      startup = "owned";
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Check Startup folder" },
+      });
+      startup = "absent";
+      await writeFile(file(SUPERVISOR_EXE), "unclaimed executable");
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Compile supervisor" },
+      });
+      expect(await readFile(file(SUPERVISOR_EXE), "utf8")).toBe(
+        "unclaimed executable",
+      );
+      expect(
+        system.exec.mock.calls.some(([command]) => command.endsWith("csc.exe")),
+      ).toBe(false);
+      expect(system.spawn).not.toHaveBeenCalled();
+    });
+
+    it("retains the uninstall tombstone when Windows still reports an owned shortcut", async () => {
+      configure("win32");
+      await installHostService(input);
+      shellOverride = { action: "inspect", output: "owned" };
+      await expect(uninstallHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+        details: { step: "Verify removal" },
+      });
+      await expect(get("intent.json")).resolves.toMatchObject({
+        desired: "removing",
+      });
+      await expect(readFile(file(SUPERVISOR_EXE))).resolves.toBeInstanceOf(
+        Buffer,
+      );
+      shellOverride = undefined;
+      await expect(uninstallHostService(input)).resolves.toMatchObject({
+        registration: "absent",
+      });
+    });
+
+    it("rejects disabled Linux registration readback and retries without replacing the unit", async () => {
+      managerOutput = [
+        "LoadState=loaded",
+        "ActiveState=inactive",
+        "UnitFileState=disabled",
+        "Result=success",
+        "ControlGroup=",
+        "MainPID=0",
+        `FragmentPath=${artifact}`,
+      ].join("\n");
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+        details: { step: "Verify systemd registration" },
+      });
+      const unit = await readFile(artifact, "utf8");
+      expect(commands()).not.toContainEqual([
+        "start",
+        `ipab-host-${key}.service`,
+      ]);
+      managerOutput = undefined;
+      await expect(installHostService(input)).resolves.toMatchObject({
+        ready: true,
+      });
+      expect(await readFile(artifact, "utf8")).toBe(unit);
+    });
+
+    it("does not join or start a foreign workbench host even when the managed plan is only partial", async () => {
+      failStep = "enable";
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+      });
+      system.inspectLock.mockResolvedValue({
+        status: "live",
+        metadata: { pid: 904, workbenchRunId: "foreground" },
+      });
+      failStep = undefined;
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Check existing host" },
+      });
+      await expect(stopHostService(input)).resolves.toBe(false);
+      await expect(startHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+      expect(commands()).not.toContainEqual([
+        "start",
+        `ipab-host-${key}.service`,
+      ]);
+      expect(system.shutdown).not.toHaveBeenCalled();
+      system.inspectLock.mockResolvedValue({ status: "stale" });
+      await expect(startHostService(input)).rejects.toMatchObject({
+        code: "NOT_INSTALLED",
+      });
+      await expect(installHostService(input)).resolves.toMatchObject({
+        ready: true,
+      });
+    });
+
+    it("leaves a modified Windows executable alone and completes removal after it is restored", async () => {
+      configure("win32");
+      await installHostService(input);
+      const binary = file(SUPERVISOR_EXE);
+      const original = await readFile(binary);
+      await writeFile(binary, "replacement");
+      await expect(startHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Verify GUI supervisor" },
+      });
+      await expect(uninstallHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Remove supervisor" },
+      });
+      expect(await readFile(binary, "utf8")).toBe("replacement");
+      expect(await inspectHostService(input)).toMatchObject({
+        phase: "removing",
+      });
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+      await writeFile(binary, original);
+      await expect(uninstallHostService(input)).resolves.toMatchObject({
+        registration: "absent",
+      });
+    });
+
+    it("distinguishes Windows Shell Link and process-launch failure from a ready host", async () => {
+      configure("win32");
+      shellReadback = "unexpected output";
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+        details: {
+          step: "Windows Startup",
+          remedy: "Unexpected Shell Link readback.",
+        },
+      });
+      expect(system.spawn).not.toHaveBeenCalled();
+      shellReadback = undefined;
+      system.spawn.mockImplementationOnce(() => {
+        const child = new EventEmitter();
+        queueMicrotask(() =>
+          child.emit(
+            "error",
+            Object.assign(new Error("denied"), { code: "EACCES" }),
+          ),
+        );
+        return child;
+      });
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+        details: { step: "Start GUI supervisor", nativeCode: "EACCES" },
+      });
+      await expect(inspectHostService(input)).resolves.toMatchObject({
+        registration: "enabled",
+        phase: "stopped",
+      });
+      await expect(startHostService(input)).resolves.toMatchObject({
+        ready: true,
+      });
+    });
+
+    it("does not enter the Windows managed Host without the matching supervisor claim", async () => {
+      configure("win32");
+      await installHostService(input);
+      const generation = await managed();
+      await expect(runManagedHost(input, generation)).rejects.toMatchObject({
+        code: "CONFLICT",
+        details: { step: "Enter Windows Job" },
+      });
+      await writeFile(
+        file("windows-child.txt"),
+        `${generation}:${process.pid + 1}`,
+      );
+      await expect(runManagedHost(input, generation)).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+      expect(system.start).not.toHaveBeenCalled();
+      await writeFile(
+        file("windows-child.txt"),
+        `${generation}:${process.pid}`,
+      );
+      await expect(runManagedHost(input, generation)).resolves.toBe(1);
+      expect(system.start).toHaveBeenCalledOnce();
+      await expect(get("run.json")).resolves.toMatchObject({
+        code: "UNEXPECTED_EXIT",
+      });
+    });
+
+    it("rejects a non-supported Windows architecture before compiling or registering", async () => {
+      configure("win32");
+      vi.spyOn(process, "arch", "get").mockReturnValue("arm64");
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        details: { step: "Windows compiler" },
+      });
+      expect(
+        system.exec.mock.calls.some(([command]) => command.endsWith("csc.exe")),
+      ).toBe(false);
+      expect(startup).toBe("absent");
+    });
+
+    it("requires trusted Linux login metadata before writing a service configuration", async () => {
+      for (const invalid of ["0".repeat(32), "B".repeat(32), "malformed"]) {
+        session = invalid;
+        await expect(installHostService(input)).rejects.toMatchObject({
+          code: "UNSUPPORTED",
+          details: { step: "Identify login session" },
+        });
+      }
+      expect(commands()).toEqual([]);
+      await expect(readFile(artifact)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
+    it.each(["linux", "darwin"] as const)(
+      "reports a vanished %s runtime without starting an unmanaged replacement",
+      async (target) => {
+        configure(target);
+        await installHostService(input);
+        const generation = await managed();
+        await unlink(system.kernel);
+        await expect(runManagedHost(input, generation)).resolves.toBe(
+          target === "darwin" ? 0 : 2,
+        );
+        expect(system.start).not.toHaveBeenCalled();
+        await expect(get("run.json")).resolves.toMatchObject({
+          phase: "failed",
+          code: "RUNTIME_UNAVAILABLE",
+        });
+      },
+    );
   },
 );

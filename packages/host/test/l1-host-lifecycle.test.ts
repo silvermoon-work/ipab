@@ -2125,6 +2125,18 @@ describe(
       const privatePath = path.join(fixturesDir, "private.jwk.json");
       const wrongCurvePath = path.join(fixturesDir, "wrong-curve.jwk.json");
       const badXPath = path.join(fixturesDir, "bad-x.jwk.json");
+      const additionalInvalidFiles = [
+        ["empty", ""],
+        ["oversize", " ".repeat(64 * 1024 + 1)],
+        ["null", "null"],
+        ["array", "[]"],
+        ["wrong-key-type", JSON.stringify({ ...validJwk, kty: "RSA" })],
+        ["empty-x", JSON.stringify({ ...validJwk, x: "" })],
+        [
+          "noncanonical-x",
+          JSON.stringify({ ...validJwk, x: `${validJwk.x ?? ""}=` }),
+        ],
+      ] as const;
 
       await mkdir(dirPath, { recursive: true });
       await writeFile(validPath, JSON.stringify(validJwk), "utf8");
@@ -2143,6 +2155,12 @@ describe(
 
       try {
         await expect(validateTrustRootFile(validPath)).resolves.toBeUndefined();
+        const additionalPaths = [];
+        for (const [name, data] of additionalInvalidFiles) {
+          const invalidPath = path.join(fixturesDir, `${name}.json`);
+          await writeFile(invalidPath, data, "utf8");
+          additionalPaths.push(invalidPath);
+        }
 
         const invalidCases = [
           "   ",
@@ -2152,6 +2170,7 @@ describe(
           privatePath,
           wrongCurvePath,
           badXPath,
+          ...additionalPaths,
         ];
 
         for (const badTrustRoot of invalidCases) {

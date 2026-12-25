@@ -1,9 +1,11 @@
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as host from "@ipab/host";
-import { describe, expect, it, vi } from "vitest";
-import { runCli, type IO } from "../src/cli.js";
+import { createL1WorkbenchClient, L1IpcClient } from "@ipab/host-client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli, type IO, type RunCliOptions } from "../src/cli.js";
 
 function createMemoryIo(): {
   io: IO;
@@ -174,9 +176,196 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
     expect(badAccCode).not.toBe(0);
     expect(badAccMem.stderr[0]).toContain("--account was removed");
   });
+
+  it("rejects Trust initialization in a login-service preview", async () => {
+    const mem = createMemoryIo();
+    expect(
+      await runCli(["host", "service-spec", "--init-trust"], mem.io, {}),
+    ).not.toBe(0);
+    expect(mem.stdout).toEqual([]);
+    expect(mem.stderr[0]).toContain("initialize Trust explicitly");
+  });
 });
 
-describe("ipab host service-status CLI", { tags: ["mock"] }, () => {
+describe("ipab managed host CLI", { tags: ["mock"] }, () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const stateDir = path.resolve(".test-work", "managed-host-cli");
+  const entry = fileURLToPath(new URL("../src/main.js", import.meta.url));
+
+  it("hands the selected state directory and runtime overrides to installation", async () => {
+    const report = {
+      manager: "windows-startup",
+      registration: "enabled",
+      phase: "ready",
+      ready: true,
+    } as const;
+    const install = vi
+      .spyOn(host, "installHostService")
+      .mockResolvedValue(report);
+    const start = vi
+      .spyOn(host, "startHostService")
+      .mockRejectedValue(new Error("unexpected explicit start"));
+    const trustRoot = path.join(stateDir, "public.jwk");
+    const nodeBin = process.execPath;
+    const env = { IPAB_STATE_DIR: path.join(stateDir, "ignored") };
+    const mem = createMemoryIo();
+    expect(
+      await runCli(
+        [
+          "host",
+          "service-install",
+          "--state-dir",
+          stateDir,
+          "--trust-root",
+          trustRoot,
+          "--node-bin",
+          nodeBin,
+          "--json",
+        ],
+        mem.io,
+        env,
+      ),
+    ).toBe(0);
+    expect(install).toHaveBeenCalledExactlyOnceWith({
+      stateDir,
+      trustRoot,
+      nodeBin,
+      env,
+      entry,
+    });
+    expect(start).not.toHaveBeenCalled();
+    expect(JSON.parse(mem.stdout[0]!)).toEqual(report);
+  });
+
+  it("renders a remediation from service-start and surfaces pending uninstall", async () => {
+    const start = vi.spyOn(host, "startHostService").mockResolvedValue({
+      manager: "systemd-user",
+      registration: "absent",
+      phase: "not-installed",
+      ready: false,
+      error: {
+        code: "NOT_INSTALLED",
+        step: "Resume login host",
+        remedy: "Run ipab host service-install.",
+      },
+    });
+    const uninstall = vi.spyOn(host, "uninstallHostService").mockResolvedValue({
+      manager: "systemd-user",
+      registration: "partial",
+      phase: "removing",
+      ready: false,
+    });
+    const env = { IPAB_STATE_DIR: stateDir };
+    const mem = createMemoryIo();
+    expect(await runCli(["host", "service-start"], mem.io, env)).toBe(1);
+    expect(await runCli(["host", "service-uninstall"], mem.io, env)).toBe(1);
+    expect(mem.stdout).toEqual([
+      "systemd-user: not-installed (absent); NOT_INSTALLED: Run ipab host service-install.",
+      "systemd-user: removing (partial)",
+    ]);
+    expect(mem.stderr).toEqual([]);
+    for (const operation of [start, uninstall]) {
+      expect(operation).toHaveBeenCalledExactlyOnceWith({
+        stateDir,
+        env,
+        entry,
+      });
+    }
+  });
+
+  it("propagates the managed generation and its supervised exit code without starting a foreground host", async () => {
+    const managed = vi.spyOn(host, "runManagedHost").mockResolvedValue(17);
+    const foreground = vi
+      .spyOn(host.L1Host.prototype, "start")
+      .mockRejectedValue(new Error("unexpected foreground host"));
+    const env = { IPAB_STATE_DIR: stateDir };
+    const mem = createMemoryIo();
+    expect(
+      await runCli(
+        ["host", "run", "--managed-generation", "generation-7"],
+        mem.io,
+        env,
+      ),
+    ).toBe(17);
+    expect(managed).toHaveBeenCalledExactlyOnceWith(
+      { stateDir, env, entry },
+      "generation-7",
+    );
+    expect(foreground).not.toHaveBeenCalled();
+    expect(mem.stdout).toEqual([]);
+    expect(mem.stderr).toEqual([]);
+  });
+
+  it("prefers managed stop and only uses direct IPC when no login host is registered", async () => {
+    const managed = vi
+      .spyOn(host, "stopHostService")
+      .mockResolvedValue(false)
+      .mockResolvedValueOnce(true);
+    const ipc = new L1IpcClient({
+      endpoint: path.join(stateDir, "unused.sock"),
+    });
+    const client = createL1WorkbenchClient(ipc);
+    const shutdown = vi
+      .spyOn(client, "hostShutdown")
+      .mockResolvedValue({ stopping: true });
+    const env = { IPAB_STATE_DIR: stateDir };
+
+    const stopped = createMemoryIo();
+    expect(
+      await runCli(["host", "stop"], stopped.io, env, {
+        workbenchClient: client,
+      }),
+    ).toBe(0);
+    expect(stopped.stdout).toEqual([
+      "Managed L1 host stopped until the next login or service-start.",
+    ]);
+    expect(shutdown).not.toHaveBeenCalled();
+
+    const direct = createMemoryIo();
+    expect(
+      await runCli(["host", "stop"], direct.io, env, {
+        workbenchClient: client,
+      }),
+    ).toBe(0);
+    expect(direct.stdout).toEqual(["L1 host shutdown requested."]);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+    expect(managed).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops a remote host directly without invoking the local service manager", async () => {
+    const managed = vi
+      .spyOn(host, "stopHostService")
+      .mockRejectedValue(new Error("unexpected local service manager"));
+    const client = createL1WorkbenchClient(
+      new L1IpcClient({ endpoint: path.join(stateDir, "unused.sock") }),
+    );
+    const shutdown = vi
+      .spyOn(client, "hostShutdown")
+      .mockResolvedValue({ stopping: true });
+    const withWorkbench: NonNullable<RunCliOptions["withWorkbench"]> = (
+      target,
+      run,
+    ) => {
+      expect(target).toEqual({ kind: "remote", name: "shared" });
+      return run(client);
+    };
+    const mem = createMemoryIo();
+    expect(
+      await runCli(
+        ["host", "stop", "--remote", "shared", "--json"],
+        mem.io,
+        {},
+        { withWorkbench },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(mem.stdout[0]!)).toEqual({ stopping: true });
+    expect(shutdown).toHaveBeenCalledOnce();
+    expect(managed).not.toHaveBeenCalled();
+  });
+
   it("reports nonzero for pending and timed-out stops and zero only after exit", async () => {
     const report = vi.spyOn(host, "inspectHostService");
     try {

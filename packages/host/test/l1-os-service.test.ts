@@ -4,6 +4,7 @@ import {
   escapeXml,
   formatOsServiceSpecHuman,
   generateOsServiceSpec,
+  normalizeStateDirForPlatform,
   parseOsServicePlatform,
   quoteWindowsArg,
   renderOsServiceSpec,
@@ -41,7 +42,58 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
     expect(quoteWindowsArg('C:\\space\\a\\"b')).toBe('"C:\\space\\a\\\\\\"b"');
     expect(() => quoteWindowsArg("a\u0000b")).toThrow(/control characters/);
     expect(() => generateOsServiceSpec({ stateDir: " " })).toThrow(/nonempty/);
+    expect(() => escapeXml("path\x7f")).toThrow(/control characters/);
   });
+
+  it("uses the target path grammar rather than resolving foreign paths on the current OS", () => {
+    const foreign = process.platform === "win32" ? "linux" : "win32";
+    expect(
+      normalizeStateDirForPlatform(
+        foreign === "win32"
+          ? "C:\\ipab\\data\\..\\state"
+          : "/ipab/data/../state",
+        foreign,
+      ),
+    ).toBe(foreign === "win32" ? "C:\\ipab\\state" : "/ipab/state");
+    const spec = generateOsServiceSpec({
+      platform: foreign,
+      stateDir: "state",
+      trustRoot: "local-trust",
+      nodeBin: "local-node",
+    });
+    expect(spec.installArgv).toEqual([
+      "ipab",
+      "host",
+      "service-install",
+      "--state-dir",
+      "<TARGET_STATE_DIR>",
+      "--trust-root",
+      "<TARGET_TRUST_ROOT>",
+      "--node-bin",
+      "<TARGET_NODE_BIN>",
+    ]);
+  });
+
+  it.each([
+    ["linux", "/home/alice's/state", String.raw`'/home/alice'\''s/state'`],
+    ["win32", "C:\\Alice's\\state", "'C:\\Alice''s\\state'"],
+  ] as const)(
+    "renders bound %s instructions with shell-safe arguments",
+    (platform, stateDir, escaped) => {
+      const spec = renderOsServiceSpec({ platform, stateDir }, bound);
+      const output = formatOsServiceSpecHuman(spec);
+      expect(output).toContain(`${spec.manager}; bound`);
+      for (const command of [
+        "service-install",
+        "service-start",
+        "service-uninstall",
+      ]) {
+        expect(output).toContain(
+          `ipab 'host' '${command}' '--state-dir' ${escaped}`,
+        );
+      }
+    },
+  );
 
   it("renders a bound launchd Aqua LaunchAgent with XML-safe argv", () => {
     const spec = renderOsServiceSpec(
@@ -71,6 +123,7 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
     expect(spec.content).toContain(
       "<key>ThrottleInterval</key><integer>10</integer>",
     );
+    expect(spec.content).not.toContain("AbandonProcessGroup");
     expect(spec.content).toContain(
       "<string>/Users/alice/A &amp; B &lt;state&gt;</string>",
     );
@@ -144,10 +197,13 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
         RestartSec: "5s",
         KillMode: "mixed",
         TimeoutStopSec: "30s",
+        RestartForceExitStatus: "SIGHUP SIGINT SIGTERM SIGPIPE",
+        RestartPreventExitStatus: "2 3",
       },
       "[Install]": { WantedBy: "graphical-session.target" },
     });
     expect(spec.content).toContain('"/home/alice/my state/$$ipab%%i"');
+    expect(spec.content).not.toMatch(/^After=.*graphical-session\.target/m);
   });
 
   it("previews the current-user WinExe login chain without SCM or credentials", () => {
@@ -209,6 +265,7 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
     expect(launchd.unload(true)).toEqual([
       ["bootout", `gui/501/${darwin.label}`],
     ]);
+    expect(launchd.unload(false)).toEqual([]);
     const systemd = posixServiceCommands(linux, linux.unitPath);
     expect([
       ...systemd.prepare,
@@ -250,6 +307,7 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
       `${header}42\tnot-a-status\t${label}`,
       `${header}42\t0\t${label}\textra`,
       `${header}42\t0\t${label}\n-\t0\t${label}`,
+      `${header}42\t${label}\tother`,
       `${header}9007199254740992\t0\t${label}`,
     ])
       expect(() => launchdPresence(output, label)).toThrow(
@@ -287,6 +345,18 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
       running: true,
       pid: 51,
     });
+    expect(
+      systemdPresence(
+        output({ ActiveState: "activating", UnitFileState: "disabled" }),
+        artifact,
+      ),
+    ).toMatchObject({ running: true, failed: false, enabled: false });
+    expect(
+      systemdPresence(
+        output({ ActiveState: "failed", Result: "exit-code" }),
+        artifact,
+      ),
+    ).toMatchObject({ running: false, failed: true });
     expect(
       systemdPresence(
         output({ LoadState: "not-found", FragmentPath: "" }),

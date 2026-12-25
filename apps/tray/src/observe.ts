@@ -1,7 +1,8 @@
-import type {
-  L1HostStatusResponse,
-  L1IpcCallOptions,
-  ServiceRuntimeStatus,
+import {
+  isL1TransportUnavailableError,
+  type L1HostStatusResponse,
+  type L1IpcCallOptions,
+  type ServiceRuntimeStatus,
 } from "@ipab/host-client";
 
 export type WorkbenchIdentity = Readonly<
@@ -49,7 +50,8 @@ export type Observation =
   | { kind: "resample"; reason: "generation-changed" }
   | {
       kind: "fault";
-      reason: "scope-mismatch" | "ipc-failed" | "timed-out";
+      reason:
+        "scope-mismatch" | "ipc-failed" | "endpoint-unavailable" | "timed-out";
     };
 
 export function isSameWorkbench(
@@ -188,11 +190,15 @@ export async function observeWorkbench(
           ? running
           : null,
     };
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
     return {
       kind: "fault",
-      reason: options.signal.aborted ? "timed-out" : "ipc-failed",
+      reason: options.signal.aborted
+        ? "timed-out"
+        : isL1TransportUnavailableError(error)
+          ? "endpoint-unavailable"
+          : "ipc-failed",
     };
   }
 }

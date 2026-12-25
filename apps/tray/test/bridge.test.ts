@@ -1,5 +1,6 @@
 import { PassThrough, Writable } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { applyManaged, inspectManaged } from "@ipab/host/managed-service";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serveTray } from "../src/bridge.js";
 import { openSystemConsole } from "../src/console.js";
 import { observeWorkbench } from "../src/observe.js";
@@ -8,6 +9,10 @@ import { bindScope } from "../src/scope.js";
 vi.mock("../src/scope.js");
 vi.mock("../src/observe.js");
 vi.mock("../src/console.js");
+vi.mock("@ipab/host/managed-service", () => ({
+  applyManaged: vi.fn(),
+  inspectManaged: vi.fn(),
+}));
 
 const dir = "/isolated/state";
 const identity = {
@@ -54,7 +59,181 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+beforeEach(() => {
+  vi.mocked(inspectManaged).mockResolvedValue({
+    report: {
+      manager: "windows-startup",
+      registration: "absent",
+      phase: "not-installed",
+      ready: false,
+    },
+    idle: true,
+    version: undefined,
+  });
+});
+
 describe("private tray bridge", { tags: ["mock"] }, () => {
+  it.each([
+    ["stopped", true, "off", ["state", "logs", "start"]],
+    ["stopped", false, "fault", ["state", "logs"]],
+    ["starting", true, "starting", ["state", "logs", "stop"]],
+    ["recovering", false, "recovering", ["state", "logs"]],
+    ["stopping", false, "stopping", ["state", "logs"]],
+    ["failed", true, "fault", ["state", "logs", "start"]],
+  ] as const)(
+    "shows managed phase %s without mistaking an unavailable IPC for readiness",
+    async (phase, idle, host, allowed) => {
+      vi.mocked(bindScope).mockResolvedValue(scope);
+      observe.mockResolvedValue({
+        kind: "fault",
+        reason: "endpoint-unavailable",
+      });
+      vi.mocked(inspectManaged).mockResolvedValue({
+        report: {
+          manager: "windows-startup",
+          key: "key",
+          registration: "enabled",
+          phase,
+          ready: false,
+        },
+        idle,
+        version: {
+          generation: "installed",
+          revision: "observed",
+          startEpoch: "epoch",
+        },
+      });
+      const bridge = fixture();
+      try {
+        await bridge.wait({
+          kind: "snapshot",
+          managed: "enabled",
+          host,
+          allowed,
+        });
+      } finally {
+        bridge.input.end();
+        await bridge.finished;
+      }
+    },
+  );
+
+  it("only shows an unmanaged workbench as off after two idle samples", async () => {
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    observe.mockResolvedValue({
+      kind: "fault",
+      reason: "endpoint-unavailable",
+    });
+    const bridge = fixture();
+    try {
+      await bridge.wait({ kind: "snapshot", managed: "absent", host: "fault" });
+      bridge.send({ kind: "refresh" });
+      await bridge.wait({
+        kind: "snapshot",
+        managed: "absent",
+        host: "off",
+        allowed: ["state", "logs"],
+      });
+      expect(applyManaged).not.toHaveBeenCalled();
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
+
+  it("requires confirmation and uses only the stop continuation for restart", async () => {
+    const version = {
+      generation: "installed",
+      revision: "observed",
+      startEpoch: "epoch",
+      workbenchRunId: "first",
+    };
+    const continuation = {
+      generation: version.generation,
+      revision: "paused",
+      startEpoch: version.startEpoch,
+    };
+    const report = {
+      manager: "windows-startup",
+      key: "managed-key",
+      registration: "enabled",
+    } as const;
+    vi.mocked(inspectManaged).mockResolvedValue({
+      report: {
+        ...report,
+        phase: "ready",
+        ready: true,
+        workbenchRunId: "first",
+      },
+      idle: false,
+      version,
+    });
+    vi.mocked(applyManaged)
+      .mockResolvedValueOnce({
+        report: { ...report, phase: "stopped", ready: false },
+        version: continuation,
+      })
+      .mockResolvedValueOnce({
+        report: { ...report, phase: "failed", ready: false },
+      });
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    observe.mockResolvedValue({
+      kind: "sample",
+      health: { host: "online", kernel: "healthy" },
+      runId: "first",
+      running: 1,
+    });
+    const bridge = fixture();
+    try {
+      await bridge.wait({
+        kind: "snapshot",
+        revision: 2,
+        allowed: ["state", "logs", "openConsole", "stop", "restart"],
+      });
+      bridge.send({
+        kind: "request",
+        id: 1,
+        action: "restart",
+        revision: 2,
+        confirmed: false,
+      });
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      expect(applyManaged).not.toHaveBeenCalled();
+      bridge.send({
+        kind: "request",
+        id: 2,
+        action: "restart",
+        revision: 2,
+        confirmed: true,
+      });
+      await bridge.wait({
+        kind: "reply",
+        id: 2,
+        result: "failed",
+        code: "START_UNCONFIRMED",
+      });
+      expect(applyManaged).toHaveBeenCalledTimes(2);
+      expect(applyManaged).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ stateDir: dir }),
+        "stop",
+        report.key,
+        version,
+        expect.any(AbortSignal),
+      );
+      expect(applyManaged).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ stateDir: dir }),
+        "start",
+        report.key,
+        continuation,
+        expect.any(AbortSignal),
+      );
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
   it("binds permissions to a stable revision, rejects managed operations and acknowledges one launch", async () => {
     vi.mocked(bindScope).mockResolvedValue(scope);
     diagnostic.mockResolvedValue(dir);

@@ -438,6 +438,9 @@ importers:
 
   apps/tray:
     dependencies:
+      '@ipab/host':
+        specifier: workspace:*
+        version: link:../../packages/host
       '@ipab/host-client':
         specifier: workspace:*
         version: link:../../packages/host-client

@@ -24,9 +24,8 @@ import {
   L1EndpointError,
   L1IpcClient,
 } from "@ipab/host-client";
-import { resolveKernelBinaryPath } from "@ipab/kernel";
 import { acquireWorkbenchLock, inspectWorkbenchLock } from "./l1-endpoint.js";
-import { L1Host } from "./l1-host.js";
+import type { L1Host } from "./l1-host.js";
 import {
   activateWindows,
   assertWindowsUser,
@@ -76,6 +75,7 @@ interface Intent {
   readonly pausedSession?: string;
   readonly stopTimedOut?: true;
   readonly startEpoch: string;
+  readonly revision?: string;
 }
 
 interface Plan {
@@ -86,9 +86,12 @@ interface Plan {
   readonly env: NodeJS.ProcessEnv;
 }
 
-export interface ServiceInputs {
+export interface ServiceScope {
   readonly stateDir: string;
   readonly env: NodeJS.ProcessEnv;
+}
+
+export interface ServiceInputs extends ServiceScope {
   readonly entry: string;
   readonly nodeBin?: string;
   readonly trustRoot?: string;
@@ -117,6 +120,13 @@ export interface ServiceReport {
     readonly step: string;
     readonly remedy: string;
   };
+}
+
+export interface ManagedVersion {
+  readonly generation: string;
+  readonly revision: string;
+  readonly startEpoch: string;
+  readonly workbenchRunId?: string;
 }
 
 const KEY = /^[a-f0-9]{32}$/;
@@ -391,7 +401,7 @@ async function readPlan(
 }
 
 async function locate(
-  input: ServiceInputs,
+  input: ServiceScope,
   allowDisconnected = false,
 ): Promise<Plan | undefined> {
   const base = root(input.env);
@@ -463,12 +473,21 @@ async function finalizeSupervisor(plan: Plan): Promise<void> {
 async function readIntent(plan: Plan): Promise<Intent | undefined> {
   const raw = await readJson(intentPath(plan));
   if (!raw) return undefined;
-  const { generation, desired, startEpoch, pausedSession, stopTimedOut } = raw;
+  const {
+    generation,
+    desired,
+    startEpoch,
+    pausedSession,
+    stopTimedOut,
+    revision,
+  } = raw;
   if (
     generation !== plan.manifest.generation ||
     (desired !== "enabled" && desired !== "removing") ||
     typeof startEpoch !== "string" ||
     !UUID.test(startEpoch) ||
+    (revision !== undefined &&
+      (typeof revision !== "string" || !UUID.test(revision))) ||
     (pausedSession !== undefined && typeof pausedSession !== "string") ||
     (stopTimedOut !== undefined &&
       (stopTimedOut !== true ||
@@ -484,13 +503,17 @@ async function readIntent(plan: Plan): Promise<Intent | undefined> {
     generation,
     desired,
     startEpoch,
+    ...(typeof revision === "string" ? { revision } : {}),
     ...(typeof pausedSession === "string" ? { pausedSession } : {}),
     ...(stopTimedOut === true ? { stopTimedOut } : {}),
   };
 }
 
 function writeIntent(plan: Plan, intent: Intent): Promise<void> {
-  return atomic(intentPath(plan), JSON.stringify(intent));
+  return atomic(
+    intentPath(plan),
+    JSON.stringify({ ...intent, revision: randomUUID() }),
+  );
 }
 
 async function validateState(plan: Plan): Promise<string> {
@@ -799,7 +822,7 @@ async function inspectPlan(
 }
 
 export async function inspectHostService(
-  input: ServiceInputs,
+  input: ServiceScope,
 ): Promise<ServiceReport> {
   const spec = renderOsServiceSpec({ stateDir: input.stateDir });
   const plan = await locate(input, true);
@@ -811,6 +834,117 @@ export async function inspectHostService(
       ready: false,
     };
   return inspectPlan(plan);
+}
+
+function managedVersion(
+  intent: Intent,
+  workbenchRunId?: string,
+): ManagedVersion {
+  return {
+    generation: intent.generation,
+    revision: intent.revision ?? digest(JSON.stringify(intent)),
+    startEpoch: intent.startEpoch,
+    ...(workbenchRunId === undefined ? {} : { workbenchRunId }),
+  };
+}
+
+function sameVersion(a: ManagedVersion, b: ManagedVersion): boolean {
+  return (
+    a.generation === b.generation &&
+    a.revision === b.revision &&
+    a.startEpoch === b.startEpoch &&
+    a.workbenchRunId === b.workbenchRunId
+  );
+}
+
+async function inspectManagedPlan(plan: Plan) {
+  const intent = await readIntent(plan);
+  const report = await inspectPlan(plan);
+  const lock = await inspectWorkbenchLock(plan.manifest.stateDir);
+  const idle = lock.status === "missing" || lock.status === "stale";
+  let version: ManagedVersion | undefined;
+  if (intent?.desired === "enabled" && report.registration === "enabled") {
+    const latest = await readIntent(plan);
+    if (latest && sameVersion(managedVersion(intent), managedVersion(latest))) {
+      if (idle && !report.ready) version = managedVersion(intent);
+      if (lock.status === "live") {
+        const run = await readJson(path.join(plan.directory, "run.json"));
+        if (
+          run?.generation === intent.generation &&
+          run.startEpoch === intent.startEpoch &&
+          run.workbenchRunId === lock.metadata.workbenchRunId &&
+          (!report.ready ||
+            report.workbenchRunId === lock.metadata.workbenchRunId)
+        ) {
+          version = managedVersion(intent, lock.metadata.workbenchRunId);
+        }
+      }
+    }
+  }
+  return { report, idle, version };
+}
+
+export async function inspectManaged(input: ServiceScope) {
+  const plan = await locate(input);
+  if (plan) return inspectManagedPlan(plan);
+  const lock = await inspectWorkbenchLock(input.stateDir);
+  const report: ServiceReport = {
+    manager: renderOsServiceSpec({ stateDir: input.stateDir }).manager,
+    registration: "absent",
+    phase: "not-installed",
+    ready: false,
+  };
+  return {
+    report,
+    idle: lock.status === "missing" || lock.status === "stale",
+    version: undefined,
+  };
+}
+
+function managedConflict(): HostError {
+  return serviceFailure(
+    "MANAGED_CONFLICT",
+    "Apply managed action",
+    "The managed registration, intent, or Host changed. Refresh and try again.",
+  );
+}
+
+export async function applyManaged(
+  input: ServiceScope,
+  action: "start" | "stop",
+  key: string,
+  expected: ManagedVersion,
+  signal?: AbortSignal,
+): Promise<{ report: ServiceReport; version?: ManagedVersion }> {
+  const plan = await locate(input);
+  if (!plan || plan.manifest.key !== key) throw managedConflict();
+  const result = await withPlan(plan, async () => {
+    await validateState(plan);
+    const { report, version, idle } = await inspectManagedPlan(plan);
+    if (!version || !sameVersion(version, expected)) throw managedConflict();
+    if (action === "start") {
+      if (
+        !idle ||
+        (report.phase !== "stopped" && report.phase !== "failed") ||
+        report.error?.code === "STOP_TIMEOUT"
+      )
+        throw managedConflict();
+      return { start: await startLocked(plan, false, signal) };
+    }
+    if (!["ready", "starting", "recovering"].includes(report.phase))
+      throw managedConflict();
+    const intent = await readIntent(plan);
+    if (!intent) throw managedConflict();
+    const session = await loginSession(plan.spec, plan.directory);
+    signal?.throwIfAborted();
+    await pauseManaged(plan, intent, session, expected);
+    const stopped = await inspectManagedPlan(plan);
+    if (stopped.report.phase !== "stopped" || !stopped.idle || !stopped.version)
+      throw managedConflict();
+    return { report: stopped.report, version: stopped.version };
+  });
+  if ("start" in result) return { report: await finishStart(result.start) };
+  return result;
 }
 
 function withPlan<T>(plan: Plan, operation: () => Promise<T>): Promise<T> {
@@ -944,6 +1078,7 @@ async function waitReady({
 async function startLocked(
   plan: Plan,
   install: boolean,
+  signal?: AbortSignal,
 ): Promise<ServiceReport | PendingStart> {
   await verifyRuntime(plan);
   const session = await loginSession(plan.spec, plan.directory);
@@ -987,11 +1122,13 @@ async function startLocked(
     startEpoch,
   };
   if (spec.platform === "win32") {
+    signal?.throwIfAborted();
     await writeIntent(plan, nextIntent);
     await activateWindows(plan.directory, manifest.key);
   } else {
     const commands = posixServiceCommands(spec, plan.artifact);
     const native = await nativePresence(plan);
+    signal?.throwIfAborted();
     // systemd retains the start-limit counter even after a clean stop.
     if (spec.platform === "linux" && (intent || native.failed))
       await executePosixCommands(spec, commands.reset);
@@ -1028,6 +1165,7 @@ export async function installHostService(
   const result = await withDirectoryLock(directory, async () => {
     const node = await realpath(process.execPath);
     const entry = await realpath(input.entry);
+    const { resolveKernelBinaryPath } = await import("@ipab/kernel");
     const kernel = await realpath(resolveKernelBinaryPath({ env: input.env }));
     const nodeBin =
       input.nodeBin !== undefined
@@ -1204,12 +1342,17 @@ function stopTimeout(): HostError {
   );
 }
 
-async function stopManaged(plan: Plan, intent: Intent): Promise<void> {
+async function stopManaged(
+  plan: Plan,
+  intent: Intent,
+  expected?: ManagedVersion,
+): Promise<void> {
   const end = performance.now() + STOP_MS;
   const record = await readJson(path.join(plan.directory, "run.json"));
   const ipc =
     record?.generation === plan.manifest.generation &&
-    typeof record.workbenchRunId === "string"
+    typeof record.workbenchRunId === "string" &&
+    (!expected || record.workbenchRunId === expected.workbenchRunId)
       ? await probeIpc(plan)
       : undefined;
   if (ipc && typeof record?.workbenchRunId === "string") {
@@ -1253,6 +1396,22 @@ async function stopManaged(plan: Plan, intent: Intent): Promise<void> {
   throw stopTimeout();
 }
 
+async function pauseManaged(
+  plan: Plan,
+  intent: Intent,
+  session: string,
+  expected?: ManagedVersion,
+) {
+  const paused: Intent = {
+    generation: intent.generation,
+    desired: intent.desired,
+    startEpoch: intent.startEpoch,
+    pausedSession: session,
+  };
+  await writeIntent(plan, paused);
+  await stopManaged(plan, paused, expected);
+}
+
 export async function stopHostService(input: ServiceInputs): Promise<boolean> {
   const plan = await locate(input);
   if (!plan) return false;
@@ -1269,14 +1428,7 @@ export async function stopHostService(input: ServiceInputs): Promise<boolean> {
     )
       return false;
     const session = await loginSession(plan.spec, plan.directory);
-    const paused: Intent = {
-      generation: intent.generation,
-      desired: intent.desired,
-      startEpoch: intent.startEpoch,
-      pausedSession: session,
-    };
-    await writeIntent(plan, paused);
-    await stopManaged(plan, paused);
+    await pauseManaged(plan, intent, session);
     return true;
   });
 }
@@ -1517,6 +1669,7 @@ export async function runManagedHost(
       );
       return spec.platform === "darwin" ? 0 : 2;
     }
+    const { L1Host } = await import("./l1-host.js");
     host = new L1Host({
       stateDir: manifest.stateDir,
       env: input.env,

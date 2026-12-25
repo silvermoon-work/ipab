@@ -14,6 +14,7 @@ func runTrayReplay() throws {
     var now: TimeInterval = 10
     var wall: TimeInterval = 100
     var acceptsDispatch = false
+    var confirmsStop = false
     var launches: [URL] = []
     var sent: [[String: Any]] = []
     let tray = Tray(uptime: { now }, wallTime: { wall }, open: { url in
@@ -88,5 +89,32 @@ func runTrayReplay() throws {
     try snapshot(12, running: 1, allowed: ["openConsole"])
     try receive(13, "reply", ["id": 3, "result": "unexpected"])
     precondition(!console.isEnabled && menu.items[4].title == "Invalid local client reply")
+    let control = Tray(uptime: { now }, wallTime: { wall }, write: { data in
+        guard let message = try JSONSerialization.jsonObject(with: Data(data.dropLast())) as? [String: Any] else {
+            preconditionFailure("Not an object")
+        }
+        sent.append(message)
+    }, confirm: { action, scope in
+        precondition(action == "Stop Host" && scope == root.path)
+        return confirmsStop
+    }, loginDirectory: root.appendingPathComponent("LaunchAgents"))
+    control.configureMenu()
+    func controlSnapshot(_ sequence: Int, host: String, allowed: [String]) throws {
+        control.receiveLine(try JSONSerialization.data(withJSONObject: [
+            "v": 1, "seq": sequence, "kind": "snapshot", "revision": sequence, "sampledAt": wall * 1000,
+            "scopeLabel": root.path, "scopeDirectory": root.path, "host": host, "kernel": "unknown",
+            "running": NSNull(), "allowed": allowed
+        ]))
+    }
+    try controlSnapshot(1, host: "online", allowed: ["stop"])
+    let stop = control.menu.item(withTitle: "Stop Host")!
+    let previousCount = sent.count
+    control.activate(stop)
+    precondition(sent.count == previousCount)
+    confirmsStop = true
+    control.activate(stop)
+    precondition(sent.last?["confirmed"] as? Bool == true && sent.last?["action"] as? String == "stop")
+    try controlSnapshot(2, host: "off", allowed: ["start"])
+    precondition(control.menu.items[1].title == "Host: Not running")
     print("macOS tray: snapshot, action, native handoff boundary, reply, stale-state and wake replay passed")
 }

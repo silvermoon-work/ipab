@@ -15,6 +15,7 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
+    "@ipab/host": "workspace:*",
     "@ipab/host-client": "workspace:*"
   },
   "devDependencies": {

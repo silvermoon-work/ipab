@@ -26,6 +26,7 @@ ACTIONS = {
     6: "openConsole", 7: "start", 8: "stop", 9: "restart",
     10: "state", 11: "logs",
 }
+CONTROL_SECONDS = {"start": 60, "stop": 30, "restart": 90}
 BROWSER = re.compile(
     r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/a/(?!\.{1,2}#)"
     r"(?:[a-zA-Z0-9_.!~*'()-]|%[0-9A-F]{2})+#v1\.[a-zA-Z0-9_-]{43}"
@@ -179,6 +180,7 @@ class Tray:
         self.scope = None
         self.scope_directory = None
         self.autostart = None
+        self.confirming = False
         self.login_enabled = None
         self.lock = None
         self.seq = self.received = self.request_id = self.revision = 0
@@ -190,7 +192,7 @@ class Tray:
         self.labels = {
             1: "Workbench", 2: "Host: Checking", 3: "Kernel: Unknown",
             4: "Running services: Unknown", 5: "Waiting for local IPC",
-            6: "Open System Console", 7: "Start Host (managed control unavailable)",
+            6: "Open System Console", 7: "Start Host",
             8: "Stop Host", 9: "Restart Host", 10: "Open state directory",
             11: "Open Host logs", LOGIN_ITEM: "Start IPAB Tray at login",
             EXIT_ITEM: "Exit IPAB Tray",
@@ -419,15 +421,37 @@ class Tray:
             self.emit(before)
             return
         action = ACTIONS.get(item)
-        if self.exiting or self.pending or action not in self.allowed or time.monotonic() >= self.valid_until:
+        if self.exiting or self.confirming or self.pending or action not in self.allowed or time.monotonic() >= self.valid_until:
             return
+        revision = self.revision
+        confirmed = action in ("stop", "restart")
+        if confirmed:
+            self.confirming = True
+            dialog = self.gtk.MessageDialog(
+                modal=True, message_type=self.gtk.MessageType.WARNING,
+                buttons=self.gtk.ButtonsType.OK_CANCEL, text=self.labels[item] + "?")
+            dialog.format_secondary_text(
+                f"Workbench: {self.scope_directory}\n\nThis interrupts sessions and running services.")
+            dialog.set_default_response(self.gtk.ResponseType.CANCEL)
+            try:
+                choice = dialog.run()
+            finally:
+                dialog.destroy()
+                self.confirming = False
+            if choice != self.gtk.ResponseType.OK or self.exiting:
+                return
+            if revision != self.revision or action not in self.allowed or time.monotonic() >= self.valid_until:
+                before = self.before()
+                self.labels[5] = "Managed Host changed; review its status and retry"
+                self.emit(before)
+                return
         before = self.before()
         self.request_id += 1
         self.pending = (self.request_id, action,
-                        time.monotonic() + (10 if action == "openConsole" else 5), False)
+                        time.monotonic() + CONTROL_SECONDS.get(action, 10 if action == "openConsole" else 5), False)
         self.labels[5] = "Working…"
         self.emit(before)
-        self.send(kind="request", id=self.request_id, revision=self.revision, action=action, confirmed=False)
+        self.send(kind="request", id=self.request_id, revision=revision, action=action, confirmed=confirmed)
 
     def send(self, **frame):
         self.seq += 1
@@ -474,13 +498,14 @@ class Tray:
         kernel = frame["kernel"]
         count = frame["running"]
         scope, revision, allowed = frame["scopeLabel"], frame["revision"], frame["allowed"]
-        icons = {"online": "emblem-default", "checking": "dialog-question",
+        icons = {"online": "emblem-default", "checking": "dialog-question", "off": "process-stop",
+                 "starting": "appointment-soon", "recovering": "appointment-soon",
                  "stopping": "appointment-soon", "fault": "dialog-warning"}
         if (state not in icons or kernel not in ("healthy", "unhealthy", "unknown") or
                 count is not None and (type(count) is not int or count < 0) or
                 not isinstance(scope, str) or self.scope not in (None, scope) or
                 type(revision) is not int or revision <= 0 or not isinstance(allowed, list) or
-                any(item not in ("state", "logs", "openConsole") for item in allowed)):
+                any(item not in ACTIONS.values() for item in allowed)):
             raise ValueError()
         directory = frame.get("scopeDirectory")
         if directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()
@@ -502,11 +527,14 @@ class Tray:
         self.allowed = set(allowed)
         self.icon = icons[state]
         self.labels[1] = "Workbench: " + scope
-        self.labels[2] = "Host: " + state.capitalize()
+        self.labels[2] = "Host: " + ("Not running" if state == "off" else state.capitalize())
         self.labels[3] = "Kernel: " + kernel.capitalize()
         self.labels[4] = "Running services: " + ("Unknown" if count is None else str(count))
         if not self.pending:
-            self.labels[5] = "Check state and permissions with ipab host status --json" if frame.get("reason") else "Host management requires Task #16"
+            reason = frame.get("reason")
+            self.labels[5] = ("Check Host registration with ipab host service-status"
+                              if reason == "MANAGED_UNAVAILABLE" else
+                              "Check state and permissions with ipab host status --json" if reason else "")
         if directory is None:
             self.autostart = None
         elif self.autostart is None:
@@ -536,9 +564,14 @@ class Tray:
                 "CONSOLE_NOT_INSTALLED": "Install a compatible System Console",
                 "LOGS_UNAVAILABLE": "No accessible logs; check System Console or CLI",
                 "DISPATCH_FAILED": "Check the default browser or file manager",
-            }.get(frame.get("code"), "Handed off to the default application"
+                "MANAGED_CONFLICT": "Managed Host changed; review its status and retry",
+                "MANAGED_FAILED": "Managed action not confirmed; check ipab host service-status",
+                "START_UNCONFIRMED": "Start not confirmed; check ipab host service-status",
+                "STOP_UNCONFIRMED": "Stop not confirmed; check ipab host service-status",
+            }.get(frame.get("code"), ("Managed Host action completed" if action in CONTROL_SECONDS
+                                      else "Handed off to the default application")
                   if frame["result"] == "done" else "Action unavailable; check ipab host status --json")
-        elif not launched:
+        elif not launched and action not in CONTROL_SECONDS:
             self.pending = (request, action, until, True)
             value, target = frame["value"], frame["target"]
             success = False

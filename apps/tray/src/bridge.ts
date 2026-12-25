@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import { L1IpcClient } from "@ipab/host-client";
 import { openSystemConsole } from "./console.js";
+import { controlHost, managementReader, type Management } from "./control.js";
 import { observeWorkbench, type Observation } from "./observe.js";
 import {
   decodeRequest,
@@ -60,6 +61,8 @@ export async function serveTray(
   }
   const client =
     scope && new L1IpcClient({ endpoint: scope.identity.endpoint });
+  const serviceInput = { stateDir: dir, env: process.env };
+  const readManagement = managementReader(serviceInput);
   const participant = `ipab-tray-${randomUUID()}`;
   let observation: Observation | undefined;
   let revision = 0;
@@ -69,25 +72,84 @@ export async function serveTray(
   let available: Action[] = [];
   let requestId = 0;
   let active: Pending | undefined;
+  let management: Management | undefined;
+  let missingRounds = 0;
 
-  function snapshot(sampledAt: number, item?: Observation) {
+  function snapshot(
+    sampledAt: number,
+    item?: Observation,
+    managed?: Management,
+  ) {
     observation = item;
+    management = managed;
+    const report = managed?.report;
     const health = item?.kind === "sample" ? item.health : undefined;
     available = scopeChanged ? [] : ["state", "logs"];
     if (health?.host === "online") available.push("openConsole");
-    const host =
+    let host: string =
       health?.host ?? (item?.kind === "fault" ? "fault" : "checking");
-    const reason =
+    let reason =
       health && "reason" in health
         ? health.reason
         : item && "reason" in item
           ? item.reason
           : undefined;
+    const endpointAbsent =
+      item?.kind === "fault" && item.reason === "endpoint-unavailable";
+    missingRounds = endpointAbsent && managed?.idle ? missingRounds + 1 : 0;
+    if (endpointAbsent && managed) {
+      if (
+        managed.report.phase === "starting" ||
+        managed.report.phase === "recovering" ||
+        managed.report.phase === "stopping"
+      ) {
+        host = managed.report.phase;
+        reason = undefined;
+      } else if (
+        managed.idle &&
+        (managed.report.phase === "stopped" ||
+          (managed.report.registration === "absent" && missingRounds >= 2))
+      ) {
+        host = "off";
+        reason = undefined;
+      }
+    }
+    if (
+      !scopeChanged &&
+      managed?.version &&
+      report?.registration === "enabled"
+    ) {
+      if (
+        managed.idle &&
+        endpointAbsent &&
+        (report.phase === "stopped" ||
+          (report.phase === "failed" && report.error?.code !== "STOP_TIMEOUT"))
+      )
+        available.push("start");
+      if (
+        (report.phase === "ready" &&
+          item?.kind === "sample" &&
+          item.runId === managed.version.workbenchRunId &&
+          host !== "stopping") ||
+        ((host === "starting" || host === "recovering") &&
+          (managed.idle || !!managed.version.workbenchRunId))
+      ) {
+        available.push("stop");
+        if (report.phase === "ready") available.push("restart");
+      }
+    }
+    const hint =
+      reason ??
+      (item && report?.registration !== "enabled"
+        ? "MANAGED_UNAVAILABLE"
+        : undefined);
     const signature = JSON.stringify([
       host,
-      reason,
+      hint,
       available,
       item?.kind === "sample" ? item.runId : null,
+      managed?.version,
+      report?.registration,
     ]);
     if (previous !== signature) {
       revision++;
@@ -102,9 +164,9 @@ export async function serveTray(
       host,
       kernel: health?.kernel ?? "unknown",
       running: item?.kind === "sample" ? item.running : null,
-      managed: "unknown",
+      managed: report?.registration ?? "unknown",
       allowed: available,
-      reason,
+      reason: hint,
     });
   }
 
@@ -121,17 +183,20 @@ export async function serveTray(
       return;
     }
     try {
-      const sample = await observeWorkbench(client, scope.identity, signal);
+      const [sample, managed] = await Promise.all([
+        observeWorkbench(client, scope.identity, signal),
+        readManagement(signal),
+      ]);
       if (sample.kind === "fault" && sample.reason === "scope-mismatch")
         scopeChanged = true;
-      snapshot(sampledAt, sample);
+      snapshot(sampledAt, sample, managed);
       if (sample.kind === "resample") {
         const secondStart = Date.now();
         await scope.check(false);
         const second = await observeWorkbench(client, scope.identity, signal);
         if (second.kind === "fault" && second.reason === "scope-mismatch")
           scopeChanged = true;
-        snapshot(secondStart, second);
+        snapshot(secondStart, second, managed);
       }
     } catch {
       scopeChanged = true;
@@ -146,6 +211,13 @@ export async function serveTray(
     if (id <= requestId) return;
     requestId = id;
     const run = observation;
+    const managed = management;
+    const control =
+      request.action === "start" ||
+      request.action === "stop" ||
+      request.action === "restart"
+        ? request.action
+        : undefined;
     if (active) {
       reply(id, "busy", "ACTION_IN_PROGRESS");
       return;
@@ -154,6 +226,7 @@ export async function serveTray(
       !scope ||
       !client ||
       revision !== request.revision ||
+      (control !== undefined && control !== "start" && !request.confirmed) ||
       !available.includes(request.action)
     ) {
       reply(id, "denied", "ACTION_UNAVAILABLE");
@@ -163,9 +236,38 @@ export async function serveTray(
     active = pending;
     const expires = AbortSignal.any([
       signal,
-      AbortSignal.timeout(request.action === "openConsole" ? 10000 : 5000),
+      AbortSignal.timeout(
+        control === "restart"
+          ? 90000
+          : control === "start"
+            ? 60000
+            : control === "stop"
+              ? 30000
+              : request.action === "openConsole"
+                ? 10000
+                : 5000,
+      ),
     ]);
     try {
+      if (control && managed?.version && managed.report.key) {
+        await scope.check(true);
+        if (request.revision !== revision) {
+          reply(id, "denied", "MANAGED_CONFLICT");
+          return;
+        }
+        const result = await controlHost(
+          serviceInput,
+          client,
+          scope.identity,
+          control,
+          managed.report.key,
+          managed.version,
+          scope.check,
+          expires,
+        );
+        reply(id, result.result, result.code);
+        return;
+      }
       let payload: { target: "browser" | "directory"; value: string };
       if (request.action === "state" || request.action === "logs") {
         payload = {

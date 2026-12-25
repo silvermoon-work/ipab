@@ -41,6 +41,10 @@
       "types": "./dist/gateway-controller.d.ts",
       "import": "./dist/gateway-controller.js"
     },
+    "./managed-service": {
+      "types": "./dist/l1-os-service-manager.d.ts",
+      "import": "./dist/l1-os-service-manager.js"
+    },
     "./package.json": "./package.json"
   },
   "imports": {

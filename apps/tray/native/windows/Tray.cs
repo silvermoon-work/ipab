@@ -32,7 +32,7 @@ internal sealed class Tray : ApplicationContext
     private string scope, canonicalScope, pendingAction;
     private DesktopSession desktop;
     private bool scopeVerified;
-    private bool launched, stopping;
+    private bool launched, stopping, confirming;
     private object[] allowed = new object[0];
 
     [STAThread]
@@ -95,7 +95,7 @@ internal sealed class Tray : ApplicationContext
         }
         menu.Items.Add(new ToolStripSeparator());
         AddAction("openConsole", "Open System Console");
-        AddAction("start", "Start Host (managed control unavailable)");
+        AddAction("start", "Start Host");
         AddAction("stop", "Stop Host");
         AddAction("restart", "Restart Host");
         menu.Items.Add(new ToolStripSeparator());
@@ -199,14 +199,14 @@ internal sealed class Tray : ApplicationContext
             var permitted = Field(frame, "allowed") as object[];
             if (label == null || revision <= 0 || permitted == null ||
                 (scope != null && scope != label) ||
-                (state != "online" && state != "checking" && state != "fault" && state != "stopping") ||
+                Array.IndexOf(new[] { "online", "checking", "fault", "off", "starting", "recovering", "stopping" }, state) < 0 ||
                 (l0 != "healthy" && l0 != "unhealthy" && l0 != "unknown") ||
                 (count != null && (!(count is int) || (int)count < 0)))
                 throw new InvalidDataException();
             foreach (var action in permitted)
             {
                 var name = action as string;
-                if (name != "state" && name != "logs" && name != "openConsole")
+                if (name == null || !actions.ContainsKey(name))
                     throw new InvalidDataException();
             }
             scope = label;
@@ -239,10 +239,10 @@ internal sealed class Tray : ApplicationContext
             workspace.Text = "Workbench: " + scope.Replace("&", "&&");
             allowed = permitted;
             ageLimit = clock.ElapsedMilliseconds + 7000 - receivedAge;
-            Status(state == "online" ? "Online" : state == "fault" ? "Fault" :
-                state == "stopping" ? "Stopping" : "Checking", l0, count == null ? "Unknown" : count.ToString(),
+            Status(state == "off" ? "Not running" : Char.ToUpperInvariant(state[0]) + state.Substring(1),
+                l0, count == null ? "Unknown" : count.ToString(),
                 pending != 0 ? "Working…" : Hint(Field(frame, "reason") as string), state == "online" ? SystemIcons.Information :
-                    state == "fault" ? SystemIcons.Warning : SystemIcons.Question);
+                    state == "fault" ? SystemIcons.Warning : state == "off" ? SystemIcons.Error : SystemIcons.Question);
             login.Enabled = scopeVerified;
         }
         else if (kind == "reply" || kind == "launch")
@@ -251,11 +251,13 @@ internal sealed class Tray : ApplicationContext
             if (kind == "reply")
             {
                 var result = Field(frame, "result") as string;
-                detail.Text = result == "done" ? "Handed off to the default application" : Hint(Field(frame, "code") as string);
+                detail.Text = result == "done" ? (ControlSeconds(pendingAction) != 0 ?
+                    "Managed Host action completed" : "Handed off to the default application") :
+                    Hint(Field(frame, "code") as string);
                 pending = 0;
                 EnableActions();
             }
-            else if (!launched)
+            else if (!launched && ControlSeconds(pendingAction) == 0)
             {
                 launched = true;
                 var ok = Launch(Field(frame, "target") as string, Field(frame, "value") as string);
@@ -269,7 +271,12 @@ internal sealed class Tray : ApplicationContext
     {
         switch (code)
         {
-            case null: return "Host management requires Task #16";
+            case null: return "";
+            case "MANAGED_UNAVAILABLE": return "Check Host registration with ipab host service-status";
+            case "MANAGED_CONFLICT": return "Managed Host changed; review its status and retry";
+            case "MANAGED_FAILED":
+            case "START_UNCONFIRMED":
+            case "STOP_UNCONFIRMED": return "Managed action not confirmed; check ipab host service-status";
             case "CONSOLE_NOT_INSTALLED": return "Install a compatible System Console in this workbench";
             case "TRUST_DENIED": return "Check System Console trust for this workbench";
             case "NO_WEB_URL": return "No browser entry; check the Console version and session";
@@ -314,16 +321,43 @@ internal sealed class Tray : ApplicationContext
     private void AddAction(string name, string text)
     {
         actions.Add(name, new ToolStripMenuItem(text, null, delegate {
-            if (pending != 0 || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0) return;
+            if (confirming || pending != 0 || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0) return;
+            var observedRevision = revision;
+            var confirmed = name == "stop" || name == "restart";
+            if (confirmed)
+            {
+                confirming = true;
+                DialogResult choice;
+                try
+                {
+                    choice = MessageBox.Show(text + "?\n\nWorkbench: " + canonicalScope +
+                        "\n\nThis interrupts sessions and running services.", "IPAB Tray",
+                        MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                }
+                finally { confirming = false; }
+                if (choice != DialogResult.OK || stopping) return;
+                if (observedRevision != revision || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0)
+                {
+                    detail.Text = Hint("MANAGED_CONFLICT");
+                    return;
+                }
+            }
             pendingAction = name;
             pending = ++requestId;
-            pendingLimit = clock.ElapsedMilliseconds + (name == "openConsole" ? 10000 : 5000);
+            var seconds = ControlSeconds(name);
+            pendingLimit = clock.ElapsedMilliseconds + (seconds != 0 ? 1000 * seconds :
+                name == "openConsole" ? 10000 : 5000);
             launched = false;
             detail.Text = "Working…";
             EnableActions();
-            Send(new { kind = "request", id = pending, revision, action = name, confirmed = false });
+            Send(new { kind = "request", id = pending, revision = observedRevision, action = name, confirmed });
         }));
         menu.Items.Add(actions[name]);
+    }
+
+    private static int ControlSeconds(string name)
+    {
+        return name == "restart" ? 90 : name == "start" ? 60 : name == "stop" ? 30 : 0;
     }
 
     private void EnableActions()

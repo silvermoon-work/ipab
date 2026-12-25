@@ -24,7 +24,10 @@ pnpm --filter @ipab/tray run build-native
 `Start IPAB Tray at login` 默认关闭；启用后在当前用户的 Windows Startup、
 macOS LaunchAgents 或 Linux XDG autostart 目录注册预览的绝对路径与工作台，
 不改变 Host 的托管设置。移动或移除预览前先取消勾选；退出托盘不清除登录项。
-启动、停止和重启菜单保持禁用，直到 Task #16 的受管原子控制接口可用。
+只有当前工作台具备可验证的用户级 Host 注册和适用状态时，托盘才启用相应的
+启动、停止和重启操作。需先独立完成 `ipab host service-install`；托盘不会
+注册托管或接管前台 Host。停止和重启需确认；停止只暂停本次登录，重启若停机后
+无法确认重新启动，不会自动重试。
 
 System Console 必须已安装且已授信。托盘沿用同一工作台的本机 IPC 和既有
 `activityOpen`，由系统默认浏览器打开；它不会安装应用或调整授信。文件管理器只

@@ -32,6 +32,28 @@ const dependency = join(resources, "node_modules", "@ipab", "host-client");
 mkdirSync(dependency, { recursive: true });
 copyFileSync(join(host, "package.json"), join(dependency, "package.json"));
 cpSync(join(host, "dist"), join(dependency, "dist"), { recursive: true });
+const management = realpathSync(join(pkg, "node_modules", "@ipab", "host"));
+const managedDependency = join(resources, "node_modules", "@ipab", "host");
+mkdirSync(join(managedDependency, "dist"), { recursive: true });
+writeFileSync(
+  join(managedDependency, "package.json"),
+  JSON.stringify({
+    type: "module",
+    exports: { "./managed-service": "./dist/l1-os-service-manager.js" },
+  }) + "\n",
+);
+for (const name of [
+  "l1-endpoint",
+  "l1-os-service",
+  "l1-os-service-manager",
+  "l1-os-service-native",
+  "trust-root",
+]) {
+  copyFileSync(
+    join(management, "dist", `${name}.js`),
+    join(managedDependency, "dist", `${name}.js`),
+  );
+}
 writeFileSync(join(resources, "package.json"), '{"type":"module"}\n');
 writeFileSync(
   join(resources, "node-path.txt"),

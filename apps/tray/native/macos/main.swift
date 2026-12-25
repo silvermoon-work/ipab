@@ -3,7 +3,7 @@ import Darwin
 
 private let actions: [(String, String)] = [
     ("openConsole", "Open System Console"),
-    ("start", "Start Host (managed control unavailable)"),
+    ("start", "Start Host"),
     ("stop", "Stop Host"),
     ("restart", "Restart Host"),
     ("state", "Open state directory"),
@@ -66,22 +66,26 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var allowed: Set<String> = []
     private var validUntil: TimeInterval = 0
     private var disconnected = false
+    private var confirming = false
     private let uptime: () -> TimeInterval
     private let wallTime: () -> TimeInterval
     private let open: @MainActor (URL) -> Bool
     private let write: ((Data) throws -> Void)?
+    private let confirm: ((String, String) -> Bool)?
     private let loginDirectory: URL
 
     init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          wallTime: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
          open: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
          write: ((Data) throws -> Void)? = nil,
+         confirm: ((String, String) -> Bool)? = nil,
          loginDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)) {
         self.uptime = uptime
         self.wallTime = wallTime
         self.open = open
         self.write = write
+        self.confirm = confirm
         self.loginDirectory = loginDirectory
         super.init()
     }
@@ -199,14 +203,41 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func activate(_ item: NSMenuItem) {
-        guard let action = item.representedObject as? String, pending == nil, allowed.contains(action),
+        guard let action = item.representedObject as? String, !confirming, pending == nil, allowed.contains(action),
               uptime() < validUntil else { return }
+        let observedRevision = revision
+        let confirmed = action == "stop" || action == "restart"
+        if confirmed {
+            confirming = true
+            let scope = canonicalScope ?? ""
+            let accepted = confirm?(item.title, scope) ?? confirmControl(item.title, scope)
+            confirming = false
+            guard accepted else { return }
+            guard !disconnected, observedRevision == revision, allowed.contains(action), uptime() < validUntil else {
+                labels[4].title = "Managed Host changed; review its status and retry"
+                return
+            }
+
+            private func confirmControl(_ title: String, _ scope: String) -> Bool {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = title + "?"
+                alert.informativeText = "Workbench: \(scope)\n\nThis interrupts sessions and running services."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: title).keyEquivalent = ""
+                return alert.runModal() == .alertSecondButtonReturn
+            }
+        }
         request += 1
         pending = Pending(id: request, action: action,
-                          deadline: uptime() + (action == "openConsole" ? 10 : 5))
+                          deadline: uptime() + (controlSeconds(action) ?? (action == "openConsole" ? 10 : 5)))
         labels[4].title = "Working…"
         enableActions()
-        send(["kind": "request", "id": request, "revision": revision, "action": action, "confirmed": false])
+        send(["kind": "request", "id": request, "revision": observedRevision, "action": action, "confirmed": confirmed])
+    }
+
+    private func controlSeconds(_ action: String) -> TimeInterval? {
+        ["start": 60, "stop": 30, "restart": 90][action]
     }
 
     private func send(_ message: [String: Any]) {
@@ -250,10 +281,10 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         received = frame.seq
         if let snapshot {
             guard snapshot.revision > 0, (scope == nil || scope == snapshot.scopeLabel),
-                  ["online", "checking", "fault", "stopping"].contains(snapshot.host),
+                  ["online", "checking", "fault", "off", "starting", "recovering", "stopping"].contains(snapshot.host),
                   ["healthy", "unhealthy", "unknown"].contains(snapshot.kernel),
                   (snapshot.running ?? 0) >= 0,
-                  snapshot.allowed.allSatisfy({ ["openConsole", "state", "logs"].contains($0) }) else {
+                  snapshot.allowed.allSatisfy({ items[$0] != nil }) else {
                 disconnect("Invalid local client snapshot")
                 return
             }
@@ -282,7 +313,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             labels[0].title = "Workbench: " + snapshot.scopeLabel
             allowed = Set(snapshot.allowed)
             status(snapshot.host, snapshot.kernel, snapshot.running,
-                   pending != nil ? "Working…" : snapshot.reason == nil ? "Host management requires Task #16" :
+                   pending != nil ? "Working…" : snapshot.reason == "MANAGED_UNAVAILABLE" ?
+                   "Check Host registration with ipab host service-status" : snapshot.reason == nil ? "" :
                    "Check state and permissions with ipab host status --json")
             refreshLogin()
             return
@@ -314,11 +346,15 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "CONSOLE_NOT_INSTALLED": labels[4].title = "Install a compatible System Console"
             case "LOGS_UNAVAILABLE": labels[4].title = "No accessible logs; check System Console or CLI"
             case "DISPATCH_FAILED": labels[4].title = "Check the default browser or file manager"
-            default: labels[4].title = frame.result == "done" ? "Handed off to the default application" :
+            case "MANAGED_CONFLICT": labels[4].title = "Managed Host changed; review its status and retry"
+            case "MANAGED_FAILED", "START_UNCONFIRMED", "STOP_UNCONFIRMED":
+                labels[4].title = "Managed action not confirmed; check ipab host service-status"
+            default: labels[4].title = frame.result == "done" ?
+                (controlSeconds(pending.action) == nil ? "Handed off to the default application" : "Managed Host action completed") :
                 "Action unavailable; check ipab host status --json"
             }
             enableActions()
-        } else if !pending.launched {
+        } else if !pending.launched && controlSeconds(pending.action) == nil {
             pending.launched = true
             self.pending = pending
             let url = launchURL(action: pending.action, target: frame.target, value: frame.value)
@@ -376,12 +412,13 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func status(_ host: String, _ kernel: String, _ running: Int?, _ detail: String) {
-        labels[1].title = "Host: " + host.capitalized
+        labels[1].title = "Host: " + (host == "off" ? "Not running" : host.capitalized)
         labels[2].title = "Kernel: " + kernel.capitalized
         labels[3].title = "Running services: " + (running.map { String($0) } ?? "Unknown")
         labels[4].title = detail
         let symbol = ["online": "checkmark.circle", "fault": "exclamationmark.triangle",
-                      "checking": "questionmark.circle", "stopping": "clock"][host] ?? "questionmark.circle"
+                      "off": "stop.circle", "checking": "questionmark.circle", "stopping": "clock",
+                      "starting": "clock", "recovering": "clock"][host] ?? "questionmark.circle"
         statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: labels[1].title)
         statusItem?.button?.toolTip = "IPAB " + labels[1].title
         enableActions()

@@ -83,7 +83,7 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 | **L1 核心（长期留仓）**   | `packages/host-client` | `@ipab/host-client` | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                      |
 | **L1 私有内嵌（不发布）** | `packages/gateway`     | `@ipab/gateway`     | `private: true` 可选 TLS 1.3 mTLS Gateway 服务端、远端传输与 P-256 身份管理；编译期嵌入 `@ipab/host`（`#gateway`）与 `@ipab/cli`（`#gateway-client` / `#gateway-identity`），默认关闭零监听 |
 | **L1 核心（长期留仓）**   | `apps/cli`             | `@ipab/cli`         | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖）                                               |
-| **私有桌面伴侣（在建）**  | `apps/tray`            | `@ipab/tray`        | 原生托盘预览只通过 `@ipab/host-client` 使用本机 L1 IPC；受管控制待接入，不纳入 npm 交付                                                                                                     |
+| **私有桌面伴侣（在建）**  | `apps/tray`            | `@ipab/tray`        | 通过 `@ipab/host-client` 使用本机 L1 IPC，通过 `@ipab/host/managed-service` 执行显式受管控制；不纳入 npm 交付                                                                               |
 
 - **非 npm 待抽离资产暂存区（`extract/`）**：原根级 `templates/*`（→
   `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与

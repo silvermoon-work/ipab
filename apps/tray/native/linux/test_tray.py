@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from gi.repository import Gio, GLib
 
@@ -59,6 +61,35 @@ class TrayTest(unittest.TestCase):
         call = Call()
         self.tray.menu_call(None, None, None, None, "Event", parameters, call)
         self.assertEqual(call.result[0], "org.freedesktop.DBus.Error.InvalidArgs")
+
+    def test_managed_confirmation_does_not_rebind_after_the_selection_changes(self):
+        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
+                     host="online", kernel="healthy", running=0, scopeLabel="/state",
+                     allowed=["stop", "restart"])
+        self.tray.receive(frame)
+        dialog = Mock()
+        self.tray.gtk = SimpleNamespace(
+            MessageDialog=lambda **kwargs: dialog, MessageType=SimpleNamespace(WARNING=1),
+            ButtonsType=SimpleNamespace(OK_CANCEL=1), ResponseType=SimpleNamespace(OK=0, CANCEL=1),
+        )
+        self.tray.send = Mock()
+        dialog.run.return_value = 1
+        self.tray.activate(8)
+        self.tray.send.assert_not_called()
+        dialog.set_default_response.assert_called_with(1)
+
+        def change_selection():
+            self.tray.receive(dict(frame, seq=2, revision=2))
+            return 0
+
+        dialog.run.side_effect = change_selection
+        self.tray.activate(9)
+        self.tray.send.assert_not_called()
+        dialog.run.side_effect = None
+        dialog.run.return_value = 0
+        self.tray.activate(9)
+        self.tray.send.assert_called_once_with(kind="request", id=1, revision=2,
+                                               action="restart", confirmed=True)
 
     def test_browser_and_directory_handoffs_are_narrow(self):
         url = "http://127.0.0.1:8080/a/activity#v1." + "a" * 43

@@ -27,7 +27,9 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { L1HostOptions } from "../src/l1-host.js";
 import {
+  applyManaged,
   inspectHostService,
+  inspectManaged,
   installHostService,
   runManagedHost,
   startHostService,
@@ -562,6 +564,72 @@ describe(
         );
       },
     );
+
+    it("checks managed intent and run under the lock and returns a stop continuation", async () => {
+      await installHostService(input);
+      system.inspectLock.mockResolvedValue({
+        status: "live",
+        metadata: { pid: 42, workbenchRunId: exampleRunId },
+      });
+      const current = await inspectManaged(input);
+      expect(current.version?.workbenchRunId).toBe(exampleRunId);
+      expect(current.report.ready).toBe(true);
+      if (!current.version) throw new Error("Expected a management version");
+      const version = current.version;
+      const before = await get("intent.json");
+      await expect(
+        applyManaged(input, "stop", key, {
+          ...version,
+          workbenchRunId: "replaced-run",
+        }),
+      ).rejects.toMatchObject({ code: "MANAGED_CONFLICT" });
+      expect(await get("intent.json")).toEqual(before);
+      expect(system.shutdown).not.toHaveBeenCalled();
+
+      system.shutdown.mockImplementationOnce((request) => {
+        expect(held).toBe(true);
+        expect(request.expectedWorkbenchRunId).toBe(exampleRunId);
+        running = false;
+        system.inspectLock.mockResolvedValue({ status: "missing" });
+        return Promise.resolve();
+      });
+      const stopped = await applyManaged(input, "stop", key, version);
+      expect(stopped.report.phase).toBe("stopped");
+      expect(stopped.version).toMatchObject({ startEpoch: version.startEpoch });
+      expect(stopped.version?.revision).not.toBe(version.revision);
+      await expect(
+        applyManaged(input, "start", key, version),
+      ).rejects.toMatchObject({ code: "MANAGED_CONFLICT" });
+      if (!stopped.version) throw new Error("Expected a stop continuation");
+      await expect(
+        applyManaged(input, "start", key, stopped.version, AbortSignal.abort()),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(await inspectManaged(input)).toMatchObject({
+        version: stopped.version,
+      });
+      await expect(
+        applyManaged(input, "start", key, stopped.version),
+      ).resolves.toMatchObject({ report: { ready: true } });
+    });
+
+    it("rejects a replacement Host and a stale continuation after another stop", async () => {
+      await installHostService(input);
+      await stopHostService(input);
+      const { version } = await inspectManaged(input);
+      if (!version) throw new Error("Expected a stop continuation");
+      system.inspectLock.mockResolvedValue({
+        status: "live",
+        metadata: { pid: 99, workbenchRunId: "foreground" },
+      });
+      await expect(
+        applyManaged(input, "start", key, version),
+      ).rejects.toMatchObject({ code: "MANAGED_CONFLICT" });
+      system.inspectLock.mockResolvedValue({ status: "missing" });
+      await stopHostService(input);
+      await expect(
+        applyManaged(input, "start", key, version),
+      ).rejects.toMatchObject({ code: "MANAGED_CONFLICT" });
+    });
 
     it("keeps Linux paused and does not start when resetting the native budget fails", async () => {
       await installHostService(input);

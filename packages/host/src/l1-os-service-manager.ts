@@ -23,6 +23,7 @@ import {
   isL1TransportUnavailableError,
   L1EndpointError,
   L1IpcClient,
+  L1IpcError,
 } from "@ipab/host-client";
 import { acquireWorkbenchLock, inspectWorkbenchLock } from "./l1-endpoint.js";
 import type { L1Host } from "./l1-host.js";
@@ -1348,13 +1349,15 @@ async function stopManaged(
   expected?: ManagedVersion,
 ): Promise<void> {
   const end = performance.now() + STOP_MS;
-  const record = await readJson(path.join(plan.directory, "run.json"));
+  const receiptPath = path.join(plan.directory, "run.json");
+  const record = await readJson(receiptPath);
   const ipc =
     record?.generation === plan.manifest.generation &&
     typeof record.workbenchRunId === "string" &&
     (!expected || record.workbenchRunId === expected.workbenchRunId)
       ? await probeIpc(plan)
       : undefined;
+  let reset: Error | undefined;
   if (ipc && typeof record?.workbenchRunId === "string") {
     try {
       const status = await ipc.hostStatus({
@@ -1373,10 +1376,19 @@ async function stopManaged(
       }
     } catch (error) {
       if (
+        error instanceof Error &&
+        !(error instanceof L1IpcError) &&
+        "code" in error &&
+        error.code === "ECONNRESET"
+      ) {
+        // The monitor can observe the pause before status or shutdown reaches IPC.
+        reset = error;
+      } else if (
         !isL1TransportUnavailableError(error) &&
         !(error instanceof Error && error.name === "TimeoutError")
-      )
+      ) {
         throw error;
+      }
     }
   }
   const session = intent.pausedSession;
@@ -1385,11 +1397,28 @@ async function stopManaged(
       !(await managedExitUnconfirmed(
         plan,
         (await nativePresence(plan)).running,
-      )) &&
-      (session === undefined ||
-        (await readIntent(plan))?.pausedSession === session)
-    )
-      return;
+      ))
+    ) {
+      const current =
+        session !== undefined || reset ? await readIntent(plan) : undefined;
+      if (reset) {
+        const exited = await readJson(receiptPath);
+        if (
+          current?.desired !== intent.desired ||
+          current.startEpoch !== intent.startEpoch ||
+          current.pausedSession !== session ||
+          record?.startEpoch !== intent.startEpoch ||
+          (session !== undefined && record.session !== session) ||
+          exited?.phase !== "stopped" ||
+          exited.generation !== intent.generation ||
+          exited.startEpoch !== intent.startEpoch ||
+          exited.session !== record.session ||
+          exited.workbenchRunId !== record.workbenchRunId
+        )
+          throw reset;
+      }
+      if (session === undefined || current?.pausedSession === session) return;
+    }
     await delay(250);
   } while (performance.now() < end);
   await writeIntent(plan, { ...intent, stopTimedOut: true });

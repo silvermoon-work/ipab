@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
+import { setImmediate } from "node:timers/promises";
 import {
   computeSidHash,
   computeStateHash,
@@ -45,6 +46,40 @@ describe(
   "L1 IPC binary streams, Range, early rejection, cancellation, and atomic fsGet (PC-07/08)",
   { tags: ["mock"] },
   () => {
+    it("drains the shutdown acknowledgement when teardown starts during the request", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-shutdown-"));
+      const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
+      let stop: Promise<void> | undefined;
+      const server = new L1IpcServer({
+        endpoint,
+        verifyDirectory: false,
+        hostApi: createL1HostApi({
+          getStatus: vi.fn(),
+          requestShutdown: async () => {
+            // Model the intent monitor observing the pause before the handler returns.
+            stop = server.stop();
+            await setImmediate();
+          },
+          isStopping: () => false,
+          getKernelClient: vi.fn(),
+          getDeviceId: vi.fn(),
+          serviceManager: {} as never,
+          activityManager: {} as never,
+          handoffNote: {} as never,
+        }),
+      });
+      try {
+        await server.start();
+        const client = new L1IpcClient({ endpoint });
+        await expect(client.hostShutdown()).resolves.toEqual({
+          stopping: true,
+        });
+      } finally {
+        await (stop ?? server.stop());
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     it("strictly parses content target queries (+ stays +, rejects duplicates and bad encodings)", () => {
       expect(parseContentTargetQuery("?root=head&path=%2Fa%2Bb")).toEqual({
         root: null,

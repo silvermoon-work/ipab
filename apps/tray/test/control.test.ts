@@ -140,9 +140,12 @@ describe("managed tray control", { tags: ["mock"] }, () => {
   });
 
   it("does not reuse a timed-out inspection in a later sample", async () => {
-    const previous =
-      Promise.withResolvers<Awaited<ReturnType<typeof inspectManaged>>>();
-    vi.mocked(inspectManaged).mockReturnValueOnce(previous.promise);
+    type Sample = Awaited<ReturnType<typeof inspectManaged>>;
+    let complete!: (sample: Sample) => void;
+    const previous = new Promise<Sample>((resolve) => {
+      complete = resolve;
+    });
+    vi.mocked(inspectManaged).mockReturnValueOnce(previous);
     const read = managementReader(input);
     const controller = new AbortController();
     const waiting = read(controller.signal);
@@ -150,8 +153,8 @@ describe("managed tray control", { tags: ["mock"] }, () => {
     await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
     await expect(read(new AbortController().signal)).resolves.toBeUndefined();
     expect(inspectManaged).toHaveBeenCalledTimes(1);
-    previous.resolve({ report, idle: false, version });
-    await previous.promise;
+    complete({ report, idle: false, version });
+    await previous;
     await Promise.resolve();
     const newer = {
       report,

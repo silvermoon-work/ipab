@@ -56,7 +56,7 @@ ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]
 - 仅限本地工作台的命令（不可与 `--remote` 联用）：
   - `host run`、`host service-spec`、`host service-install|service-start|service-status|service-uninstall`
   - `trust init`、`trust enroll`、`trust approve`、`trust revoke`
-  - `config list|get|set|unset`、`doctor`、`bundle build`
+  - `config list|get|set|unset`、`doctor`、`bundle build`、`bundle diff`
   - `gateway status`、`gateway identity init|import|rotate|show`
   - `remote add|list|remove|test`
   - 对本地专用命令传入 `--remote` 会直接拒绝（`LOCAL_ONLY`，退出码
@@ -118,6 +118,7 @@ ipab fs rm /notes/readme.md --expect bafy...
 | `ipab bundle build [SOURCE] [-o\|--output PATH] [--output-dir DIR] [--replace]`                  | 是   | （仅本地）构建确定性 ABI §4.1 Content Bundle 或 Schema CAR（默认当前目录）                   |
 | `ipab bundle assemble [SOURCE] [-o\|--output PATH] [--output-dir DIR] [--replace] [--no-import]` | 是   | 按 `ipab.build.yaml` 配方组装 Content Bundle CAR，默认同时导入内核（`--no-import` 跳过导入） |
 | `ipab bundle inspect TARGET`                                                                     | 是   | 检查本地目录、`.car`、类型文件或内核路径/CID 的 Bundle 结构与清单                            |
+| `ipab bundle diff BASE TARGET`                                                                   | 是   | 只读离线对比本地 Bundle 根 CID、目录或 `.car`，可混用                                        |
 | `ipab bundle import SOURCE`                                                                      | 是   | 校验并增量导入本地 `.car` 或 Bundle 目录到 `ipab-kernel`                                     |
 
 ```sh
@@ -126,6 +127,91 @@ ipab bundle assemble ./my-app --json
 ipab bundle inspect ./dist/my-bundle.car
 ipab bundle import ./dist/my-bundle.car
 ```
+
+### `bundle diff` — 离线版本对比
+
+`BASE` 是旧版，`TARGET` 是新版。每侧可用完整 Bundle 根 CID、本地 Bundle 目录或
+单根 Bundle `.car`。目录沿用 `.bundle-ignore`
+与 Bundle 构建校验，已有 CAR 应放在树外
+或明确忽略。支持本地绝对/相对路径；若目录名恰好是 CID，请加 `./`。不接受 URI、
+内容树路径、网络共享或 `--remote`；退役的 `--swarm` 是未知选项。
+
+目录和 CAR 不依赖内容库。CID 仅从选定状态目录读取（`--state-dir` 优先于
+`IPAB_STATE_DIR`，再取系统默认目录）；缺失即报错，不换库、不联网。无需预先运行
+L1
+Host 或 L0；命令仅在需要 CID 时借用或按需启动本机 L0，退出时只停自行启动的进程。
+比较不导入、不修改输入或内容树绑定。内核启动时可能产生运行期文件，因此状态目录
+不能位于参与比较的 Bundle 目录内。
+
+```sh
+# before 与 after 是有效的本地 Bundle 目录；先在树外构建 after.car。
+ipab bundle build ./after --output ./after.car
+ipab bundle diff ./before ./after.car --json
+
+# 比较已保存的根 CID（例如先在该状态目录运行 Host，用 fs set 绑定两版并记录 CID，
+# 再运行 ipab --state-dir ./state host stop；以下替换为实际 CID）。
+ipab --state-dir ./state bundle diff <baseCid> <targetCid>
+```
+
+默认输出双方根 CID、`A`/`D`/`M` 路径和 unified diff；非严格 UTF-8 或含控制字节的
+文件使用原始字节数和 SHA-256。重命名为删除加新增；文本转二进制只报告一条摘要。
+`--json` 返回单个 v1 对象，无 `result` 包装。CID 为 CIDv1；组内按相对路径的
+UTF-16 码元升序，清单变更按字段名排序。以下用占位符表示实际根 CID：
+
+```json
+{
+  "version": 1,
+  "baseCid": "<baseCid>",
+  "targetCid": "<targetCid>",
+  "added": [
+    {
+      "path": "notes.md",
+      "kind": "text",
+      "patch": "--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,1 @@\n+Notes\n"
+    }
+  ],
+  "removed": [
+    {
+      "path": "old.bin",
+      "kind": "binary",
+      "before": {
+        "bytes": 1,
+        "hash": {
+          "algorithm": "sha256",
+          "value": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+        }
+      },
+      "after": null
+    }
+  ],
+  "modified": [
+    {
+      "path": ".bundle.yaml",
+      "kind": "text",
+      "patch": "--- a/.bundle.yaml\n+++ b/.bundle.yaml\n@@ -1,3 +1,3 @@\n-title: Old\n+title: New\n entry: README.md\n type: .bundle-type.yaml\n"
+    }
+  ],
+  "manifestChanges": [
+    { "field": "title", "change": "modified", "before": "Old", "after": "New" }
+  ]
+}
+```
+
+`manifestChanges` 比较根 `.bundle.yaml` 声明的
+`version`、`title`、`description`、
+`entry`、`type`、`preview`。`change` 为 `added`、`removed` 或 `modified`，`null`
+表示缺失，空字符串和版本 `0` 则保留。仅注释/排版变化时只生成文件补丁；
+`.bundle-type.yaml` 按普通文件比较。无差异时四组全为 `[]`，默认输出
+`No changes.`。
+
+每侧上限为 128 MiB 块负载、65,536 条 CAR 记录、20,000 个文件及 128 MiB 展开文件
+字节；CAR 编码开销预算为每条记录 128 字节（以记录上限计）。沿用 Bundle 库的
+单块、深度和校验限制。每个变更文本最多 500,000 行，超出编辑矩阵预算时完整输出
+对应区间的删除与新增。所选输出格式总上限为 64 MiB UTF-8；超限不输出部分差异。
+
+有无变化均退出 `0`；引用、读取、校验和超限错误退出 `1`，语法错误退出 `2`。
+默认诊断写 stderr；`--json` 错误沿用 `error` 信封，输入错误含 `details.side`
+（`base` 或 `target`）。
 
 ### `app` — App 注册表（`/ipab/apps`）
 

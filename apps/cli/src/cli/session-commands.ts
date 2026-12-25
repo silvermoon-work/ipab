@@ -251,7 +251,7 @@ export function buildOpenLaunchArgv(
   appCid: string,
   targetCid: string,
   extraArgv: readonly string[],
-  options: { readonly readOnly?: boolean } = {},
+  options: { readonly readOnly?: boolean; readonly targetName?: string } = {},
 ): string[] {
   const readOnly = options.readOnly === true;
   if (readOnly) {
@@ -259,9 +259,13 @@ export function buildOpenLaunchArgv(
   }
   const readOnlyPrefix =
     readOnly && !hasExplicitReadOnlyArg(extraArgv) ? ["--read-only"] : [];
+  const targetArgv = [targetCid];
+  if (options.targetName) {
+    targetArgv.push(`--ipab-target-name=${options.targetName}`);
+  }
   return hasExplicitAppCidArg(extraArgv)
-    ? [...readOnlyPrefix, targetCid, ...extraArgv]
-    : ["--app-cid", appCid, ...readOnlyPrefix, targetCid, ...extraArgv];
+    ? [...readOnlyPrefix, ...targetArgv, ...extraArgv]
+    : ["--app-cid", appCid, ...readOnlyPrefix, ...targetArgv, ...extraArgv];
 }
 
 function formatOpenResult(res: {
@@ -1015,11 +1019,18 @@ export async function runSessionCommand(
         openTarget,
         explicitApp,
       );
+      const targetName =
+        resolved.route === "fallback" && targetStat.kind === "file"
+          ? parsedTarget.path.split("/").at(-1)
+          : undefined;
       const argv = buildOpenLaunchArgv(
         resolved.appCid,
         targetStat.cid,
         extraArgv,
-        { readOnly: resolved.readOnly },
+        {
+          readOnly: resolved.readOnly,
+          ...(targetName ? { targetName } : {}),
+        },
       );
       return client.activityOpen({
         appCid: resolved.appCid,

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import vm from "node:vm";
+import { HostApiError, HostError, L1IpcError } from "@ipab/host-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
@@ -11,12 +12,16 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
 import { createL1McpServer } from "../src/l1-mcp.js";
-import { McpAppBridgeRegistry } from "../src/l1-mcp-bridge.js";
+import {
+  McpAppBridgeRegistry,
+  type McpAppBridgeRegistryOptions,
+} from "../src/l1-mcp-bridge.js";
 import {
   MAX_ABI_UTF8_BYTES,
   McpBridgeError,
   decodePayloadToJsonRpc,
   encodeJsonRpcToPayload,
+  validateJsonRpcResponse,
 } from "../src/l1-mcp-codec.js";
 import {
   isHtmlResourceMimeType,
@@ -543,6 +548,967 @@ describe("l1-mcp-codec", { tags: ["unit"] }, () => {
         ),
       }),
     ).toThrow(McpBridgeError);
+  });
+
+  it.each([
+    [{ result: null }, "missing required field id"],
+    [{ id: Infinity, result: null }, "invalid id type"],
+    [{ id: "request" }, "either result or error"],
+    [{ id: "request", result: null, error: {} }, "both result and error"],
+    [{ id: null, error: [] }, "error field must be an object"],
+    [
+      { id: null, error: { code: 1.5, message: "failed" } },
+      "integer code and string message",
+    ],
+    [
+      { id: null, error: { code: -32603, message: 5 } },
+      "integer code and string message",
+    ],
+  ] as const)("rejects an invalid JSON-RPC response (%j)", (body, message) => {
+    const expectedMessage: unknown = expect.stringContaining(message);
+    expect(() => validateJsonRpcResponse({ jsonrpc: "2.0", ...body })).toThrow(
+      expect.objectContaining({
+        code: "DOWNSTREAM_PROTOCOL_ERROR",
+        message: expectedMessage,
+      }),
+    );
+  });
+
+  it("preserves error data and correlates nullable or string IDs without coercion", () => {
+    const response = {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32603, message: "failed", data: { retry: false } },
+    };
+    expect(validateJsonRpcResponse(response, null)).toEqual(response);
+    expect(() =>
+      validateJsonRpcResponse({ jsonrpc: "2.0", id: "3", result: null }, 3),
+    ).toThrow("does not match expected request id");
+    expect(() => decodePayloadToJsonRpc({ data: 5 })).toThrow(
+      "invalid ABI payload envelope",
+    );
+  });
+});
+
+describe("MCP bridge downstream contracts", { tags: ["mock"] }, () => {
+  const activityId = "act-contract";
+  const sessionId = "sess-contract";
+  const tool = { name: "check", inputSchema: { type: "object" } };
+  const html = {
+    uri: "ui://editor/main",
+    name: "Editor",
+    mimeType: "text/html",
+  };
+  const binary = {
+    uri: "ui://editor/icon",
+    name: "Icon",
+    mimeType: "image/png",
+  };
+
+  function fixture(
+    app: FakeAppBehavior = {},
+    options: Pick<
+      McpAppBridgeRegistryOptions,
+      "initialSyncTimeoutMs" | "discoveryTimeoutMs" | "maxConcurrentDiscoveries"
+    > = {},
+  ) {
+    const fake = createBridgeMockClient({
+      initialActivities: [
+        {
+          activityId,
+          sessionId,
+          appCid: "example-app",
+          lifecycle: "running",
+          app: {
+            toolPages: [{ tools: [tool] }],
+            resourcePages: [{ resources: [html, binary] }],
+            ...app,
+          },
+        },
+      ],
+    });
+    const onCatalogChanged = vi.fn();
+    const registry = new McpAppBridgeRegistry({
+      client: fake.client as unknown as WorkbenchClient,
+      onCatalogChanged,
+      pollIntervalMs: 0,
+      ...options,
+    });
+    return { ...fake, registry, onCatalogChanged };
+  }
+
+  it.each([
+    ["array result", [], 1],
+    ["missing array", {}, 1],
+    ["non-string cursor", { tools: [tool], nextCursor: 3 }, 1],
+    ["repeated cursor", { tools: [], nextCursor: "again" }, 2],
+    [
+      "unbounded pagination",
+      (page: number) => ({ tools: [], nextCursor: `page-${String(page)}` }),
+      64,
+    ],
+  ] as const)(
+    "rejects %s without publishing a partial catalog",
+    async (_label, payload, pageCount) => {
+      let pages = 0;
+      const { registry, onCatalogChanged } = fixture({
+        onRawRequest: ({ id, method }) => {
+          if (method !== "tools/list") return;
+          pages++;
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: typeof payload === "function" ? payload(pages) : payload,
+          };
+        },
+      });
+      try {
+        await expect(
+          registry.syncActivityAfterOpen(activityId, sessionId),
+        ).resolves.toEqual({
+          status: "unavailable",
+          reason: "DOWNSTREAM_PROTOCOL_ERROR",
+          toolCount: 0,
+          resourceCount: 0,
+        });
+        expect(pages).toBe(pageCount);
+        expect(registry.listTools()).toEqual([]);
+        expect(onCatalogChanged).not.toHaveBeenCalled();
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it("does not mistake method-not-found on a later page for an unsupported capability", async () => {
+    const { registry, requestLog } = fixture({
+      toolPages: [{ tools: [tool], nextCursor: "1" }],
+      onRawRequest: ({ id, method, params }) =>
+        method === "tools/list" && params?.cursor === "1"
+          ? {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32601, message: "Method not found" },
+            }
+          : undefined,
+    });
+    try {
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "DOWNSTREAM_RPC_ERROR",
+      });
+      expect(requestLog.map(({ method }) => method)).toEqual([
+        "initialize",
+        "tools/list",
+        "tools/list",
+      ]);
+      expect(registry.listTools()).toEqual([]);
+    } finally {
+      registry.close();
+    }
+  });
+
+  it.each([
+    ["diagnostic text", "App already initialized", true],
+    ["symbolic error data", { code: "ALREADY_INITIALIZED" }, true],
+    ["nested diagnostic", { message: "Already initialized" }, true],
+    ["unrelated error data", { code: "OTHER" }, false],
+  ] as const)(
+    "requires explicit evidence of prior initialization: %s",
+    async (_label, data, ready) => {
+      const { registry, requestLog, notifyLog } = fixture({
+        onRawRequest: ({ id, method }) => {
+          if (method === "initialize")
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "Initialize failed", data },
+            };
+          if (method === "resources/list")
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32601, message: "Method not found" },
+            };
+          return undefined;
+        },
+      });
+      try {
+        await expect(
+          registry.syncActivityAfterOpen(activityId, sessionId),
+        ).resolves.toEqual(
+          ready
+            ? { status: "ready", toolCount: 1, resourceCount: 0 }
+            : {
+                status: "unavailable",
+                reason: "NOT_MCP_APP",
+                toolCount: 0,
+                resourceCount: 0,
+              },
+        );
+        expect(requestLog.map(({ method }) => method)).toEqual(
+          ready
+            ? ["initialize", "tools/list", "resources/list"]
+            : ["initialize"],
+        );
+        expect(notifyLog).toEqual([]);
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it("requires a real list endpoint even if the app claims it was already initialized", async () => {
+    const { registry, notifyLog } = fixture({
+      onRawRequest: ({ id, method }) => ({
+        jsonrpc: "2.0",
+        id,
+        error:
+          method === "initialize"
+            ? { code: -32000, message: "Already initialized" }
+            : { code: -32601, message: "Method not found" },
+      }),
+    });
+    try {
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "NOT_MCP_APP",
+      });
+      expect(notifyLog).toEqual([]);
+    } finally {
+      registry.close();
+    }
+  });
+
+  it.each([
+    [
+      "IPC conflict",
+      new L1IpcError("CONFLICT", "generation changed", 409),
+      true,
+    ],
+    ["IPC not found", new L1IpcError("UNKNOWN", "activity missing", 404), true],
+    [
+      "IPC unavailable",
+      new L1IpcError("SESSION_NOT_RUNNING", "stopped", 400),
+      true,
+    ],
+    [
+      "host lookup failure",
+      new HostError("missing", 1, "NOT_FOUND", "state"),
+      true,
+    ],
+    [
+      "IPC permission failure",
+      new L1IpcError("TRUST_DENIED", "first line\ninternal detail", 403),
+      false,
+    ],
+  ] as const)(
+    "prunes both catalogs only for generation-loss errors: %s",
+    async (_label, failure, pruned) => {
+      const { registry, onCatalogChanged } = fixture({
+        onRawRequest: ({ method }) => {
+          if (method === "tools/call") return Promise.reject(failure);
+          return undefined;
+        },
+      });
+      try {
+        await registry.syncActivityAfterOpen(activityId, sessionId);
+        const name = registry.listTools()[0]!.name;
+        const uri = registry.listResources()[0]!.uri;
+        onCatalogChanged.mockClear();
+        const call = await registry.callBridgedTool(name, undefined);
+        expect(call).toMatchObject({
+          isError: true,
+          structuredContent: {
+            error: pruned
+              ? { code: "SESSION_UNAVAILABLE" }
+              : { code: "BRIDGE_CALL_FAILED", message: "first line" },
+          },
+        });
+        if (pruned) {
+          expect(onCatalogChanged).toHaveBeenCalledExactlyOnceWith({
+            toolsChanged: true,
+            resourcesChanged: true,
+          });
+          expect(registry.listTools()).toEqual([]);
+          expect(registry.listResources()).toEqual([]);
+          await expect(registry.readBridgedResource(uri)).rejects.toMatchObject(
+            { code: -32002 },
+          );
+        } else {
+          expect(onCatalogChanged).not.toHaveBeenCalled();
+          await expect(
+            registry.readBridgedResource(uri),
+          ).resolves.toMatchObject({ contents: [{ uri }] });
+        }
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it("preserves non-HTML content and translates all returned resource URIs", async () => {
+    const { registry } = fixture({
+      onResourceRead: () => ({
+        contents: [
+          { uri: binary.uri, blob: "aWNvbg==" },
+          { uri: html.uri, text: "literal text", mimeType: "text/plain" },
+          {
+            uri: "private://generated",
+            text: "generated",
+            mimeType: "text/plain",
+          },
+        ],
+      }),
+    });
+    try {
+      await registry.syncActivityAfterOpen(activityId, sessionId);
+      const [editor, icon] = registry.listResources();
+      await expect(registry.readBridgedResource(editor!.uri)).resolves.toEqual({
+        contents: [
+          { uri: icon!.uri, blob: "aWNvbg==" },
+          { uri: editor!.uri, text: "literal text", mimeType: "text/plain" },
+          { uri: editor!.uri, text: "generated", mimeType: "text/plain" },
+        ],
+      });
+    } finally {
+      registry.close();
+    }
+  });
+
+  it.each([
+    [
+      "session-loss RPC",
+      { error: { code: -32002, message: "" } },
+      -32002,
+      "returned an RPC error",
+    ],
+    [
+      "generic RPC error",
+      { error: { code: -32603, message: "read failed" } },
+      -32603,
+      "read failed",
+    ],
+    [
+      "malformed result",
+      { result: { contents: [{ text: "missing URI" }] } },
+      -32603,
+      "ReadResourceResult schema",
+    ],
+    [
+      "malformed envelope",
+      { result: { contents: [] }, jsonrpc: "1.0" },
+      -32603,
+      "DOWNSTREAM_PROTOCOL_ERROR",
+    ],
+  ] as const)(
+    "maps resource read %s to a protocol error without evicting the app",
+    async (_label, response, code, message) => {
+      const { registry, onCatalogChanged } = fixture({
+        onRawRequest: ({ id, method }) =>
+          method === "resources/read"
+            ? { jsonrpc: "2.0", id, ...response }
+            : undefined,
+      });
+      try {
+        await registry.syncActivityAfterOpen(activityId, sessionId);
+        onCatalogChanged.mockClear();
+        const uri = registry.listResources()[0]!.uri;
+        const expectedMessage: unknown = expect.stringContaining(message);
+        await expect(registry.readBridgedResource(uri)).rejects.toMatchObject({
+          code,
+          message: expectedMessage,
+        });
+        expect(registry.listTools()).toHaveLength(1);
+        expect(onCatalogChanged).not.toHaveBeenCalled();
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it("prunes a generation after a host-side resource read failure", async () => {
+    const { registry } = fixture({
+      onRawRequest: ({ method }) =>
+        method === "resources/read"
+          ? Promise.reject(
+              new HostError(
+                "activity removed",
+                1,
+                "ACTIVITY_NOT_FOUND",
+                "state",
+              ),
+            )
+          : undefined,
+    });
+    try {
+      await registry.syncActivityAfterOpen(activityId, sessionId);
+      const uri = registry.listResources()[0]!.uri;
+      await expect(registry.readBridgedResource(uri)).rejects.toMatchObject({
+        code: -32002,
+      });
+      expect(registry.listTools()).toEqual([]);
+      expect(registry.listResources()).toEqual([]);
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("rejects unencodable tool arguments without dispatch and keeps the catalog usable", async () => {
+    const { registry, requestLog } = fixture();
+    try {
+      await registry.syncActivityAfterOpen(activityId, sessionId);
+      const { name } = registry.listTools()[0]!;
+      const circular: { circular?: object } = {};
+      circular.circular = circular;
+      for (const [args, code] of [
+        [circular, "BRIDGE_ENCODE_ERROR"],
+        [{ data: "☃".repeat(MAX_ABI_UTF8_BYTES / 2) }, "MESSAGE_TOO_LARGE"],
+      ] as const) {
+        await expect(
+          registry.callBridgedTool(name, args),
+        ).resolves.toMatchObject({
+          isError: true,
+          structuredContent: { error: { code } },
+        });
+      }
+      expect(requestLog.some(({ method }) => method === "tools/call")).toBe(
+        false,
+      );
+      await expect(
+        registry.callBridgedTool(name, undefined),
+      ).resolves.toMatchObject({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              from: activityId,
+              tool: tool.name,
+              args: {},
+            }),
+          },
+        ],
+      });
+    } finally {
+      registry.close();
+    }
+  });
+
+  it.each([
+    [
+      "empty RPC message",
+      { error: { code: -32603, message: "" } },
+      "DOWNSTREAM_RPC_ERROR",
+    ],
+    ["null result", { result: null }, "DOWNSTREAM_PROTOCOL_ERROR"],
+    ["array result", { result: [] }, "DOWNSTREAM_PROTOCOL_ERROR"],
+    [
+      "bad content item",
+      { result: { content: [{ type: "text" }] } },
+      "DOWNSTREAM_PROTOCOL_ERROR",
+    ],
+  ] as const)(
+    "isolates %s from the catalog",
+    async (_label, response, code) => {
+      const { registry, onCatalogChanged } = fixture({
+        onRawRequest: ({ id, method }) =>
+          method === "tools/call"
+            ? { jsonrpc: "2.0", id, ...response }
+            : undefined,
+      });
+      try {
+        await registry.syncActivityAfterOpen(activityId, sessionId);
+        onCatalogChanged.mockClear();
+        const { name } = registry.listTools()[0]!;
+        await expect(registry.callBridgedTool(name, {})).resolves.toMatchObject(
+          {
+            isError: true,
+            structuredContent: { error: { code } },
+          },
+        );
+        expect(registry.listTools()).toHaveLength(1);
+        expect(onCatalogChanged).not.toHaveBeenCalled();
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it("ignores malformed UI metadata while preserving usable tool names and URI aliases", async () => {
+    const { registry, requestLog } = fixture({
+      toolPages: [
+        {
+          tools: [
+            {
+              ...tool,
+              name: "!!!",
+              _meta: { ui: ["unexpected"], "ui/resourceUri": "ui://" },
+            },
+            {
+              ...tool,
+              name: "check".repeat(20),
+              _meta: {
+                ui: { resourceUri: html.uri, visibility: "unexpected" },
+                "ui/resourceUri": html.uri,
+              },
+            },
+          ],
+        },
+      ],
+      resourcePages: [
+        { resources: [html, { uri: "file://local", name: "Non-UI" }] },
+      ],
+    });
+    try {
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toEqual({
+        status: "ready",
+        toolCount: 2,
+        resourceCount: 1,
+      });
+      const [fallback, truncated] = registry.listTools();
+      const { uri } = registry.listResources()[0]!;
+      expect(fallback!.name).toMatch(/_tool$/u);
+      expect(fallback!._meta).toEqual({
+        ui: ["unexpected"],
+        "ui/resourceUri": "ui://",
+      });
+      expect(truncated!.name).toHaveLength(64);
+      expect(truncated!._meta).toEqual({
+        ui: { resourceUri: uri, visibility: "unexpected" },
+        "ui/resourceUri": uri,
+      });
+      await registry.callBridgedTool(truncated!.name, {});
+      expect(requestLog.at(-1)?.params).toEqual({
+        name: "check".repeat(20),
+        arguments: {},
+      });
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("tolerates a transient snapshot failure and only publishes eligible sessions on retry", async () => {
+    const { registry, client, requestLog } = fixture();
+    client.activityList.mockRejectedValueOnce(new Error("host busy"));
+    try {
+      await registry.syncAll();
+      expect(requestLog).toEqual([]);
+      client.activityList.mockResolvedValueOnce({
+        activities: [
+          {
+            activity: { activityId, processState: "running" },
+            activeRun: { sessionId, status: "running" },
+          },
+          {
+            activity: { activityId: "pending", processState: "running" },
+            activeRun: null,
+          },
+          {
+            activity: { activityId: "ended", processState: "running" },
+            activeRun: { sessionId: "old", status: "stopped" },
+          },
+          {
+            activity: { activityId: "unset", processState: "running" },
+            activeRun: { sessionId: "", status: "running" },
+          },
+          {
+            activity: { activityId: "numeric", processState: "running" },
+            activeRun: { sessionId: 7, status: "running" },
+          },
+        ],
+      });
+      await registry.syncAll();
+      expect(registry.listTools()).toHaveLength(1);
+      expect(requestLog.map(({ activityId: id }) => id)).toEqual([
+        activityId,
+        activityId,
+        activityId,
+      ]);
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("unblocks initial list discovery on close even when the host never answers", async () => {
+    const { registry, client } = fixture();
+    let markStarted!: () => void;
+    let completeSnapshot!: (value: { activities: [] }) => void;
+    const snapshotStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const snapshot = new Promise<{ activities: [] }>((resolve) => {
+      completeSnapshot = resolve;
+    });
+    client.activityList.mockImplementationOnce(() => {
+      markStarted();
+      return snapshot;
+    });
+    try {
+      const initial = registry.ensureInitialSync();
+      expect(registry.ensureInitialSync()).toBe(initial);
+      await snapshotStarted;
+      registry.close();
+      await initial;
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "SESSION_UNAVAILABLE",
+      });
+      await expect(registry.refreshSnapshot()).resolves.toEqual([]);
+      expect(registry.listTools()).toEqual([]);
+    } finally {
+      completeSnapshot({ activities: [] });
+      registry.close();
+    }
+  });
+
+  it.each([
+    ["invalid initialize result", {}, [], []],
+    [
+      "invalid successful discovery resource",
+      undefined,
+      ["notifications/initialized"],
+      ["tools/list", "resources/list"],
+    ],
+    [
+      "invalid read-only discovery resource",
+      "already-initialized",
+      [],
+      ["tools/list", "resources/list"],
+    ],
+    [
+      "duplicate tools returned on separate pages",
+      "duplicate-tools",
+      ["notifications/initialized"],
+      ["tools/list", "tools/list"],
+    ],
+  ] as const)(
+    "rejects %s without exposing incomplete generations",
+    async (label, initialize, expectedNotify, expectedListCalls) => {
+      const duplicateTools = initialize === "duplicate-tools";
+      const { registry, requestLog, notifyLog, onCatalogChanged } = fixture({
+        resourcePages: [{ resources: [{ uri: html.uri, name: null }] }],
+        ...(duplicateTools
+          ? {
+              toolPages: [
+                { tools: [tool], nextCursor: "1" },
+                { tools: [tool] },
+              ],
+            }
+          : {}),
+        onRawRequest: ({ id, method }) => {
+          if (
+            method !== "initialize" ||
+            duplicateTools ||
+            initialize === undefined
+          )
+            return undefined;
+          if (initialize === "already-initialized") {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "Already initialized" },
+            };
+          }
+          return { jsonrpc: "2.0", id, result: initialize };
+        },
+      });
+      try {
+        await expect(
+          registry.syncActivityAfterOpen(activityId, sessionId),
+        ).resolves.toEqual({
+          status: "unavailable",
+          reason:
+            label === "invalid initialize result"
+              ? "NOT_MCP_APP"
+              : "DOWNSTREAM_PROTOCOL_ERROR",
+          toolCount: 0,
+          resourceCount: 0,
+        });
+        expect(notifyLog.map(({ method }) => method)).toEqual(expectedNotify);
+        expect(requestLog.map(({ method }) => method)).toEqual([
+          "initialize",
+          ...expectedListCalls,
+        ]);
+        expect(registry.listTools()).toEqual([]);
+        expect(onCatalogChanged).not.toHaveBeenCalled();
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it.each([
+    [
+      new HostApiError(
+        "ACTIVITY_NOT_FOUND",
+        "host no longer knows the activity",
+        400,
+      ),
+      "SESSION_UNAVAILABLE",
+      2,
+    ],
+    [
+      new L1IpcError("NOT_FOUND", "host no longer knows the run", 400),
+      "SESSION_UNAVAILABLE",
+      2,
+    ],
+    [new Error("host transport failed"), "NOT_MCP_APP", 1],
+  ] as const)(
+    "polls again only for session loss during initialize: %s",
+    async (failure, reason, expectedAttempts) => {
+      let attempts = 0;
+      const { registry } = fixture({
+        onRawRequest: ({ method }) => {
+          if (method === "initialize" && ++attempts === 1)
+            return Promise.reject(failure);
+          return undefined;
+        },
+      });
+      try {
+        await expect(
+          registry.syncActivityAfterOpen(activityId, sessionId),
+        ).resolves.toMatchObject({ status: "unavailable", reason });
+        await registry.syncAll();
+        expect(attempts).toBe(expectedAttempts);
+        expect(registry.listTools()).toHaveLength(expectedAttempts - 1);
+      } finally {
+        registry.close();
+      }
+    },
+  );
+
+  it("reports missing session, host status, or snapshot ports without discovery", async () => {
+    const hostStatus = vi
+      .fn()
+      .mockResolvedValue({ capabilities: { activityExpectedSessionId: true } });
+    const request = vi.fn();
+    const absentHost = new McpAppBridgeRegistry({
+      client: { activityRequest: request } as unknown as WorkbenchClient,
+    });
+    const absentSnapshot = new McpAppBridgeRegistry({
+      client: {
+        hostStatus,
+        activityRequest: request,
+      } as unknown as WorkbenchClient,
+    });
+    try {
+      await expect(
+        absentSnapshot.syncActivityAfterOpen(activityId, null),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "NO_ACTIVE_SESSION",
+      });
+      await expect(
+        absentHost.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "HOST_MISSING_EXPECTED_SESSION_ID",
+      });
+      await expect(absentSnapshot.refreshSnapshot()).resolves.toEqual([]);
+      expect(request).not.toHaveBeenCalled();
+      expect(hostStatus).not.toHaveBeenCalled();
+    } finally {
+      absentHost.close();
+      absentSnapshot.close();
+    }
+  });
+
+  it("honors a disabled initial wait and a zero discovery deadline", async () => {
+    const { registry, client } = fixture(
+      {},
+      { initialSyncTimeoutMs: 0, discoveryTimeoutMs: 0 },
+    );
+    let completeSnapshot!: (value: { activities: [] }) => void;
+    const snapshot = new Promise<{ activities: [] }>((resolve) => {
+      completeSnapshot = resolve;
+    });
+    client.activityList.mockReturnValueOnce(snapshot);
+    try {
+      const refreshing = registry.refreshSnapshot();
+      expect(registry.refreshSnapshot()).toBe(refreshing);
+      await registry.ensureInitialSync();
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        reason: "DISCOVERY_TIMEOUT",
+      });
+      expect(client.activityRequest).not.toHaveBeenCalled();
+      completeSnapshot({ activities: [] });
+      expect(await refreshing).toEqual([]);
+    } finally {
+      completeSnapshot({ activities: [] });
+      registry.close();
+    }
+  });
+
+  it("lets a pre-aborted caller fail both operations without invalidating the underlying session", async () => {
+    const signals: AbortSignal[] = [];
+    const { registry, onCatalogChanged } = fixture({
+      onRawRequest: ({ method }, opts) => {
+        if (
+          (method === "tools/call" || method === "resources/read") &&
+          opts?.signal
+        ) {
+          signals.push(opts.signal);
+          if (opts.signal.aborted)
+            return Promise.reject(new Error("cancelled transport request"));
+        }
+        return undefined;
+      },
+    });
+    try {
+      await registry.syncActivityAfterOpen(activityId, sessionId);
+      const { name } = registry.listTools()[0]!;
+      const { uri } = registry.listResources()[0]!;
+      onCatalogChanged.mockClear();
+      const cancelled = AbortSignal.abort();
+      await expect(
+        registry.callBridgedTool(name, {}, cancelled),
+      ).resolves.toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: "SESSION_UNAVAILABLE" } },
+      });
+      await expect(
+        registry.readBridgedResource(uri, cancelled),
+      ).rejects.toMatchObject({ code: -32002 });
+      expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+      expect(onCatalogChanged).not.toHaveBeenCalled();
+      await expect(
+        registry.callBridgedTool(name, {}, new AbortController().signal),
+      ).resolves.not.toHaveProperty("isError");
+      await expect(registry.readBridgedResource(uri)).resolves.toMatchObject({
+        contents: [{ uri }],
+      });
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("invalidates old aliases on explicit generation replacement, even with a stale snapshot in flight", async () => {
+    const { registry, activities, client, requestLog, onCatalogChanged } =
+      fixture();
+    try {
+      const ready = { status: "ready", toolCount: 1, resourceCount: 2 };
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toEqual(ready);
+      const { name: oldName } = registry.listTools()[0]!;
+      const { uri: oldUri } = registry.listResources()[0]!;
+      const callsBeforeReuse = requestLog.length;
+      await expect(
+        registry.syncActivityAfterOpen(activityId, sessionId),
+      ).resolves.toEqual(ready);
+      expect(requestLog).toHaveLength(callsBeforeReuse);
+      expect(registry.listTools()[0]?.name).toBe(oldName);
+
+      const stale = (await client.activityList()) as { activities: unknown[] };
+      let release!: () => void;
+      let declareStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        declareStarted = resolve;
+      });
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      client.activityList.mockImplementationOnce(async () => {
+        declareStarted();
+        await held;
+        return stale;
+      });
+      const refreshing = registry.refreshSnapshot();
+      try {
+        await started;
+        onCatalogChanged.mockClear();
+        activities.get(activityId)!.sessionId = "replacement";
+        await expect(
+          registry.syncActivityAfterOpen(activityId, "replacement"),
+        ).resolves.toEqual(ready);
+        expect(registry.listTools()[0]?.name).not.toBe(oldName);
+        expect(registry.listResources()[0]?.uri).not.toBe(oldUri);
+        await expect(
+          registry.callBridgedTool(oldName, {}),
+        ).resolves.toMatchObject({ isError: true });
+        await expect(
+          registry.readBridgedResource(oldUri),
+        ).rejects.toMatchObject({ code: -32002 });
+        expect(onCatalogChanged.mock.calls).toEqual([
+          [{ toolsChanged: true, resourcesChanged: true }],
+          [{ toolsChanged: true, resourcesChanged: true }],
+        ]);
+      } finally {
+        release();
+        expect(await refreshing).toEqual([]);
+      }
+      expect(registry.listTools()).toHaveLength(1);
+      expect(registry.listResources()).toHaveLength(2);
+      expect(
+        requestLog
+          .slice(callsBeforeReuse)
+          .map((call) => call.expectedSessionId),
+      ).toEqual(["replacement", "replacement", "replacement"]);
+    } finally {
+      registry.close();
+    }
+  });
+
+  it("cancels snapshot-pruned and explicitly torn-down queued sessions before any dispatch", async () => {
+    let finishInitialize!: (value: undefined) => void;
+    const hangingInitialize = new Promise<undefined>((resolve) => {
+      finishInitialize = resolve;
+    });
+    const { registry, activities, requestLog } = fixture(
+      {
+        onRawRequest: ({ method }) =>
+          method === "initialize" ? hangingInitialize : undefined,
+      },
+      { maxConcurrentDiscoveries: 1 },
+    );
+    for (const id of ["polled", "suspended"]) {
+      activities.set(id, {
+        activityId: id,
+        sessionId: `session-${id}`,
+        lifecycle: "running",
+        appCid: "example-app",
+        app: { toolPages: [{ tools: [tool] }] },
+      });
+    }
+    try {
+      const discovered = await registry.refreshSnapshot();
+      expect(discovered).toHaveLength(3);
+      expect(requestLog.map(({ activityId: id }) => id)).toEqual([activityId]);
+
+      activities.delete("polled");
+      activities.delete("suspended");
+      registry.teardownActivity("suspended");
+      expect(await registry.refreshSnapshot()).toHaveLength(1);
+      for (const queued of discovered.slice(1)) {
+        await expect(queued).resolves.toMatchObject({
+          status: "unavailable",
+          reason: "SESSION_UNAVAILABLE",
+        });
+      }
+
+      finishInitialize(undefined);
+      await expect(discovered[0]).resolves.toMatchObject({ status: "ready" });
+      expect(requestLog.map(({ activityId: id }) => id)).toEqual([
+        activityId,
+        activityId,
+        activityId,
+      ]);
+      expect(registry.listTools()).toHaveLength(1);
+    } finally {
+      finishInitialize(undefined);
+      registry.close();
+    }
   });
 });
 

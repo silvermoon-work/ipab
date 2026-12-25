@@ -26,17 +26,26 @@ import {
   DECISION_JWS_TYP,
   ROSTER_JWS_TYP,
   computeEd25519KeyId,
+  derivePublicJwkFromPrivate,
+  formatHostRunCommand,
   formatNextHostRunCommand,
   formatU64,
   generateEd25519Keypair,
   parseDecisionPayload,
   parseEd25519PrivateJwk,
   parseEd25519PublicJwk,
+  parseInstalledRosterUnverified,
   parseRosterPayload,
   parseU64,
   signEd25519Jws,
+  validateAuthorityMetadata,
   verifyEd25519Jws,
+  verifyInstalledRoster,
 } from "../src/cli/local-trust-crypto.js";
+import {
+  runTrustDecision,
+  runTrustEnroll,
+} from "../src/cli/local-trust-commands.js";
 import {
   HOT_PRIVATE_FILENAME,
   ROOT_PRIVATE_FILENAME,
@@ -118,6 +127,99 @@ afterEach(async () => {
 });
 
 describe("local-trust crypto & helpers", { tags: ["unit"] }, () => {
+  it("rejects incomplete or inconsistent Ed25519 private key material", () => {
+    const root = generateEd25519Keypair();
+    const other = generateEd25519Keypair();
+    expect(() => parseEd25519PrivateJwk(null)).toThrow(
+      expect.objectContaining({ code: "LOCAL_TRUST_INVALID_KEY" }),
+    );
+    expect(() => parseEd25519PrivateJwk(root.publicJwk)).toThrow(
+      expect.objectContaining({ code: "LOCAL_TRUST_INVALID_KEY" }),
+    );
+    expect(() =>
+      derivePublicJwkFromPrivate({ ...root.privateJwk, x: other.publicJwk.x }),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_INVALID_KEY" }));
+    expect(() =>
+      derivePublicJwkFromPrivate({ ...root.privateJwk, d: "" }),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_INVALID_KEY" }));
+  });
+
+  it("rejects a truncated EdDSA signature after validating the JWS header", () => {
+    const key = generateEd25519Keypair();
+    const jws = signEd25519Jws(ROSTER_JWS_TYP, key.keyId, key.privateJwk, {});
+    const [header, payload] = jws.split(".");
+    const truncated = Buffer.alloc(63).toString("base64url");
+    expect(() =>
+      verifyEd25519Jws(
+        `${header}.${payload}.${truncated}`,
+        ROSTER_JWS_TYP,
+        key.keyId,
+        key.publicJwk,
+      ),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_INVALID_JWS" }));
+  });
+
+  it("distinguishes malformed authority, missing roster, and wrong root", () => {
+    const key = generateEd25519Keypair();
+    const authority: Authority = {
+      root: key.keyId,
+      generation: "0",
+      epoch: "0",
+      roster: null,
+    };
+    expect(() =>
+      validateAuthorityMetadata({ ...authority, root: " " }),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_INVALID_ROSTER" }));
+    expect(() =>
+      verifyInstalledRoster(authority, "another-root", key.publicJwk),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_ROOT_MISMATCH" }));
+    expect(() =>
+      verifyInstalledRoster(authority, key.keyId, key.publicJwk),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_NOT_ENROLLED" }));
+    expect(() =>
+      parseInstalledRosterUnverified({ ...authority, roster: "" }),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_NOT_ENROLLED" }));
+    const roster = signEd25519Jws(ROSTER_JWS_TYP, key.keyId, key.privateJwk, {
+      root: key.keyId,
+      generation: "0",
+      epoch: "1",
+      members: [],
+    });
+    expect(() =>
+      verifyInstalledRoster({ ...authority, roster }, key.keyId, key.publicJwk),
+    ).toThrow(expect.objectContaining({ code: "LOCAL_TRUST_INVALID_ROSTER" }));
+  });
+
+  it("preserves device-scoped decisions and distinguishes omitted fields from invalid values", () => {
+    const base = {
+      root: "root",
+      appCid: "app",
+      action: "revoke",
+      epoch: "1",
+      counter: "2",
+    };
+    expect(parseDecisionPayload(base)).toEqual({ ...base, deviceId: null });
+    const scoped = {
+      ...base,
+      action: "approve",
+      deviceId: "dev-1",
+      barrier: "3",
+    };
+    expect(parseDecisionPayload(scoped)).toEqual(scoped);
+    for (const invalid of [
+      { ...base, deviceId: 5 },
+      { ...base, barrier: 3 },
+      { ...base, action: "hold" },
+    ]) {
+      expect(() => parseDecisionPayload(invalid)).toThrow(
+        expect.objectContaining({ code: "LOCAL_TRUST_INVALID_DECISION" }),
+      );
+    }
+    expect(formatHostRunCommand("simple-state")).toBe(
+      "ipab --state-dir simple-state host run",
+    );
+  });
+
   it("generates Ed25519 keypairs, computes RFC 7638 thumbprints, and verifies JWS round-trips", () => {
     const kp = generateEd25519Keypair();
     expect(kp.publicJwk).toEqual({
@@ -806,6 +908,7 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
           nextApplyError = null;
           return Promise.reject(err);
         }
+
         const parts = decision.split(".");
         const payload = JSON.parse(
           Buffer.from(parts[1]!, "base64url").toString("utf8"),
@@ -852,19 +955,21 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
           },
         ),
       },
-    } as unknown as WorkbenchClient;
+    };
+    const workbench = client as unknown as WorkbenchClient;
 
     const withWorkbench = (async <T>(
       _target: unknown,
       fn: (c: WorkbenchClient) => Promise<T>,
     ): Promise<T> => {
-      return await fn(client);
+      return await fn(workbench);
     }) as NonNullable<
       NonNullable<Parameters<typeof runCli>[3]>["withWorkbench"]
     >;
 
     return {
-      client,
+      client: workbench,
+      mocks: client,
       withWorkbench,
       fsStatCalls,
       setAuthority: (next: Authority) => {
@@ -881,6 +986,198 @@ describe("local-trust CLI commands orchestration", { tags: ["mock"] }, () => {
       },
     };
   }
+
+  async function prepareDecision() {
+    const stateDir = await makeTempDir();
+    const { deps } = makeWinStubDeps();
+    const { rootKeyId, hotKeyId } = await initLocalTrustStore(stateDir, deps);
+    const appCid = await makeFakeCid("decision-scan-target");
+    const { client, mocks, fsStatCalls } = createMockTrustWorkbench(
+      rootKeyId,
+      new Map([["decision-app", appCid]]),
+    );
+    await runTrustEnroll(stateDir, client, deps);
+    const { privateJwk } = await readLocalTrustHotPrivate(stateDir, deps);
+    return {
+      stateDir,
+      deps,
+      rootKeyId,
+      hotKeyId,
+      appCid,
+      client,
+      mocks,
+      privateJwk,
+      fsStatCalls,
+    };
+  }
+
+  it("resolves a padded application name once and submits its catalog CID", async () => {
+    const { client, appCid, stateDir, deps, fsStatCalls } =
+      await prepareDecision();
+    await expect(
+      runTrustDecision("approve", " \tdecision-app ", stateDir, client, deps),
+    ).resolves.toMatchObject({ appCid, trusted: true });
+    expect(fsStatCalls).toEqual(["/ipab/apps/decision-app"]);
+  });
+
+  it.each([
+    [
+      "epoch changed",
+      { epoch: "2", revision: "5", next: null },
+      "LOCAL_TRUST_CONFLICT",
+      /epoch changed/u,
+    ],
+    [
+      "revision changed",
+      { epoch: "1", revision: "6", next: null },
+      "LOCAL_TRUST_CONFLICT",
+      /revision changed/u,
+    ],
+    [
+      "cursor repeated",
+      { epoch: "1", revision: "5", next: "cursor" },
+      "LOCAL_TRUST_PAGINATION_ERROR",
+      /cursor did not advance/u,
+    ],
+  ] as const)(
+    "does not sign or advance the counter when evidence enumeration reports %s",
+    async (_label, secondPage, code, message) => {
+      const { client, mocks, appCid, stateDir, rootKeyId, hotKeyId, deps } =
+        await prepareDecision();
+      mocks.trustList.mockResolvedValueOnce({
+        epoch: "1",
+        revision: "5",
+        next: "cursor",
+        records: [],
+      });
+      mocks.trustList.mockResolvedValueOnce({ ...secondPage, records: [] });
+      const result = runTrustDecision(
+        "approve",
+        appCid,
+        stateDir,
+        client,
+        deps,
+      );
+      await expect(result).rejects.toMatchObject({ code });
+      await expect(result).rejects.toThrow(message);
+      expect(mocks.trustList).toHaveBeenLastCalledWith({
+        appCid,
+        deviceId: null,
+        after: "cursor",
+        limit: 16,
+      });
+      expect(mocks.trustEvaluate).not.toHaveBeenCalled();
+      expect(mocks.trustApply).not.toHaveBeenCalled();
+      await expect(
+        readCounterHighWaterMark(stateDir, rootKeyId, hotKeyId, deps),
+      ).resolves.toBe(0n);
+    },
+  );
+
+  it("uses the highest applicable counter and ignores invalid or differently scoped evidence", async () => {
+    const {
+      client,
+      mocks,
+      appCid,
+      stateDir,
+      rootKeyId,
+      hotKeyId,
+      privateJwk,
+      deps,
+    } = await prepareDecision();
+    const base = {
+      root: rootKeyId,
+      epoch: "1",
+      appCid,
+      deviceId: null,
+      action: "revoke",
+      counter: "8",
+    };
+    const signed = (patch: Record<string, unknown>) =>
+      signEd25519Jws(DECISION_JWS_TYP, hotKeyId, privateJwk, {
+        ...base,
+        ...patch,
+      });
+    await writeCounterHighWaterMark(stateDir, rootKeyId, hotKeyId, 3n, deps);
+    mocks.trustList.mockResolvedValueOnce({
+      epoch: "1",
+      revision: "5",
+      next: null,
+      records: [
+        "invalid-JWS",
+        signed({ counter: "not-a-number" }),
+        signed({ root: "another-root", counter: "999" }),
+        signed({ epoch: "2", counter: "999" }),
+        signed({ appCid: await makeFakeCid("other-app"), counter: "999" }),
+        signed({ deviceId: "device-only", counter: "999" }),
+        signed({}),
+        signed({ counter: "4" }),
+      ],
+    });
+    await expect(
+      runTrustDecision("approve", appCid, stateDir, client, deps),
+    ).resolves.toMatchObject({
+      counter: "9",
+      trusted: true,
+    });
+    await expect(
+      readCounterHighWaterMark(stateDir, rootKeyId, hotKeyId, deps),
+    ).resolves.toBe(9n);
+  });
+
+  it("does not reserve a counter or submit a decision if the preflight verdict epoch changed", async () => {
+    const { client, mocks, appCid, stateDir, rootKeyId, hotKeyId, deps } =
+      await prepareDecision();
+    mocks.trustEvaluate.mockResolvedValueOnce({
+      trusted: false,
+      epoch: "2",
+      barrier: "barrier-1",
+    });
+    await expect(
+      runTrustDecision("approve", appCid, stateDir, client, deps),
+    ).rejects.toMatchObject({
+      code: "LOCAL_TRUST_CONFLICT",
+    });
+    expect(mocks.trustApply).not.toHaveBeenCalled();
+    await expect(
+      readCounterHighWaterMark(stateDir, rootKeyId, hotKeyId, deps),
+    ).resolves.toBe(0n);
+  });
+
+  it("rejects blank app references and invalid host device IDs before mutating trust", async () => {
+    const { client, mocks, appCid, stateDir, deps } = await prepareDecision();
+    await expect(
+      runTrustDecision("approve", " \t ", stateDir, client, deps),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
+    mocks.hostStatus.mockResolvedValueOnce({
+      deviceId: " ",
+      trustUnavailable: false,
+    });
+    await expect(
+      runTrustDecision("approve", appCid, stateDir, client, deps),
+    ).rejects.toMatchObject({
+      code: "LOCAL_TRUST_INVALID_HOST",
+    });
+    expect(mocks.trustList).not.toHaveBeenCalled();
+    expect(mocks.trustApply).not.toHaveBeenCalled();
+  });
+
+  it("does not submit a decision from a device missing from the installed roster", async () => {
+    const { client, mocks, appCid, stateDir, deps } = await prepareDecision();
+    mocks.hostStatus.mockResolvedValueOnce({
+      deviceId: "other-device",
+      trustUnavailable: false,
+    });
+    await expect(
+      runTrustDecision("revoke", appCid, stateDir, client, deps),
+    ).rejects.toMatchObject({
+      code: "LOCAL_TRUST_ROSTER_CONFLICT",
+    });
+    expect(mocks.trustList).not.toHaveBeenCalled();
+    expect(mocks.trustApply).not.toHaveBeenCalled();
+  });
 
   it("runs full init -> enroll (idempotent) -> approve (by name) -> revoke (by CID) -> retry after apply failure without counter reuse", async () => {
     const stateDir = await makeTempDir();

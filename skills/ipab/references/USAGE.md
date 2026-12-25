@@ -56,9 +56,15 @@ ipab bundle build ./my-bundle --output-dir ./dist --json
 ipab bundle assemble . --no-import --json
 ipab bundle inspect ./my-bundle.car --json
 ipab bundle inspect /docs/guide --json
+ipab bundle diff ./before ./after.car --json
 ipab bundle import ./my-bundle.car --json
 ```
 
+- `bundle diff BASE TARGET` 比较旧版到新版，可混用本地 Bundle 根 CID、目录或单根
+  `.car`，无需运行 L1 Host；使用 CID 时只访问 `--state-dir` 选定的本地库。
+  默认展示 unified diff 或二进制字节数和 SHA-256；`--json` 返回
+  `version: 1`、`baseCid`、`targetCid`、`added`、`removed`、`modified` 与
+  `manifestChanges`。有无差异均退出 `0`，运行失败退出 `1`，语法错误退出 `2`。
 - `bundle build` 按 `ipab-kernel` ABI §4.1 构建确定性 Content Bundle 或 Schema
   CAR。
 - `bundle assemble` 基于 `ipab.build.yaml` 组装 CAR，默认导入 `ipab-kernel`
@@ -143,7 +149,8 @@ ipab config unset bundle.outputDir --json
   所有本地工作台命令（`fs`、`bundle inspect/import`、`app`、`binding`、
   `service`、`session`、`open`、`exec`、`trust` 及 `mcp`）均为纯连接模式，不会
   隐式拉起临时宿主机；宿主未运行时快速失败并返回 `HOST_NOT_RUNNING` 及可执行的
-  `nextCommand`（离线命令 `bundle build`、`bundle assemble --no-import`、
+  `nextCommand`（离线命令
+  `bundle build`、`bundle diff`、`bundle assemble --no-import`、
   `config`、`doctor`、`host service-spec`、`trust init` 不依赖运行中宿主）。
 - 未托管的 `host stop` 异步触发优雅停机（立即返回
   `{ "stopping": true }`）；如需确认

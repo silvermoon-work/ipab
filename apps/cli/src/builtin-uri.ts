@@ -41,7 +41,7 @@ export function parseBuiltinUri(input: string): BuiltinUri | undefined {
     };
   }
   throw new HostError(
-    `Invalid builtin URI "${input}". Built-in URIs are reserved for packaged schemas (e.g. ${BUILTIN_NODE_APP_SCHEMA_URI}); built-in App URIs are unsupported. Use a bare App name in ipab/apps/<name> (e.g. console), an ipab:// URI, a CID, or a local path instead.`,
+    `Invalid builtin URI "${input}". Built-in URIs are reserved for packaged schemas (e.g. ${BUILTIN_NODE_APP_SCHEMA_URI}); built-in App URIs are unsupported.`,
     2,
     "INVALID_BUILTIN_URI",
   );

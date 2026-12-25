@@ -112,6 +112,229 @@ function makeReleaseManifest(
 }
 
 describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
+  it.each([
+    ["", /Unexpected end/],
+    ["{noQuotes:0}", /Expected '"'/],
+    ['{"key" 0}', /:/],
+    ['{"key":tru}', /token/],
+    ['{"key":1 "other":2}', /Expected ',' or '}'/],
+    ["[1 2]", /Expected ',' or '\]'/],
+    ["{} []", /Unexpected/],
+  ])(
+    "rejects malformed JSON %j during duplicate-key scanning",
+    (text, error) => {
+      expect(() => {
+        assertNoDuplicateJsonKeys(text);
+      }).toThrow(error);
+    },
+  );
+
+  it("accepts empty containers and treats escaped member names as the same key", () => {
+    expect(() => {
+      assertNoDuplicateJsonKeys('{"a":[],"b":{},"c":[{}]}');
+    }).not.toThrow();
+    expect(() => {
+      assertNoDuplicateJsonKeys('{"a":1,"\\u0061":2}');
+    }).toThrow(/duplicate/i);
+  });
+
+  it.each([
+    ["1.0.0", "1.0.0-rc", 1],
+    ["1.0.0-alpha", "1.0.0-alpha.1", -1],
+    ["1.0.0-7", "1.0.0-beta", -1],
+    ["1.0.0-beta", "1.0.0-alpha", 1],
+    ["1.0.0-beta", "1.0.0-beta+other-build", 0],
+  ])("compares prerelease precedence for %s and %s", (a, b, order) => {
+    expect(Math.sign(compareSemver(a, b))).toBe(order);
+    expect(Math.sign(compareSemver(b, a))).toBe(-order || 0);
+    expect(satisfiesSemVerRange(a, `=${b}`)).toBe(order === 0);
+    expect(satisfiesSemVerRange(b, `=${a}`)).toBe(order === 0);
+  });
+
+  it.each([
+    [">1", "2.0.0", "1.99.0"],
+    [">1.2", "1.3.0", "1.2.99"],
+    ["<=1", "1.99.0", "2.0.0"],
+    ["<=1.2", "1.2.99", "1.3.0"],
+    ["<=1.2.0", "1.2.0", "1.2.1"],
+    [">1.2.0", "1.2.1", "1.2.0"],
+    ["1", "1.99.0", "2.0.0"],
+    ["1.2.X", "1.2.99", "1.3.0"],
+    ["~1", "1.99.0", "2.0.0"],
+    ["^0.x", "0.99.0", "1.0.0"],
+    [">=1.0.0-rc.2 <1.0.0", "1.0.0-rc.10", "1.0.0-rc.1"],
+    ["*", "1.2.0", "1.2.0-rc"],
+  ])("applies the boundary of range %s", (range, accepted, rejected) => {
+    expect(satisfiesSemVerRange(accepted, range)).toBe(true);
+    expect(satisfiesSemVerRange(rejected, range)).toBe(false);
+  });
+
+  it.each(["<*", ">X", "1 || ", "9007199254740992.0.0"])(
+    "rejects invalid comparator range %j",
+    (range) => {
+      expect(isValidSemVerRange(range)).toBe(false);
+      expect(satisfiesSemVerRange("1.0.0", range)).toBe(false);
+    },
+  );
+
+  it("rejects versions too large to compare reliably", () => {
+    expect(parseSemVer("9007199254740992.0.0")).toBeNull();
+    expect(parseSemVer(`1.0.0+${"x".repeat(129)}`)).toBeNull();
+    expect(() => compareSemver("invalid", "1.0.0")).toThrow(/Invalid SemVer/);
+  });
+
+  it.each([
+    [{ extra: true }, /unknown field/],
+    [{ kernelAbi: null }, /kernelAbi/],
+    [{ minKernelVersion: 1 }, /minKernelVersion/],
+    [{ l1ApiVersion: false }, /l1ApiVersion/],
+    [{ bindings: null }, /must be an array/],
+    [{ bindings: [null] }, /must be an object/],
+    [
+      { bindings: [{ kind: "schema", key: VALID_CID }] },
+      /only "kind" and "schemaCid"/,
+    ],
+    [
+      { bindings: [{ kind: "fallback" }, { kind: "fallback" }] },
+      /duplicate fallback/,
+    ],
+    [{ bindings: [{ kind: "wildcard" }] }, /must be "schema" or "fallback"/],
+  ])("rejects invalid system app metadata %j", (overrides, error) => {
+    expect(() => makeSystemAppManifest(overrides)).toThrow(error);
+  });
+
+  it("rejects an array in place of bundle metadata", () => {
+    expect(() => parseSystemAppManifestJson("[]")).toThrow(
+      /must be a JSON object/,
+    );
+  });
+
+  it.each([
+    [null, /JSON object/],
+    [[], /JSON object/],
+    [{ format: 1, apps: {}, extra: true }, /unknown field/],
+    [{ format: 2, apps: {} }, /format must be 1/],
+    [{ format: 1, apps: null }, /apps must be an object/],
+    [{ format: 1, apps: { "Not valid": [{}] } }, /invalid app name/],
+    [{ format: 1, apps: { console: [] } }, /non-empty array/],
+    [{ format: 1, apps: { console: [null] } }, /must be an object/],
+  ])("rejects invalid release catalog shape %j", (raw, error) => {
+    expect(() => parseReleaseManifestJson(JSON.stringify(raw))).toThrow(error);
+  });
+
+  it.each([
+    [{ extra: true }, /unknown field/],
+    [{ version: 1 }, /version must be/],
+    [{ cid: 0 }, /cid must be/],
+    [{ sha256: null }, /sha256 must be/],
+    [{ url: false }, /url must be a string/],
+    [{ kernelAbi: false }, /kernelAbi must be/],
+    [{ minKernelVersion: "^1.0.0" }, /minKernelVersion/],
+    [{ l1ApiVersion: null }, /l1ApiVersion/],
+  ])("rejects invalid release entry fields %j", (overrides, error) => {
+    const entry = makeReleaseManifest().apps.console![0]!;
+    expect(() =>
+      makeReleaseManifest({ apps: { console: [{ ...entry, ...overrides }] } }),
+    ).toThrow(error);
+  });
+
+  it.each([
+    ["", /non-empty/],
+    [
+      "https://example.test/releases/latest/download/app.car",
+      /fixed release tag/,
+    ],
+    [`${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}v1/app.zip`, /fixed tag .car/],
+    [`${OFFICIAL_RELEASE_DOWNLOAD_PREFIX}/app.car`, /fixed tag .car/],
+  ])("rejects nonimmutable or unofficial asset paths %j", (url, error) => {
+    expect(() => {
+      validateReleaseAssetUrl(url, { requireOfficialPrefix: true });
+    }).toThrow(error);
+  });
+
+  it("explains missing and unusable Host compatibility metadata", () => {
+    const manifest = makeSystemAppManifest();
+    expect(
+      evaluateSystemAppCompatibility(manifest, {
+        kernelAbiVersion: null,
+        kernelVersion: "custom",
+        l1ApiVersion: null,
+      }),
+    ).toEqual({
+      compatible: false,
+      reasons: [
+        "Host did not report kernel.abiVersion.",
+        'Host kernel version "custom" is not a valid SemVer for minKernelVersion 0.3.0.',
+        "App requires l1ApiVersion ^1.0.0, but Host did not report l1ApiVersion.",
+      ],
+    });
+  });
+
+  it("distinguishes invalid selectors, absent versions, prerelease-only catalogs and ambiguous precedence", () => {
+    const entries = makeReleaseManifest().apps.console!;
+    const host = {
+      kernelAbiVersion: "1.1.0",
+      kernelVersion: "1.0.0",
+      l1ApiVersion: "1.1.0",
+    };
+    expect(() =>
+      selectReleaseManifestEntry("console", entries, host, "bad"),
+    ).toThrow(/Invalid --version/);
+    expect(() =>
+      selectReleaseManifestEntry("console", entries, host, "3.x"),
+    ).toThrow(/No release .* matches/);
+    expect(() =>
+      selectReleaseManifestEntry("console", [entries[2]!], host),
+    ).toThrow(/No stable release/);
+    expect(
+      selectReleaseManifestEntry("console", entries, host, "0.2.x").entry
+        .version,
+    ).toBe("0.2.0");
+    const release = entries[0]!;
+    expect(() =>
+      selectReleaseManifestEntry(
+        "console",
+        [release, { ...release, version: `${release.version}+rebuild` }],
+        host,
+      ),
+    ).toThrow(/Ambiguous release/);
+  });
+
+  it("reports both directions of missing compatibility metadata in CAR/catalog disagreements", () => {
+    const entry = makeReleaseManifest().apps.console![0]!;
+    const minimal = makeSystemAppManifest({
+      name: "different",
+      kernelAbi: "*",
+      minKernelVersion: undefined,
+      l1ApiVersion: undefined,
+    });
+    expect(
+      systemAppManifestMatchesReleaseEntry("console", minimal, entry),
+    ).toEqual([
+      'name mismatch: CAR has "different", expected "console"',
+      'kernelAbi mismatch: CAR has "*", manifest has "^1.0.0"',
+      'minKernelVersion mismatch: CAR has "(none)", manifest has "0.3.0"',
+      'l1ApiVersion mismatch: CAR has "(none)", manifest has "^1.0.0"',
+    ]);
+    const sparse = makeReleaseManifest({
+      apps: {
+        console: [
+          { ...entry, minKernelVersion: undefined, l1ApiVersion: undefined },
+        ],
+      },
+    }).apps.console![0]!;
+    expect(
+      systemAppManifestMatchesReleaseEntry(
+        "console",
+        makeSystemAppManifest(),
+        sparse,
+      ),
+    ).toEqual([
+      'minKernelVersion mismatch: CAR has "0.3.0", manifest has "(none)"',
+      'l1ApiVersion mismatch: CAR has "^1.0.0", manifest has "(none)"',
+    ]);
+  });
+
   it("detects duplicate JSON keys at root and nested objects while ignoring strings", () => {
     expect(() => {
       assertNoDuplicateJsonKeys(
@@ -507,11 +730,11 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
       noBindings: false,
       forceBindings: false,
       rollbackSourceReceipt: {
-        format: 2,
+        format: 3,
         receiptId: "rcpt-test-1",
         operation: "upgrade",
         status: "completed",
-        swarmScope: "test-host:127.0.0.1:43110",
+        workbenchScope: "workbench:test-device:test-state",
         name: "console",
         createdAt: "2026-04-20T00:00:00.000Z",
         updatedAt: "2026-04-20T00:00:01.000Z",

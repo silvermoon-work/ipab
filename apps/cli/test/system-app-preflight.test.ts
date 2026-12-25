@@ -145,10 +145,11 @@ describe("system-app preflight", { tags: ["mock"] }, () => {
       message: /not found locally/,
     },
     {
-      reason: "wrong swarm",
+      reason: "wrong device",
       registration: false,
       code: "OPERATION_FAILED",
-      message: /belongs to swarm scope/,
+      message:
+        /belongs to a different device or workbench state: "workbench:other:workbench", not current scope "workbench:device:workbench"/,
     },
     {
       reason: "wrong app",
@@ -192,14 +193,14 @@ describe("system-app preflight", { tags: ["mock"] }, () => {
       let originalReceipt: { path: string; contents: Buffer } | undefined;
       if (reason !== "missing") {
         const receipt: SystemAppReceipt = {
-          format: 2,
+          format: 3,
           receiptId: RECEIPT_ID,
           operation: reason === "initial install" ? "install" : "upgrade",
           status: "completed",
-          swarmScope:
-            reason === "wrong swarm"
-              ? "swarm:other:workbench"
-              : "swarm:device:workbench",
+          workbenchScope:
+            reason === "wrong device"
+              ? "workbench:other:workbench"
+              : "workbench:device:workbench",
           name: reason === "wrong app" ? "reader" : "console",
           createdAt: CREATED_AT,
           updatedAt: CREATED_AT,

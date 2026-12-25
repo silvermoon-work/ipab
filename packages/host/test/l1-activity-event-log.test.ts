@@ -22,7 +22,7 @@ describe("L1ActivityEventLog", { tags: ["unit"] }, () => {
     store.createActivity({
       activityId: "act-1",
       appCid: "bafyapp1",
-      targetId: "ipab://local/doc",
+      targetId: "/docs/example",
       lifecycle: "active",
       processState: "running",
       linkState: "detached",

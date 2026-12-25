@@ -40,6 +40,7 @@ import type {
   OpenBundleOptions,
   SchemaBlock,
   BundleManifest,
+  BundleLimits,
 } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -241,19 +242,30 @@ export async function readCar(
   path: string,
   options: AuthoringOptions,
   directory = dirname(path),
+  limits?: CarLimits,
 ) {
   const tree = await filesystemTree(directory);
   const input = await tree.read(
     relative(directory, path).split(sep).join("/"),
     options,
   );
+  return readCarStream(input, options, limits);
+}
+
+type CarLimits = Pick<BundleLimits, "bytes" | "blocks" | "blockBytes">;
+
+export async function readCarStream(
+  input: ReadableStream<Uint8Array>,
+  options: AuthoringOptions,
+  limits: CarLimits = bundleLimits,
+) {
   const chunks = streamChunks(input, options);
   let bytes = 0;
   try {
     const bounded = async function* () {
       for await (const chunk of chunks) {
         bytes += chunk.length;
-        if (bytes > bundleLimits.bytes + bundleLimits.blocks * 128)
+        if (bytes > limits.bytes + limits.blocks * 128)
           throw new ContentBundleError(
             "LIMIT_EXCEEDED",
             "CAR input byte budget exceeded.",
@@ -272,9 +284,9 @@ export async function readCar(
       options.signal?.throwIfAborted();
       total += block.bytes.length;
       if (
-        ++records > bundleLimits.blocks ||
-        total > bundleLimits.bytes ||
-        block.bytes.length > bundleLimits.blockBytes
+        ++records > limits.blocks ||
+        total > limits.bytes ||
+        block.bytes.length > limits.blockBytes
       )
         throw new ContentBundleError(
           "LIMIT_EXCEEDED",
@@ -325,17 +337,12 @@ export interface LocalBundleInput {
 export async function resolveLocalBundleInput(
   source: string,
 ): Promise<LocalBundleInput | undefined> {
-  if (
-    /^(ipab|name):/i.test(source) ||
-    isBuiltinReference(source) ||
-    cidInput(source)
-  )
-    return undefined;
+  if (isBuiltinReference(source) || cidInput(source)) return undefined;
   const path = resolve(source);
   const stat = await existing(path);
   if (!stat)
     throw new HostError(
-      `Local bundle input does not exist: ${path}. Pass a Bundle directory containing .bundle.yaml, a .car file, a Bundle CID or an IPAB URI.`,
+      `Local bundle input does not exist: ${path}. Pass a Bundle directory containing .bundle.yaml, a .car file, or a Bundle CID.`,
     );
   if (stat.isSymbolicLink())
     throw new HostError(

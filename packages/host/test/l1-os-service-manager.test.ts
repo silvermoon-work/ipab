@@ -593,6 +593,17 @@ describe(
           ready: false,
           error: { code: "STOP_TIMEOUT" },
         });
+        for (const status of ["unreadable", "malformed"]) {
+          system.inspectLock.mockResolvedValue({
+            status,
+            reason: "Injected lock inspection failure",
+          });
+          expect(await inspectHostService(input)).toMatchObject({
+            phase: "failed",
+            ready: false,
+            error: { code: "STOP_TIMEOUT" },
+          });
+        }
         system.inspectLock.mockResolvedValue({
           status: "live",
           metadata: { pid: 124, workbenchRunId: "independent-foreground" },

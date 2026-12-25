@@ -614,7 +614,7 @@ async function probeIpc(plan: Plan): Promise<L1IpcClient | undefined> {
   return new L1IpcClient({ stateDir: plan.manifest.stateDir });
 }
 
-async function managedTreeRunning(
+async function managedExitUnconfirmed(
   plan: Plan,
   nativeRunning: boolean,
 ): Promise<boolean> {
@@ -623,8 +623,10 @@ async function managedTreeRunning(
   if (record?.generation !== plan.manifest.generation) return false;
   const lock = await inspectWorkbenchLock(plan.manifest.stateDir);
   return (
-    lock.status === "live" &&
-    record.workbenchRunId === lock.metadata.workbenchRunId
+    lock.status === "malformed" ||
+    lock.status === "unreadable" ||
+    (lock.status === "live" &&
+      record.workbenchRunId === lock.metadata.workbenchRunId)
   );
 }
 
@@ -637,7 +639,10 @@ async function inspectPlan(
   if (intent?.desired === "removing") {
     const timedOut =
       intent.stopTimedOut &&
-      (await managedTreeRunning(plan, (await nativePresence(plan)).running));
+      (await managedExitUnconfirmed(
+        plan,
+        (await nativePresence(plan)).running,
+      ));
     return {
       ...base,
       registration: "disabled",
@@ -676,17 +681,17 @@ async function inspectPlan(
   const session =
     knownSession ?? (await loginSession(plan.spec, plan.directory));
   if (intent.pausedSession === session) {
-    const running = await managedTreeRunning(plan, native.running);
+    const pending = await managedExitUnconfirmed(plan, native.running);
     return {
       ...base,
       registration: native.enabled ? "enabled" : "disabled",
-      phase: running
+      phase: pending
         ? intent.stopTimedOut
           ? "failed"
           : "stopping"
         : "stopped",
       ready: false,
-      ...(running && intent.stopTimedOut ? { error: STOP_TIMEOUT } : {}),
+      ...(pending && intent.stopTimedOut ? { error: STOP_TIMEOUT } : {}),
     };
   }
   if (!native.enabled && !native.running)
@@ -1231,7 +1236,10 @@ async function stopManaged(plan: Plan, intent: Intent): Promise<void> {
   const session = intent.pausedSession;
   do {
     if (
-      !(await managedTreeRunning(plan, (await nativePresence(plan)).running)) &&
+      !(await managedExitUnconfirmed(
+        plan,
+        (await nativePresence(plan)).running,
+      )) &&
       (session === undefined ||
         (await readIntent(plan))?.pausedSession === session)
     )

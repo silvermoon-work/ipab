@@ -150,10 +150,10 @@ describe("private tray logs", { tags: ["unit"] }, () => {
         );
         const exited = once(child, "exit");
         try {
-          const [ready]: unknown[] = await Promise.race([
-            once(child, "message"),
-            exited,
-          ]);
+          const message = new Promise<unknown>((resolve) => {
+            child.once("message", resolve);
+          });
+          const ready = await Promise.race([message, exited.then(() => null)]);
           expect(ready).toBe("locked");
           await expect(logs.write({ event: "startup" })).rejects.toMatchObject({
             errcode: 5,

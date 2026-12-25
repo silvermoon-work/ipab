@@ -175,6 +175,63 @@ describe("ipab open launch argv", { tags: ["unit"] }, () => {
       throw new Error(`Unexpected inspect target: ${JSON.stringify(target)}`);
     });
 
+    it.each([
+      ["/qa/good.yaml", "/qa/good.yaml", "file", "good.yaml"],
+      ["/qa/notes.txt", "/qa/notes.txt", "file", "notes.txt"],
+      [`ipfs://${HEAD_CID}/qa/good.yaml`, "/qa/good.yaml", "file", "good.yaml"],
+      [REBOUND_FILE_CID, "/", "file", undefined],
+      ["/qa", "/qa", "directory", undefined],
+    ] as const)(
+      "forwards only a named fallback file's basename when opening %s",
+      async (input, path, kind, name) => {
+        const { client, activityOpen } = createMockClient(
+          ({ target }) => {
+            if (target.root === APP_CID && target.path === "/") {
+              return {
+                cid: APP_CID,
+                node: {
+                  kind: "bundle",
+                  manifest: { title: "Inspector", entry: "index.js" },
+                },
+              };
+            }
+            if (target.root === null && target.path === "/") {
+              return { cid: HEAD_CID, node: { kind: "directory", entries: 2 } };
+            }
+            if (target.path === path) {
+              return kind === "file"
+                ? { cid: REBOUND_FILE_CID, node: { kind, size: 12 } }
+                : { cid: DIR_CID, node: { kind, entries: 2 } };
+            }
+            throw new Error(
+              `Unexpected inspect target: ${JSON.stringify(target)}`,
+            );
+          },
+          { "/ipab/open/fallback": APP_CID },
+        );
+        const { io, err } = createTestIO();
+        const code = await runCli(
+          ["open", input, "--no-browser", "--json"],
+          io,
+          {},
+          { workbenchClient: client },
+        );
+        expect(code, err.join("\n")).toBe(0);
+        expect(activityOpen).toHaveBeenCalledWith(
+          expect.objectContaining({
+            canonicalTargetIdentity: input,
+            argv: [
+              "--app-cid",
+              APP_CID,
+              "--read-only",
+              kind === "file" ? REBOUND_FILE_CID : DIR_CID,
+              ...(name ? [`--ipab-target-name=${name}`] : []),
+            ],
+          }),
+        );
+      },
+    );
+
     const { io, out, err } = createTestIO();
     const code = await runCli(
       ["open", "/qa/bug", "--app", "bug-viewer", "--no-browser", "--json"],

@@ -38,5 +38,6 @@ ipab open /ipab/apps/system-console --app system-console --singleton
 ```
 
 此预览尚未完成 Windows 全链零闪窗实测或 macOS/Linux 目标平台完整回放；
-日常 CI 的 Linux 托盘作业在 Xvfb 和私有 D-Bus 上执行 GTK3 回放及降级测试。
+日常 CI 的 macOS 托盘作业编译 AppKit 原生壳、回放菜单协议并校验 Aqua 登录项，
+Linux 托盘作业在 Xvfb 和私有 D-Bus 上执行 GTK3 回放及降级测试。
 不能用本地构建或无桌面测试替代交付验收。

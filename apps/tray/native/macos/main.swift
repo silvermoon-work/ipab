@@ -44,9 +44,10 @@ private enum BridgeError: Error {
     case installation, frame
 }
 
-private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let app = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let menu = NSMenu()
+@MainActor
+final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem?
+    let menu = NSMenu()
     private let labels = (1...5).map { _ in NSMenuItem() }
     private var items: [String: NSMenuItem] = [:]
     private let pipeIn = Pipe()
@@ -65,8 +66,27 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var allowed: Set<String> = []
     private var validUntil: TimeInterval = 0
     private var disconnected = false
+    private let uptime: () -> TimeInterval
+    private let wallTime: () -> TimeInterval
+    private let open: @MainActor (URL) -> Bool
+    private let write: ((Data) throws -> Void)?
+    private let loginDirectory: URL
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         wallTime: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
+         open: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         write: ((Data) throws -> Void)? = nil,
+         loginDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)) {
+        self.uptime = uptime
+        self.wallTime = wallTime
+        self.open = open
+        self.write = write
+        self.loginDirectory = loginDirectory
+        super.init()
+    }
+
+    func configureMenu() {
         menu.autoenablesItems = false
         menu.delegate = self
         for label in labels {
@@ -90,15 +110,22 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quit = NSMenuItem(title: "Exit IPAB Tray", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
-        app.menu = menu
+        statusItem?.menu = menu
         status("checking", "unknown", nil, "Waiting for local IPC")
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        configureMenu()
         do {
             try startBridge()
         } catch {
             disconnect("Could not start the local client; check the tray installation")
             return
         }
-        let tick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        let tick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
         let modes: [RunLoop.Mode] = [.common, .eventTracking]
         for mode in modes {
             RunLoop.main.add(tick, forMode: mode)
@@ -136,15 +163,17 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bridge.standardError = FileHandle.nullDevice
         try bridge.run()
         let output = pipeOut.fileHandleForReading
+        let ui = RunLoop.main
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer {
-                RunLoop.main.perform(inModes: [.common, .eventTracking]) {
-                    self?.disconnect("Local client disconnected; reopen IPAB Tray")
+                ui.perform(inModes: [.common, .eventTracking]) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.disconnect("Local client disconnected; reopen IPAB Tray")
+                    }
                 }
             }
             do {
                 var line = Data()
-                let decoder = JSONDecoder()
                 while let data = try output.read(upToCount: 4096), !data.isEmpty {
                     for byte in data {
                         if byte != 10 {
@@ -152,12 +181,11 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             line.append(byte)
                             continue
                         }
-                        let frame = try decoder.decode(Frame.self, from: line)
-                        let snapshot = frame.kind == "snapshot" ? try decoder.decode(Snapshot.self, from: line) : nil
+                        let message = line
                         let consumed = DispatchSemaphore(value: 0)
-                        RunLoop.main.perform(inModes: [.common, .eventTracking]) {
+                        ui.perform(inModes: [.common, .eventTracking]) { [weak self] in
                             defer { consumed.signal() }
-                            self?.receive(frame, snapshot)
+                            MainActor.assumeIsolated { self?.receiveLine(message) }
                         }
                         consumed.wait()
                         line.removeAll(keepingCapacity: true)
@@ -170,12 +198,12 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func activate(_ item: NSMenuItem) {
+    @objc func activate(_ item: NSMenuItem) {
         guard let action = item.representedObject as? String, pending == nil, allowed.contains(action),
-              ProcessInfo.processInfo.systemUptime < validUntil else { return }
+              uptime() < validUntil else { return }
         request += 1
         pending = Pending(id: request, action: action,
-                          deadline: ProcessInfo.processInfo.systemUptime + (action == "openConsole" ? 10 : 5))
+                          deadline: uptime() + (action == "openConsole" ? 10 : 5))
         labels[4].title = "Working…"
         enableActions()
         send(["kind": "request", "id": request, "revision": revision, "action": action, "confirmed": false])
@@ -190,9 +218,25 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             var data = try JSONSerialization.data(withJSONObject: frame)
             data.append(10)
-            try pipeIn.fileHandleForWriting.write(contentsOf: data)
+            if let write {
+                try write(data)
+            } else {
+                try pipeIn.fileHandleForWriting.write(contentsOf: data)
+            }
         } catch {
             disconnect("Local client disconnected; reopen IPAB Tray")
+        }
+    }
+
+    func receiveLine(_ line: Data) {
+        do {
+            guard line.count <= 65536 else { throw BridgeError.frame }
+            let decoder = JSONDecoder()
+            let frame = try decoder.decode(Frame.self, from: line)
+            let snapshot = frame.kind == "snapshot" ? try decoder.decode(Snapshot.self, from: line) : nil
+            receive(frame, snapshot)
+        } catch {
+            disconnect("Invalid local client protocol")
         }
     }
 
@@ -213,9 +257,9 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 disconnect("Invalid local client snapshot")
                 return
             }
-            let age = Date().timeIntervalSince1970 - snapshot.sampledAt / 1000
+            let age = wallTime() - snapshot.sampledAt / 1000
             guard age >= 0, age < 7 else { return }
-            validUntil = ProcessInfo.processInfo.systemUptime + 7 - age
+            validUntil = uptime() + 7 - age
             scope = snapshot.scopeLabel
             if let directory = snapshot.scopeDirectory {
                 guard directory.hasPrefix("/"), canonicalScope == nil || canonicalScope == directory else {
@@ -226,8 +270,7 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if loginAgent == nil, let executable = Bundle.main.executablePath {
                     do {
                         loginAgent = try LoginAgent(executable: executable, workbench: directory,
-                            directory: FileManager.default.homeDirectoryForCurrentUser
-                                .appendingPathComponent("Library/LaunchAgents", isDirectory: true))
+                            directory: loginDirectory)
                     } catch {
                         labels[4].title = "Invalid LaunchAgent configuration"
                     }
@@ -244,12 +287,26 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshLogin()
             return
         }
-        guard frame.kind == "reply" || frame.kind == "launch" else {
+        guard let id = frame.id, id > 0 else {
             disconnect("Invalid local client protocol")
             return
         }
-        guard var pending, pending.id == frame.id,
-              ProcessInfo.processInfo.systemUptime < pending.deadline else { return }
+        switch frame.kind {
+        case "reply":
+            guard let result = frame.result, ["done", "denied", "busy", "timeout", "failed"].contains(result) else {
+                disconnect("Invalid local client reply")
+                return
+            }
+        case "launch":
+            guard let target = frame.target, ["browser", "directory"].contains(target), frame.value != nil else {
+                disconnect("Invalid local client launch")
+                return
+            }
+        default:
+            disconnect("Invalid local client protocol")
+            return
+        }
+        guard var pending, pending.id == id, uptime() < pending.deadline else { return }
         if frame.kind == "reply" {
             self.pending = nil
             switch frame.code {
@@ -265,7 +322,7 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pending.launched = true
             self.pending = pending
             let url = launchURL(action: pending.action, target: frame.target, value: frame.value)
-            let launched = url.map { NSWorkspace.shared.open($0) } ?? false
+            let launched = url.map { open($0) } ?? false
             send(["kind": "ack", "id": pending.id, "launched": launched])
         }
     }
@@ -280,7 +337,8 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard target == "directory", value.hasPrefix("/"), let scope = canonicalScope,
               FileManager.default.isReadableFile(atPath: value) else { return nil }
-        let expected = URL(fileURLWithPath: scope, isDirectory: true).resolvingSymlinksInPath()
+        let expected = URL(fileURLWithPath: scope, isDirectory: true)
+        guard expected.resolvingSymlinksInPath().path == expected.path else { return nil }
         let location = action == "logs" ? expected.appendingPathComponent("logs", isDirectory: true) : expected
         let selected = URL(fileURLWithPath: value, isDirectory: true)
         var isDirectory: ObjCBool = false
@@ -293,27 +351,27 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (action, item) in items {
             item.isEnabled = pending == nil && allowed.contains(action)
         }
+    }
 
-        func menuWillOpen(_ menu: NSMenu) {
-            refreshLogin()
-        }
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshLogin()
+    }
 
-        @objc private func toggleLogin() {
-            refreshLogin(toggle: true)
-        }
+    @objc private func toggleLogin() {
+        refreshLogin(toggle: true)
+    }
 
-        private func refreshLogin(toggle: Bool = false) {
-            login.title = "Start IPAB Tray at login"
-            login.state = .off
-            login.isEnabled = false
-            guard !disconnected, ProcessInfo.processInfo.systemUptime < validUntil, let loginAgent else { return }
-            do {
-                let enabled = toggle ? try loginAgent.toggle() : try loginAgent.enabled()
-                login.state = enabled ? .on : .off
-                login.isEnabled = true
-            } catch {
-                login.title += " (check LaunchAgents folder)"
-            }
+    private func refreshLogin(toggle: Bool = false) {
+        login.title = "Start IPAB Tray at login"
+        login.state = .off
+        login.isEnabled = false
+        guard !disconnected, uptime() < validUntil, let loginAgent else { return }
+        do {
+            let enabled = toggle ? try loginAgent.toggle() : try loginAgent.enabled()
+            login.state = enabled ? .on : .off
+            login.isEnabled = true
+        } catch {
+            login.title += " (check LaunchAgents folder)"
         }
     }
 
@@ -324,13 +382,13 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         labels[4].title = detail
         let symbol = ["online": "checkmark.circle", "fault": "exclamationmark.triangle",
                       "checking": "questionmark.circle", "stopping": "clock"][host] ?? "questionmark.circle"
-        app.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: labels[1].title)
-        app.button?.toolTip = "IPAB " + labels[1].title
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: labels[1].title)
+        statusItem?.button?.toolTip = "IPAB " + labels[1].title
         enableActions()
     }
 
-    private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
+    func tick() {
+        let now = uptime()
         if validUntil != 0 && now >= validUntil {
             validUntil = 0
             allowed.removeAll()
@@ -344,7 +402,7 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func wake() {
+    @objc func wake() {
         validUntil = 0
         allowed.removeAll()
         if !disconnected {
@@ -367,9 +425,15 @@ private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-let application = NSApplication.shared
-private let tray = Tray()
-signal(SIGPIPE, SIG_IGN)
-application.delegate = tray
-application.setActivationPolicy(.accessory)
-application.run()
+#if TRAY_REPLAY
+try MainActor.assumeIsolated { try runTrayReplay() }
+#else
+MainActor.assumeIsolated {
+    let application = NSApplication.shared
+    let tray = Tray()
+    signal(SIGPIPE, SIG_IGN)
+    application.delegate = tray
+    application.setActivationPolicy(.accessory)
+    withExtendedLifetime(tray) { application.run() }
+}
+#endif

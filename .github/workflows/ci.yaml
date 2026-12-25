@@ -130,6 +130,10 @@ jobs:
         run: |
           swiftc -swift-version 5 -o "$RUNNER_TEMP/login-agent-test" apps/tray/native/macos/LoginAgent.swift apps/tray/native/macos/LoginAgentTest.swift
           "$RUNNER_TEMP/login-agent-test"
+      - name: Replay frames through the AppKit tray adapter
+        run: |
+          swiftc -swift-version 5 -D TRAY_REPLAY -framework AppKit -o "$RUNNER_TEMP/tray-replay" apps/tray/native/macos/main.swift apps/tray/native/macos/LoginAgent.swift apps/tray/native/macos/TrayReplay.swift
+          "$RUNNER_TEMP/tray-replay"
   ci-verification:
     name: CI verification (v2)
     needs:

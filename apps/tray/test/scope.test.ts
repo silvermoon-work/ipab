@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as hostClient from "@ipab/host-client";
@@ -26,12 +26,16 @@ describe("workbench filesystem binding", { tags: ["mock"] }, () => {
       const state = join(root, "workbench");
       await expect(bindScope(state)).rejects.toMatchObject({ code: "ENOENT" });
       await mkdir(state, { mode: 0o700 });
-      if (process.platform !== "win32") await chmod(state, 0o700);
       const scope = await bindScope(state);
       await expect(scope.diagnostic("state")).resolves.toBeTruthy();
       await expect(scope.diagnostic("logs")).rejects.toMatchObject({
         code: "ENOENT",
       });
+      await writeFile(join(state, "logs"), "");
+      await expect(scope.diagnostic("logs")).rejects.toThrow(
+        "UNSAFE_LOG_DIRECTORY",
+      );
+      await rm(join(state, "logs"));
       await mkdir(join(state, "logs"));
       await expect(scope.diagnostic("logs")).resolves.toMatch(/[/\\]logs$/u);
       await rename(state, join(root, "before"));

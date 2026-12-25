@@ -41,6 +41,7 @@ function fixture() {
     send,
     finished,
     input,
+    output,
     wait: (matcher: Record<string, unknown>) =>
       vi.waitFor(() => {
         expect(frames).toContainEqual(expect.objectContaining(matcher));
@@ -171,6 +172,142 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     } finally {
       bridge.input.end();
       await bridge.finished;
+    }
+  });
+
+  it("uses the resampled generation for opening and reports the native handoff", async () => {
+    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    observe
+      .mockResolvedValueOnce({ kind: "resample", reason: "generation-changed" })
+      .mockResolvedValue({
+        kind: "sample",
+        health: { host: "online", kernel: "healthy" },
+        runId: "replacement",
+        running: 1,
+      });
+    open
+      .mockResolvedValueOnce({ kind: "failed", code: "TRUST_DENIED" })
+      .mockResolvedValueOnce({
+        kind: "browser",
+        url: "validated-by-console-fixture",
+      });
+    const bridge = fixture();
+    try {
+      await bridge.wait({
+        kind: "snapshot",
+        host: "checking",
+        reason: "generation-changed",
+      });
+      await bridge.wait({
+        kind: "snapshot",
+        host: "online",
+        revision: 3,
+        running: 1,
+      });
+      bridge.send({
+        kind: "request",
+        id: 1,
+        action: "openConsole",
+        revision: 3,
+        confirmed: false,
+      });
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "failed",
+        code: "TRUST_DENIED",
+      });
+      bridge.send({
+        kind: "request",
+        id: 2,
+        action: "openConsole",
+        revision: 3,
+        confirmed: false,
+      });
+      await bridge.wait({ kind: "launch", id: 2, target: "browser" });
+      bridge.send({ kind: "ack", id: 2, launched: true });
+      await bridge.wait({ kind: "reply", id: 2, result: "done" });
+      expect(open.mock.calls.map((call) => call[1].workbenchRunId)).toEqual([
+        "replacement",
+        "replacement",
+      ]);
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
+
+  it("reports missing diagnostic paths without dispatch and does not retry on EOF", async () => {
+    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
+    diagnostic
+      .mockRejectedValueOnce(new Error("details never forwarded"))
+      .mockResolvedValueOnce(dir);
+    const bridge = fixture();
+    try {
+      await bridge.wait({ kind: "snapshot", host: "fault", revision: 2 });
+      bridge.send({
+        kind: "request",
+        id: 1,
+        action: "logs",
+        revision: 2,
+        confirmed: false,
+      });
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "failed",
+        code: "LOGS_UNAVAILABLE",
+      });
+      bridge.send({
+        kind: "request",
+        id: 2,
+        action: "state",
+        revision: 2,
+        confirmed: false,
+      });
+      await bridge.wait({ kind: "launch", id: 2, target: "directory" });
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+    expect(diagnostic).toHaveBeenCalledTimes(2);
+  });
+
+  it("disables all operations when a resampled Host answers for another workbench", async () => {
+    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    observe
+      .mockResolvedValueOnce({ kind: "resample", reason: "generation-changed" })
+      .mockResolvedValueOnce({ kind: "fault", reason: "scope-mismatch" });
+    const bridge = fixture();
+    try {
+      await bridge.wait({
+        kind: "snapshot",
+        host: "fault",
+        reason: "scope-mismatch",
+        allowed: [],
+      });
+      bridge.send({ kind: "refresh" });
+      expect(observe).toHaveBeenCalledTimes(2);
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
+
+  it("cancels the private input when the native reader disconnects", async () => {
+    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
+    const bridge = fixture();
+    try {
+      await bridge.wait({ kind: "snapshot", host: "fault" });
+      bridge.output.destroy(new Error("broken private pipe"));
+      await expect(bridge.finished).rejects.toMatchObject({
+        code: "ERR_STREAM_PREMATURE_CLOSE",
+      });
+      expect(bridge.input.destroyed).toBe(true);
+    } finally {
+      bridge.input.end();
     }
   });
 });

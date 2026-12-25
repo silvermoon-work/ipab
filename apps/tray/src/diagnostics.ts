@@ -81,7 +81,7 @@ export async function openDiagnostics(key: string, env = process.env) {
 
   const current = join(directory, "tray.log");
   const previous = join(directory, "tray.log.1");
-  const lock = join(root, "write.lock");
+  const lock = join(root, "writer.sqlite");
   let queue: Promise<void> | undefined;
   async function lockWriter(writer: DatabaseSync) {
     const deadline = performance.now() + 250;
@@ -109,8 +109,7 @@ export async function openDiagnostics(key: string, env = process.env) {
     });
     if (lockInfo && (!lockInfo.isFile() || lockInfo.nlink !== 1))
       throw new Error("UNSAFE_TRAY_LOG_LOCK");
-    // An empty legacy lock file is a valid SQLite database. With no SQL writes,
-    // only the OS-backed transaction lock matters; process exit releases it.
+    // The database stays empty: only the OS-backed transaction lock matters.
     const writer = new DatabaseSync(lock);
     try {
       await lockWriter(writer);

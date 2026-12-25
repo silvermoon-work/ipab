@@ -79,7 +79,7 @@ describe("private tray logs", { tags: ["unit"] }, () => {
     await withDiagnostics(async (root, logs) => {
       const other = join(root, "outside");
       await writeFile(other, "untouched", { mode: 0o600 });
-      const lock = join(dirname(logs.directory), "write.lock");
+      const lock = join(dirname(logs.directory), "writer.sqlite");
       await link(other, lock);
       await expect(logs.write({ event: "startup" })).rejects.toThrow(
         "UNSAFE_TRAY_LOG_LOCK",
@@ -133,7 +133,7 @@ describe("private tray logs", { tags: ["unit"] }, () => {
     },
     async () => {
       await withDiagnostics(async (_root, logs) => {
-        const lock = join(dirname(logs.directory), "write.lock");
+        const lock = join(dirname(logs.directory), "writer.sqlite");
         const child = spawn(
           process.execPath,
           [
@@ -150,7 +150,10 @@ describe("private tray logs", { tags: ["unit"] }, () => {
         );
         const exited = once(child, "exit");
         try {
-          const [ready] = await Promise.race([once(child, "message"), exited]);
+          const [ready]: unknown[] = await Promise.race([
+            once(child, "message"),
+            exited,
+          ]);
           expect(ready).toBe("locked");
           await expect(logs.write({ event: "startup" })).rejects.toMatchObject({
             errcode: 5,

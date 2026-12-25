@@ -7,8 +7,15 @@ import {
   rejectBuiltinAppReference,
 } from "./app-reference.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
-import { HostError } from "@ipab/host-client";
-import { parseNameReference } from "./name-reference.js";
+import { HostError, syntax } from "@ipab/host-client";
+
+function rejectUnsupportedUri(input: string): void {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) {
+    syntax(
+      `Unsupported URI scheme in "${input}". Use a CID, ipfs://, or a path.`,
+    );
+  }
+}
 
 export interface PreparedCliAppReference {
   readonly app: string;
@@ -23,7 +30,6 @@ export async function prepareCliAppReference(
   switch (classified.kind) {
     case "builtin":
       return rejectBuiltinAppReference(classified.raw);
-    case "ipab-uri":
     case "ipfs-cid":
     case "cid":
       return { app: classified.raw };
@@ -62,11 +68,11 @@ export async function prepareCliAppReference(
 export async function resolveLocalPathIfPresent(
   input: string,
 ): Promise<string> {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
+  if (/^ipfs:\/\//i.test(input)) return input;
   if (isBuiltinReference(input)) {
     return parseBuiltinUri(input)!.uri;
   }
-  if (parseNameReference(input)) return input;
+  rejectUnsupportedUri(input);
   try {
     CID.parse(input);
     return input;
@@ -95,11 +101,11 @@ export async function resolveLocalPathIfPresent(
 }
 
 export function resolveLocalBindingTarget(input: string): string {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
+  if (/^ipfs:\/\//i.test(input)) return input;
   if (isBuiltinReference(input)) {
     return parseBuiltinUri(input)?.uri ?? input;
   }
-  if (parseNameReference(input)) return input;
+  rejectUnsupportedUri(input);
   try {
     CID.parse(input);
     return input;
@@ -109,15 +115,12 @@ export function resolveLocalBindingTarget(input: string): string {
   return resolve(input);
 }
 
-export async function resolveOpenOrExecTarget(
-  input: string,
-  explicitSwarm?: string,
-): Promise<string> {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
+export async function resolveOpenOrExecTarget(input: string): Promise<string> {
+  if (/^ipfs:\/\//i.test(input)) return input;
   if (isBuiltinReference(input)) {
     return parseBuiltinUri(input)!.uri;
   }
-  if (parseNameReference(input)) return input;
+  rejectUnsupportedUri(input);
   try {
     CID.parse(input);
     return input;
@@ -133,7 +136,8 @@ export async function resolveOpenOrExecTarget(
     input.startsWith("..\\") ||
     input === "." ||
     input === ".." ||
-    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
+    input.startsWith("/") ||
+    isAbsolute(input)
   ) {
     try {
       await lstat(candidate);
@@ -145,21 +149,6 @@ export async function resolveOpenOrExecTarget(
       );
     }
     return candidate;
-  }
-  if (input.startsWith("/") && !input.startsWith("//")) {
-    try {
-      await lstat(candidate);
-      return candidate;
-    } catch {
-      if (!explicitSwarm) {
-        throw new HostError(
-          `Local path does not exist: ${candidate}. To target a Swarm path, use ipab://<swarm>${input} or pass --swarm.`,
-          1,
-          "ENOENT",
-        );
-      }
-      return input.replace(/^\/+/, "");
-    }
   }
   try {
     await lstat(candidate);

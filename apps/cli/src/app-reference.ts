@@ -2,7 +2,6 @@ import { isAbsolute } from "node:path";
 import { CID } from "multiformats/cid";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError, syntax } from "@ipab/host-client";
-import { parseNameReference } from "./name-reference.js";
 
 const APP_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
 
@@ -34,12 +33,6 @@ export function validateAppName(raw: string): string {
 
 export type ClassifiedAppReference =
   | { readonly kind: "builtin"; readonly raw: string }
-  | {
-      readonly kind: "ipab-uri";
-      readonly raw: string;
-      readonly swarm?: string;
-      readonly name: string;
-    }
   | {
       readonly kind: "ipfs-cid";
       readonly raw: string;
@@ -83,16 +76,6 @@ export function isExplicitLocalAppPath(value: string): boolean {
   );
 }
 
-/**
- * Shared 7-tier lexical classifier for App references:
- * 1. builtin: URI (rejected as non-App via rejectBuiltinAppReference)
- * 2. ipab:// URI (or legacy name: syntax error)
- * 3. ipfs://<CID> (exact CID without subpath, normalized to CIDv1)
- * 4. exact CID (normalized to CIDv1)
- * 5. explicit local path (., .., ./, ../, .\, ..\, absolute, drive, UNC, / or \, *.car)
- * 6. bare App name (passes validateAppName; *.car already excluded by tier 5)
- * 7. invalid
- */
 export function classifyAppReference(raw: string): ClassifiedAppReference {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -103,25 +86,10 @@ export function classifyAppReference(raw: string): ClassifiedAppReference {
     };
   }
 
-  // Tier 1: builtin:
   if (isBuiltinReference(trimmed)) {
     return { kind: "builtin", raw: trimmed };
   }
 
-  // Tier 2: name: (syntax error) or ipab:// URI
-  if (/^name:/i.test(trimmed) || /^ipab:/i.test(trimmed)) {
-    const parsed = parseNameReference(trimmed);
-    if (parsed) {
-      return {
-        kind: "ipab-uri",
-        raw: trimmed,
-        ...(parsed.swarm !== undefined ? { swarm: parsed.swarm } : {}),
-        name: parsed.name,
-      };
-    }
-  }
-
-  // Tier 3: ipfs://<CID> (no subpath)
   if (/^ipfs:\/\//i.test(trimmed)) {
     const rest = trimmed.slice("ipfs://".length);
     if (
@@ -145,7 +113,6 @@ export function classifyAppReference(raw: string): ClassifiedAppReference {
     }
   }
 
-  // Tier 4: exact CID
   try {
     const cid = CID.parse(trimmed).toV1().toString();
     return { kind: "cid", raw: trimmed, cid };
@@ -153,12 +120,13 @@ export function classifyAppReference(raw: string): ClassifiedAppReference {
     /* Not a CID. */
   }
 
-  // Tier 5: explicit local path (including *.car)
-  if (isExplicitLocalAppPath(trimmed)) {
+  if (
+    !/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) &&
+    isExplicitLocalAppPath(trimmed)
+  ) {
     return { kind: "explicit-local-path", raw: trimmed };
   }
 
-  // Tier 6: bare App name
   try {
     const name = validateAppName(trimmed);
     return { kind: "bare-app-name", raw: trimmed, name };
@@ -166,7 +134,6 @@ export function classifyAppReference(raw: string): ClassifiedAppReference {
     /* Not a valid bare App name. */
   }
 
-  // Tier 7: invalid
   return {
     kind: "invalid",
     raw: trimmed,
@@ -177,7 +144,7 @@ export function classifyAppReference(raw: string): ClassifiedAppReference {
 export function rejectBuiltinAppReference(raw: string): never {
   const parsed = parseBuiltinUri(raw);
   throw new HostError(
-    `Invalid App reference "${raw}": "${parsed?.uri ?? raw}" is a built-in Schema URI, not an App. Use a bare App name in ipab/apps/<name> (e.g. console), an ipab:// URI, a CID, or a local path instead.`,
+    `Invalid App reference "${raw}": "${parsed?.uri ?? raw}" is a built-in Schema URI, not an App. Use an App Bundle CID instead.`,
     2,
     "INVALID_BUILTIN_URI",
   );
@@ -185,7 +152,7 @@ export function rejectBuiltinAppReference(raw: string): never {
 
 export function invalidAppReferenceError(raw: string): HostError {
   return new HostError(
-    `Invalid App reference "${raw}". Use a valid App name (ipab/apps/<name>), an ipab:// URI, an ipfs://<CID> URI, a CID, or an explicit local path (e.g. ./<path>).`,
+    `Invalid App reference "${raw}". Use a registered App name, an ipfs://<CID> URI, a CID, or an explicit local path (e.g. ./<path>).`,
     2,
     "VALIDATION_ERROR",
     "validation",

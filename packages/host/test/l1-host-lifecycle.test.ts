@@ -710,7 +710,7 @@ describe(
       const host1 = makeHost();
       let host2: L1Host | null = null;
       try {
-        await host1.start();
+        const previousHostStatus = await host1.start();
         const client1 = new L1IpcClient({ endpoint: host1.getEndpoint() });
 
         // Register + enable two services:
@@ -866,8 +866,24 @@ describe(
         );
 
         // ISS-012: host.waitForStop() resolves cleanly when IPC hostShutdown() is called
+        const status = await client3.hostStatus();
+        expect(status.capabilities?.shutdownExpectedWorkbenchRunId).toBe(true);
+        await expect(
+          client3.hostShutdown({
+            expectedWorkbenchRunId: previousHostStatus.workbenchRunId,
+          }),
+        ).rejects.toMatchObject({ code: "CONFLICT", statusCode: 409 });
+        await expect(
+          client3.hostShutdown({ expectedWorkbenchRunId: "" }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT", statusCode: 400 });
+        await expect(client3.hostStatus()).resolves.toMatchObject({
+          workbenchRunId: status.workbenchRunId,
+          shutdownFence: false,
+        });
         const stopWaiter = host2.waitForStop();
-        const shutdownRes = await client3.hostShutdown();
+        const shutdownRes = await client3.hostShutdown({
+          expectedWorkbenchRunId: status.workbenchRunId,
+        });
         expect(shutdownRes).toEqual({ stopping: true });
         await stopWaiter;
         // Calling waitForStop() when already stopped resolves immediately
@@ -2109,6 +2125,18 @@ describe(
       const privatePath = path.join(fixturesDir, "private.jwk.json");
       const wrongCurvePath = path.join(fixturesDir, "wrong-curve.jwk.json");
       const badXPath = path.join(fixturesDir, "bad-x.jwk.json");
+      const additionalInvalidFiles = [
+        ["empty", ""],
+        ["oversize", " ".repeat(64 * 1024 + 1)],
+        ["null", "null"],
+        ["array", "[]"],
+        ["wrong-key-type", JSON.stringify({ ...validJwk, kty: "RSA" })],
+        ["empty-x", JSON.stringify({ ...validJwk, x: "" })],
+        [
+          "noncanonical-x",
+          JSON.stringify({ ...validJwk, x: `${validJwk.x ?? ""}=` }),
+        ],
+      ] as const;
 
       await mkdir(dirPath, { recursive: true });
       await writeFile(validPath, JSON.stringify(validJwk), "utf8");
@@ -2127,6 +2155,12 @@ describe(
 
       try {
         await expect(validateTrustRootFile(validPath)).resolves.toBeUndefined();
+        const additionalPaths = [];
+        for (const [name, data] of additionalInvalidFiles) {
+          const invalidPath = path.join(fixturesDir, `${name}.json`);
+          await writeFile(invalidPath, data, "utf8");
+          additionalPaths.push(invalidPath);
+        }
 
         const invalidCases = [
           "   ",
@@ -2136,6 +2170,7 @@ describe(
           privatePath,
           wrongCurvePath,
           badXPath,
+          ...additionalPaths,
         ];
 
         for (const badTrustRoot of invalidCases) {

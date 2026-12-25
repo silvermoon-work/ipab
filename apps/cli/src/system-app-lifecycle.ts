@@ -41,11 +41,13 @@ import {
   compareSemver,
   DEFAULT_RELEASE_MANIFEST_URL,
   evaluateSystemAppCompatibility,
+  isValidCid,
   OFFICIAL_REDIRECT_ALLOWED_HOSTS,
   parseReleaseManifestJson,
   parseSystemAppManifestJson,
   selectReleaseManifestEntry,
   systemAppManifestMatchesReleaseEntry,
+  validateSystemAppManifest,
   type CompatibilityResult,
   type HostCompatibilityTarget,
   type ReleaseManifest,
@@ -61,6 +63,7 @@ export const DEFAULT_MANIFEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_CAR_TIMEOUT_MS = 120_000;
 const MAX_REDIRECTS = 5;
 const RECEIPT_ID_RE = /^rcpt_[0-9a-f]{24}$/;
+const WORKBENCH_SCOPE_RE = /^workbench:[^:]+:[^:]+$/;
 
 export type FetchLike = (
   input: string | URL,
@@ -100,11 +103,11 @@ export interface SystemAppReceiptBindingEntry {
 }
 
 export interface SystemAppReceipt {
-  readonly format: 2;
+  readonly format: 3;
   readonly receiptId: string;
   readonly operation: "install" | "upgrade" | "rollback";
   readonly status: "intent" | "partial" | "completed" | "failed";
-  readonly swarmScope: string;
+  readonly workbenchScope: string;
   readonly name: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -165,7 +168,7 @@ export interface SystemAppOperationItemResult {
   readonly name: string;
   readonly operation: "install" | "upgrade" | "rollback";
   readonly status: "applied" | "partial" | "up-to-date" | "dry-run" | "check";
-  readonly swarmScope: string;
+  readonly workbenchScope: string;
   readonly receiptId: string | null;
   readonly receiptPath: string | null;
   readonly previousVersion: string | null;
@@ -617,10 +620,10 @@ export function systemAppsDir(stateDir: string): string {
   return join(stateDir, "system-apps");
 }
 
-export function deriveSwarmScope(status: L1HostStatusResponse): string {
+export function deriveWorkbenchScope(status: L1HostStatusResponse): string {
   const device = status.deviceId || "unknown-device";
   const stateHash = status.stateHash || "unknown-state";
-  return `swarm:${device}:${stateHash}`;
+  return `workbench:${device}:${stateHash}`;
 }
 
 export function generateReceiptId(): string {
@@ -658,35 +661,127 @@ async function atomicWritePrivateFile(
   }
 }
 
-function isValidReceiptObject(
-  parsed: unknown,
-  expectedReceiptId?: string,
-): parsed is SystemAppReceipt {
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return false;
-  }
-  const rec = parsed as Record<string, unknown>;
+function isReceiptRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isReceiptCid(value: unknown): value is string {
+  return typeof value === "string" && isValidCid(value);
+}
+
+function isNullableReceiptCid(value: unknown): boolean {
+  return value === null || isReceiptCid(value);
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isReceiptTimestamp(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString() === value;
+}
+
+function isOneOf(value: unknown, ...allowed: string[]): boolean {
+  return typeof value === "string" && allowed.includes(value);
+}
+
+function isReceiptSnapshot(value: unknown): value is SystemAppVersionSnapshot {
   if (
-    rec.format !== 2 ||
-    typeof rec.receiptId !== "string" ||
-    !RECEIPT_ID_RE.test(rec.receiptId) ||
-    typeof rec.swarmScope !== "string" ||
-    rec.swarmScope.length === 0 ||
-    typeof rec.name !== "string" ||
-    rec.name.length === 0 ||
-    typeof rec.from !== "object" ||
-    rec.from === null ||
-    typeof rec.to !== "object" ||
-    rec.to === null ||
-    typeof (rec.to as Record<string, unknown>).cid !== "string" ||
-    !Array.isArray(rec.bindingTransitions)
+    !isReceiptRecord(value) ||
+    !isNullableReceiptCid(value.cid) ||
+    !isNullableString(value.version) ||
+    !(
+      value.sha256 === null ||
+      (typeof value.sha256 === "string" && /^[0-9a-f]{64}$/.test(value.sha256))
+    ) ||
+    !isNullableString(value.carPath)
   ) {
     return false;
   }
-  if (expectedReceiptId && rec.receiptId !== expectedReceiptId) {
+  if (value.manifest === null) return true;
+  try {
+    validateSystemAppManifest(value.manifest);
+    return true;
+  } catch {
     return false;
   }
-  return true;
+}
+
+function isReceiptBindingEntry(value: unknown): boolean {
+  return (
+    isReceiptRecord(value) &&
+    isReceiptRecord(value.binding) &&
+    (value.binding.kind === "fallback" ||
+      (value.binding.kind === "schema" &&
+        isReceiptCid(value.binding.schemaCid))) &&
+    typeof value.route === "string" &&
+    isNullableReceiptCid(value.before) &&
+    isNullableReceiptCid(value.expected) &&
+    isNullableReceiptCid(value.target) &&
+    isOneOf(
+      value.action,
+      "create",
+      "switch-same-app",
+      "conflict-other-app",
+      "unchanged",
+      "cleanup-added",
+      "ambiguous-receipt",
+    ) &&
+    isOneOf(
+      value.outcome,
+      "pending",
+      "applied",
+      "conflict",
+      "failed",
+      "skipped",
+      "unchanged",
+    ) &&
+    isNullableReceiptCid(value.observedAfter) &&
+    typeof value.provenNullToTarget === "boolean" &&
+    (value.error === undefined || typeof value.error === "string")
+  );
+}
+
+function isValidReceiptObject(
+  rec: unknown,
+  expectedReceiptId: string,
+): rec is SystemAppReceipt {
+  return (
+    isReceiptRecord(rec) &&
+    rec.format === 3 &&
+    rec.receiptId === expectedReceiptId &&
+    isOneOf(rec.operation, "install", "upgrade", "rollback") &&
+    isOneOf(rec.status, "intent", "partial", "completed", "failed") &&
+    typeof rec.workbenchScope === "string" &&
+    WORKBENCH_SCOPE_RE.test(rec.workbenchScope) &&
+    typeof rec.name === "string" &&
+    rec.name.length > 0 &&
+    isReceiptTimestamp(rec.createdAt) &&
+    isReceiptTimestamp(rec.updatedAt) &&
+    isNullableString(rec.manifestSource) &&
+    isReceiptSnapshot(rec.from) &&
+    isReceiptSnapshot(rec.to) &&
+    isReceiptCid(rec.to.cid) &&
+    isNullableReceiptCid(rec.beforeHead) &&
+    isNullableReceiptCid(rec.afterRegistrationHead) &&
+    isNullableReceiptCid(rec.afterHead) &&
+    isOneOf(
+      rec.registrationOutcome,
+      "pending",
+      "applied",
+      "unchanged",
+      "conflict",
+      "failed",
+    ) &&
+    isOneOf(rec.bindingsPolicy, "applied", "skipped", "partial") &&
+    Array.isArray(rec.bindingTransitions) &&
+    rec.bindingTransitions.every(isReceiptBindingEntry) &&
+    (rec.rollbackOfReceiptId === undefined ||
+      (typeof rec.rollbackOfReceiptId === "string" &&
+        RECEIPT_ID_RE.test(rec.rollbackOfReceiptId)))
+  );
 }
 
 export async function readSystemAppReceiptById(
@@ -713,6 +808,14 @@ export async function readSystemAppReceiptById(
   } catch {
     throw new HostError(`Local system-app receipt at "${path}" is malformed.`);
   }
+  if (
+    isReceiptRecord(parsed) &&
+    ("swarmScope" in parsed || parsed.format === 2)
+  ) {
+    throw new HostError(
+      `Local system-app receipt at "${path}" uses an unsupported legacy format. Generate a new receipt with the current IPAB version.`,
+    );
+  }
   if (!isValidReceiptObject(parsed, receiptId)) {
     throw new HostError(`Local system-app receipt at "${path}" is malformed.`);
   }
@@ -722,7 +825,7 @@ export async function readSystemAppReceiptById(
 export async function listSystemAppReceipts(
   stateDir: string,
   filter?: {
-    readonly swarmScope?: string;
+    readonly workbenchScope?: string;
     readonly name?: string;
   },
 ): Promise<readonly SystemAppReceipt[]> {
@@ -744,7 +847,10 @@ export async function listSystemAppReceipts(
     try {
       const receipt = await readSystemAppReceiptById(stateDir, receiptId);
       if (!receipt) continue;
-      if (filter?.swarmScope && receipt.swarmScope !== filter.swarmScope) {
+      if (
+        filter?.workbenchScope &&
+        receipt.workbenchScope !== filter.workbenchScope
+      ) {
         continue;
       }
       if (filter?.name && receipt.name !== filter.name) {
@@ -764,11 +870,11 @@ export async function listSystemAppReceipts(
 
 export async function readLatestSystemAppReceipt(
   stateDir: string,
-  swarmScope: string,
+  workbenchScope: string,
   appName: string,
 ): Promise<SystemAppReceipt | null> {
   const list = await listSystemAppReceipts(stateDir, {
-    swarmScope,
+    workbenchScope,
     name: appName,
   });
   return list[0] ?? null;
@@ -1807,7 +1913,7 @@ async function runInstallOrUpgrade(
   const hostStatus = await client.hostStatus(
     options.signal ? { signal: options.signal } : undefined,
   );
-  const swarmScope = deriveSwarmScope(hostStatus);
+  const workbenchScope = deriveWorkbenchScope(hostStatus);
   const hostTarget = extractHostCompatibilityTarget(hostStatus);
   const loaded = await loadReleaseManifest(
     {
@@ -1881,7 +1987,7 @@ async function runInstallOrUpgrade(
     );
     const latestReceipt = await readLatestSystemAppReceipt(
       stateDir,
-      swarmScope,
+      workbenchScope,
       appName,
     );
 
@@ -1996,7 +2102,7 @@ async function runInstallOrUpgrade(
         name: plan.appName,
         operation,
         status: checkOnly ? "check" : "dry-run",
-        swarmScope,
+        workbenchScope,
         receiptId: null,
         receiptPath: null,
         previousVersion: plan.installedVersion,
@@ -2150,7 +2256,7 @@ async function runInstallOrUpgrade(
         name: plan.appName,
         operation,
         status: "up-to-date",
-        swarmScope,
+        workbenchScope,
         receiptId: plan.latestReceipt?.receiptId ?? null,
         receiptPath: plan.latestReceipt
           ? systemAppReceiptPath(stateDir, plan.latestReceipt.receiptId)
@@ -2224,11 +2330,11 @@ async function runInstallOrUpgrade(
     const receiptId = generateReceiptId();
     const createdAt = now().toISOString();
     let receipt: SystemAppReceipt = {
-      format: 2,
+      format: 3,
       receiptId,
       operation,
       status: "intent",
-      swarmScope,
+      workbenchScope,
       name: plan.appName,
       createdAt,
       updatedAt: createdAt,
@@ -2349,7 +2455,7 @@ async function runInstallOrUpgrade(
       name: plan.appName,
       operation,
       status: applied.hasConflictsOrFailures ? "partial" : "applied",
-      swarmScope,
+      workbenchScope,
       receiptId,
       receiptPath,
       previousVersion: fromSnapshot.version,
@@ -2406,7 +2512,7 @@ export async function rollbackSystemApp(
   const hostStatus = await client.hostStatus(
     options.signal ? { signal: options.signal } : undefined,
   );
-  const swarmScope = deriveSwarmScope(hostStatus);
+  const workbenchScope = deriveWorkbenchScope(hostStatus);
   const hostTarget = extractHostCompatibilityTarget(hostStatus);
 
   const sourceReceipt = await readSystemAppReceiptById(
@@ -2420,9 +2526,9 @@ export async function rollbackSystemApp(
       "NOT_FOUND",
     );
   }
-  if (sourceReceipt.swarmScope !== swarmScope) {
+  if (sourceReceipt.workbenchScope !== workbenchScope) {
     throw new HostError(
-      `Receipt "${options.receipt}" belongs to swarm scope "${sourceReceipt.swarmScope}", not current swarm "${swarmScope}".`,
+      `Receipt "${options.receipt}" belongs to a different device or workbench state: "${sourceReceipt.workbenchScope}", not current scope "${workbenchScope}".`,
     );
   }
   if (sourceReceipt.name !== options.name) {
@@ -2555,7 +2661,7 @@ export async function rollbackSystemApp(
           name: options.name,
           operation: "rollback",
           status: "dry-run",
-          swarmScope,
+          workbenchScope,
           receiptId: null,
           receiptPath: systemAppReceiptPath(stateDir, sourceReceipt.receiptId),
           previousVersion: sourceReceipt.to.version,
@@ -2603,11 +2709,11 @@ export async function rollbackSystemApp(
   const newReceiptId = generateReceiptId();
   const createdAt = now().toISOString();
   let rollbackReceipt: SystemAppReceipt = {
-    format: 2,
+    format: 3,
     receiptId: newReceiptId,
     operation: "rollback",
     status: "intent",
-    swarmScope,
+    workbenchScope,
     name: options.name,
     createdAt,
     updatedAt: createdAt,
@@ -2732,7 +2838,7 @@ export async function rollbackSystemApp(
         name: options.name,
         operation: "rollback",
         status: applied.hasConflictsOrFailures ? "partial" : "applied",
-        swarmScope,
+        workbenchScope,
         receiptId: newReceiptId,
         receiptPath,
         previousVersion: sourceReceipt.to.version,

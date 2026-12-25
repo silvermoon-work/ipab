@@ -63,12 +63,7 @@ import {
   resolveLocalPathIfPresent,
   resolveOpenOrExecTarget,
 } from "../src/local-path-resolve.js";
-import {
-  formalName,
-  formatNameReference,
-  parseNameReference,
-  templateName,
-} from "../src/name-reference.js";
+import { formalName, templateName } from "../src/name-reference.js";
 
 const SAMPLE_UNIXFS_CID =
   "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
@@ -162,22 +157,8 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
   it("covers name-reference and app-reference", () => {
     expect(formalName("docs/a.md")).toBe("docs/a.md");
     expect(() => formalName("builtin:foo")).toThrow(HostError);
-    expect(parseNameReference("plain")).toBeUndefined();
-    expect(() => parseNameReference("name:foo")).toThrow(HostError);
-    expect(() => parseNameReference("ipab:invalid")).toThrow(HostError);
-    expect(parseNameReference("ipab://my%20swarm/a/b%20c")).toEqual({
-      swarm: "my swarm",
-      name: "a/b c",
-    });
-    expect(parseNameReference("ipab://swarm")).toEqual({
-      swarm: "swarm",
-      name: "",
-    });
-    expect(formatNameReference("my swarm!", "a/b(1)")).toBe(
-      "ipab://my%20swarm%21/a/b%281%29",
-    );
     expect(templateName("my-tpl")).toBe("my-tpl");
-    expect(() => templateName("ipab://s/t")).toThrow(HostError);
+    expect(() => templateName("ipfs://cid")).toThrow(HostError);
 
     expect(validateAppName("demo-app.1")).toBe("demo-app.1");
     expect(() => validateAppName("BAD")).toThrow(HostError);
@@ -192,7 +173,7 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
     expect(classifyAppReference("builtin://schema/node-app.v1").kind).toBe(
       "builtin",
     );
-    expect(classifyAppReference("ipab://s/app").kind).toBe("ipab-uri");
+    expect(classifyAppReference("ipab://local/app").kind).toBe("invalid");
     expect(classifyAppReference(`ipfs://${SAMPLE_UNIXFS_CID}`).kind).toBe(
       "ipfs-cid",
     );
@@ -342,7 +323,9 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
         HostError,
       );
 
-      expect(await resolveLocalPathIfPresent("ipab://s/a")).toBe("ipab://s/a");
+      await expect(
+        resolveLocalPathIfPresent("ipab://local/app"),
+      ).rejects.toThrow(/Unsupported URI scheme/);
       expect(await resolveLocalPathIfPresent(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
         BUILTIN_NODE_APP_SCHEMA_URI,
       );
@@ -366,7 +349,9 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
         path.resolve("local-file"),
       );
 
-      expect(await resolveOpenOrExecTarget("ipab://s/a")).toBe("ipab://s/a");
+      await expect(resolveOpenOrExecTarget("ipab://local/app")).rejects.toThrow(
+        /Unsupported URI scheme/,
+      );
       expect(await resolveOpenOrExecTarget(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
         BUILTIN_NODE_APP_SCHEMA_URI,
       );
@@ -377,11 +362,8 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       await expect(
         resolveOpenOrExecTarget(path.join(dir, "missing.car")),
       ).rejects.toThrow(/does not exist/);
-      expect(
-        await resolveOpenOrExecTarget("/nonexistent-swarm-path", "my-swarm"),
-      ).toBe("nonexistent-swarm-path");
       await expect(
-        resolveOpenOrExecTarget("/nonexistent-swarm-path"),
+        resolveOpenOrExecTarget("/nonexistent-local-path"),
       ).rejects.toThrow(/does not exist/);
       expect(await resolveOpenOrExecTarget("custom:uri")).toBe("custom:uri");
       await expect(
@@ -517,8 +499,10 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       await expect(
         prepareCliAppReference(BUILTIN_NODE_APP_SCHEMA_URI),
       ).rejects.toThrow(HostError);
-      expect(await prepareCliAppReference("ipab://s/app")).toEqual({
-        app: "ipab://s/app",
+      await expect(
+        prepareCliAppReference("ipab://local/app"),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
       });
       await expect(
         prepareCliAppReference("./missing-local-app", {
@@ -538,16 +522,16 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       expect(await resolveLocalPathIfPresent("bundle.car")).toBe(
         path.resolve("bundle.car"),
       );
-      expect(await resolveLocalPathIfPresent("my-swarm:entry")).toBe(
-        "my-swarm:entry",
+      expect(await resolveLocalPathIfPresent("custom:entry")).toBe(
+        "custom:entry",
       );
       expect(await resolveLocalPathIfPresent(".")).toBe(process.cwd());
       expect(await resolveLocalPathIfPresent("..")).toBe(path.resolve(".."));
       expect(await resolveLocalPathIfPresent("../x")).toBe(
         path.resolve("../x"),
       );
-      expect(resolveLocalBindingTarget("ipab://my-swarm/entry")).toBe(
-        "ipab://my-swarm/entry",
+      expect(() => resolveLocalBindingTarget("ipab://local/app")).toThrow(
+        /Unsupported URI scheme/,
       );
       expect(resolveLocalBindingTarget(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
         BUILTIN_NODE_APP_SCHEMA_URI,
@@ -557,9 +541,6 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       );
       expect(resolveLocalBindingTarget("plain-rel")).toBe(
         path.resolve("plain-rel"),
-      );
-      expect(await resolveOpenOrExecTarget("ipab://my-swarm/entry")).toBe(
-        "ipab://my-swarm/entry",
       );
       expect(await resolveOpenOrExecTarget(BUILTIN_NODE_APP_SCHEMA_URI)).toBe(
         BUILTIN_NODE_APP_SCHEMA_URI,
@@ -572,12 +553,6 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
       await expect(
         resolveOpenOrExecTarget("./does-not-exist-target"),
       ).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(
-        resolveOpenOrExecTarget("/missing-swarm-target"),
-      ).rejects.toThrow(/--swarm/);
-      expect(
-        await resolveOpenOrExecTarget("/missing-swarm-target", "my-swarm"),
-      ).toBe("missing-swarm-target");
       expect(await resolveOpenOrExecTarget("custom:target")).toBe(
         "custom:target",
       );
@@ -774,8 +749,6 @@ describe("CLI utility modules coverage", { tags: ["unit"] }, () => {
     ).rejects.toThrow(/unrelated or duplicate block/);
 
     // name-reference.ts error branches
-    expect(() => parseNameReference("name:foo")).toThrow(/unsupported/);
-    expect(() => parseNameReference("ipab:bad")).toThrow(/Invalid IPAB URI/);
     expect(() => templateName("a:b")).toThrow(/safe relative Name/);
 
     // authoring.ts: readCar error paths + selectedTree .bundle-ignore & outputDir + deriveProtectedPreviewPaths

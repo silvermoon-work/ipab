@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import {
   createHash,
   generateKeyPairSync,
@@ -22,6 +22,9 @@ import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
 
 async function resolveCliEsmExport(
   cliPackageDir,
@@ -252,6 +255,104 @@ for (const name of names) {
         assert.equal(inspected.manifest?.entry, "README.md");
         assert.equal(inspected.validation?.entry?.status, "schema-absent");
 
+        const runInstalled = (...args) => {
+          const result = spawnSync(
+            process.execPath,
+            [join(cliPackageDir, entry), ...args],
+            {
+              cwd: cliSmokeDir,
+              encoding: "utf8",
+              shell: false,
+              timeout: 30_000,
+            },
+          );
+          if (result.error) throw result.error;
+          assert.equal(result.status, 0, result.stderr);
+          assert.equal(result.stderr, "");
+          return result.stdout;
+        };
+        const runDiff = (...args) => runInstalled("bundle", "diff", ...args);
+        assert.match(runDiff("--help"), /local Bundle root CID/);
+        await writeFile(join(bundleDir, "README.md"), "# After\n");
+        const targetCar = join(cliSmokeDir, "after.car");
+        runInstalled(
+          "bundle",
+          "build",
+          bundleDir,
+          "--output",
+          targetCar,
+          "--json",
+        );
+        await writeFile(join(bundleDir, "README.md"), "# Smoke\n");
+        const coldState = join(cliSmokeDir, "diff-state");
+        const mixed = JSON.parse(
+          runDiff(
+            "--state-dir",
+            coldState,
+            "./sample",
+            "./after.car",
+            "--json",
+          ),
+        );
+        assert.equal(mixed.version, 1);
+        assert.equal(mixed.baseCid, inspected.cid);
+        assert.match(mixed.modified[0].patch, /-# Smoke\n\+# After\n/);
+        await assert.rejects(access(coldState), { code: "ENOENT" });
+
+        const { L1Host } = await import("@ipab/host");
+        const diffHost = new L1Host({
+          stateDir: coldState,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+        });
+        try {
+          await diffHost.start();
+          const save = async (path, file) => {
+            const { stdout } = await exec(
+              process.execPath,
+              [
+                join(cliPackageDir, entry),
+                "--state-dir",
+                coldState,
+                "fs",
+                "set",
+                path,
+                file,
+                "--json",
+              ],
+              {
+                cwd: cliSmokeDir,
+                encoding: "utf8",
+                windowsHide: true,
+                timeout: 30_000,
+              },
+            );
+            return JSON.parse(stdout);
+          };
+          const before = await save("/before", carPath);
+          const after = await save("/after", targetCar);
+          assert.equal(before.cid, mixed.baseCid);
+          assert.equal(after.cid, mixed.targetCid);
+        } finally {
+          await diffHost.stop();
+        }
+        assert.deepEqual(
+          JSON.parse(
+            runDiff(
+              "--state-dir",
+              coldState,
+              mixed.baseCid,
+              mixed.targetCid,
+              "--json",
+            ),
+          ),
+          mixed,
+        );
+        assert.match(
+          runDiff("--state-dir", coldState, mixed.baseCid, mixed.targetCid),
+          /-# Smoke\n\+# After\n/,
+        );
+
         const carIteratorUrl = await resolveCliEsmExport(
           cliPackageDir,
           installedNodeModules,
@@ -342,6 +443,7 @@ for (const name of names) {
         const serviceSpec = JSON.parse(serviceSpecRes.stdout);
         assert.equal(serviceSpec.platform, "linux");
         assert.equal(serviceSpec.manager, "systemd-user");
+        assert.equal(serviceSpec.schemaVersion, 2);
         assert.equal(serviceSpec.managesIndividualApps, false);
 
         // GW-29: Packaged CLI gateway/remote command surface & zero local fallback
@@ -354,6 +456,31 @@ for (const name of names) {
           USERPROFILE: join(cliSmokeDir, "gw-cfg"),
         };
         const cliBin = join("node_modules", name, entry);
+        const serviceEnv = {
+          ...isolatedEnv,
+          LOCALAPPDATA: join(cliSmokeDir, "local-app-data"),
+          XDG_STATE_HOME: join(cliSmokeDir, "user-state"),
+        };
+        const serviceStatus = spawnSync(
+          process.execPath,
+          [
+            cliBin,
+            "host",
+            "service-status",
+            "--state-dir",
+            join(cliSmokeDir, "uninitialized-workbench"),
+            "--json",
+          ],
+          {
+            env: serviceEnv,
+            encoding: "utf8",
+            windowsHide: true,
+            timeout: 30_000,
+          },
+        );
+        if (serviceStatus.error) throw serviceStatus.error;
+        assert.equal(serviceStatus.status, 0, serviceStatus.stderr);
+        assert.equal(JSON.parse(serviceStatus.stdout).registration, "absent");
 
         const gwHelp = spawnSync(
           process.execPath,
@@ -638,7 +765,6 @@ for (const name of names) {
           return { publicKey, privateKey, publicJwk, keyId };
         };
 
-        const { L1Host } = await import("@ipab/host");
         const gwStateDir = join(cliSmokeDir, "gw-host-state");
         const gwCredsDir = join(cliSmokeDir, "gw-creds");
         const gwRemotesPath = join(cliSmokeDir, "gw-remotes.json");

@@ -84,6 +84,7 @@ export interface EventFilter {
 
 export interface L1HostCapabilities {
   readonly activityExpectedSessionId?: boolean;
+  readonly shutdownExpectedWorkbenchRunId?: boolean;
 }
 
 export const L1_API_VERSION = "1.0.0";
@@ -124,7 +125,10 @@ export class HostApiError extends Error {
 
 export interface HostControl {
   status(ctx: HostCallContext): Promise<L1HostStatusResponse>;
-  shutdown(ctx: HostCallContext): Promise<{ stopping: true }>;
+  shutdown(
+    ctx: HostCallContext,
+    expectedWorkbenchRunId?: string,
+  ): Promise<{ stopping: true }>;
 }
 
 export interface ServiceOps {

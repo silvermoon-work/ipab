@@ -34,7 +34,7 @@
     生命周期槽（`gateway-controller.ts`，
     默认零网络监听）与三平台只读 OS 托管配置生成器（`l1-os-service.ts` /
     `ipab host service-spec`，覆盖 macOS `launchd`、Linux `systemd --user`
-    与 Windows SCM）。
+    与 Windows 当前用户 Startup）。
 - **依赖剥离与边界收口**：
   - 已从 `apps/cli` 彻底剥离 `skill`（`skills@1.9.1`）、`template`
     （`liquidjs`）与 `app-authoring`/`prebuild`（`esbuild`），并清理
@@ -133,9 +133,9 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
     `Handoff Note`（`session note`）与 stdio MCP 控制桥（`ipab mcp`）。
   - 挂起、后台 LRU 回收与停机统一复用 L0 `session.stop` 单一 5 秒退出窗口，
     显式强杀与失信止损走 `session.kill`；L1 不代管草稿/dirty/Checkpoint。
-  - `ipab host service-spec` 提供只读、确定性的三平台 OS 托管配置生成
-    （macOS `launchd`、Linux `systemd --user`、Windows SCM 显式禁止
-    `LocalSystem`），仅托管单一 L1 宿主进程而不为单个 App 配第二套保活。
+  - `ipab host service-spec` 只读预览三平台的用户登录托管。`service-install`
+    显式启用，`service-uninstall` 只移除托管工件；每个工作台只托管 L1 宿主，
+    不为 L0 或单个 App 注册第二套保活。
 - **Bundle 契约与单树内容面**：
   - Artifact Bundle 由 `.bundle.yaml`（`title`、`description`、`entry`、`type`、
     可选 `preview`）与纯类型文件（`contentType` + 可选 Draft 2020-12 `schema`）
@@ -159,8 +159,9 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
     `packages/host-client/src/l1-endpoint.ts`：Windows 状态目录属主与可继承 DACL 校验及
     工作台独占锁（非每次 SQL 或宿主机维护 tick 钩子）。日常子命令按需读写，
     不把每条命令变成全目录诊断。
-  - `packages/host/src/l1-os-service.ts`：仅生成确定性、无副作用的 OS 托管描述文本
-    （含 Windows SCM `New-Service` / `sc.exe failure` 命令示例），不启动进程。
+  - `packages/host/src/l1-os-service.ts` 仅生成无副作用的托管预览；
+    `l1-os-service-manager.ts` 管理登录注册和停机。Windows 使用随包 C# 5 源码
+    编译的 GUI 监督器，在创建 L1 时绑定独立的 Job，不直接注册 Node 为系统服务。
   - Windows ACL 测试夹具保持真实系统检查并隐藏控制台窗口，不用跨平台 mock 替代。
 
 ## 4. Node 版本与依赖策略

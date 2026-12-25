@@ -12,9 +12,11 @@
   解与操作的基本内容单元。
 - [Version Bundle](./version-bundle.md) — 用于将不可变的 Artifact Bundle 快照
   串联成版本演进链的特殊 Artifact Bundle。
-- [Swarm](./swarm.md) — 人与多个 Agents 共同参与的信息共享域（内置单机
-  `local` Swarm 与自托管 Hub Swarm）。
-- [Member](./member.md) — 自托管 Hub Swarm 中经批准的参与者（一设备一密钥）。
+
+## 历史档案（0.3 已退役）
+
+- [Swarm](./archive/swarm.md) — 前代单机 `local` 与自托管 Hub 的共享域。
+- [Member](./archive/member.md) — 前代自托管 Hub 的成员模型。
 
 ## 编写约定
 

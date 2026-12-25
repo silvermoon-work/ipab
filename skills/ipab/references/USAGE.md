@@ -56,9 +56,15 @@ ipab bundle build ./my-bundle --output-dir ./dist --json
 ipab bundle assemble . --no-import --json
 ipab bundle inspect ./my-bundle.car --json
 ipab bundle inspect /docs/guide --json
+ipab bundle diff ./before ./after.car --json
 ipab bundle import ./my-bundle.car --json
 ```
 
+- `bundle diff BASE TARGET` 比较旧版到新版，可混用本地 Bundle 根 CID、目录或单根
+  `.car`，无需运行 L1 Host；使用 CID 时只访问 `--state-dir` 选定的本地库。
+  默认展示 unified diff 或二进制字节数和 SHA-256；`--json` 返回
+  `version: 1`、`baseCid`、`targetCid`、`added`、`removed`、`modified` 与
+  `manifestChanges`。有无差异均退出 `0`，运行失败退出 `1`，语法错误退出 `2`。
 - `bundle build` 按 `ipab-kernel` ABI §4.1 构建确定性 Content Bundle 或 Schema
   CAR。
 - `bundle assemble` 基于 `ipab.build.yaml` 组装 CAR，默认导入 `ipab-kernel`
@@ -143,15 +149,17 @@ ipab config unset bundle.outputDir --json
   所有本地工作台命令（`fs`、`bundle inspect/import`、`app`、`binding`、
   `service`、`session`、`open`、`exec`、`trust` 及 `mcp`）均为纯连接模式，不会
   隐式拉起临时宿主机；宿主未运行时快速失败并返回 `HOST_NOT_RUNNING` 及可执行的
-  `nextCommand`（离线命令 `bundle build`、`bundle assemble --no-import`、
+  `nextCommand`（离线命令
+  `bundle build`、`bundle diff`、`bundle assemble --no-import`、
   `config`、`doctor`、`host service-spec`、`trust init` 不依赖运行中宿主）。
-- `host stop` 异步触发优雅停机（立即返回 `{ "stopping": true }`）；如需确认
+- 未托管的 `host stop` 异步触发优雅停机（立即返回
+  `{ "stopping": true }`）；如需确认
   宿主与底层 `ipab-kernel` 已彻底退出，可随后执行 `ipab host status --json`
   验证返回 `HOST_NOT_RUNNING`。
-- `host service-spec`
-  生成只读、确定性的 OS 托管配置（`--platform darwin|linux|win32`、
-  `--exec-path`、`--account`、`--trust-root`、`--node-bin`、`--init-trust`；
-  Windows SCM 禁止 `LocalSystem`）。
+- `host service-spec` 只读预览当前用户登录托管；`host service-install`
+  注册并后台启动已初始化的工作台。`host service-status` 查看就绪，
+  托管 `host stop` 等待退出并暂停本次登录，`host service-start` 恢复，
+  `host service-uninstall` 移除注册并保留工作台数据。
 
 ## 常驻服务编排（`service`）
 
@@ -251,7 +259,7 @@ ipab --state-dir ./tmp-trust-state trust approve <APP_CID> --json
 
 - **命令守卫与幂等性**：
   - `--init-trust` 必须与 `--trust-root <PATH>` 搭配使用；缺少 `--trust-root`
-    时 `host run` / `host service-spec` 会直接返回 `INVALID_ARGUMENT`（退出码
+    时 `host run` 会直接返回 `INVALID_ARGUMENT`（退出码
     2）。
   - `trust enroll` / `trust approve` / `trust revoke` 仅连接已运行的本地 Host
     （不会隐式拉起宿主）；宿主未运行时保留 `HOST_NOT_RUNNING`，并在人类与

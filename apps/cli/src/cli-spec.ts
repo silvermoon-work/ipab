@@ -38,7 +38,7 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   },
   bundle: {
     path: "bundle",
-    summary: "Build, assemble, inspect, and import Content Bundles",
+    summary: "Build, assemble, inspect, compare, and import Content Bundles",
   },
   app: {
     path: "app",
@@ -353,6 +353,28 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "ipab bundle inspect /docs/guide --json",
     ],
   },
+  "bundle diff": {
+    path: "bundle diff",
+    usage: "ipab bundle diff BASE TARGET",
+    summary: "Compare local Content Bundles offline without a running L1 Host",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    arguments: [
+      "BASE TARGET  Compare old to new: local Bundle root CID, Bundle directory, or .car (mix freely)",
+      "Exit codes: 0 comparison complete, 1 input or runtime failure, 2 syntax error",
+    ],
+    options: [
+      "--state-dir PATH  Select the local store for CID reads; directory and CAR reads need no store",
+      "--json            Emit versioned JSON with patches and binary summaries",
+    ],
+    examples: [
+      "ipab --state-dir ./state bundle diff <baseCid> <targetCid>",
+      "ipab bundle diff ./before ./after.car --json",
+    ],
+  },
   "bundle import": {
     path: "bundle import",
     usage: "ipab bundle import SOURCE",
@@ -522,7 +544,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: ["NAME  System App short name"],
     options: [
-      "--receipt ID              Required receipt ID scoped to this (stateDir, swarm, app)",
+      "--receipt ID              Required receipt ID scoped to this device, workbench state, and App",
       "--apply-bindings          Restore route bindings without prompting",
       "--no-bindings             Skip route binding updates",
       "--cleanup-added-bindings  Delete routes proven by the receipt to have been created (null -> B)",
@@ -734,6 +756,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     summary: "Run the L1 host shell in the foreground (local UDS/Named Pipe)",
     booleans: ["init-trust"],
     values: [
+      "managed-generation",
       "trust-root",
       "node-bin",
       "lease-ttl-ms",
@@ -780,9 +803,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "host service-spec": {
     path: "host service-spec",
     usage:
-      "ipab host service-spec [--platform darwin|linux|win32] [--exec-path PATH] [--account USER] [--trust-root PATH] [--node-bin PATH] [--init-trust]",
+      "ipab host service-spec [--platform darwin|linux|win32] [--exec-path PATH] [--trust-root PATH] [--node-bin PATH]",
     summary:
-      "Render a deterministic, read-only OS supervisor spec (launchd, systemd --user, or Windows SCM)",
+      "Preview user login hosting (LaunchAgent, systemd --user, or Windows Startup); never registers or starts a host",
     booleans: ["init-trust"],
     values: ["platform", "exec-path", "account", "trust-root", "node-bin"],
     repeatableValues: [],
@@ -790,18 +813,61 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     options: [
       "--platform PLATFORM  Target OS platform: darwin | linux | win32 (defaults to current host)",
-      "--exec-path PATH     Executable path for ipab (default: ipab)",
-      "--account USER       Windows SCM workbench user account (LocalSystem prohibited)",
+      "--exec-path PATH     Custom executable for preview only",
       "--trust-root PATH    Include --trust-root PATH in host run arguments",
       "--node-bin PATH      Include --node-bin PATH in host run arguments",
-      "--init-trust         Include --init-trust in host run arguments (requires --trust-root PATH)",
     ],
     examples: [
       "ipab host service-spec",
       "ipab host service-spec --platform darwin --trust-root ./root.jwk.json --json",
       "ipab host service-spec --platform linux",
-      "ipab host service-spec --platform win32 --account .\\alice --json",
+      "ipab host service-spec --platform win32 --json",
     ],
+  },
+  "host service-install": {
+    path: "host service-install",
+    usage: "ipab host service-install [--trust-root PATH] [--node-bin PATH]",
+    summary:
+      "Register the current user's login host and start it in the background",
+    booleans: [],
+    values: ["trust-root", "node-bin"],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab host service-install --json"],
+  },
+  "host service-start": {
+    path: "host service-start",
+    usage: "ipab host service-start",
+    summary: "Resume an installed login host",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab host service-start"],
+  },
+  "host service-status": {
+    path: "host service-status",
+    usage: "ipab host service-status",
+    summary: "Inspect login registration and managed host readiness",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab host service-status --json"],
+  },
+  "host service-uninstall": {
+    path: "host service-uninstall",
+    usage: "ipab host service-uninstall",
+    summary: "Remove login hosting without deleting workbench data or Trust",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab host service-uninstall"],
   },
 
   // ---- service ----

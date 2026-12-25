@@ -13,6 +13,7 @@ export * from "./l1-ipc-routes.js";
 export * from "./l1-ipc-stream.js";
 export * from "./l1-ipc.js";
 export * from "./l1-os-service.js";
+export * from "./l1-os-service-manager.js";
 export * from "./l1-reconciler.js";
 export * from "./l1-service-manager.js";
 export * from "./l1-store.js";

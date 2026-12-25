@@ -1053,10 +1053,11 @@ function readUnixfsFileBytes(
   return Buffer.concat(parts);
 }
 
-function extractUnixfsDirectoryFiles(
+function extractUnixfsDirectory(
   rootCid: CID,
   blocks: ReadonlyMap<string, Uint8Array>,
-): Map<string, Uint8Array> {
+): { directories: string[]; files: Map<string, Uint8Array> } {
+  const directories: string[] = [];
   const files = new Map<string, Uint8Array>();
   const tracker = new CaseCollisionTracker("export path");
 
@@ -1105,6 +1106,7 @@ function extractUnixfsDirectoryFiles(
       }
       if (isSubdir) {
         tracker.add(childRel, "directory");
+        directories.push(childRel);
         walk(childCid, childRel, depth + 1);
       } else {
         tracker.add(childRel, "file");
@@ -1114,7 +1116,7 @@ function extractUnixfsDirectoryFiles(
   };
 
   walk(rootCid, "", 0);
-  return files;
+  return { directories, files };
 }
 
 async function commitExclusiveTempFile(
@@ -1256,26 +1258,26 @@ export async function fsGet(
       download.stream,
       options.signal,
     );
-    const extracted = extractUnixfsDirectoryFiles(decoded.root, decoded.blocks);
+    const { directories, files } = extractUnixfsDirectory(
+      decoded.root,
+      decoded.blocks,
+    );
     let bytesWritten = 0;
-    const streamMap = new Map<string, AsyncIterable<Uint8Array>>();
-    for (const [relPath, content] of extracted) {
+    for (const content of files.values()) {
       bytesWritten += content.byteLength;
-      streamMap.set(relPath, [content] as unknown as AsyncIterable<Uint8Array>);
     }
 
-    await scaffoldFiles(
-      destination,
-      streamMap,
-      options.signal ? { signal: options.signal } : {},
-    );
+    await scaffoldFiles(destination, files, {
+      directories,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
 
     return {
       rootCid: inspection.rootCid,
       cid: inspection.cid,
       kind,
       destination,
-      filesWritten: extracted.size,
+      filesWritten: files.size,
       bytesWritten,
     };
   } catch (cause) {
@@ -2100,8 +2102,8 @@ export async function resolveOpenApp(
     };
   }
 
-  // Pin a single Swarm HEAD for both exact schema binding and fallback lookup.
-  const swarmHeadCid =
+  // Pin a single tree HEAD for both exact schema binding and fallback lookup.
+  const treeHeadCid =
     parsedTarget.root === null
       ? targetStat.rootCid
       : (await fsStat(client, { root: null, path: "/" }, options)).rootCid;
@@ -2109,7 +2111,7 @@ export async function resolveOpenApp(
   if (targetStat.isBundle && targetStat.tid) {
     const exact = await lookupCatalogLinkAtHead(
       client,
-      swarmHeadCid,
+      treeHeadCid,
       ["ipab", "bindings"],
       targetStat.tid,
       options,
@@ -2127,7 +2129,7 @@ export async function resolveOpenApp(
 
   const fallback = await lookupCatalogLinkAtHead(
     client,
-    swarmHeadCid,
+    treeHeadCid,
     ["ipab", "open"],
     "fallback",
     options,

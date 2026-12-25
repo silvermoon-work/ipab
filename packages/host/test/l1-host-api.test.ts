@@ -6,7 +6,11 @@ import {
   type KernelClient,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
-import { HostApiError, type HostCallContext } from "@ipab/host-client";
+import {
+  HostApiError,
+  type HostCallContext,
+  type Inspection,
+} from "@ipab/host-client";
 import {
   ActivityManagerError,
   type L1ActivityManager,
@@ -549,7 +553,9 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       "bafkreimanifest0000000000000000000000000000000000000000001";
 
     const inspectImpl = vi.fn(
-      async (req: { target: { root: string | null; path: string } }) => {
+      async (req: {
+        target: { root: string | null; path: string };
+      }): Promise<Inspection> => {
         await Promise.resolve();
         const { root, path } = req.target;
         if (
@@ -561,7 +567,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
             cid: bundleCid,
             node: {
               kind: "directory" as const,
-              entries: 4,
+              entries: "4",
               invalidManifest: true,
             },
           };
@@ -611,7 +617,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
             cid: invalidDirCid,
             node: {
               kind: "directory" as const,
-              entries: 1,
+              entries: "1",
               invalidManifest: true,
             },
           };
@@ -633,7 +639,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
             cid: plainDirCid,
             node: {
               kind: "directory" as const,
-              entries: 0,
+              entries: "0",
               invalidManifest: false,
             },
           };
@@ -723,7 +729,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
     );
     expect(inspected.node.kind).toBe("bundle");
     if (inspected.node.kind === "bundle") {
-      expect(inspected.node.entries).toBe(4);
+      expect(inspected.node.entries).toBe("4");
       expect(inspected.node.manifestCid).toBe(manifestCid);
       expect(inspected.node.tid).toBe(expectedTid);
       expect(inspected.node.manifest).toEqual({
@@ -742,7 +748,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
     );
     expect(broken.node).toEqual({
       kind: "directory",
-      entries: 1,
+      entries: "1",
       invalidManifest: true,
     });
 
@@ -758,6 +764,77 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       { name: "readme.md", kind: "file", cid: "bafkreireadme" },
     ]);
 
+    // Unusable leaf metadata must not promote an incomplete candidate.
+    const inspectLeaf = inspectImpl.getMockImplementation()!;
+    const directoryNode = {
+      kind: "directory" as const,
+      entries: "0",
+      invalidManifest: false,
+    };
+    const candidate = { target: { root: null, path: "/qa/bug" } };
+    for (const [target, node] of [
+      ["/.bundle.yaml", directoryNode],
+      ["/.bundle.yaml", { kind: "file", size: "-1" }],
+      [
+        "/.bundle.yaml",
+        { kind: "file", size: String(bundleLimits.manifestBytes + 1) },
+      ],
+      ["/index.md", directoryNode],
+      ["/preview.md", directoryNode],
+      ["/bug-type.json", directoryNode],
+    ] as const) {
+      inspectImpl.mockImplementation((request) =>
+        request.target.path === target
+          ? Promise.resolve({ rootCid: bundleCid, cid: "leaf", node })
+          : inspectLeaf(request),
+      );
+      await expect(api.content.inspect(candidate, ctx)).resolves.toMatchObject({
+        cid: bundleCid,
+        node: { kind: "directory", invalidManifest: true },
+      });
+    }
+    inspectImpl.mockImplementation(inspectLeaf);
+
+    // Streaming bytes are bounded independently of reported leaf metadata.
+    const downloadLeaf = downloadFileImpl.getMockImplementation()!;
+    const oversized = Readable.from([
+      " ".repeat(bundleLimits.manifestBytes + 1),
+    ]);
+    downloadFileImpl.mockImplementationOnce(async (request) => ({
+      ...(await downloadLeaf(request)),
+      stream: oversized,
+    }));
+    await expect(api.content.inspect(candidate, ctx)).resolves.toMatchObject({
+      node: { kind: "directory", invalidManifest: true },
+    });
+    expect(oversized.destroyed).toBe(true);
+
+    // A listing may outlive one of its referenced children, but must retain it.
+    inspectImpl.mockImplementation((request) => {
+      if (request.target.root === bundleCid && request.target.path === "/")
+        return Promise.reject(
+          new KernelApiError({
+            code: "content.notFound",
+            message: "listing child disappeared",
+            httpStatus: 404,
+            detail: null,
+          }),
+        );
+      return inspectLeaf(request);
+    });
+    await expect(
+      api.content.list(
+        { target: { root: null, path: "/qa" }, after: null, limit: 10 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({
+      entries: [
+        { name: "bug", kind: "directory", cid: bundleCid },
+        ...listed.entries.slice(1),
+      ],
+    });
+    inspectImpl.mockImplementation(inspectLeaf);
+
     // Caller abort is propagated instead of swallowed
     const aborted = new AbortController();
     aborted.abort(new Error("cancelled"));
@@ -767,7 +844,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
         cid: bundleCid,
         node: {
           kind: "directory" as const,
-          entries: 4,
+          entries: "4",
           invalidManifest: true,
         },
       }),

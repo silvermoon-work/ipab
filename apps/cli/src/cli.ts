@@ -48,6 +48,10 @@ const LOCAL_TRUST_COMMANDS = new Set([
 const LOCAL_ONLY_COMMANDS = new Set([
   "host run",
   "host service-spec",
+  "host service-install",
+  "host service-start",
+  "host service-status",
+  "host service-uninstall",
   "trust init",
   "trust enroll",
   "trust approve",
@@ -58,6 +62,7 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "config unset",
   "doctor",
   "bundle build",
+  "bundle diff",
   "gateway status",
   "gateway identity init",
   "gateway identity import",
@@ -117,7 +122,7 @@ async function performCli(
     }
 
     if (
-      (parsed.path === "host run" || parsed.path === "host service-spec") &&
+      parsed.path === "host run" &&
       parsed.options["init-trust"] === true &&
       (typeof parsed.options["trust-root"] !== "string" ||
         !parsed.options["trust-root"].trim())

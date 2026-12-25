@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   KernelApiError,
@@ -578,6 +579,67 @@ describe(
       );
       expect(unrefSpy).toHaveBeenCalledTimes(1);
       await detWatchdog.stop();
+    });
+
+    it("keeps supervised L0 in the manager's process tree and rejects an existing kernel", async () => {
+      const stateDir = await mkdtemp(path.join(tmpdir(), "supervised-l0-"));
+      const endpoint = "/expected/supervised.sock";
+      const child = createFakeChild();
+      const unref = vi.fn();
+      child.unref = unref;
+      const spawnProcess = vi.fn(() => child);
+      const ping = vi.fn(() => Promise.resolve({}));
+      const kernel = {
+        endpoint,
+        kernel: { ping, inspect: vi.fn(() => Promise.resolve(sampleInfo)) },
+      } as unknown as KernelClient;
+      const watchdog = new L1KernelWatchdog({
+        stateDir,
+        supervised: true,
+        deps: {
+          createClient: () => kernel,
+          deriveEndpoint: () => endpoint,
+          resolveBinary: () => "/bin/ipab-kernel",
+          ensureDir: () => Promise.resolve(),
+          spawnProcess,
+          stopProcess: () => Promise.resolve(),
+        },
+      });
+      try {
+        await expect(watchdog.start()).rejects.toThrow(/already owns/);
+        await watchdog.stop();
+        ping.mockRejectedValueOnce(
+          new KernelApiError({
+            code: "kernel.busy",
+            message: "overloaded",
+            httpStatus: 503,
+            detail: null,
+          }),
+        );
+        await expect(watchdog.start()).rejects.toThrow(/already owns/);
+        await watchdog.stop();
+        await expect(watchdog.start(AbortSignal.abort())).rejects.toThrow(
+          /startup aborted/,
+        );
+        await watchdog.stop();
+        expect(spawnProcess).not.toHaveBeenCalled();
+
+        ping.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+        await watchdog.start();
+        expect(spawnProcess).toHaveBeenCalledExactlyOnceWith(
+          "/bin/ipab-kernel",
+          expect.any(Array),
+          expect.objectContaining({
+            detached: false,
+            stdio: "ignore",
+            windowsHide: true,
+          }),
+        );
+        expect(unref).not.toHaveBeenCalled();
+      } finally {
+        await watchdog.stop();
+        await rm(stateDir, { recursive: true, force: true });
+      }
     });
 
     it("inherits verified attached L0 PID and terminates it cleanly on stop() for Windows and POSIX (ISS-018)", async () => {

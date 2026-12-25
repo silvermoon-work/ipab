@@ -54,9 +54,9 @@ ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]
 - `open`、`exec`、`service register`、`service update` 支持在 `--`
   后附带透传给 App 的参数（`-- ARGS...`）。
 - 仅限本地工作台的命令（不可与 `--remote` 联用）：
-  - `host run`、`host service-spec`
+  - `host run`、`host service-spec`、`host service-install|service-start|service-status|service-uninstall`
   - `trust init`、`trust enroll`、`trust approve`、`trust revoke`
-  - `config list|get|set|unset`、`doctor`、`bundle build`
+  - `config list|get|set|unset`、`doctor`、`bundle build`、`bundle diff`
   - `gateway status`、`gateway identity init|import|rotate|show`
   - `remote add|list|remove|test`
   - 对本地专用命令传入 `--remote` 会直接拒绝（`LOCAL_ONLY`，退出码
@@ -118,6 +118,7 @@ ipab fs rm /notes/readme.md --expect bafy...
 | `ipab bundle build [SOURCE] [-o\|--output PATH] [--output-dir DIR] [--replace]`                  | 是   | （仅本地）构建确定性 ABI §4.1 Content Bundle 或 Schema CAR（默认当前目录）                   |
 | `ipab bundle assemble [SOURCE] [-o\|--output PATH] [--output-dir DIR] [--replace] [--no-import]` | 是   | 按 `ipab.build.yaml` 配方组装 Content Bundle CAR，默认同时导入内核（`--no-import` 跳过导入） |
 | `ipab bundle inspect TARGET`                                                                     | 是   | 检查本地目录、`.car`、类型文件或内核路径/CID 的 Bundle 结构与清单                            |
+| `ipab bundle diff BASE TARGET`                                                                   | 是   | 只读离线对比本地 Bundle 根 CID、目录或 `.car`，可混用                                        |
 | `ipab bundle import SOURCE`                                                                      | 是   | 校验并增量导入本地 `.car` 或 Bundle 目录到 `ipab-kernel`                                     |
 
 ```sh
@@ -126,6 +127,91 @@ ipab bundle assemble ./my-app --json
 ipab bundle inspect ./dist/my-bundle.car
 ipab bundle import ./dist/my-bundle.car
 ```
+
+### `bundle diff` — 离线版本对比
+
+`BASE` 是旧版，`TARGET` 是新版。每侧可用完整 Bundle 根 CID、本地 Bundle 目录或
+单根 Bundle `.car`。目录沿用 `.bundle-ignore`
+与 Bundle 构建校验，已有 CAR 应放在树外
+或明确忽略。支持本地绝对/相对路径；若目录名恰好是 CID，请加 `./`。不接受 URI、
+内容树路径、网络共享或 `--remote`；退役的 `--swarm` 是未知选项。
+
+目录和 CAR 不依赖内容库。CID 仅从选定状态目录读取（`--state-dir` 优先于
+`IPAB_STATE_DIR`，再取系统默认目录）；缺失即报错，不换库、不联网。无需预先运行
+L1
+Host 或 L0；命令仅在需要 CID 时借用或按需启动本机 L0，退出时只停自行启动的进程。
+比较不导入、不修改输入或内容树绑定。内核启动时可能产生运行期文件，因此状态目录
+不能位于参与比较的 Bundle 目录内。
+
+```sh
+# before 与 after 是有效的本地 Bundle 目录；先在树外构建 after.car。
+ipab bundle build ./after --output ./after.car
+ipab bundle diff ./before ./after.car --json
+
+# 比较已保存的根 CID（例如先在该状态目录运行 Host，用 fs set 绑定两版并记录 CID，
+# 再运行 ipab --state-dir ./state host stop；以下替换为实际 CID）。
+ipab --state-dir ./state bundle diff <baseCid> <targetCid>
+```
+
+默认输出双方根 CID、`A`/`D`/`M` 路径和 unified diff；非严格 UTF-8 或含控制字节的
+文件使用原始字节数和 SHA-256。重命名为删除加新增；文本转二进制只报告一条摘要。
+`--json` 返回单个 v1 对象，无 `result` 包装。CID 为 CIDv1；组内按相对路径的
+UTF-16 码元升序，清单变更按字段名排序。以下用占位符表示实际根 CID：
+
+```json
+{
+  "version": 1,
+  "baseCid": "<baseCid>",
+  "targetCid": "<targetCid>",
+  "added": [
+    {
+      "path": "notes.md",
+      "kind": "text",
+      "patch": "--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,1 @@\n+Notes\n"
+    }
+  ],
+  "removed": [
+    {
+      "path": "old.bin",
+      "kind": "binary",
+      "before": {
+        "bytes": 1,
+        "hash": {
+          "algorithm": "sha256",
+          "value": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+        }
+      },
+      "after": null
+    }
+  ],
+  "modified": [
+    {
+      "path": ".bundle.yaml",
+      "kind": "text",
+      "patch": "--- a/.bundle.yaml\n+++ b/.bundle.yaml\n@@ -1,3 +1,3 @@\n-title: Old\n+title: New\n entry: README.md\n type: .bundle-type.yaml\n"
+    }
+  ],
+  "manifestChanges": [
+    { "field": "title", "change": "modified", "before": "Old", "after": "New" }
+  ]
+}
+```
+
+`manifestChanges` 比较根 `.bundle.yaml` 声明的
+`version`、`title`、`description`、
+`entry`、`type`、`preview`。`change` 为 `added`、`removed` 或 `modified`，`null`
+表示缺失，空字符串和版本 `0` 则保留。仅注释/排版变化时只生成文件补丁；
+`.bundle-type.yaml` 按普通文件比较。无差异时四组全为 `[]`，默认输出
+`No changes.`。
+
+每侧上限为 128 MiB 块负载、65,536 条 CAR 记录、20,000 个文件及 128 MiB 展开文件
+字节；CAR 编码开销预算为每条记录 128 字节（以记录上限计）。沿用 Bundle 库的
+单块、深度和校验限制。每个变更文本最多 500,000 行，超出编辑矩阵预算时完整输出
+对应区间的删除与新增。所选输出格式总上限为 64 MiB UTF-8；超限不输出部分差异。
+
+有无变化均退出 `0`；引用、读取、校验和超限错误退出 `1`，语法错误退出 `2`。
+默认诊断写 stderr；`--json` 错误沿用 `error` 信封，输入错误含 `details.side`
+（`base` 或 `target`）。
 
 ### `app` — App 注册表（`/ipab/apps`）
 
@@ -161,7 +247,10 @@ Gateway 后启用）。
 | `ipab host run [--init-trust] [--trust-root PATH] [--node-bin PATH] [--lease-ttl-ms N] [--max-bg-activities N] [--bg-idle-ttl-ms N] [--maintenance-interval-ms N]` | 是   | （仅本地）在前台运行 L1 宿主壳。`--trust-root <PATH>` 须指向只读 Ed25519 冷根公钥 JWK 文件；`--init-trust` 必须与 `--trust-root <PATH>` 联用 |
 | `ipab host status`                                                                                                                                                 | 是   | 检查运行中的 L1 宿主壳与 L0 内核看门狗状态                                                                                                   |
 | `ipab host stop`                                                                                                                                                   | 是   | 有序关闭运行中的 L1 宿主壳                                                                                                                   |
-| `ipab host service-spec [--platform darwin\|linux\|win32] [--exec-path PATH] [--account USER] [--trust-root PATH] [--node-bin PATH] [--init-trust]`                | 是   | （仅本地）渲染只读、确定性的系统守护配置（`launchd`、`systemd --user` 或 Windows SCM）                                                       |
+| `ipab host service-spec [--platform darwin\|linux\|win32] [--exec-path PATH] [--trust-root PATH] [--node-bin PATH]`                                                | 是   | 只读预览当前用户登录托管；目标机运行 `service-install` 绑定真实路径                                                                          |
+| `ipab host service-install [--trust-root PATH] [--node-bin PATH]`                                                                                                  | 是   | 注册并后台启动已初始化的工作台                                                                                                               |
+| `ipab host service-start` / `ipab host service-status`                                                                                                             | 是   | 显式恢复或查看注册及实际 IPC 就绪状态                                                                                                        |
+| `ipab host service-uninstall`                                                                                                                                      | 是   | 停止并移除托管注册，保留工作台数据和 Trust                                                                                                   |
 
 ```sh
 ipab trust init
@@ -170,6 +259,22 @@ ipab host status --json
 ipab host service-spec --platform linux
 ipab host stop
 ```
+
+在正常登录的非提升账户下使用托管：macOS 14+ 需要 Aqua GUI 用户域；
+Linux 需要 systemd 252+ 用户总线及活动的 `graphical-session.target`；
+Windows 11 x64 需要 Explorer Startup 和系统 .NET Framework 4.x 编译器。
+不保证登录前运行。`host stop` 对已托管的宿主等待退出，并暂停本次登录；
+前台宿主仍采用原停机请求契约。移除后重装可更新已固定的 Node/CLI 路径。
+`service-status` 在受管进程尚未退出时报告 `stopping`；停机超时报告
+`failed` / `STOP_TIMEOUT`，并保留暂停。只有原生管理器确认退出且该代次不再持有
+工作台锁时才报告 `stopped`。卸载超时保留 `removing` 并报告 `STOP_TIMEOUT`；
+确认进程退出后，重试 `service-uninstall` 完成清理。
+
+`service-spec` JSON 升为 `schemaVersion: 2`，安装与恢复操作使用
+`installArgv`、`startArgv`、`uninstallArgv`。Windows 导出
+`WindowsStartupServiceSpec`，不再导出 SCM 类型、构造器、账户或命令字段；
+旧 `--account` 不再接受。预览不能直接注册为服务。遗留 SCM 注册由其原安装者
+检查并移除，IPAB 不接管或修改系统服务。
 
 ### `service` — 常驻 L1 服务编排
 

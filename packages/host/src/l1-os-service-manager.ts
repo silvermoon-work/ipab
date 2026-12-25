@@ -33,6 +33,7 @@ import {
   compileWindowsSupervisor,
   executePosixCommands,
   findLegacyWindowsService,
+  launchdPresence,
   linux,
   loginSession,
   mac,
@@ -40,6 +41,7 @@ import {
   posixServiceCommands,
   serviceFailure,
   SUPERVISOR_EXE,
+  systemdPresence,
   windowsShortcut,
 } from "./l1-os-service-native.js";
 import {
@@ -72,6 +74,7 @@ interface Intent {
   readonly generation: string;
   readonly desired: "enabled" | "removing";
   readonly pausedSession?: string;
+  readonly stopTimedOut?: true;
   readonly startEpoch: string;
 }
 
@@ -99,6 +102,7 @@ export interface ServiceReport {
   readonly phase:
     | "not-installed"
     | "stopped"
+    | "stopping"
     | "starting"
     | "recovering"
     | "ready"
@@ -165,7 +169,17 @@ async function file(name: string): Promise<Buffer | undefined> {
 async function readJson(name: string): Promise<JsonRecord | undefined> {
   const bytes = await file(name);
   if (bytes === undefined) return undefined;
-  const raw: unknown = JSON.parse(bytes.toString("utf8"));
+  let raw: unknown;
+  try {
+    raw = JSON.parse(bytes.toString("utf8"));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw serviceFailure(
+      "CONFLICT",
+      "Read registration",
+      `Invalid JSON registration record: ${name}`,
+    );
+  }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw serviceFailure(
       "CONFLICT",
@@ -449,13 +463,15 @@ async function finalizeSupervisor(plan: Plan): Promise<void> {
 async function readIntent(plan: Plan): Promise<Intent | undefined> {
   const raw = await readJson(intentPath(plan));
   if (!raw) return undefined;
-  const { generation, desired, startEpoch, pausedSession } = raw;
+  const { generation, desired, startEpoch, pausedSession, stopTimedOut } = raw;
   if (
     generation !== plan.manifest.generation ||
     (desired !== "enabled" && desired !== "removing") ||
     typeof startEpoch !== "string" ||
     !UUID.test(startEpoch) ||
-    (pausedSession !== undefined && typeof pausedSession !== "string")
+    (pausedSession !== undefined && typeof pausedSession !== "string") ||
+    (stopTimedOut !== undefined &&
+      (stopTimedOut !== true || typeof pausedSession !== "string"))
   ) {
     throw serviceFailure(
       "CONFLICT",
@@ -468,6 +484,7 @@ async function readIntent(plan: Plan): Promise<Intent | undefined> {
     desired,
     startEpoch,
     ...(typeof pausedSession === "string" ? { pausedSession } : {}),
+    ...(stopTimedOut === true ? { stopTimedOut } : {}),
   };
 }
 
@@ -546,6 +563,7 @@ async function nativePresence(plan: Plan): Promise<{
   loaded: boolean;
   failed: boolean;
   enabled: boolean;
+  restartLimited?: true;
   pid?: number;
 }> {
   const { spec } = plan;
@@ -572,53 +590,17 @@ async function nativePresence(plan: Plan): Promise<{
     };
   }
   if (spec.platform === "darwin") {
-    const list = await mac(["list"]);
-    const row = list
-      .split("\n")
-      .map((line) => line.trim().split(/\s+/))
-      .find((cells) => cells[2] === spec.label);
-    const pid = Number(row?.[0]);
-    return {
-      running: Boolean(row && row[0] !== "-"),
-      loaded: Boolean(row),
-      failed: Boolean(row && row[0] === "-" && row[1] !== "0"),
-      enabled: true,
-      ...(Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}),
-    };
+    return launchdPresence(await mac(["list"]), spec.label);
   }
-  const output = await linux([
-    "show",
-    spec.unitName,
-    "--property=ActiveState,LoadState,UnitFileState,Result,ControlGroup,MainPID,FragmentPath",
-  ]);
-  const properties = new Map(
-    output.split("\n").map((line) => {
-      const index = line.indexOf("=");
-      return [line.slice(0, index), line.slice(index + 1)];
-    }),
+  return systemdPresence(
+    await linux([
+      "show",
+      "--all",
+      spec.unitName,
+      "--property=ActiveState,LoadState,UnitFileState,Result,ControlGroup,MainPID,FragmentPath",
+    ]),
+    plan.artifact,
   );
-  const state = properties.get("ActiveState");
-  const fragment = properties.get("FragmentPath");
-  if (fragment && fragment !== plan.artifact) {
-    throw serviceFailure(
-      "CONFLICT",
-      "Verify systemd unit",
-      "The user manager loaded a different unit file with the same name.",
-    );
-  }
-  const pid = Number(properties.get("MainPID"));
-  return {
-    running:
-      state === "active" ||
-      state === "activating" ||
-      state === "deactivating" ||
-      Boolean(properties.get("ControlGroup")),
-    loaded: properties.get("LoadState") === "loaded",
-    failed:
-      state === "failed" || properties.get("Result") === "start-limit-hit",
-    enabled: properties.get("UnitFileState") === "enabled",
-    ...(Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}),
-  };
 }
 
 async function probeIpc(plan: Plan): Promise<L1IpcClient | undefined> {
@@ -673,15 +655,28 @@ async function inspectPlan(
   const native = await nativePresence(plan);
   const session =
     knownSession ?? (await loginSession(plan.spec, plan.directory));
-  if (intent.pausedSession === session || !native.enabled) {
+  if (intent.pausedSession === session) {
     return {
       ...base,
       registration: native.enabled ? "enabled" : "disabled",
+      phase: native.running
+        ? intent.stopTimedOut
+          ? "failed"
+          : "stopping"
+        : "stopped",
+      ready: false,
+      ...(native.running && intent.stopTimedOut ? { error: STOP_TIMEOUT } : {}),
+    };
+  }
+  if (!native.enabled && !native.running)
+    return {
+      ...base,
+      registration: "disabled",
       phase: "stopped",
       ready: false,
     };
-  }
   const run = await readJson(path.join(plan.directory, "run.json"));
+  const activeRegistration = native.enabled ? "enabled" : "disabled";
   const observed =
     run?.generation === plan.manifest.generation &&
     run.session === session &&
@@ -702,7 +697,7 @@ async function inspectPlan(
       ) {
         return {
           ...base,
-          registration: "enabled",
+          registration: activeRegistration,
           phase: "ready",
           ready: true,
           workbenchRunId: status.workbenchRunId,
@@ -730,10 +725,15 @@ async function inspectPlan(
     (current?.phase === "starting" ||
       current?.phase === "recovering" ||
       (observed && run.phase !== "stopped"));
-  if (current?.phase === "failed" || native.failed || (lost && !knownSession)) {
+  if (
+    current?.phase === "failed" ||
+    native.failed ||
+    (observed && run.code === "RESTART_LIMIT") ||
+    (lost && !knownSession)
+  ) {
     return {
       ...base,
-      registration: "enabled",
+      registration: activeRegistration,
       phase: "failed",
       ready: false,
       ...(typeof current?.attempt === "number"
@@ -743,10 +743,11 @@ async function inspectPlan(
         ? { lastExit: current.lastExit }
         : {}),
       error: {
-        code:
-          observed &&
-          typeof run.code === "string" &&
-          run.code !== "HOST_START_FAILED"
+        code: native.restartLimited
+          ? "RESTART_LIMIT"
+          : observed &&
+              typeof run.code === "string" &&
+              run.code !== "HOST_START_FAILED"
             ? run.code
             : typeof current?.code === "string"
               ? current.code
@@ -759,7 +760,7 @@ async function inspectPlan(
   }
   return {
     ...base,
-    registration: "enabled",
+    registration: activeRegistration,
     ready: false,
     phase:
       current?.phase === "recovering" ||
@@ -863,7 +864,12 @@ async function register(plan: Plan): Promise<void> {
     await executePosixCommands(spec, commands.prepare);
     await nativePresence(plan);
     await executePosixCommands(spec, commands.register);
-    await nativePresence(plan);
+    if (!(await nativePresence(plan)).enabled)
+      throw serviceFailure(
+        "MANAGER_ERROR",
+        "Verify systemd registration",
+        "The user manager did not report the unit enabled; retry service-install.",
+      );
   }
   if ((await registration(plan)) !== "owned")
     throw serviceFailure(
@@ -926,6 +932,8 @@ async function startLocked(
   if (intent) {
     const report = await inspectPlan(plan, session);
     if (report.ready) return report;
+    if (report.phase === "stopping" || report.error?.code === "STOP_TIMEOUT")
+      throw stopTimeout();
     if (report.phase === "starting" || report.phase === "recovering")
       return { plan, session };
   }
@@ -1067,8 +1075,10 @@ export async function installHostService(
       try {
         await compileWindowsSupervisor(staging);
         const bytes = await readFile(staging);
-        const pe = bytes.readUInt32LE(60);
+        const pe = bytes.length >= 64 ? bytes.readUInt32LE(60) : -1;
         if (
+          pe < 64 ||
+          pe + 94 > bytes.length ||
           bytes.toString("ascii", pe, pe + 4) !== "PE\0\0" ||
           bytes.readUInt16LE(pe + 92) !== 2
         ) {
@@ -1102,6 +1112,15 @@ export async function installHostService(
           "A same-name unmanaged configuration already exists.",
         );
       await loginSession(spec, directory);
+      if (
+        spec.platform === "darwin" &&
+        (await nativePresence(preliminary)).loaded
+      )
+        throw serviceFailure(
+          "CONFLICT",
+          "Check launchd domain",
+          "A same-name unmanaged LaunchAgent is already loaded.",
+        );
       hash = digest(spec.content);
     }
     const plan: Plan = {
@@ -1136,10 +1155,25 @@ export async function startHostService(
   return finishStart(await withPlan(plan, () => startLocked(plan, false)));
 }
 
+const STOP_TIMEOUT = {
+  code: "STOP_TIMEOUT",
+  step: "Wait for managed host exit",
+  remedy: "Automatic starts remain blocked; inspect the OS manager and retry.",
+};
+
+function stopTimeout(): HostError {
+  return serviceFailure(
+    STOP_TIMEOUT.code,
+    STOP_TIMEOUT.step,
+    STOP_TIMEOUT.remedy,
+  );
+}
+
 async function stopManaged(
   plan: Plan,
   session: string | undefined,
 ): Promise<void> {
+  const end = performance.now() + STOP_MS;
   const record = await readJson(path.join(plan.directory, "run.json"));
   const ipc =
     record?.generation === plan.manifest.generation &&
@@ -1163,10 +1197,13 @@ async function stopManaged(
         });
       }
     } catch (error) {
-      if (!isL1TransportUnavailableError(error)) throw error;
+      if (
+        !isL1TransportUnavailableError(error) &&
+        !(error instanceof Error && error.name === "TimeoutError")
+      )
+        throw error;
     }
   }
-  const end = performance.now() + STOP_MS;
   do {
     const presence = await nativePresence(plan);
     if (!presence.running) {
@@ -1178,11 +1215,7 @@ async function stopManaged(
     }
     await delay(250);
   } while (performance.now() < end);
-  throw serviceFailure(
-    "STOP_TIMEOUT",
-    "Wait for managed host exit",
-    "Automatic starts remain blocked; inspect the OS manager and retry.",
-  );
+  throw stopTimeout();
 }
 
 export async function stopHostService(input: ServiceInputs): Promise<boolean> {
@@ -1201,8 +1234,20 @@ export async function stopHostService(input: ServiceInputs): Promise<boolean> {
     )
       return false;
     const session = await loginSession(plan.spec, plan.directory);
-    await writeIntent(plan, { ...intent, pausedSession: session });
-    await stopManaged(plan, session);
+    const paused: Intent = {
+      generation: intent.generation,
+      desired: intent.desired,
+      startEpoch: intent.startEpoch,
+      pausedSession: session,
+    };
+    await writeIntent(plan, paused);
+    try {
+      await stopManaged(plan, session);
+    } catch (error) {
+      if (error instanceof HostError && error.code === "STOP_TIMEOUT")
+        await writeIntent(plan, { ...paused, stopTimedOut: true });
+      throw error;
+    }
     return true;
   });
 }
@@ -1353,17 +1398,20 @@ export async function runManagedHost(
   let running = false;
   let failure: Error | undefined;
   let monitor = Promise.resolve();
-  const verifyIntent = async (): Promise<void> => {
+  const intentWithdrawn = async (): Promise<boolean> => {
     const next = await readIntent(plan);
-    if (
+    return (
       next?.desired !== "enabled" ||
       next.startEpoch !== startEpoch ||
       next.pausedSession === session
-    ) {
+    );
+  };
+  const verifyIntent = async (): Promise<void> => {
+    if (await intentWithdrawn()) {
       abort.abort(new Error("Managed start withdrawn."));
       if (running) await host?.stop();
-      abort.signal.throwIfAborted();
     }
+    abort.signal.throwIfAborted();
   };
   const runId = randomUUID();
   const observe = (phase: string, attempts: readonly number[], code?: string) =>
@@ -1398,22 +1446,33 @@ export async function runManagedHost(
     return 0;
   }
   attempts.push(now);
-  const onSignal = () => {
-    abort.abort(new Error("Managed host received an OS stop signal."));
-    if (running) void host?.stop();
+  const recordExit = async (): Promise<number> => {
+    if (await intentWithdrawn()) {
+      await observe("stopped", attempts);
+      return 0;
+    }
+    await observe("failed", attempts, "UNEXPECTED_EXIT");
+    return 1;
   };
-  process.on("SIGTERM", onSignal);
-  process.on("SIGINT", onSignal);
+  const requestShutdown = () => {
+    abort.abort(new Error("Managed host received an OS stop signal."));
+    if (running) {
+      monitor = monitor.then(() => host?.stop()).catch(recordMonitorFailure);
+    }
+  };
+  const recordMonitorFailure = (error: unknown) => {
+    if (error !== abort.signal.reason) {
+      failure =
+        error instanceof Error
+          ? error
+          : new Error("Managed host monitor failed.", { cause: error });
+      if (!abort.signal.aborted) requestShutdown();
+    }
+  };
+  process.on("SIGTERM", requestShutdown);
+  process.on("SIGINT", requestShutdown);
   const timer = setInterval(() => {
-    monitor = monitor.then(verifyIntent).catch((error: unknown) => {
-      if (!abort.signal.aborted) {
-        failure =
-          error instanceof Error
-            ? error
-            : new Error("Cannot read managed host intent.", { cause: error });
-        onSignal();
-      }
-    });
+    monitor = monitor.then(verifyIntent).catch(recordMonitorFailure);
   }, 250);
   timer.unref();
   try {
@@ -1470,14 +1529,11 @@ export async function runManagedHost(
     await observe("ready", attempts);
     await host.waitForStop();
     if (failure) throw failure;
-    await observe("stopped", attempts);
-    return 0;
+    return await recordExit();
   } catch (error) {
     await host?.stop();
-    if (abort.signal.aborted && failure === undefined) {
-      await observe("stopped", attempts);
-      return 0;
-    }
+    if (abort.signal.aborted && failure === undefined)
+      return await recordExit();
     const permanent =
       (error instanceof L1EndpointError && error.code === "LOCK_HELD") ||
       (error instanceof HostError && error.code === "CONFLICT");
@@ -1491,7 +1547,7 @@ export async function runManagedHost(
   } finally {
     clearInterval(timer);
     await monitor;
-    process.off("SIGTERM", onSignal);
-    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", requestShutdown);
+    process.off("SIGINT", requestShutdown);
   }
 }

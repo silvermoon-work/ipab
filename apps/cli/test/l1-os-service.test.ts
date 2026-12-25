@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import * as host from "@ipab/host";
+import { describe, expect, it, vi } from "vitest";
 import { runCli, type IO } from "../src/cli.js";
 
 function createMemoryIo(): {
@@ -171,6 +175,41 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
     expect(badAccMem.stderr[0]).toContain("--account was removed");
   });
 });
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+
+describe("ipab host service-status CLI", { tags: ["mock"] }, () => {
+  it("reports nonzero for pending and timed-out stops and zero only after exit", async () => {
+    const report = vi.spyOn(host, "inspectHostService");
+    try {
+      for (const [phase, exitCode] of [
+        ["stopping", 1],
+        ["failed", 1],
+        ["stopped", 0],
+        ["removing", 1],
+      ] as const) {
+        const status = {
+          manager: "systemd-user",
+          registration: "enabled",
+          ready: false,
+          phase,
+          ...(phase === "failed"
+            ? {
+                error: {
+                  code: "STOP_TIMEOUT",
+                  step: "Wait for managed host exit",
+                  remedy: "Retry.",
+                },
+              }
+            : {}),
+        } as const;
+        report.mockResolvedValueOnce(status);
+        const mem = createMemoryIo();
+        expect(
+          await runCli(["host", "service-status", "--json"], mem.io, {}),
+        ).toBe(exitCode);
+        expect(JSON.parse(mem.stdout[0]!)).toEqual(status);
+      }
+    } finally {
+      report.mockRestore();
+    }
+  });
+});

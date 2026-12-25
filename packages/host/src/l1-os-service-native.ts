@@ -245,6 +245,122 @@ export const macDomain = (): string => `gui/${String(process.geteuid?.())}`;
 
 type PosixSpec = Exclude<OsServiceSpec, { platform: "win32" }>;
 
+interface NativePresence {
+  running: boolean;
+  loaded: boolean;
+  failed: boolean;
+  enabled: boolean;
+  restartLimited?: true;
+  pid?: number;
+}
+
+function invalidStatus(manager: string): HostError {
+  return serviceFailure(
+    "MANAGER_ERROR",
+    `Inspect ${manager} status`,
+    "The user manager returned invalid or incomplete status; inspect it and retry.",
+  );
+}
+
+export function launchdPresence(output: string, label: string): NativePresence {
+  const [header, ...lines] = output.split(/\r?\n/);
+  if (!/^PID\s+Status\s+Label$/.test(header ?? ""))
+    throw invalidStatus("launchd");
+  const rows = lines.map((line) => line.trim().split(/\s+/));
+  const matches = rows.filter((row) => row.includes(label));
+  const row = matches[0];
+  if (!row)
+    return { running: false, loaded: false, failed: false, enabled: true };
+  const [rawPid, status, foundLabel] = row;
+  const pid = Number(rawPid);
+  if (
+    matches.length !== 1 ||
+    row.length !== 3 ||
+    foundLabel !== label ||
+    !/^-?\d+$/.test(status ?? "") ||
+    (rawPid !== "-" &&
+      (!/^[1-9]\d*$/.test(rawPid ?? "") || !Number.isSafeInteger(pid)))
+  )
+    throw invalidStatus("launchd");
+  return {
+    running: rawPid !== "-",
+    loaded: true,
+    failed: rawPid === "-" && Number(status) !== 0,
+    enabled: true,
+    ...(rawPid !== "-" ? { pid } : {}),
+  };
+}
+
+function systemdProperties(
+  output: string,
+  names: readonly string[],
+): Map<string, string> {
+  const properties = new Map<string, string>();
+  for (const line of output.split(/\r?\n/)) {
+    const index = line.indexOf("=");
+    const name = line.slice(0, index);
+    if (index < 1 || !names.includes(name) || properties.has(name))
+      throw invalidStatus("systemd");
+    properties.set(name, line.slice(index + 1));
+  }
+  if (properties.size !== names.length) throw invalidStatus("systemd");
+  return properties;
+}
+
+export function systemdPresence(
+  output: string,
+  artifact: string,
+): NativePresence {
+  const properties = systemdProperties(output, [
+    "ActiveState",
+    "LoadState",
+    "UnitFileState",
+    "Result",
+    "ControlGroup",
+    "MainPID",
+    "FragmentPath",
+  ]);
+  const state = properties.get("ActiveState") ?? "";
+  const load = properties.get("LoadState");
+  const fragment = properties.get("FragmentPath");
+  const rawPid = properties.get("MainPID");
+  const pid = Number(rawPid);
+  const active = [
+    "active",
+    "activating",
+    "deactivating",
+    "reloading",
+    "refreshing",
+    "maintenance",
+  ];
+  if (
+    (!active.includes(state) && state !== "inactive" && state !== "failed") ||
+    (load !== "loaded" && load !== "not-found") ||
+    !/^(?:0|[1-9]\d*)$/.test(rawPid ?? "") ||
+    !Number.isSafeInteger(pid)
+  )
+    throw invalidStatus("systemd");
+  if ((load === "loaded" || fragment) && fragment !== artifact) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Verify systemd unit",
+      "The user manager loaded a different unit file with the same name.",
+    );
+  }
+  const restartLimited = properties.get("Result") === "start-limit-hit";
+  return {
+    running:
+      active.includes(state) ||
+      pid > 0 ||
+      Boolean(properties.get("ControlGroup")),
+    loaded: load === "loaded",
+    failed: state === "failed" || restartLimited,
+    enabled: properties.get("UnitFileState") === "enabled",
+    ...(restartLimited ? { restartLimited } : {}),
+    ...(pid > 0 ? { pid } : {}),
+  };
+}
+
 export function posixServiceCommands(
   spec: PosixSpec,
   artifact: string,
@@ -315,13 +431,22 @@ export async function loginSession(
     case "linux": {
       const version = /^systemd (\d+)/.exec(await linux(["--version"]))?.[1];
       if (Number(version) < 252 || version === undefined) break;
-      const state = await linux([
-        "show",
-        "graphical-session.target",
-        "--property=InvocationID,ActiveState",
-      ]);
-      const id = /^InvocationID=([0-9a-f]{32})$/im.exec(state)?.[1];
-      if (id && !/^0+$/.test(id) && /^ActiveState=active$/m.test(state))
+      const state = systemdProperties(
+        await linux([
+          "show",
+          "--all",
+          "graphical-session.target",
+          "--property=InvocationID,ActiveState",
+        ]),
+        ["InvocationID", "ActiveState"],
+      );
+      const id = state.get("InvocationID");
+      if (
+        id &&
+        /^[0-9a-f]{32}$/.test(id) &&
+        !/^0+$/.test(id) &&
+        state.get("ActiveState") === "active"
+      )
         session = id;
       break;
     }

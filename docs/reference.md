@@ -179,6 +179,8 @@ Linux 需要 systemd 252+ 用户总线及活动的 `graphical-session.target`；
 Windows 11 x64 需要 Explorer Startup 和系统 .NET Framework 4.x 编译器。
 不保证登录前运行。`host stop` 对已托管的宿主等待退出，并暂停本次登录；
 前台宿主仍采用原停机请求契约。移除后重装可更新已固定的 Node/CLI 路径。
+`service-status` 在受管进程尚未退出时报告 `stopping`；停机超时报告
+`failed` / `STOP_TIMEOUT`，并保留暂停。仅在原生管理器确认退出后报告 `stopped`。
 
 `service-spec` JSON 升为 `schemaVersion: 2`，安装与恢复操作使用
 `installArgv`、`startArgv`、`uninstallArgv`。Windows 导出

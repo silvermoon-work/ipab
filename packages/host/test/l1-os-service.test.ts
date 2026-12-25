@@ -8,7 +8,11 @@ import {
   quoteWindowsArg,
   renderOsServiceSpec,
 } from "../src/l1-os-service.js";
-import { posixServiceCommands } from "../src/l1-os-service-native.js";
+import {
+  launchdPresence,
+  posixServiceCommands,
+  systemdPresence,
+} from "../src/l1-os-service-native.js";
 
 const bound = {
   key: "a".repeat(32),
@@ -69,6 +73,25 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
     );
     expect(spec.content).toContain(
       "<string>/Users/alice/A &amp; B &lt;state&gt;</string>",
+    );
+    // Validate the exact Plist 1.0 grammar subset emitted by the renderer.
+    const text = String.raw`(?:[^<&>\x00-\x1f]|&(?:amp|lt|gt|quot|apos);)*`;
+    const key = `<key>${text}</key>`;
+    const string = `<string>${text}</string>`;
+    const bool = `<(?:true|false)/>`;
+    const value = `(?:${string}|${bool}|<integer>\\d+</integer>|<array>(?:${string})+</array>|<dict>(?:${key}(?:${string}|${bool}))+</dict>)`;
+    const document = spec.content
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => line.trim());
+    expect(document.shift()).toBe('<?xml version="1.0" encoding="UTF-8"?>');
+    expect(document.shift()).toBe(
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    );
+    expect(document.join("")).toMatch(
+      new RegExp(
+        `^<plist version="1\\.0"><dict>(?:${key}${value})+</dict></plist>$`,
+      ),
     );
     expect(spec.programArguments).toEqual([
       "/opt/node/bin/node",
@@ -204,5 +227,86 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
       ["disable", linux.unitName],
       ["daemon-reload"],
     ]);
+  });
+
+  it("only accepts unambiguous launchd status for the exact label", () => {
+    const label = "work.silvermoon.ipab.host.example";
+    const header = "PID\tStatus\tLabel\n";
+    expect(
+      launchdPresence(header + `574\t0\t${label}.other`, label),
+    ).toMatchObject({ loaded: false, running: false });
+    expect(launchdPresence(header + `574\t0\t${label}`, label)).toMatchObject({
+      running: true,
+      pid: 574,
+    });
+    expect(launchdPresence(header + `-\t-15\t${label}`, label)).toMatchObject({
+      loaded: true,
+      running: false,
+      failed: true,
+    });
+    for (const output of [
+      `- 0 ${label}`,
+      `${header}bad\t0\t${label}`,
+      `${header}42\tnot-a-status\t${label}`,
+      `${header}42\t0\t${label}\textra`,
+      `${header}42\t0\t${label}\n-\t0\t${label}`,
+      `${header}9007199254740992\t0\t${label}`,
+    ])
+      expect(() => launchdPresence(output, label)).toThrow(
+        /invalid or incomplete status/,
+      );
+  });
+
+  it("rejects incomplete or ambiguous systemd readback and does not infer a stopped tree from MainPID alone", () => {
+    const artifact = "/home/alice/.config/systemd/user/ipab.service";
+    const defaults = {
+      ActiveState: "inactive",
+      LoadState: "loaded",
+      UnitFileState: "enabled",
+      Result: "success",
+      ControlGroup: "",
+      MainPID: "0",
+      FragmentPath: artifact,
+    };
+    const output = (overrides = {}) =>
+      Object.entries({ ...defaults, ...overrides })
+        .map(([key, value]) => `${key}=${value}`)
+        .join("\n");
+    expect(systemdPresence(output(), artifact)).toMatchObject({
+      running: false,
+      loaded: true,
+      enabled: true,
+    });
+    expect(
+      systemdPresence(
+        output({ ControlGroup: "/user.slice/ipab.service" }),
+        artifact,
+      ),
+    ).toMatchObject({ running: true });
+    expect(systemdPresence(output({ MainPID: "51" }), artifact)).toMatchObject({
+      running: true,
+      pid: 51,
+    });
+    expect(
+      systemdPresence(
+        output({ LoadState: "not-found", FragmentPath: "" }),
+        artifact,
+      ),
+    ).toMatchObject({ running: false, loaded: false });
+    expect(() =>
+      systemdPresence(output({ FragmentPath: "" }), artifact),
+    ).toThrow(/different unit file/);
+    for (const invalid of [
+      output().split("\n").slice(1).join("\n"),
+      output() + "\nMainPID=1",
+      output() + "\ngarbage",
+      output({ ActiveState: "unrecognized" }),
+      output({ LoadState: "error" }),
+      output({ MainPID: "-1" }),
+      output({ MainPID: "9007199254740992" }),
+    ])
+      expect(() => systemdPresence(invalid, artifact)).toThrow(
+        /invalid or incomplete status/,
+      );
   });
 });

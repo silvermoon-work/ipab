@@ -505,7 +505,11 @@ export async function runSessionCommand(
       report,
       `${report.manager}: ${report.phase} (${report.registration})${report.error ? `; ${report.error.code}: ${report.error.remedy}` : ""}`,
     );
-    return report.error ? 1 : 0;
+    return report.error ||
+      report.phase === "stopping" ||
+      report.phase === "removing"
+      ? 1
+      : 0;
   }
 
   // ── service ──

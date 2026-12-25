@@ -2,7 +2,56 @@
 
 ## 当前实现与规范优先级
 
-当前 `apps/cli` 实现已确认 CLI：exec/open、pin、register、config、
+以 [命令参考](reference.md) 和 [Open App 指南](open-app.md) 为 0.3 用户契约。
+本仓交付 L1 Host、Host API 客户端和 CLI；内容和子进程 ABI 由 L0 `ipab-kernel`
+定义。`@ipab/bundle` 与 `@ipab/bundle-builder` 提供离线校验与
+构建；应用脚手架和上层 SDK 不由核心 CLI 交付。
+
+- **L0 内容与 Trust**：每个工作台使用一棵内容树，树路径可变，CID 标识不可变内容。
+  `/ipab/apps/<name>` 登记 App，`/ipab/bindings/<schemaCid>` 关联精确类型，
+  `/ipab/open/fallback` 是未匹配时的可选只读路由。App 注册与路由不授予执行权限；
+  L0 Trust 才是授权权威。
+- **L1 宿主**：`ipab host run` 管理 L0，通过本地 Unix domain socket 或 Windows
+  named pipe 提供控制面。CLI 和 stdio MCP 连接已运行的宿主。L1 编排常驻服务与
+  交互活动，监控失信并止损；活动挂起使用单次五秒停止窗口，不代管草稿或自动写回。
+- **浏览器与远端入口**：独立回环 Web Host 托管 MCP Apps 的沙箱 UI，不隔离
+  App 的 Node 进程。可选 mTLS Gateway 默认关闭；`--remote` 显式选择远端工作台，
+  不是跨设备同步。授权边界见 [Trust Model](../SECURITY.md#trust-model)。
+
+### App SDK 分层
+
+- [`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/app-sdk)
+  提供面向 L0 子进程 ABI 的 App 侧运行时原语。
+- [`@ipab/mcp-apps-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/mcp-apps-sdk)
+  提供 MCP Apps 服务端与浏览器 `ui://` View 支持。
+- [`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk)
+  在前两层之上提供文档模型、查看与编辑工作流；SDK 能力不等于 Host 持久化保证。
+- [`@ipab/web-app-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/web-app-sdk)
+  面向独立本地 Web App，不是 L1 Web Host 的另一套控制面。
+
+<a id="node-app-profile"></a>
+
+Node App Profile 是可执行 Bundle 的格式，不是用户配置或成员身份。App 的构建
+与声明见 [Node Profile 参考](reference.md#app-开发上层-node-profile)；执行前须
+经过授信，进程使用当前 OS 用户权限，不是安全沙箱。
+
+## CLI 路径绑定与版本发布
+
+`ipab fs set PATH SOURCE_OR_CID` 将本地输入或已有 CID 直接绑定到树路径。覆盖时
+用 `--expect OLD_CID` 或 `--replace`，也可用 `--expected-head HEAD_CID`
+检查树头；
+CAS 冲突退出 `3`。内核不会生成、展开或遍历
+[Version Bundle](../wiki/version-bundle.md) 链。
+
+## 历史档案（非 0.3 契约）
+
+<details>
+<summary>早期实现记录与原始设计讨论（包括已退役的 Swarm、seed、命名及路由）</summary>
+
+下文保留记录当时的实现、命令、路径、配置和授权模型，不可作为 0.3 操作指引。
+旧 Hub 的退役与迁移边界见 [迁移说明](self-hosted-hub.md)。
+
+早期 `apps/cli` 实现曾包含 CLI：exec/open、pin、register、config、
 history、通用 Template init／上层 App build，以及 Node 子进程运行时。Content
 Bundle 校验已由公开包 `@ipab/bundle`（离线、零 `@ipab/ipfs-store` 依赖）承载；
 旧 TypeScript `@ipab/ipfs-store`（连同 `@ipab/hub`、`@ipab/hub-protocol`）已
@@ -17,7 +66,7 @@ Node／Store 决定取代下文历史草案的单 CID 输入、apps 命令及临
 Swarm 内 `node`／`web-app`
 等普通模板及显式本地模板只负责 Init 脚手架，不改变 App 协议。
 
-### App SDK 分层
+### 历史 App SDK 分层
 
 IPAB App SDK 按清晰职责分为三层与一个独立本地 Web App SDK：
 
@@ -46,7 +95,7 @@ IPAB App SDK 按清晰职责分为三层与一个独立本地 Web App SDK：
 
 上述 SDK 均由 `silvermoon-work/ipab-sdk` 维护。L0 Kernel ↔ App 子进程
 stdin/stdout 线型、常量、`AppProtocolError`、NDJSON 帧编解码与运行环境校验由
-[`@ipab/app-protocol`](../packages/app-protocol/README.md)（零运行期依赖，0.3.0
+`@ipab/app-protocol`（零运行期依赖，按当时的规划
 暂留本仓，后续计划迁入 `ipab-kernel`）提供；App 侧薄 runtime 与上层业务协议
 （MCP / Open Target / UI 桥）归属对应上层 SDK，协议包不反向依赖 CLI 或 SDK。
 
@@ -56,7 +105,8 @@ Content Bundle 校验存储完整性、路径、`.bundle.yaml`
 完整类型定义和实际入口内容。
 其他资源及子 Bundle 的业务语义、
 引用格式与依赖校验完全交给 App，不通过 `x-content-ref` 递归验证。当前协议详见
-[Bundle runtime](../packages/bundle/README.md)。旧 Schema Bundle 目录及 builtin
+[Bundle runtime](https://github.com/silvermoon-work/ipab-kernel/blob/main/packages/bundle/README.md)。旧 Schema
+Bundle 目录及 builtin
 注册键已移除，无兼容或注册表自动迁移；当前 `builtin://schema/node-app.v1`
 只是本地完整类型定义的快捷解析；`binding set/rm` 可接受它，
 但注册状态永远保存准确 CID，builtin 字符串不成为协议身份。
@@ -156,9 +206,7 @@ add/delete/rename 均拒绝修改。普通用户 pin 的 retain／恢复规则�
 Meta、模板与单一 Names 注册表契约见
 [Swarm Meta（已归档）](archive/swarm-meta.md)。
 
-<a id="node-app-profile"></a>
-
-## Node App profile v1
+## 历史 Node App profile v1
 
 App 是一个 **可执行 Content Bundle profile**。入口为 JSON 的结构化描述，
 不是直接把任意 `.bundle.yaml` 文件的存在当作有效 App：
@@ -539,7 +587,7 @@ Markdown 的 Schema 只约束 frontmatter 对象，正文保留原始字节并�
 解释。无 frontmatter 或空块对应 `{}`；未闭合块及非对象元数据明确失败。
 实际 frontmatter 与正文由作者或通用 Template
 Bundle 提供，不从 Schema 生成；完整约定见
-[Bundle runtime](../packages/bundle/README.md)。
+[Bundle runtime](https://github.com/silvermoon-work/ipab-kernel/blob/main/packages/bundle/README.md)。
 
 JSONL 保留记录顺序和重复值，不添加 `{records: [...]}` 包装。
 其 Schema 必须显式声明根 `type: array`，校验完整数组而非只校验单条记录。
@@ -922,11 +970,4 @@ HTTP listening、App 启动、实际展示或任务完成是不同状态。
 这些设计应复用现有协议并保持最小边界，
 不因为追求统一入口而制造新的执行引擎、通用管理平台或多余配置层。
 
-## CLI 路径绑定与版本发布
-
-当前内核采用统一直接路径绑定：`fs set PATH CID` 绑定已有 CID，互斥的
-`fs set PATH --source SOURCE` 准备有效内容并直接绑定目标 CID，覆盖已有路径使用
-`--expect OLD_CID` 或 `--replace`（二者互斥，CAS 冲突退出 3）。一次 Daemon
-Ownership/session 保护来源与新路径块（含 App `source.cid`
-依赖），持久归属确认后才释放；历史阶段曾存在的 `fs publish` 与内核级 Artifact
-自动包装／`previous` 版本链保留已从 0.2.0 内核移除。
+</details>

@@ -1,6 +1,6 @@
 title: IPAB Skill
 description:
   InterPlanetary Artifact Bench (IPAB) — content-addressed workbench for
-  human-agent co-creation within Swarms.
+  human-agent co-creation on a single content tree with a local Host.
 entry: SKILL.md
 type: .bundle-type.yaml

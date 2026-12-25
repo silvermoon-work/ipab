@@ -12,18 +12,21 @@ Security updates are provided for the current release line:
 
 **IPAB is not a sandbox.**
 
-- IPAB applications run as local subprocesses with the permissions of the
+- In 0.3 the L1 Host checks the L0 Trust decision for the exact App CID before
+  launch. Registering an App or binding a type to it is not approval.
+  Long-running services also require explicit service authorization tied to the
+  current Trust state.
+- IPAB applications run as subprocesses on the Host with the permissions of the
   current operating system user (filesystem, network, and environment access).
   Only execute or open trusted application bundles.
-- Ordinary Apps have scoped child-session embedding (`scoped-app` via
-  `ipab.embed/v1`) enabled by default during an active run, constrained to
-  `kind: "target"` (readable CID or authorized Swarm `ipab://` URI), sandboxed
-  iframes, anti-cycle/self-embed checks, quotas, and parent-run teardown.
-  Privileged session attachment (`kind: "session"`) and `console.*` operations
-  remain strictly isolated to `builtin://console` via `ConsoleGrant`.
-- When operating a self-hosted `@ipab/hub`, protect the Owner private key
-  (prefer cold storage / separate personal device) and terminate TLS at a
-  trusted reverse proxy or tunnel.
+- The loopback Web Host uses activity-scoped access and a sandboxed iframe for
+  MCP Apps UI. Keep browser capability URLs private. Browser isolation does not
+  restrict the Node App process or grant child-session or Console privileges.
+- Local control uses a Unix domain socket or Windows named pipe. The optional
+  mTLS Gateway is off by default and authenticates remote clients separately
+  from App execution Trust. Remote access does not bypass Host authorization or
+  inherit former Hub membership. For existing Hub deployments see the
+  [retirement and migration notes](docs/self-hosted-hub.md).
 
 ## Reporting a Vulnerability
 

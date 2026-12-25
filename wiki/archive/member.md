@@ -1,5 +1,9 @@
 # Member
 
+> **历史档案：0.3 已退役。** 下文的 Hub 成员、审批和权限不适用于现行 Host 或
+> Gateway，也不会自动继承。见 [Hub 迁移说明](../../docs/self-hosted-hub.md)；
+> 返回 [Wiki 索引](../README.md)。
+
 ## 定位与定义
 
 **Member** 是自托管 Hub [Swarm](./swarm.md) 中经过显式批准、拥有独立 Ed25519
@@ -60,4 +64,4 @@ Agent）。
 - `0.1.0` 之前曾按组网角色将 Member 划分为 **Ordinary Member（普通成员）** 与
   **Pivot Member（支点成员）**，并依赖 Profile Variable 与托管 Kubo P2P 路由；
   该模型随自托管 Hub 架构上线已正式退役，历史设计归档于
-  [`docs/archive/`](../docs/archive/README.md)。
+  [`docs/archive/`](../../docs/archive/README.md)。

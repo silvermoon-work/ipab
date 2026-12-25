@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   lstat,
   link,
@@ -8,10 +10,11 @@ import {
   realpath,
   rename,
   rm,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   diagnosticLimit,
@@ -76,6 +79,12 @@ describe("private tray logs", { tags: ["unit"] }, () => {
     await withDiagnostics(async (root, logs) => {
       const other = join(root, "outside");
       await writeFile(other, "untouched", { mode: 0o600 });
+      const lock = join(dirname(logs.directory), "write.lock");
+      await link(other, lock);
+      await expect(logs.write({ event: "startup" })).rejects.toThrow(
+        "UNSAFE_TRAY_LOG_LOCK",
+      );
+      await unlink(lock);
       const current = join(logs.directory, "tray.log");
       await link(other, current);
       await expect(logs.write({ event: "startup" })).rejects.toThrow(
@@ -97,6 +106,9 @@ describe("private tray logs", { tags: ["unit"] }, () => {
   it("serializes concurrent tray sessions across a rotation boundary", async () => {
     await withDiagnostics(async (root, logs) => {
       const other = await openDiagnostics(key, environment(root));
+      await writeFile(join(dirname(logs.directory), "write.lock"), "", {
+        mode: 0o600,
+      });
       await logs.write({ event: "startup" });
       const current = join(logs.directory, "tray.log");
       await writeFile(current, "X".repeat(diagnosticLimit - 1));
@@ -113,6 +125,53 @@ describe("private tray logs", { tags: ["unit"] }, () => {
       expect(text.trim().split("\n")).toHaveLength(2);
     });
   });
+
+  it(
+    "does not take a live writer's lock and writes again after its process dies",
+    {
+      tags: ["release-e2e"],
+    },
+    async () => {
+      await withDiagnostics(async (_root, logs) => {
+        const lock = join(dirname(logs.directory), "write.lock");
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { DatabaseSync } from "node:sqlite";
+           const db = new DatabaseSync(process.argv[1]);
+           db.exec("BEGIN IMMEDIATE");
+           process.send("locked");
+           setInterval(() => {}, 60_000);`,
+            lock,
+          ],
+          { stdio: ["ignore", "ignore", "inherit", "ipc"], windowsHide: true },
+        );
+        const exited = once(child, "exit");
+        try {
+          const [ready] = await Promise.race([once(child, "message"), exited]);
+          expect(ready).toBe("locked");
+          await expect(logs.write({ event: "startup" })).rejects.toMatchObject({
+            errcode: 5,
+          });
+          await expect(
+            lstat(join(logs.directory, "tray.log")),
+          ).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+        } finally {
+          child.kill("SIGKILL");
+          await exited;
+        }
+        expect((await lstat(lock)).isFile()).toBe(true);
+        await logs.write({ event: "startup" });
+        expect(
+          await readFile(join(logs.directory, "tray.log"), "utf8"),
+        ).toContain('"event":"startup"');
+      });
+    },
+  );
 
   it("rejects arbitrary directory keys and only accepts fixed degradation codes", async () => {
     await expect(openDiagnostics("../outside")).rejects.toThrow(

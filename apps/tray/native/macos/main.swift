@@ -215,9 +215,9 @@ struct TrayRuntime {
         var index = ACL_FIRST_ENTRY
         let writes = [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD,
                       ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER]
-        while acl_get_entry(acl, index, &entry) == 0 {
+        while acl_get_entry(acl, Int32(index.rawValue), &entry) == 0 {
             index = ACL_NEXT_ENTRY
-            var tag: acl_tag_t = 0
+            var tag = ACL_UNDEFINED_TAG
             guard let entry, acl_get_tag_type(entry, &tag) == 0 else { return false }
             if tag == ACL_EXTENDED_DENY { continue }
             var permissions: acl_permset_t?

@@ -3,16 +3,10 @@ import {
   ensureSecureDirectory,
 } from "@ipab/host-client";
 import { constants } from "node:fs";
-import {
-  access,
-  lstat,
-  open,
-  realpath,
-  rename,
-  unlink,
-} from "node:fs/promises";
+import { access, lstat, open, realpath, rename } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const diagnosticLimit = 1024 * 1024;
@@ -89,14 +83,15 @@ export async function openDiagnostics(key: string, env = process.env) {
   const previous = join(directory, "tray.log.1");
   const lock = join(root, "write.lock");
   let queue: Promise<void> | undefined;
-  async function lockWriter() {
+  async function lockWriter(writer: DatabaseSync) {
     const deadline = performance.now() + 250;
     for (;;) {
       try {
-        return await open(lock, "wx", 0o600);
+        writer.exec("BEGIN IMMEDIATE");
+        return;
       } catch (error) {
         if (
-          (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+          (error as { errcode?: number }).errcode !== 5 || // SQLITE_BUSY
           performance.now() >= deadline
         )
           throw error;
@@ -107,8 +102,18 @@ export async function openDiagnostics(key: string, env = process.env) {
   async function append(event: DiagnosticEvent) {
     const line =
       JSON.stringify({ time: new Date().toISOString(), ...event }) + "\n";
-    const writer = await lockWriter();
+    await verifyDirectory();
+    const lockInfo = await lstat(lock).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (lockInfo && (!lockInfo.isFile() || lockInfo.nlink !== 1))
+      throw new Error("UNSAFE_TRAY_LOG_LOCK");
+    // An empty legacy lock file is a valid SQLite database. With no SQL writes,
+    // only the OS-backed transaction lock matters; process exit releases it.
+    const writer = new DatabaseSync(lock);
     try {
+      await lockWriter(writer);
       await verifyDirectory();
       if (
         (await logFile(current)) + Buffer.byteLength(line) >
@@ -131,8 +136,7 @@ export async function openDiagnostics(key: string, env = process.env) {
         await handle.close();
       }
     } finally {
-      await writer.close();
-      await unlink(lock);
+      writer.close();
     }
   }
   return {

@@ -209,7 +209,7 @@ struct TrayRuntime {
 
     private static func noWriteGrant(_ path: String) -> Bool {
         guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
-        defer { acl_free(acl) }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
         guard acl_valid(acl) == 0 else { return false }
         var entry: acl_entry_t?
         var index = ACL_FIRST_ENTRY

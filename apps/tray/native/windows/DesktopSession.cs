@@ -71,6 +71,10 @@ internal sealed class DesktopSession : IDisposable
                 link.Save();
                 return true;
             });
+            // An elevated token can default to Administrators rather than the current user's SID.
+            var owner = File.GetAccessControl(temporary, AccessControlSections.Owner);
+            owner.SetOwner(user);
+            File.SetAccessControl(temporary, owner);
             File.Move(temporary, entry);
             return Enabled();
         }

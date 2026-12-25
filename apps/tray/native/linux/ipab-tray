@@ -73,6 +73,14 @@ def fail(message):
           file=sys.stderr)
 
 
+def register_bus_object(bus, path, interface, method, prop):
+    # Older GLib versions only expose the now-deprecated closure API.
+    register = getattr(bus, "register_object_with_closures2", None)
+    if register is None:
+        register = bus.register_object
+    return register(path, interface, method, prop, None)
+
+
 def absolute_path(value):
     return (isinstance(value, str) and not any(ord(c) < 32 or ord(c) == 127 for c in value)
             and Path(value).is_absolute() and not value.startswith("//")
@@ -402,7 +410,7 @@ class Tray:
                 (MENU_PATH, MENU_XML, self.menu_call, self.menu_property),
             ]:
                 interface = self.gio.DBusNodeInfo.new_for_xml(xml).interfaces[0]
-                bus.register_object(path, interface, method, prop, None)
+                register_bus_object(bus, path, interface, method, prop)
             bus.call(
                 WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem",
                 self.glib.Variant("(s)", (ITEM_PATH,)), None,

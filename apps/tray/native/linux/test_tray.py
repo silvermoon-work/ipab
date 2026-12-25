@@ -84,6 +84,16 @@ class TrayTest(unittest.TestCase):
         self.tray.menu_call(None, None, None, None, "Event", parameters, call)
         self.assertEqual(call.result[0], "org.freedesktop.DBus.Error.InvalidArgs")
 
+    def test_uses_new_bus_registration_without_invoking_the_deprecated_binding(self):
+        legacy = Mock(side_effect=DeprecationWarning("Gio.DBusConnection.register_object is deprecated"))
+        current = Mock(return_value=1)
+        bus = SimpleNamespace(register_object=legacy, register_object_with_closures2=current)
+        interface = Gio.DBusNodeInfo.new_for_xml(tray_module.ITEM_XML).interfaces[0]
+        prop = self.tray.item_property
+        self.assertEqual(tray_module.register_bus_object(bus, tray_module.ITEM_PATH, interface, None, prop), 1)
+        current.assert_called_once_with(tray_module.ITEM_PATH, interface, None, prop, None)
+        legacy.assert_not_called()
+
     def test_managed_confirmation_does_not_rebind_after_the_selection_changes(self):
         frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
                      host="online", kernel="healthy", running=0, scopeLabel="/state",

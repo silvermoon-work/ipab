@@ -100,8 +100,8 @@ class DesktopBusTest(unittest.TestCase):
 
     def register_watcher(self):
         self.node = Gio.DBusNodeInfo.new_for_xml(WATCHER_XML)
-        self.bus.register_object(tray.WATCHER_PATH, self.node.interfaces[0],
-                                 self.register_item, self.get_property, None)
+        tray.register_bus_object(self.bus, tray.WATCHER_PATH, self.node.interfaces[0],
+                                 self.register_item, self.get_property)
         self.assertEqual(self.call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName",
                                    VARIANT("(su)", (tray.WATCHER, 4))), (1,))
 
@@ -119,7 +119,7 @@ class DesktopBusTest(unittest.TestCase):
         _, error = self.child.communicate(timeout=max(0.1, 5 - (time.monotonic() - start)))
         self.assertLessEqual(time.monotonic() - start, 5)
         self.assertEqual(self.child.returncode, 0)
-        self.assertEqual(len(error.splitlines()), 1)
+        self.assertEqual(len(error.splitlines()), 1, error)
         self.assertIn(message, error)
         self.assertIn("ipab host status --json", error)
 
@@ -162,6 +162,7 @@ class DesktopBusTest(unittest.TestCase):
         self.stall = True
         self.register_watcher()
         self.assert_degraded(self.run_tray(), "register")
+        self.assert_recorded("LINUX_NO_TRAY", "--state-dir", str(self.root))
 
     def wait_for(self, check):
         deadline = time.monotonic() + 3

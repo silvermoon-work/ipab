@@ -69,6 +69,28 @@ internal static class DesktopSessionTest
             Assert(!desktop.Toggle() && !desktop.Enabled(), "Shortcut removal");
             Assert(desktop.Toggle(), "Restore shortcut for conflict case");
             var entry = Directory.GetFiles(root, "*.lnk")[0];
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                var owner = File.GetAccessControl(entry, AccessControlSections.Owner);
+                Assert(identity.User.Equals(owner.GetOwner(typeof(SecurityIdentifier))),
+                    "A shortcut created by the tray belongs to the user's SID, not the token's default owner");
+                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                {
+                    var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                    owner.SetOwner(administrators);
+                    File.SetAccessControl(entry, owner);
+                    try
+                    {
+                        Rejected(delegate { desktop.Toggle(); }, "Unexpected tray startup entry");
+                        Assert(File.Exists(entry), "A shortcut belonging to another owner must not be removed");
+                    }
+                    finally
+                    {
+                        owner.SetOwner(identity.User);
+                        File.SetAccessControl(entry, owner);
+                    }
+                }
+            }
             var conflict = new byte[] { 1, 2, 3 };
             File.WriteAllBytes(entry, conflict);
             var rejected = false;

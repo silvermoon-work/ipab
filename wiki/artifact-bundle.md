@@ -9,8 +9,8 @@
 **Artifact Bundle** 是 IPAB 中共享、传递、校验与操作的基本内容单元。
 
 在底层，它是一个**通过 IPAB 协议校验的 UnixFS 目录文件树**。任何符合协议的文档、
-结构化数据、可执行应用（Node App）、模板（Template）、技能（Skill）以及 Swarm
-State，本质上都是不同精确类型的 Artifact Bundle。
+结构化数据、可执行应用（Node App）、模板（Template）与技能（Skill），本质上
+都是不同精确类型的 Artifact Bundle。
 
 每个 Artifact Bundle 由其根 **CID（Content Identifier，CIDv1 / SHA-256）** 唯
 一且不可变地标识：内容的任何字节变化都会产生新的 CID，不会就地改写旧版本。

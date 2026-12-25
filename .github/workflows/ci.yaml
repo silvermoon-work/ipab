@@ -104,11 +104,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec turbo run build --filter=@ipab/tray
       - run: pnpm --filter @ipab/tray run build-native
-      - run:
+      - run: >-
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
           dbus-x11 gir1.2-gtk-3.0 python3-gi xauth xvfb
       - run: /usr/bin/python3 -B apps/tray/native/linux/test_tray.py -v
-      - run:
+      - run: >-
           xvfb-run -a dbus-run-session -- /usr/bin/python3 -B
           apps/tray/native/linux/test_desktop_bus.py -v
   tray-macos:

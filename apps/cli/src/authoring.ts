@@ -609,9 +609,12 @@ export async function buildBundle(
 export async function scaffoldFiles(
   directory: string,
   files: ReadonlyMap<string, string | Uint8Array | AsyncIterable<Uint8Array>>,
-  options: AuthoringOptions = {},
+  options: AuthoringOptions & { readonly directories?: readonly string[] } = {},
 ): Promise<string> {
   const seenPaths = new CaseCollisionTracker("scaffold path");
+  for (const path of options.directories ?? []) {
+    seenPaths.add(relativePath(path), "directory");
+  }
   for (const path of files.keys()) {
     const validated = relativePath(path);
     seenPaths.add(validated, "file");
@@ -646,6 +649,10 @@ export async function scaffoldFiles(
   };
   try {
     await ensure(root);
+    for (const path of options.directories ?? []) {
+      options.signal?.throwIfAborted();
+      await ensure(resolve(root, ...path.split("/")));
+    }
     for (const [path, contents] of files) {
       options.signal?.throwIfAborted();
       const target = resolve(root, ...path.split("/"));

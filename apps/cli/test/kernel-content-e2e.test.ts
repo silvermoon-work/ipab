@@ -1,13 +1,19 @@
+import { execFile } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { describe, expect, it } from "vitest";
 import {
   appInspect,
@@ -28,12 +34,179 @@ import {
   fsSet,
   fsStat,
 } from "../src/kernel-content.js";
-import { ensureKernel, type KernelHandle } from "@ipab/host";
+import { ensureKernel, L1Host, type KernelHandle } from "@ipab/host";
+
+const execFileAsync = promisify(execFile);
+const cliMain = fileURLToPath(new URL("../dist/main.js", import.meta.url));
+
+async function readTree(root: string) {
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  return Object.fromEntries<"directory" | Buffer>(
+    await Promise.all(
+      entries.map(async (entry) => {
+        const fullPath = path.join(entry.parentPath, entry.name);
+        const relativePath = path
+          .relative(root, fullPath)
+          .split(path.sep)
+          .join("/");
+        if (entry.isDirectory()) return [relativePath, "directory"] as const;
+        if (entry.isFile())
+          return [relativePath, await readFile(fullPath)] as const;
+        throw new Error(`Unexpected entry type: ${relativePath}`);
+      }),
+    ),
+  );
+}
 
 describe(
   "kernel-content real ipab-kernel e2e",
   { tags: ["release-e2e"] },
   () => {
+    it(
+      "round-trips empty directories through CLI fs get and MCP fs_get after a Host restart",
+      { timeout: 60_000 },
+      async () => {
+        const root = await mkdtemp(
+          path.join(await realpath(tmpdir()), "ipab-fs-get-e2e-"),
+        );
+        const stateDir = path.join(root, "state");
+        const cliArgs = [cliMain, "--state-dir", stateDir];
+        const cli = async (...args: string[]): Promise<unknown> => {
+          const { stdout } = await execFileAsync(
+            process.execPath,
+            [...cliArgs, "--json", ...args],
+            { timeout: 10_000 },
+          );
+          return JSON.parse(stdout) as unknown;
+        };
+        const importCid = async (target: string, source: string) => {
+          const result = await cli("fs", "set", target, source);
+          if (
+            !result ||
+            typeof result !== "object" ||
+            !("cid" in result) ||
+            typeof result.cid !== "string"
+          ) {
+            throw new Error(`No CID returned for ${target}`);
+          }
+          return result.cid;
+        };
+        const newHost = () =>
+          new L1Host({
+            stateDir,
+            verifyDirectory: false,
+            maintenanceIntervalMs: 0,
+          });
+        const mcp = new Client({ name: "fs-get-e2e", version: "1.0.0" });
+        const transport = new StdioClientTransport({
+          command: process.execPath,
+          args: [...cliArgs, "mcp"],
+        });
+        let host = newHost();
+        try {
+          await host.start();
+          const fixtures = [];
+          for (const kind of ["directory", "bundle"] as const) {
+            for (const hasEmptyDirs of [true, false]) {
+              const id = `${kind}-${hasEmptyDirs ? "empty-dirs" : "control"}`;
+              const source = path.join(root, id);
+              const target = `/${id}`;
+              await mkdir(path.join(source, "assets"), { recursive: true });
+              await writeFile(path.join(source, "README.md"), "# Round trip\n");
+              await writeFile(
+                path.join(source, "assets", "payload.bin"),
+                Buffer.from([0, 1, 255]),
+              );
+              if (kind === "bundle") {
+                await writeFile(
+                  path.join(source, ".bundle.yaml"),
+                  'title: "Round trip"\ndescription: "Export fixture"\nentry: "README.md"\ntype: ".bundle-type.yaml"\n',
+                );
+                await writeFile(
+                  path.join(source, ".bundle-type.yaml"),
+                  'contentType: "text/markdown"\n',
+                );
+              }
+              if (hasEmptyDirs) {
+                await mkdir(path.join(source, "empty"));
+                await mkdir(path.join(source, "only", "nested", "empty"), {
+                  recursive: true,
+                });
+              }
+              fixtures.push({
+                id,
+                kind,
+                target,
+                cid: await importCid(target, source),
+                tree: await readTree(source),
+              });
+            }
+          }
+
+          await host.stop();
+          host = newHost();
+          const started = await host.start();
+          console.log("Restarted kernel:", started.kernel?.implementation);
+          await mcp.connect(transport);
+
+          for (const { id, kind, target, cid, tree } of fixtures) {
+            const files = Object.values(tree).filter((entry) =>
+              Buffer.isBuffer(entry),
+            );
+            for (const via of ["cli", "mcp"] as const) {
+              const output = path.join(root, `${id}-${via}`);
+              const result =
+                via === "cli"
+                  ? await cli("fs", "get", target, "--output", output)
+                  : await mcp.callTool({
+                      name: "fs_get",
+                      arguments: { target, output },
+                    });
+              const expected = {
+                cid,
+                kind,
+                destination: output,
+                filesWritten: files.length,
+                bytesWritten: files.reduce(
+                  (total, file) => total + file.length,
+                  0,
+                ),
+              };
+              if (via === "mcp") {
+                expect(result).toMatchObject({ structuredContent: expected });
+                expect(result).not.toMatchObject({ isError: true });
+              } else {
+                expect(result).toMatchObject(expected);
+              }
+              const actualTree = await readTree(output);
+              const reimportedCid = await importCid(`/${id}-${via}`, output);
+              console.log(`${id} via ${via}:`, {
+                original: cid,
+                reimported: reimportedCid,
+                directories: Object.keys(actualTree)
+                  .filter((entry) => actualTree[entry] === "directory")
+                  .sort(),
+              });
+              expect.soft(actualTree, `${id} via ${via}`).toEqual(tree);
+              expect.soft(reimportedCid, `${id} via ${via}`).toBe(cid);
+            }
+          }
+        } finally {
+          try {
+            await transport.close();
+          } finally {
+            await host.stop();
+            await rm(root, {
+              recursive: true,
+              force: true,
+              maxRetries: 10,
+              retryDelay: 100,
+            });
+          }
+        }
+      },
+    );
+
     it(
       "verifies fs set/ls/stat/cat/get, probe deduplication, CAS conflicts, fs rm, and /ipab/{apps,bindings}",
       { timeout: 60_000 },

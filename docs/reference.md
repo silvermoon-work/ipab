@@ -177,20 +177,20 @@ ipab host stop
 `service authorize` 签发绑定当前 L0 信任纪元的授权后方可 `enable` 自动启动或
 `start` 运行。
 
-| 命令                                                                                    | JSON | 说明                                                  |
-| --------------------------------------------------------------------------------------- | ---- | ----------------------------------------------------- |
-| `ipab service register SERVICE_ID APP_CID [--restart-policy POLICY] [-- ARGS...]`       | 是   | 注册常驻服务（默认 disabled / stopped）               |
-| `ipab service list`                                                                     | 是   | 列出所有已注册常驻服务及其运行状态                    |
-| `ipab service inspect SERVICE_ID`                                                       | 是   | 查看单个服务定义、运行状态与当前生效授权              |
-| `ipab service authorize SERVICE_ID`                                                     | 是   | 显式签发绑定当前 L0 信任纪元/屏障的启动授权           |
-| `ipab service enable SERVICE_ID`                                                        | 是   | 启用已授权服务，使其随完整工作台启动自动拉起          |
-| `ipab service disable SERVICE_ID`                                                       | 是   | 停用服务并停止运行中的实例                            |
-| `ipab service start SERVICE_ID`                                                         | 是   | 启动已注册常驻服务                                    |
-| `ipab service stop SERVICE_ID`                                                          | 是   | 通过 L0 `session.stop` 停止运行中的常驻服务           |
-| `ipab service restart SERVICE_ID`                                                       | 是   | 干净重启常驻服务                                      |
-| `ipab service update SERVICE_ID [--app-cid CID] [--restart-policy POLICY] [-- ARGS...]` | 是   | 更新常驻服务定义（变更 App CID 后需重新 `authorize`） |
-| `ipab service remove SERVICE_ID`                                                        | 是   | 停止并移除常驻服务注册                                |
-| `ipab service reset-failed SERVICE_ID`                                                  | 是   | 清除服务的熔断失败状态                                |
+| 命令                                                                                                             | JSON | 说明                                                  |
+| ---------------------------------------------------------------------------------------------------------------- | ---- | ----------------------------------------------------- |
+| `ipab service register SERVICE_ID APP_CID [--restart-policy POLICY] [--contract-version VER] [-- ARGS...]`       | 是   | 注册常驻服务（默认 disabled / stopped）               |
+| `ipab service list`                                                                                              | 是   | 列出所有已注册常驻服务及其运行状态                    |
+| `ipab service inspect SERVICE_ID`                                                                                | 是   | 查看单个服务定义、运行状态与当前生效授权              |
+| `ipab service authorize SERVICE_ID`                                                                              | 是   | 显式签发绑定当前 L0 信任纪元/屏障的启动授权           |
+| `ipab service enable SERVICE_ID`                                                                                 | 是   | 启用已授权服务，使其随完整工作台启动自动拉起          |
+| `ipab service disable SERVICE_ID`                                                                                | 是   | 停用服务并停止运行中的实例                            |
+| `ipab service start SERVICE_ID`                                                                                  | 是   | 启动已注册常驻服务                                    |
+| `ipab service stop SERVICE_ID`                                                                                   | 是   | 通过 L0 `session.stop` 停止运行中的常驻服务           |
+| `ipab service restart SERVICE_ID`                                                                                | 是   | 干净重启常驻服务                                      |
+| `ipab service update SERVICE_ID [--app-cid CID] [--restart-policy POLICY] [--contract-version VER] [-- ARGS...]` | 是   | 更新常驻服务定义（变更 App CID 后需重新 `authorize`） |
+| `ipab service remove SERVICE_ID`                                                                                 | 是   | 停止并移除常驻服务注册                                |
+| `ipab service reset-failed SERVICE_ID`                                                                           | 是   | 清除服务的熔断失败状态                                |
 
 ### `open` 与 `exec` — 启动交互式活动
 

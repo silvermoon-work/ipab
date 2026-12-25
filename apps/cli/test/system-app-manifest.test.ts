@@ -373,11 +373,11 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
       noBindings: false,
       forceBindings: false,
       rollbackSourceReceipt: {
-        format: 2,
+        format: 3,
         receiptId: "rcpt-test-1",
         operation: "upgrade",
         status: "completed",
-        swarmScope: "test-host:127.0.0.1:43110",
+        workbenchScope: "workbench:test-device:test-state",
         name: "console",
         createdAt: "2026-04-20T00:00:00.000Z",
         updatedAt: "2026-04-20T00:00:01.000Z",

@@ -135,7 +135,6 @@ describe(
         const builtCarBytes = await readFile(builtDefault.output);
 
         // authoring.ts: resolveLocalBundleInput branches
-        expect(await resolveLocalBundleInput("ipab://s/a")).toBeUndefined();
         expect(
           await resolveLocalBundleInput(BUILTIN_NODE_APP_SCHEMA_URI),
         ).toBeUndefined();

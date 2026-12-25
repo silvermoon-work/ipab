@@ -522,7 +522,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: ["NAME  System App short name"],
     options: [
-      "--receipt ID              Required receipt ID scoped to this (stateDir, swarm, app)",
+      "--receipt ID              Required receipt ID scoped to this device, workbench state, and App",
       "--apply-bindings          Restore route bindings without prompting",
       "--no-bindings             Skip route binding updates",
       "--cleanup-added-bindings  Delete routes proven by the receipt to have been created (null -> B)",

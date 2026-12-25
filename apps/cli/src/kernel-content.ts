@@ -2100,8 +2100,8 @@ export async function resolveOpenApp(
     };
   }
 
-  // Pin a single Swarm HEAD for both exact schema binding and fallback lookup.
-  const swarmHeadCid =
+  // Pin a single tree HEAD for both exact schema binding and fallback lookup.
+  const treeHeadCid =
     parsedTarget.root === null
       ? targetStat.rootCid
       : (await fsStat(client, { root: null, path: "/" }, options)).rootCid;
@@ -2109,7 +2109,7 @@ export async function resolveOpenApp(
   if (targetStat.isBundle && targetStat.tid) {
     const exact = await lookupCatalogLinkAtHead(
       client,
-      swarmHeadCid,
+      treeHeadCid,
       ["ipab", "bindings"],
       targetStat.tid,
       options,
@@ -2127,7 +2127,7 @@ export async function resolveOpenApp(
 
   const fallback = await lookupCatalogLinkAtHead(
     client,
-    swarmHeadCid,
+    treeHeadCid,
     ["ipab", "open"],
     "fallback",
     options,

@@ -144,7 +144,7 @@ describe("ipab open launch argv", { tags: ["unit"] }, () => {
     ]);
   });
 
-  it("resolves Swarm path target CID and forwards --app-cid + targetCid for explicit --app", async () => {
+  it("resolves the tree path target CID and forwards --app-cid + targetCid for explicit --app", async () => {
     const { client, activityOpen } = createMockClient(({ target }) => {
       if (target.root === null && target.path === "/ipab/apps/bug-viewer") {
         return {

@@ -58,7 +58,8 @@ interface CatalogHarnessOptions {
     }
   >;
   unreadableCids?: Set<string>;
-  swarmTargets?: Record<
+  advanceHeadOnExactLookup?: boolean;
+  treeTargets?: Record<
     string,
     {
       cid: string;
@@ -75,7 +76,8 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
   const nonDirPaths = opts.nonDirPaths ?? new Set<string>();
   const nodes = opts.nodes ?? {};
   const unreadableCids = opts.unreadableCids ?? new Set<string>();
-  const swarmTargets = opts.swarmTargets ?? {};
+  const treeTargets = opts.treeTargets ?? {};
+  let head = HEAD_CID;
 
   const inspect = vi
     .fn()
@@ -84,15 +86,15 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
         const { root, path } = req.target;
         if (root === null && path === "/") {
           return Promise.resolve({
-            rootCid: HEAD_CID,
-            cid: HEAD_CID,
+            rootCid: head,
+            cid: head,
             node: { kind: "directory", entries: "1", invalidManifest: false },
           });
         }
-        if (root === null && path in swarmTargets) {
-          const t = swarmTargets[path]!;
+        if (root === null && path in treeTargets) {
+          const t = treeTargets[path]!;
           return Promise.resolve({
-            rootCid: HEAD_CID,
+            rootCid: head,
             cid: t.cid,
             node: {
               kind: t.kind,
@@ -173,6 +175,10 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
     .mockImplementation(
       (req: { target: { root: string | null; path: string } }) => {
         const { root, path } = req.target;
+        const snapshot = root ?? head;
+        if (opts.advanceHeadOnExactLookup && path === "/ipab/bindings") {
+          head = NEXT_HEAD_CID;
+        }
         if (nonDirPaths.has(path)) {
           return Promise.reject(
             new HostFailureError({
@@ -218,7 +224,12 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
           if (slashIdx === -1) {
             childMap.set(rest, {
               name: rest,
-              cid: linkCid,
+              cid:
+                opts.advanceHeadOnExactLookup &&
+                linkPath === KERNEL_OPEN_FALLBACK_PATH &&
+                snapshot === NEXT_HEAD_CID
+                  ? OVERRIDE_APP_CID
+                  : linkCid,
               kind: "directory",
               size: null,
             });
@@ -250,7 +261,7 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
           }
         }
         return Promise.resolve({
-          rootCid: root ?? HEAD_CID,
+          rootCid: snapshot,
           cid: DIR_CID,
           entries: [...childMap.values()],
           next: null,
@@ -450,6 +461,19 @@ describe(
       );
       expect(badCode).toBe(2);
       expect(errBad.join("\n")).toContain("unsupported");
+      expect(errBad.join("\n")).not.toContain("ipab://");
+
+      const { io: schemaIo, err: schemaErr } = createTestIO();
+      expect(
+        await runCli(
+          ["app", "set", "demo", "builtin://schema/node-app.v1"],
+          schemaIo,
+          {},
+          { workbenchClient: client },
+        ),
+      ).toBe(2);
+      expect(schemaErr.join("\n")).toContain("Schema URI, not an App");
+      expect(schemaErr.join("\n")).not.toContain("ipab://");
     });
 
     it("removes fallback via binding fallback rm", async () => {
@@ -528,7 +552,7 @@ describe(
           nodes: {
             [FALLBACK_APP_CID]: { kind: "bundle" },
           },
-          swarmTargets: {
+          treeTargets: {
             [t.path]: {
               cid: TARGET_CID,
               kind: t.kind,
@@ -566,7 +590,7 @@ describe(
           [FALLBACK_APP_CID]: { kind: "bundle" },
           [OVERRIDE_APP_CID]: { kind: "bundle" },
         },
-        swarmTargets: {
+        treeTargets: {
           "/typed-bundle": {
             cid: TARGET_CID,
             kind: "bundle",
@@ -612,32 +636,56 @@ describe(
       );
     });
 
-    it("routes bare CID and ipfs:// targets through fallback using pinned Swarm HEAD", async () => {
-      const { client, activityOpen } = createCatalogHarness({
-        links: {
-          [KERNEL_OPEN_FALLBACK_PATH]: FALLBACK_APP_CID,
-        },
-        nodes: {
-          [FALLBACK_APP_CID]: { kind: "bundle" },
-          [TARGET_CID]: { kind: "block", size: 16 },
-        },
-      });
+    it.each(["/typed-bundle", TARGET_CID, `ipfs://${TARGET_CID}`])(
+      "routes %s on one tree HEAD even if it advances after exact lookup",
+      async (target) => {
+        const { client, activityOpen, list, inspect } = createCatalogHarness({
+          advanceHeadOnExactLookup: true,
+          links: {
+            [`/ipab/bindings/${UNBOUND_SCHEMA_CID}`]: EXACT_APP_CID,
+            [KERNEL_OPEN_FALLBACK_PATH]: FALLBACK_APP_CID,
+          },
+          treeTargets: {
+            "/typed-bundle": {
+              cid: TARGET_CID,
+              kind: "bundle",
+              tid: SCHEMA_CID,
+            },
+          },
+          nodes: {
+            [FALLBACK_APP_CID]: { kind: "bundle" },
+            [OVERRIDE_APP_CID]: { kind: "bundle" },
+            [TARGET_CID]: { kind: "bundle", tid: SCHEMA_CID },
+          },
+        });
 
-      const { io, err } = createTestIO();
-      const code = await runCli(
-        ["open", `ipfs://${TARGET_CID}`, "--no-browser"],
-        io,
-        {},
-        { workbenchClient: client },
-      );
-      expect(code, err.join("\n")).toBe(0);
-      expect(activityOpen).toHaveBeenCalledWith(
-        expect.objectContaining({
-          appCid: FALLBACK_APP_CID,
-          argv: ["--app-cid", FALLBACK_APP_CID, "--read-only", TARGET_CID],
-        }),
-      );
-    });
+        const { io, err } = createTestIO();
+        const code = await runCli(
+          ["open", target, "--no-browser"],
+          io,
+          {},
+          { workbenchClient: client },
+        );
+        expect(code, err.join("\n")).toBe(0);
+        for (const path of ["/ipab/bindings", "/ipab/open"]) {
+          expect(list).toHaveBeenCalledWith(
+            expect.objectContaining({ target: { root: HEAD_CID, path } }),
+            undefined,
+          );
+        }
+        expect(
+          inspect.mock.calls.filter(
+            ([req]) => req.target.root === null && req.target.path === "/",
+          ),
+        ).toHaveLength(target.startsWith("/") ? 0 : 1);
+        expect(activityOpen).toHaveBeenCalledWith(
+          expect.objectContaining({
+            appCid: FALLBACK_APP_CID,
+            argv: ["--app-cid", FALLBACK_APP_CID, "--read-only", TARGET_CID],
+          }),
+        );
+      },
+    );
 
     it("fails closed on dangling exact schema binding instead of falling back", async () => {
       const { client, activityOpen } = createCatalogHarness({
@@ -649,7 +697,7 @@ describe(
           [FALLBACK_APP_CID]: { kind: "bundle" },
         },
         unreadableCids: new Set([EXACT_APP_CID]),
-        swarmTargets: {
+        treeTargets: {
           "/typed-bundle": {
             cid: TARGET_CID,
             kind: "bundle",
@@ -680,7 +728,7 @@ describe(
           [EXACT_APP_CID]: { kind: "file", size: 8 },
           [FALLBACK_APP_CID]: { kind: "bundle" },
         },
-        swarmTargets: {
+        treeTargets: {
           "/typed-bundle": {
             cid: TARGET_CID,
             kind: "bundle",
@@ -707,7 +755,7 @@ describe(
           [KERNEL_OPEN_FALLBACK_PATH]: FALLBACK_APP_CID,
         },
         unreadableCids: new Set([FALLBACK_APP_CID]),
-        swarmTargets: {
+        treeTargets: {
           "/plain.txt": { cid: TARGET_CID, kind: "file" },
         },
       });
@@ -724,7 +772,7 @@ describe(
 
       const wrongKind = createCatalogHarness({
         nonDirPaths: new Set(["/ipab/open"]),
-        swarmTargets: {
+        treeTargets: {
           "/plain.txt": { cid: TARGET_CID, kind: "file" },
         },
       });
@@ -749,7 +797,7 @@ describe(
         nodes: {
           [FALLBACK_APP_CID]: { kind: "bundle" },
         },
-        swarmTargets: {
+        treeTargets: {
           "/plain.txt": { cid: TARGET_CID, kind: "file" },
         },
       });

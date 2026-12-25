@@ -15,7 +15,7 @@ import {
   bindingList,
 } from "../kernel-content.js";
 import {
-  deriveSwarmScope,
+  deriveWorkbenchScope,
   listSystemAppReceipts,
   systemAppCarPath,
   type SystemAppReceipt,
@@ -447,9 +447,8 @@ export async function checkDoctorSystemApps(
       async (client) => {
         const probeSignal = AbortSignal.timeout(probeTimeoutMs);
         const hostStatus = await client.hostStatus({ signal: probeSignal });
-        const swarmScope = deriveSwarmScope(hostStatus);
         const receipts = await listSystemAppReceipts(options.stateDir, {
-          swarmScope,
+          workbenchScope: deriveWorkbenchScope(hostStatus),
         });
         const receiptByName = new Map<string, SystemAppReceipt>();
         for (const r of receipts) {

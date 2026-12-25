@@ -325,17 +325,12 @@ export interface LocalBundleInput {
 export async function resolveLocalBundleInput(
   source: string,
 ): Promise<LocalBundleInput | undefined> {
-  if (
-    /^(ipab|name):/i.test(source) ||
-    isBuiltinReference(source) ||
-    cidInput(source)
-  )
-    return undefined;
+  if (isBuiltinReference(source) || cidInput(source)) return undefined;
   const path = resolve(source);
   const stat = await existing(path);
   if (!stat)
     throw new HostError(
-      `Local bundle input does not exist: ${path}. Pass a Bundle directory containing .bundle.yaml, a .car file, a Bundle CID or an IPAB URI.`,
+      `Local bundle input does not exist: ${path}. Pass a Bundle directory containing .bundle.yaml, a .car file, or a Bundle CID.`,
     );
   if (stat.isSymbolicLink())
     throw new HostError(

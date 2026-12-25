@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { L1Host } from "@ipab/host";
@@ -22,6 +22,8 @@ import {
 } from "../src/system-app-manifest.js";
 import {
   listSystemAppReceipts,
+  readSystemAppReceiptById,
+  systemAppReceiptPath,
   type SystemAppReceipt,
 } from "../src/system-app-lifecycle.js";
 
@@ -192,6 +194,8 @@ describe(
             readonly l1ApiVersion?: string;
             readonly kernelAbiVersion?: string;
             readonly kernelVersion?: string;
+            readonly deviceId: string;
+            readonly stateHash: string;
           };
           expect(statusJson.l1ApiVersion).toBe("1.0.0");
           const compatKernelAbi = "^1.0.0";
@@ -592,7 +596,7 @@ describe(
           const receiptsAfterInstall = await listSystemAppReceipts(stateDir);
           expect(receiptsAfterInstall).toHaveLength(1);
           const firstReceipt: SystemAppReceipt = receiptsAfterInstall[0]!;
-          expect(firstReceipt.format).toBe(2);
+          expect(firstReceipt.format).toBe(3);
           expect(firstReceipt.status).toBe("completed");
           expect(firstReceipt.to.version).toBe("0.1.0");
           expect(firstReceipt.to.cid).toBe(carV1.cid);
@@ -796,6 +800,161 @@ describe(
           expect(upgradedItem.targetCid).toBe(carV2.cid);
           expect(upgradedItem.receiptId).toMatch(/^rcpt_/);
           const upgradeReceiptId = upgradedItem.receiptId!;
+          const scope = `workbench:${statusJson.deviceId}:${statusJson.stateHash}`;
+          expect(upgradedItem).toHaveProperty("workbenchScope", scope);
+          expect(upgradedItem).not.toHaveProperty("swarmScope");
+          const upgradeReceipt = JSON.parse(
+            await readFile(
+              systemAppReceiptPath(stateDir, upgradeReceiptId),
+              "utf8",
+            ),
+          ) as SystemAppReceipt;
+          expect(upgradeReceipt).toMatchObject({
+            format: 3,
+            workbenchScope: scope,
+          });
+          expect(upgradeReceipt).not.toHaveProperty("swarmScope");
+          expect(
+            await readSystemAppReceiptById(workDir, upgradeReceiptId),
+          ).toBeNull();
+
+          const readTreeHead = async () => {
+            const result = createMemoryIO();
+            expect(
+              await runCli(
+                ["--state-dir", stateDir, "--json", "fs", "stat", "/"],
+                result.io,
+                process.env,
+              ),
+            ).toBe(0);
+            return (JSON.parse(result.stdout.join("")) as { rootCid: string })
+              .rootCid;
+          };
+          const beforeRejectedRollbacks = await readTreeHead();
+          expect(beforeRejectedRollbacks).toBeTruthy();
+          const { workbenchScope, ...unscopedReceipt } = upgradeReceipt;
+          const legacyScope = `swarm:${statusJson.deviceId}:${statusJson.stateHash}`;
+          const corruptCar = path.join(workDir, "corrupt-retained.car");
+          await writeFile(corruptCar, carV2.bytes);
+          const rejectedReceipts = [
+            [
+              { ...unscopedReceipt, format: 2, swarmScope: legacyScope },
+              /unsupported legacy format/,
+            ],
+            [
+              { ...upgradeReceipt, swarmScope: legacyScope },
+              /unsupported legacy format/,
+            ],
+            [{ ...upgradeReceipt, workbenchScope: "" }, /malformed/],
+            [
+              {
+                ...upgradeReceipt,
+                workbenchScope: `workbench:another-device:${statusJson.stateHash}`,
+              },
+              /different device or workbench state/,
+            ],
+            [
+              {
+                ...upgradeReceipt,
+                workbenchScope: `workbench:${statusJson.deviceId}:another-state`,
+              },
+              /different device or workbench state/,
+            ],
+            [
+              { ...upgradeReceipt, name: "another-app", workbenchScope },
+              /belongs to app "another-app"/,
+            ],
+          ] as const;
+          const rejectedIds: string[] = [];
+          for (const [
+            index,
+            [receipt, diagnostic],
+          ] of rejectedReceipts.entries()) {
+            const receiptId = `rcpt_${index.toString(16).padStart(24, "0")}`;
+            rejectedIds.push(receiptId);
+            await writeFile(
+              systemAppReceiptPath(stateDir, receiptId),
+              JSON.stringify({
+                ...receipt,
+                to: { ...receipt.to, cid: carV1.cid },
+                receiptId,
+                createdAt: "2099-01-01T00:00:00.000Z",
+              }),
+            );
+            const attempt = createMemoryIO();
+            expect(
+              await runCli(
+                [
+                  "--state-dir",
+                  stateDir,
+                  "app",
+                  "rollback",
+                  "console",
+                  "--receipt",
+                  receiptId,
+                  "--apply-bindings",
+                  "--yes",
+                ],
+                attempt.io,
+                process.env,
+              ),
+            ).toBe(1);
+            expect(attempt.stderr.join("\n")).toMatch(diagnostic);
+          }
+          const localReceipts = await listSystemAppReceipts(stateDir, {
+            workbenchScope: scope,
+            name: "console",
+          });
+          for (const receiptId of rejectedIds) {
+            expect(
+              localReceipts.map((receipt) => receipt.receiptId),
+            ).not.toContain(receiptId);
+          }
+
+          const upgradeReceiptPath = systemAppReceiptPath(
+            stateDir,
+            upgradeReceiptId,
+          );
+          for (const [from, diagnostic] of [
+            [
+              { ...upgradeReceipt.from, carPath: corruptCar },
+              /CAR SHA-256 mismatch/,
+            ],
+            [
+              { ...upgradeReceipt.from, carPath: null, cid: SCHEMA_D },
+              /CID is not present in Host content store/,
+            ],
+            [{ ...upgradeReceipt.from, carPath: null }, null],
+          ] as const) {
+            await writeFile(
+              upgradeReceiptPath,
+              JSON.stringify({ ...upgradeReceipt, from }),
+            );
+            const attempt = createMemoryIO();
+            expect(
+              await runCli(
+                [
+                  "--state-dir",
+                  stateDir,
+                  "app",
+                  "rollback",
+                  "console",
+                  "--receipt",
+                  upgradeReceiptId,
+                  "--apply-bindings",
+                  "--yes",
+                  ...(diagnostic ? [] : ["--dry-run"]),
+                ],
+                attempt.io,
+                process.env,
+              ),
+              attempt.stderr.join("\n"),
+            ).toBe(diagnostic ? 1 : 0);
+            if (diagnostic)
+              expect(attempt.stderr.join("\n")).toMatch(diagnostic);
+          }
+          await writeFile(upgradeReceiptPath, JSON.stringify(upgradeReceipt));
+          expect(await readTreeHead()).toBe(beforeRejectedRollbacks);
           // WI #115: conflict on SCHEMA_B preserved; dropped fallback & non-recommended SCHEMA_C switched A -> B (never deleted)
           expect(
             upgradedItem.bindingsPlan.some(
@@ -905,6 +1064,7 @@ describe(
               readonly apps: ReadonlyArray<{
                 readonly name: string;
                 readonly status: string;
+                readonly receiptCid: string | null;
                 readonly bindings: ReadonlyArray<{
                   readonly route: string;
                   readonly state: string;
@@ -917,6 +1077,10 @@ describe(
             (a) => a.name === "console",
           );
           expect(consoleDrift?.status).toBe("warning");
+          expect(consoleDrift?.receiptCid).toBe(carV2.cid);
+          expect(
+            driftDoc.systemApps?.apps.find((app) => app.name === "another-app"),
+          ).toMatchObject({ status: "missing", receiptCid: carV1.cid });
           expect(
             consoleDrift?.bindings.some((b) => b.state === "other-app"),
           ).toBe(true);
@@ -967,6 +1131,7 @@ describe(
             ),
           ).toBe(0);
           const conflictRollbackIo = createMemoryIO();
+          const beforeCasConflict = await readTreeHead();
           expect(
             await runCli(
               [
@@ -985,6 +1150,7 @@ describe(
               process.env,
             ),
           ).toBe(3);
+          expect(await readTreeHead()).toBe(beforeCasConflict);
 
           // Restore /ipab/apps/console back to B (carV2.cid) so rollback can proceed
           const restoreBIo = createMemoryIO();
@@ -1043,6 +1209,8 @@ describe(
           expect(rollbackJson.operation).toBe("rollback");
           const rbItem = rollbackJson.items[0]!;
           expect(rbItem.status).toBe("applied");
+          expect(rbItem).toHaveProperty("workbenchScope", scope);
+          expect(rbItem).not.toHaveProperty("swarmScope");
           expect(rbItem.targetVersion).toBe("0.1.0");
           expect(rbItem.targetCid).toBe(carV1.cid);
           expect(
@@ -1629,6 +1797,14 @@ describe(
 );
 
 describe("doctor-system-apps unit formatting", { tags: ["unit"] }, () => {
+  it("explains receipt scope in rollback help without mentioning Swarm", async () => {
+    const help = createMemoryIO();
+    expect(await runCli(["app", "rollback", "--help"], help.io, {})).toBe(0);
+    const output = help.stdout.join("\n");
+    expect(output).toContain("this device, workbench state, and App");
+    expect(output).not.toMatch(/swarm/i);
+  });
+
   it("formats skipped, empty, and all per-app statuses clearly", () => {
     expect(
       formatDoctorSystemAppsText({

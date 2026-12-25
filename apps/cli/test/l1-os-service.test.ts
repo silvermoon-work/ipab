@@ -25,6 +25,44 @@ function createMemoryIo(): {
 }
 
 describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
+  it("does not create registration or state during preview, status or idempotent uninstall", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ipab-hosting-"));
+    const user = path.join(directory, "user");
+    const state = path.join(directory, "uninitialized");
+    await mkdir(user);
+    const env = {
+      ...process.env,
+      LOCALAPPDATA: user,
+      XDG_STATE_HOME: user,
+      HOME: user,
+    };
+    try {
+      for (const command of [
+        "service-spec",
+        "service-status",
+        "service-uninstall",
+      ]) {
+        const mem = createMemoryIo();
+        expect(
+          await runCli(
+            ["host", command, "--state-dir", state, "--json"],
+            mem.io,
+            env,
+          ),
+        ).toBe(0);
+        expect(JSON.parse(mem.stdout[0]!)).toMatchObject(
+          command === "service-spec"
+            ? { preview: true }
+            : { registration: "absent", phase: "not-installed", ready: false },
+        );
+      }
+      expect(await readdir(directory)).toEqual(["user"]);
+      expect(await readdir(user)).toEqual([]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("exposes read-only `ipab host service-spec` CLI command with JSON and human modes", async () => {
     const darwinMem = createMemoryIo();
     const darwinCode = await runCli(
@@ -41,7 +79,6 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
         "/Users/alice/root.jwk.json",
         "--node-bin",
         "/usr/local/bin/node",
-        "--init-trust",
         "--json",
       ],
       darwinMem.io,
@@ -51,18 +88,30 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
     const darwinJson = JSON.parse(darwinMem.stdout[0]!) as {
       platform: string;
       manager: string;
-      runAtLoad: boolean;
+      schemaVersion: number;
+      preview: boolean;
+      content: string;
       managesIndividualApps: boolean;
       programArguments: string[];
     };
     expect(darwinJson.platform).toBe("darwin");
     expect(darwinJson.manager).toBe("launchd");
-    expect(darwinJson.runAtLoad).toBe(true);
+    expect(darwinJson.schemaVersion).toBe(2);
+    expect(darwinJson.preview).toBe(true);
+    expect(darwinJson.content).toContain("<key>RunAtLoad</key><true/>");
     expect(darwinJson.managesIndividualApps).toBe(false);
     expect(darwinJson.programArguments).toContain("--trust-root");
-    expect(darwinJson.programArguments).toContain("/Users/alice/root.jwk.json");
+    expect(darwinJson.programArguments).toContain(
+      process.platform === "darwin"
+        ? "/Users/alice/root.jwk.json"
+        : "<TARGET_TRUST_ROOT>",
+    );
     expect(darwinJson.programArguments).toContain("--node-bin");
-    expect(darwinJson.programArguments).toContain("/usr/local/bin/node");
+    expect(darwinJson.programArguments).toContain(
+      process.platform === "darwin"
+        ? "/usr/local/bin/node"
+        : "<TARGET_NODE_BIN>",
+    );
 
     const linuxMem = createMemoryIo();
     const linuxCode = await runCli(
@@ -90,8 +139,6 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
         "win32",
         "--state-dir",
         "C:\\Users\\alice\\.ipab",
-        "--account",
-        ".\\alice",
         "--json",
       ],
       winMem.io,
@@ -100,8 +147,9 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
     expect(winCode).toBe(0);
     expect(JSON.parse(winMem.stdout[0]!)).toMatchObject({
       platform: "win32",
-      manager: "windows-scm",
-      serviceAccount: ".\\alice",
+      manager: "windows-startup",
+      targetKind: "winexe",
+      trigger: "current-user-logon",
     });
 
     const badAccMem = createMemoryIo();
@@ -120,6 +168,9 @@ describe("ipab host service-spec CLI", { tags: ["unit"] }, () => {
       {},
     );
     expect(badAccCode).not.toBe(0);
-    expect(badAccMem.stderr[0]).toContain("LocalSystem");
+    expect(badAccMem.stderr[0]).toContain("--account was removed");
   });
 });
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";

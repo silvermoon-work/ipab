@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import {
   HostError,
   syntax,
@@ -304,9 +305,27 @@ export async function runSessionCommand(
     second,
   } = ctx;
   const cmd = parsed.path;
+  const serviceInputs = () => ({
+    stateDir: resolveLocalStateDir(),
+    env,
+    entry: fileURLToPath(new URL("../main.js", import.meta.url)),
+    ...(typeof parsed.options["trust-root"] === "string"
+      ? { trustRoot: parsed.options["trust-root"] }
+      : {}),
+    ...(typeof parsed.options["node-bin"] === "string"
+      ? { nodeBin: parsed.options["node-bin"] }
+      : {}),
+  });
 
   // ── host ──
   if (cmd === "host run") {
+    if (typeof parsed.options["managed-generation"] === "string") {
+      const { runManagedHost } = await import("@ipab/host");
+      return runManagedHost(
+        serviceInputs(),
+        parsed.options["managed-generation"],
+      );
+    }
     const stateDir = resolveLocalStateDir();
     const trustRoot =
       typeof parsed.options["trust-root"] === "string"
@@ -401,6 +420,16 @@ export async function runSessionCommand(
   }
 
   if (cmd === "host stop") {
+    if (target.kind === "local") {
+      const { stopHostService } = await import("@ipab/host");
+      if (await stopHostService(serviceInputs())) {
+        emit(
+          { stopping: true },
+          "Managed L1 host stopped until the next login or service-start.",
+        );
+        return 0;
+      }
+    }
     const res = await withWorkbench((client) => client.hostShutdown());
     emit(res, "L1 host shutdown requested.");
     return 0;
@@ -412,6 +441,16 @@ export async function runSessionCommand(
       generateOsServiceSpec,
       parseOsServicePlatform,
     } = await import("@ipab/host");
+    if (parsed.options.account !== undefined) {
+      syntax(
+        "--account was removed; service-install uses the current user without credentials.",
+      );
+    }
+    if (parsed.options["init-trust"]) {
+      syntax(
+        "--init-trust is not supported by OS hosting; initialize Trust explicitly before service-install.",
+      );
+    }
     const stateDir = resolveLocalStateDir();
     const platformRaw =
       typeof parsed.options.platform === "string"
@@ -424,10 +463,6 @@ export async function runSessionCommand(
       typeof parsed.options["exec-path"] === "string"
         ? parsed.options["exec-path"]
         : undefined;
-    const serviceAccount =
-      typeof parsed.options.account === "string"
-        ? parsed.options.account
-        : undefined;
     const trustRoot =
       typeof parsed.options["trust-root"] === "string"
         ? parsed.options["trust-root"]
@@ -438,16 +473,39 @@ export async function runSessionCommand(
         : undefined;
     const spec = generateOsServiceSpec({
       stateDir,
-      env,
-      initTrust: Boolean(parsed.options["init-trust"]),
       ...(platform !== undefined ? { platform } : {}),
       ...(execPath !== undefined ? { execPath } : {}),
-      ...(serviceAccount !== undefined ? { serviceAccount } : {}),
       ...(trustRoot !== undefined ? { trustRoot } : {}),
       ...(nodeBin !== undefined ? { nodeBin } : {}),
     });
     emit(spec, formatOsServiceSpecHuman(spec));
     return 0;
+  }
+
+  if (
+    cmd === "host service-install" ||
+    cmd === "host service-start" ||
+    cmd === "host service-status" ||
+    cmd === "host service-uninstall"
+  ) {
+    const {
+      installHostService,
+      startHostService,
+      inspectHostService,
+      uninstallHostService,
+    } = await import("@ipab/host");
+    const operations = {
+      "host service-install": installHostService,
+      "host service-start": startHostService,
+      "host service-status": inspectHostService,
+      "host service-uninstall": uninstallHostService,
+    };
+    const report = await operations[cmd](serviceInputs());
+    emit(
+      report,
+      `${report.manager}: ${report.phase} (${report.registration})${report.error ? `; ${report.error.code}: ${report.error.remedy}` : ""}`,
+    );
+    return report.error ? 1 : 0;
   }
 
   // ── service ──

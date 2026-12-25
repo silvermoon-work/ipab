@@ -1,0 +1,1497 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import {
+  access,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  unlink,
+} from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  defaultVerifyWindowsDirectoryAcl,
+  deriveL1Endpoint,
+  ensureSecureDirectory,
+  HostError,
+  isL1TransportUnavailableError,
+  L1EndpointError,
+  L1IpcClient,
+} from "@ipab/host-client";
+import { resolveKernelBinaryPath } from "@ipab/kernel";
+import { acquireWorkbenchLock, inspectWorkbenchLock } from "./l1-endpoint.js";
+import { L1Host } from "./l1-host.js";
+import {
+  activateWindows,
+  assertWindowsUser,
+  compileWindowsSupervisor,
+  executePosixCommands,
+  findLegacyWindowsService,
+  linux,
+  loginSession,
+  mac,
+  nativeArtifactPath,
+  posixServiceCommands,
+  serviceFailure,
+  SUPERVISOR_EXE,
+  windowsShortcut,
+} from "./l1-os-service-native.js";
+import {
+  legacyOsServiceKey,
+  renderOsServiceSpec,
+  type OsServiceSpec,
+} from "./l1-os-service.js";
+import { validateTrustRootFile } from "./trust-root.js";
+
+type JsonRecord = Record<string, unknown>;
+
+interface Manifest {
+  readonly v: 1;
+  readonly generation: string;
+  readonly key: string;
+  readonly owner: string;
+  readonly canonicalDir: string;
+  readonly stateDir: string;
+  readonly requestedDir: string;
+  readonly node: string;
+  readonly entry: string;
+  readonly kernel: string;
+  readonly nodeBin: string;
+  readonly trustRoot?: string;
+  readonly argv: readonly string[];
+  readonly digest: string;
+}
+
+interface Intent {
+  readonly generation: string;
+  readonly desired: "enabled" | "removing";
+  readonly pausedSession?: string;
+  readonly startEpoch: string;
+}
+
+interface Plan {
+  readonly directory: string;
+  readonly manifest: Manifest;
+  readonly spec: OsServiceSpec;
+  readonly artifact: string;
+  readonly env: NodeJS.ProcessEnv;
+}
+
+export interface ServiceInputs {
+  readonly stateDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly entry: string;
+  readonly nodeBin?: string;
+  readonly trustRoot?: string;
+}
+
+export interface ServiceReport {
+  readonly manager: OsServiceSpec["manager"];
+  readonly key?: string;
+  readonly registration:
+    "absent" | "enabled" | "disabled" | "partial" | "unknown";
+  readonly phase:
+    | "not-installed"
+    | "stopped"
+    | "starting"
+    | "recovering"
+    | "ready"
+    | "failed"
+    | "removing";
+  readonly ready: boolean;
+  readonly workbenchRunId?: string;
+  readonly attempt?: number;
+  readonly lastExit?: number;
+  readonly error?: {
+    readonly code: string;
+    readonly step: string;
+    readonly remedy: string;
+  };
+}
+
+const KEY = /^[a-f0-9]{32}$/;
+const UUID = /^[a-f0-9-]{36}$/;
+const START_MS = 60_000;
+const STOP_MS = 30_000;
+
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function digest(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function root(env: NodeJS.ProcessEnv): string {
+  const home = env.HOME || homedir();
+  const base =
+    process.platform === "win32"
+      ? env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local")
+      : process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support")
+        : env.XDG_STATE_HOME || path.join(home, ".local", "state");
+  if (!path.isAbsolute(base))
+    throw serviceFailure(
+      "INVALID_ARGUMENT",
+      "Resolve management root",
+      "Use an absolute user configuration root.",
+    );
+  return path.join(base, "ipab", "host-services");
+}
+
+async function file(name: string): Promise<Buffer | undefined> {
+  try {
+    const stat = await lstat(name);
+    if (!stat.isFile() || stat.nlink !== 1) {
+      throw serviceFailure(
+        "CONFLICT",
+        "Inspect artifact",
+        `Refusing non-regular or linked file: ${name}`,
+      );
+    }
+    return await readFile(name);
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+}
+
+async function readJson(name: string): Promise<JsonRecord | undefined> {
+  const bytes = await file(name);
+  if (bytes === undefined) return undefined;
+  const raw: unknown = JSON.parse(bytes.toString("utf8"));
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Read registration",
+      `Invalid registration record: ${name}`,
+    );
+  }
+  return Object.fromEntries(Object.entries(raw));
+}
+
+async function atomic(
+  name: string,
+  value: string,
+  exclusive = false,
+): Promise<void> {
+  const tmp = `${name}.${randomUUID()}.tmp`;
+  const handle = await open(tmp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(value, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (exclusive) {
+      await link(tmp, name);
+    } else {
+      await rename(tmp, name);
+    }
+  } finally {
+    await removeFile(tmp);
+  }
+  if (process.platform !== "win32") {
+    const directory = await open(path.dirname(name), "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  }
+}
+
+async function removeFile(name: string): Promise<void> {
+  try {
+    await unlink(name);
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+}
+
+async function existingPrivateDirectory(directory: string): Promise<boolean> {
+  let stat;
+  try {
+    stat = await lstat(directory);
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+  if (
+    !stat.isDirectory() ||
+    (process.platform !== "win32" &&
+      (stat.uid !== process.geteuid?.() || (stat.mode & 0o077) !== 0))
+  ) {
+    throw serviceFailure(
+      "INSECURE_DIRECTORY",
+      "Verify directory ownership",
+      `Expected a private workbench directory: ${directory}`,
+    );
+  }
+  if (process.platform === "win32")
+    await defaultVerifyWindowsDirectoryAcl(directory);
+  return true;
+}
+
+async function owner(): Promise<string> {
+  if (process.platform === "win32") return assertWindowsUser();
+  const uid = process.getuid?.();
+  if (uid === undefined || uid === 0 || process.geteuid?.() !== uid) {
+    throw serviceFailure(
+      "UNSUPPORTED",
+      "Verify workbench user",
+      "Run as the non-root workbench user.",
+    );
+  }
+  return String(uid);
+}
+
+function buildPlan(
+  directory: string,
+  manifest: Manifest,
+  env: NodeJS.ProcessEnv,
+): Plan {
+  const spec = renderOsServiceSpec(
+    {
+      stateDir: manifest.stateDir,
+      execPath: manifest.node,
+      cliEntryPath: manifest.entry,
+      nodeBin: manifest.nodeBin,
+      ...(manifest.trustRoot !== undefined
+        ? { trustRoot: manifest.trustRoot }
+        : {}),
+    },
+    {
+      key: manifest.key,
+      generation: manifest.generation,
+      workingDirectory: directory,
+    },
+  );
+  return {
+    directory,
+    manifest,
+    spec,
+    artifact: nativeArtifactPath(spec, env),
+    env,
+  };
+}
+
+async function readPlan(
+  directory: string,
+  env: NodeJS.ProcessEnv,
+): Promise<Plan | undefined> {
+  if (!(await existingPrivateDirectory(directory))) return undefined;
+  const data = await readJson(path.join(directory, "manifest.json"));
+  if (!data) return undefined;
+  const {
+    v,
+    generation,
+    key,
+    owner: user,
+    canonicalDir,
+    stateDir,
+    requestedDir,
+    node,
+    entry,
+    kernel,
+    nodeBin,
+    trustRoot,
+    argv,
+    digest: hash,
+  } = data;
+  if (
+    v !== 1 ||
+    typeof key !== "string" ||
+    !KEY.test(key) ||
+    path.basename(directory) !== key ||
+    typeof generation !== "string" ||
+    !UUID.test(generation) ||
+    typeof user !== "string" ||
+    typeof canonicalDir !== "string" ||
+    typeof stateDir !== "string" ||
+    typeof requestedDir !== "string" ||
+    typeof node !== "string" ||
+    typeof entry !== "string" ||
+    typeof kernel !== "string" ||
+    typeof nodeBin !== "string" ||
+    (trustRoot !== undefined && typeof trustRoot !== "string") ||
+    ![
+      canonicalDir,
+      stateDir,
+      requestedDir,
+      node,
+      entry,
+      kernel,
+      nodeBin,
+      ...(typeof trustRoot === "string" ? [trustRoot] : []),
+    ].every((p) => path.isAbsolute(p)) ||
+    !Array.isArray(argv) ||
+    !argv.every((arg): arg is string => typeof arg === "string") ||
+    typeof hash !== "string" ||
+    !/^[a-f0-9]{64}$/.test(hash)
+  ) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Read manifest",
+      `Refusing an invalid registration in ${directory}.`,
+    );
+  }
+  const plan = buildPlan(
+    directory,
+    {
+      v,
+      generation,
+      key,
+      owner: user,
+      canonicalDir,
+      stateDir,
+      requestedDir,
+      node,
+      entry,
+      kernel,
+      nodeBin,
+      argv,
+      digest: hash,
+      ...(typeof trustRoot === "string" ? { trustRoot } : {}),
+    },
+    env,
+  );
+  if (
+    JSON.stringify(argv) !== JSON.stringify(plan.spec.programArguments) ||
+    (plan.spec.platform !== "win32" && hash !== digest(plan.spec.content))
+  ) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Validate manifest",
+      "Stored launch arguments or configuration do not match the registration.",
+    );
+  }
+  return plan;
+}
+
+async function locate(
+  input: ServiceInputs,
+  allowDisconnected = false,
+): Promise<Plan | undefined> {
+  const base = root(input.env);
+  if (!(await existingPrivateDirectory(base))) return undefined;
+  const requested = path.resolve(input.stateDir);
+  let endpoint: ReturnType<typeof deriveL1Endpoint> | undefined;
+  try {
+    await lstat(requested);
+    endpoint = deriveL1Endpoint(requested);
+  } catch (error) {
+    if (!missing(error) && !allowDisconnected) throw error;
+  }
+  if (endpoint) {
+    const plan = await readPlan(path.join(base, endpoint.stateHash), input.env);
+    if (plan && plan.manifest.canonicalDir !== endpoint.canonicalDir) {
+      throw serviceFailure(
+        "CONFLICT",
+        "Bind registration",
+        "The registered canonical state path does not match.",
+      );
+    }
+    if (plan || !allowDisconnected) return plan;
+  }
+  if (!allowDisconnected) return undefined;
+  let match: Plan | undefined;
+  for (const key of await readdir(base)) {
+    if (!KEY.test(key)) continue;
+    const plan = await readPlan(path.join(base, key), input.env);
+    if (
+      plan &&
+      [plan.manifest.requestedDir, plan.manifest.stateDir].includes(requested)
+    ) {
+      if (match)
+        throw serviceFailure(
+          "CONFLICT",
+          "Locate registration",
+          "More than one registration matches the disconnected state directory.",
+        );
+      match = plan;
+    }
+  }
+  return match;
+}
+
+function intentPath(plan: Plan): string {
+  return path.join(plan.directory, "intent.json");
+}
+
+function stagedSupervisor(plan: Plan): string {
+  return path.join(plan.directory, `${plan.manifest.generation}.exe`);
+}
+
+async function finalizeSupervisor(plan: Plan): Promise<void> {
+  if (plan.spec.platform !== "win32") return;
+  const installed = path.join(plan.directory, SUPERVISOR_EXE);
+  if (await file(installed)) return;
+  const staging = stagedSupervisor(plan);
+  const bytes = await file(staging);
+  if (!bytes || digest(bytes) !== plan.manifest.digest) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Complete GUI supervisor installation",
+      "The compiler artifact is missing or changed; uninstall before reinstalling.",
+    );
+  }
+  await rename(staging, installed);
+}
+
+async function readIntent(plan: Plan): Promise<Intent | undefined> {
+  const raw = await readJson(intentPath(plan));
+  if (!raw) return undefined;
+  const { generation, desired, startEpoch, pausedSession } = raw;
+  if (
+    generation !== plan.manifest.generation ||
+    (desired !== "enabled" && desired !== "removing") ||
+    typeof startEpoch !== "string" ||
+    !UUID.test(startEpoch) ||
+    (pausedSession !== undefined && typeof pausedSession !== "string")
+  ) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Read intent",
+      "Invalid intent; inspect the private registration before retrying.",
+    );
+  }
+  return {
+    generation,
+    desired,
+    startEpoch,
+    ...(typeof pausedSession === "string" ? { pausedSession } : {}),
+  };
+}
+
+function writeIntent(plan: Plan, intent: Intent): Promise<void> {
+  return atomic(intentPath(plan), JSON.stringify(intent));
+}
+
+async function validateState(plan: Plan): Promise<string> {
+  const dir = plan.manifest.stateDir;
+  const endpoint = (await existingPrivateDirectory(dir))
+    ? deriveL1Endpoint(dir)
+    : undefined;
+  if (
+    endpoint?.canonicalDir !== plan.manifest.canonicalDir ||
+    endpoint.stateHash !== plan.manifest.key
+  ) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Verify state directory",
+      "Restore the original private directory or uninstall and reinstall the registration.",
+    );
+  }
+  return dir;
+}
+
+async function registration(
+  plan: Plan,
+): Promise<"absent" | "owned" | "disabled"> {
+  const { spec, manifest, directory, artifact } = plan;
+  if (spec.platform === "win32") {
+    const status = await windowsShortcut(
+      "inspect",
+      spec.shortcutName,
+      directory,
+      manifest.key,
+    );
+    if (status !== "foreign") return status;
+  } else {
+    const bytes = await file(artifact);
+    if (!bytes) return "absent";
+    if (digest(bytes) === manifest.digest) return "owned";
+  }
+  throw serviceFailure(
+    "CONFLICT",
+    "Verify OS registration",
+    "The registration is not owned by this plan; no OS artifact was replaced or removed.",
+  );
+}
+
+async function verifyRuntime(plan: Plan): Promise<void> {
+  await validateState(plan);
+  const executable =
+    process.platform === "win32" ? constants.R_OK : constants.X_OK;
+  await Promise.all([
+    access(plan.manifest.entry, constants.R_OK),
+    ...[plan.manifest.node, plan.manifest.kernel, plan.manifest.nodeBin].map(
+      (p) => access(p, executable),
+    ),
+  ]);
+  if (plan.manifest.trustRoot)
+    await validateTrustRootFile(plan.manifest.trustRoot);
+  if (plan.spec.platform === "win32") {
+    const binary = await file(path.join(plan.directory, SUPERVISOR_EXE));
+    if (!binary || digest(binary) !== plan.manifest.digest) {
+      throw serviceFailure(
+        "CONFLICT",
+        "Verify GUI supervisor",
+        "The supervisor is missing or changed; uninstall before reinstalling.",
+      );
+    }
+  }
+}
+
+async function nativePresence(plan: Plan): Promise<{
+  running: boolean;
+  loaded: boolean;
+  failed: boolean;
+  enabled: boolean;
+  pid?: number;
+}> {
+  const { spec } = plan;
+  if (spec.platform === "win32") {
+    let running = false;
+    try {
+      await file(path.join(plan.directory, "supervisor.lock"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+      running = true;
+    }
+    const claim = running
+      ? (await file(path.join(plan.directory, "windows-child.txt")))?.toString(
+          "utf8",
+        )
+      : undefined;
+    const pid = Number(claim?.split(":")[1]);
+    return {
+      running,
+      loaded: running,
+      failed: false,
+      enabled: true,
+      ...(Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}),
+    };
+  }
+  if (spec.platform === "darwin") {
+    const list = await mac(["list"]);
+    const row = list
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .find((cells) => cells[2] === spec.label);
+    const pid = Number(row?.[0]);
+    return {
+      running: Boolean(row && row[0] !== "-"),
+      loaded: Boolean(row),
+      failed: Boolean(row && row[0] === "-" && row[1] !== "0"),
+      enabled: true,
+      ...(Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}),
+    };
+  }
+  const output = await linux([
+    "show",
+    spec.unitName,
+    "--property=ActiveState,LoadState,UnitFileState,Result,ControlGroup,MainPID,FragmentPath",
+  ]);
+  const properties = new Map(
+    output.split("\n").map((line) => {
+      const index = line.indexOf("=");
+      return [line.slice(0, index), line.slice(index + 1)];
+    }),
+  );
+  const state = properties.get("ActiveState");
+  const fragment = properties.get("FragmentPath");
+  if (fragment && fragment !== plan.artifact) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Verify systemd unit",
+      "The user manager loaded a different unit file with the same name.",
+    );
+  }
+  const pid = Number(properties.get("MainPID"));
+  return {
+    running:
+      state === "active" ||
+      state === "activating" ||
+      state === "deactivating" ||
+      Boolean(properties.get("ControlGroup")),
+    loaded: properties.get("LoadState") === "loaded",
+    failed:
+      state === "failed" || properties.get("Result") === "start-limit-hit",
+    enabled: properties.get("UnitFileState") === "enabled",
+    ...(Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}),
+  };
+}
+
+async function probeIpc(plan: Plan): Promise<L1IpcClient | undefined> {
+  try {
+    await lstat(plan.manifest.stateDir);
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+  return new L1IpcClient({ stateDir: plan.manifest.stateDir });
+}
+
+async function inspectPlan(
+  plan: Plan,
+  knownSession?: string,
+): Promise<ServiceReport> {
+  const base = { manager: plan.spec.manager, key: plan.manifest.key };
+  const intent = await readIntent(plan);
+  if (intent?.desired === "removing")
+    return {
+      ...base,
+      registration: "disabled",
+      phase: "removing",
+      ready: false,
+    };
+  const registered = await registration(plan);
+  if (registered === "disabled")
+    return {
+      ...base,
+      registration: "disabled",
+      phase: "failed",
+      ready: false,
+      error: {
+        code: "POLICY_DENIED",
+        step: "Inspect Startup settings",
+        remedy:
+          "Enable the IPAB entry in Windows Startup settings before starting.",
+      },
+    };
+  if (!intent || registered === "absent")
+    return {
+      ...base,
+      registration: "partial",
+      phase: "failed",
+      ready: false,
+      error: {
+        code: "PARTIAL_REGISTRATION",
+        step: "Inspect registration",
+        remedy: "Retry service-install or run service-uninstall.",
+      },
+    };
+  const native = await nativePresence(plan);
+  const session =
+    knownSession ?? (await loginSession(plan.spec, plan.directory));
+  if (intent.pausedSession === session || !native.enabled) {
+    return {
+      ...base,
+      registration: native.enabled ? "enabled" : "disabled",
+      phase: "stopped",
+      ready: false,
+    };
+  }
+  const run = await readJson(path.join(plan.directory, "run.json"));
+  const observed =
+    run?.generation === plan.manifest.generation &&
+    run.session === session &&
+    run.startEpoch === intent.startEpoch;
+  const ipc =
+    observed && run.phase === "ready" ? await probeIpc(plan) : undefined;
+  if (ipc) {
+    try {
+      const status = await ipc.hostStatus({
+        signal: AbortSignal.timeout(1000),
+      });
+      if (
+        status.stateHash === base.key &&
+        status.workbenchRunId === run?.workbenchRunId &&
+        status.watchdog.state === "healthy" &&
+        !status.shutdownFence &&
+        native.running
+      ) {
+        return {
+          ...base,
+          registration: "enabled",
+          phase: "ready",
+          ready: true,
+          workbenchRunId: status.workbenchRunId,
+        };
+      }
+    } catch (error) {
+      if (
+        !isL1TransportUnavailableError(error) &&
+        !(error instanceof Error && error.name === "TimeoutError")
+      )
+        throw error;
+    }
+  }
+  const supervisor = await readJson(
+    path.join(plan.directory, "supervisor.json"),
+  );
+  const current =
+    supervisor?.generation === plan.manifest.generation &&
+    supervisor.session === session &&
+    supervisor.startEpoch === intent.startEpoch
+      ? supervisor
+      : undefined;
+  const lost =
+    !native.running &&
+    (current?.phase === "starting" ||
+      current?.phase === "recovering" ||
+      (observed && run.phase !== "stopped"));
+  if (current?.phase === "failed" || native.failed || (lost && !knownSession)) {
+    return {
+      ...base,
+      registration: "enabled",
+      phase: "failed",
+      ready: false,
+      ...(typeof current?.attempt === "number"
+        ? { attempt: current.attempt }
+        : {}),
+      ...(typeof current?.lastExit === "number"
+        ? { lastExit: current.lastExit }
+        : {}),
+      error: {
+        code:
+          observed &&
+          typeof run.code === "string" &&
+          run.code !== "HOST_START_FAILED"
+            ? run.code
+            : typeof current?.code === "string"
+              ? current.code
+              : "MANAGED_HOST_FAILED",
+        step: "Start managed host",
+        remedy:
+          "Check host paths and OS manager diagnostics, then run service-start.",
+      },
+    };
+  }
+  return {
+    ...base,
+    registration: "enabled",
+    ready: false,
+    phase:
+      current?.phase === "recovering" ||
+      (native.running && observed && run.phase === "ready")
+        ? "recovering"
+        : native.running
+          ? "starting"
+          : "stopped",
+  };
+}
+
+export async function inspectHostService(
+  input: ServiceInputs,
+): Promise<ServiceReport> {
+  const spec = renderOsServiceSpec({ stateDir: input.stateDir });
+  const plan = await locate(input, true);
+  if (!plan)
+    return {
+      manager: spec.manager,
+      registration: "absent",
+      phase: "not-installed",
+      ready: false,
+    };
+  return inspectPlan(plan);
+}
+
+function withPlan<T>(plan: Plan, operation: () => Promise<T>): Promise<T> {
+  return withDirectoryLock(plan.directory, async () => {
+    const current = await readPlan(plan.directory, plan.env);
+    if (
+      current?.manifest.generation !== plan.manifest.generation ||
+      (await owner()) !== plan.manifest.owner
+    ) {
+      throw serviceFailure(
+        "CONFLICT",
+        "Lock registration",
+        "The registration changed or belongs to a different user.",
+      );
+    }
+    return operation();
+  });
+}
+
+async function withDirectoryLock<T>(
+  directory: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const lock = await acquireWorkbenchLock(directory, {
+    verifyDirectory: false,
+  });
+  try {
+    return await operation();
+  } finally {
+    await lock.release();
+  }
+}
+
+async function ensureNoForeignHost(plan: Plan): Promise<void> {
+  const lock = await inspectWorkbenchLock(plan.manifest.stateDir);
+  if (lock.status !== "missing" && lock.status !== "stale") {
+    throw serviceFailure(
+      "CONFLICT",
+      "Check existing host",
+      "Stop the current host before starting a managed host.",
+    );
+  }
+}
+
+async function register(plan: Plan): Promise<void> {
+  const { spec, directory, artifact, manifest } = plan;
+  if ((await registration(plan)) === "absent") {
+    if (spec.platform === "win32") {
+      if (
+        (await windowsShortcut(
+          "register",
+          spec.shortcutName,
+          directory,
+          manifest.key,
+        )) !== "owned"
+      ) {
+        throw serviceFailure(
+          "CONFLICT",
+          "Install Startup link",
+          "The Startup link does not match the current registration.",
+        );
+      }
+    } else {
+      await mkdir(path.dirname(artifact), { recursive: true, mode: 0o700 });
+      if ((await realpath(path.dirname(artifact))) !== path.dirname(artifact)) {
+        throw serviceFailure(
+          "CONFLICT",
+          "Install configuration",
+          "Refusing an aliased OS manager configuration directory.",
+        );
+      }
+      await atomic(artifact, spec.content, true);
+    }
+  }
+  if (spec.platform === "linux") {
+    const commands = posixServiceCommands(spec, artifact);
+    await executePosixCommands(spec, commands.prepare);
+    await nativePresence(plan);
+    await executePosixCommands(spec, commands.register);
+    await nativePresence(plan);
+  }
+  if ((await registration(plan)) !== "owned")
+    throw serviceFailure(
+      "MANAGER_ERROR",
+      "Verify registration",
+      "OS registration did not persist.",
+    );
+}
+
+async function waitReady(plan: Plan, session: string): Promise<ServiceReport> {
+  const end = performance.now() + START_MS;
+  do {
+    const report = await inspectPlan(plan, session);
+    if (report.ready || report.phase === "failed") return report;
+    if (
+      report.phase === "removing" ||
+      (await readIntent(plan))?.pausedSession === session
+    ) {
+      throw serviceFailure(
+        "START_CANCELLED",
+        "Wait for managed IPC",
+        "Another command stopped or removed the managed host.",
+      );
+    }
+    await delay(500);
+  } while (performance.now() < end);
+  throw serviceFailure(
+    "START_TIMEOUT",
+    "Wait for managed IPC",
+    "Host did not become ready; run service-status and inspect the OS manager.",
+  );
+}
+
+interface PendingStart {
+  readonly plan: Plan;
+  readonly session: string;
+}
+
+async function startLocked(
+  plan: Plan,
+  install: boolean,
+): Promise<ServiceReport | PendingStart> {
+  await verifyRuntime(plan);
+  const session = await loginSession(plan.spec, plan.directory);
+  if ((await registration(plan)) === "disabled") {
+    throw serviceFailure(
+      "POLICY_DENIED",
+      "Inspect Startup settings",
+      "Enable the IPAB entry in Windows Startup settings before starting.",
+    );
+  }
+  const intent = await readIntent(plan);
+  if (intent?.desired === "removing") {
+    throw serviceFailure(
+      "CONFLICT",
+      "Start managed host",
+      "Complete service-uninstall before reinstalling.",
+    );
+  }
+  if (intent) {
+    const report = await inspectPlan(plan, session);
+    if (report.ready) return report;
+    if (report.phase === "starting" || report.phase === "recovering")
+      return { plan, session };
+  }
+  await ensureNoForeignHost(plan);
+  if (install) await register(plan);
+  else if (!intent || (await registration(plan)) !== "owned") {
+    throw serviceFailure(
+      "NOT_INSTALLED",
+      "Start managed host",
+      "Complete service-install first.",
+    );
+  }
+  const { spec, manifest } = plan;
+  await writeIntent(plan, {
+    generation: manifest.generation,
+    desired: "enabled",
+    startEpoch: randomUUID(),
+  });
+  if (spec.platform === "win32")
+    await activateWindows(plan.directory, manifest.key);
+  else
+    await executePosixCommands(
+      spec,
+      posixServiceCommands(spec, plan.artifact).activate(
+        await nativePresence(plan),
+      ),
+    );
+  return { plan, session };
+}
+
+function finishStart(
+  result: ServiceReport | PendingStart,
+): Promise<ServiceReport> {
+  return "plan" in result
+    ? waitReady(result.plan, result.session)
+    : Promise.resolve(result);
+}
+
+export async function installHostService(
+  input: ServiceInputs,
+): Promise<ServiceReport> {
+  const currentOwner = await owner();
+  const requestedDir = path.resolve(input.stateDir);
+  if (!(await existingPrivateDirectory(requestedDir))) {
+    throw serviceFailure(
+      "NOT_INITIALIZED",
+      "Check state directory",
+      "Initialize the workbench explicitly before installing OS hosting.",
+    );
+  }
+  const stateDir = await realpath(requestedDir);
+  const endpoint = deriveL1Endpoint(stateDir);
+  const base = await ensureSecureDirectory(root(input.env));
+  const directory = await ensureSecureDirectory(
+    path.join(base, endpoint.stateHash),
+  );
+  const result = await withDirectoryLock(directory, async () => {
+    const node = await realpath(process.execPath);
+    const entry = await realpath(input.entry);
+    const kernel = await realpath(resolveKernelBinaryPath({ env: input.env }));
+    const nodeBin =
+      input.nodeBin !== undefined
+        ? await realpath(path.resolve(input.nodeBin))
+        : node;
+    const trustRoot =
+      input.trustRoot !== undefined
+        ? await realpath(path.resolve(input.trustRoot))
+        : undefined;
+    if (trustRoot) await validateTrustRootFile(trustRoot);
+    const existing = await readPlan(directory, input.env);
+    if (existing) {
+      const m = existing.manifest;
+      if (
+        m.owner !== currentOwner ||
+        m.canonicalDir !== endpoint.canonicalDir ||
+        m.node !== node ||
+        m.entry !== entry ||
+        m.kernel !== kernel ||
+        m.nodeBin !== nodeBin ||
+        m.trustRoot !== trustRoot
+      ) {
+        throw serviceFailure(
+          "CONFLICT",
+          "Install registration",
+          "The plan changed; uninstall the previous plan before installing.",
+        );
+      }
+      if ((await readIntent(existing))?.desired !== "removing")
+        await finalizeSupervisor(existing);
+      return startLocked(existing, true);
+    }
+    const generation = randomUUID();
+    const preliminary = buildPlan(
+      directory,
+      {
+        v: 1,
+        generation,
+        key: endpoint.stateHash,
+        owner: currentOwner,
+        canonicalDir: endpoint.canonicalDir,
+        stateDir,
+        requestedDir,
+        node,
+        entry,
+        kernel,
+        nodeBin,
+        argv: [],
+        digest: "",
+        ...(trustRoot !== undefined ? { trustRoot } : {}),
+      },
+      input.env,
+    );
+    await ensureNoForeignHost(preliminary);
+    const { spec } = preliminary;
+    const legacy = legacyOsServiceKey(requestedDir);
+    let hash: string;
+    if (spec.platform === "win32") {
+      const registered = await findLegacyWindowsService(stateDir, legacy);
+      if (registered)
+        throw serviceFailure(
+          "CONFLICT",
+          "Detect legacy SCM registration",
+          `Ask the original installer to retire ${registered} before enabling user hosting.`,
+        );
+      if ((await registration(preliminary)) !== "absent")
+        throw serviceFailure(
+          "CONFLICT",
+          "Check Startup folder",
+          "A same-name unmanaged link already exists.",
+        );
+      const exe = path.join(directory, SUPERVISOR_EXE);
+      if (await file(exe))
+        throw serviceFailure(
+          "CONFLICT",
+          "Compile supervisor",
+          "An unclaimed supervisor artifact exists; inspect and remove it before retrying.",
+        );
+      const staging = stagedSupervisor(preliminary);
+      try {
+        await compileWindowsSupervisor(staging);
+        const bytes = await readFile(staging);
+        const pe = bytes.readUInt32LE(60);
+        if (
+          bytes.toString("ascii", pe, pe + 4) !== "PE\0\0" ||
+          bytes.readUInt16LE(pe + 92) !== 2
+        ) {
+          throw serviceFailure(
+            "UNSUPPORTED",
+            "Validate GUI supervisor",
+            "Compiler output is not a GUI PE executable.",
+          );
+        }
+        hash = digest(bytes);
+      } catch (error) {
+        await removeFile(staging);
+        throw error;
+      }
+    } else {
+      const oldName =
+        spec.platform === "darwin"
+          ? `work.silvermoon.ipab.host.${legacy}.plist`
+          : `ipab-host-${legacy}.service`;
+      if (await file(path.join(path.dirname(preliminary.artifact), oldName))) {
+        throw serviceFailure(
+          "CONFLICT",
+          "Detect legacy registration",
+          `Retire ${oldName} before enabling user hosting.`,
+        );
+      }
+      if (await file(preliminary.artifact))
+        throw serviceFailure(
+          "CONFLICT",
+          "Check manager directory",
+          "A same-name unmanaged configuration already exists.",
+        );
+      await loginSession(spec, directory);
+      hash = digest(spec.content);
+    }
+    const plan: Plan = {
+      ...preliminary,
+      manifest: {
+        ...preliminary.manifest,
+        digest: hash,
+        argv: spec.programArguments,
+      },
+    };
+    await atomic(
+      path.join(directory, "manifest.json"),
+      JSON.stringify(plan.manifest),
+      true,
+    );
+    await finalizeSupervisor(plan);
+    return startLocked(plan, true);
+  });
+  return finishStart(result);
+}
+
+export async function startHostService(
+  input: ServiceInputs,
+): Promise<ServiceReport> {
+  const plan = await locate(input);
+  if (!plan)
+    throw serviceFailure(
+      "NOT_INSTALLED",
+      "Locate registration",
+      "Run service-install first.",
+    );
+  return finishStart(await withPlan(plan, () => startLocked(plan, false)));
+}
+
+async function stopManaged(
+  plan: Plan,
+  session: string | undefined,
+): Promise<void> {
+  const record = await readJson(path.join(plan.directory, "run.json"));
+  const ipc =
+    record?.generation === plan.manifest.generation &&
+    typeof record.workbenchRunId === "string"
+      ? await probeIpc(plan)
+      : undefined;
+  if (ipc && typeof record?.workbenchRunId === "string") {
+    try {
+      const status = await ipc.hostStatus({
+        signal: AbortSignal.timeout(1000),
+      });
+      if (
+        status.workbenchRunId === record.workbenchRunId &&
+        status.stateHash === plan.manifest.key &&
+        status.capabilities?.shutdownExpectedWorkbenchRunId &&
+        !status.shutdownFence
+      ) {
+        await ipc.hostShutdown({
+          expectedWorkbenchRunId: record.workbenchRunId,
+          signal: AbortSignal.timeout(2000),
+        });
+      }
+    } catch (error) {
+      if (!isL1TransportUnavailableError(error)) throw error;
+    }
+  }
+  const end = performance.now() + STOP_MS;
+  do {
+    const presence = await nativePresence(plan);
+    if (!presence.running) {
+      if (
+        session === undefined ||
+        (await readIntent(plan))?.pausedSession === session
+      )
+        return;
+    }
+    await delay(250);
+  } while (performance.now() < end);
+  throw serviceFailure(
+    "STOP_TIMEOUT",
+    "Wait for managed host exit",
+    "Automatic starts remain blocked; inspect the OS manager and retry.",
+  );
+}
+
+export async function stopHostService(input: ServiceInputs): Promise<boolean> {
+  const plan = await locate(input);
+  if (!plan) return false;
+  return withPlan(plan, async () => {
+    const intent = await readIntent(plan);
+    if (!intent || intent.desired !== "enabled") return false;
+    const lock = await inspectWorkbenchLock(plan.manifest.stateDir);
+    const run = await readJson(path.join(plan.directory, "run.json"));
+    if (
+      lock.status === "live" &&
+      (run?.generation !== plan.manifest.generation ||
+        run.workbenchRunId !== lock.metadata.workbenchRunId) &&
+      (await nativePresence(plan)).pid !== lock.metadata.pid
+    )
+      return false;
+    const session = await loginSession(plan.spec, plan.directory);
+    await writeIntent(plan, { ...intent, pausedSession: session });
+    await stopManaged(plan, session);
+    return true;
+  });
+}
+
+export async function uninstallHostService(
+  input: ServiceInputs,
+): Promise<ServiceReport> {
+  const plan = await locate(input, true);
+  if (!plan) return inspectHostService(input);
+  return withPlan(plan, async () => {
+    const { spec, manifest, directory } = plan;
+    const present = await registration(plan);
+    const intent = await readIntent(plan);
+    await writeIntent(plan, {
+      generation: manifest.generation,
+      desired: "removing",
+      startEpoch: intent?.startEpoch ?? randomUUID(),
+    });
+    if (present !== "absent") {
+      if (spec.platform === "win32") {
+        if (
+          (await windowsShortcut(
+            "remove",
+            spec.shortcutName,
+            directory,
+            manifest.key,
+          )) !== "absent"
+        ) {
+          throw serviceFailure(
+            "CONFLICT",
+            "Remove Startup link",
+            "Link ownership changed during uninstall.",
+          );
+        }
+      } else {
+        await executePosixCommands(
+          spec,
+          posixServiceCommands(spec, plan.artifact).disable,
+        );
+        await removeFile(plan.artifact);
+      }
+    }
+    await stopManaged(plan, undefined);
+    if (spec.platform !== "win32") {
+      const loaded =
+        spec.platform === "darwin" && (await nativePresence(plan)).loaded;
+      await executePosixCommands(
+        spec,
+        posixServiceCommands(spec, plan.artifact).unload(loaded),
+      );
+    }
+    if ((await registration(plan)) !== "absent")
+      throw serviceFailure(
+        "MANAGER_ERROR",
+        "Verify removal",
+        "Registration still exists.",
+      );
+    const exe = path.join(directory, SUPERVISOR_EXE);
+    if (spec.platform === "win32") {
+      const binary = await file(exe);
+      if (binary && digest(binary) !== manifest.digest) {
+        throw serviceFailure(
+          "CONFLICT",
+          "Remove supervisor",
+          "A modified supervisor was left in place for inspection.",
+        );
+      }
+      await removeFile(exe);
+      const staging = stagedSupervisor(plan);
+      const staged = await file(staging);
+      if (staged && digest(staged) !== manifest.digest) {
+        throw serviceFailure(
+          "CONFLICT",
+          "Remove staged supervisor",
+          "A modified compiler artifact was left in place for inspection.",
+        );
+      }
+      await removeFile(staging);
+    }
+    for (const name of [
+      "run.json",
+      "supervisor.json",
+      "supervisor.lock",
+      "windows-child.txt",
+      "job-drained.txt",
+      "intent.json",
+      "manifest.json",
+    ]) {
+      await removeFile(path.join(directory, name));
+    }
+    return {
+      manager: spec.manager,
+      registration: "absent",
+      phase: "not-installed",
+      ready: false,
+    };
+  });
+}
+
+export async function runManagedHost(
+  input: ServiceInputs,
+  generation: string,
+): Promise<number> {
+  const plan = await readPlan(process.cwd(), input.env);
+  if (
+    !plan ||
+    plan.manifest.generation !== generation ||
+    (await owner()) !== plan.manifest.owner
+  ) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Enter managed host",
+      "This entry is restricted to the currently registered generation.",
+    );
+  }
+  const { manifest, spec } = plan;
+  if (
+    spec.platform === "win32" &&
+    (await file(path.join(plan.directory, "windows-child.txt")))?.toString(
+      "utf8",
+    ) !== `${generation}:${process.pid}`
+  ) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Enter Windows Job",
+      "The current process was not launched by the registered GUI supervisor.",
+    );
+  }
+  const expectedArgv = [
+    await realpath(process.execPath),
+    ...process.argv.slice(1),
+  ];
+  if (JSON.stringify(expectedArgv) !== JSON.stringify(manifest.argv)) {
+    throw serviceFailure(
+      "CONFLICT",
+      "Verify managed argv",
+      "The registered runtime or arguments changed.",
+    );
+  }
+  const session = await loginSession(spec, plan.directory);
+  const intent = await readIntent(plan);
+  if (intent?.desired !== "enabled" || intent.pausedSession === session)
+    return 0;
+  const startEpoch = intent.startEpoch;
+  const receipt = path.join(plan.directory, "run.json");
+  const abort = new AbortController();
+  let host: L1Host | undefined;
+  let running = false;
+  let failure: Error | undefined;
+  let monitor = Promise.resolve();
+  const verifyIntent = async (): Promise<void> => {
+    const next = await readIntent(plan);
+    if (
+      next?.desired !== "enabled" ||
+      next.startEpoch !== startEpoch ||
+      next.pausedSession === session
+    ) {
+      abort.abort(new Error("Managed start withdrawn."));
+      if (running) await host?.stop();
+      abort.signal.throwIfAborted();
+    }
+  };
+  const runId = randomUUID();
+  const observe = (phase: string, attempts: readonly number[], code?: string) =>
+    atomic(
+      receipt,
+      JSON.stringify({
+        generation,
+        session,
+        startEpoch,
+        phase,
+        attempts,
+        workbenchRunId: runId,
+        pid: process.pid,
+        code,
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+  const previous = await readJson(receipt);
+  const now = Date.now();
+  const attempts =
+    previous?.generation === generation &&
+    previous.session === session &&
+    previous.startEpoch === startEpoch &&
+    Array.isArray(previous.attempts)
+      ? previous.attempts.filter(
+          (entry): entry is number =>
+            typeof entry === "number" && entry > now - 120_000 && entry <= now,
+        )
+      : [];
+  if (spec.platform === "darwin" && attempts.length >= 5) {
+    await observe("failed", attempts, "RESTART_LIMIT");
+    return 0;
+  }
+  attempts.push(now);
+  const onSignal = () => {
+    abort.abort(new Error("Managed host received an OS stop signal."));
+    if (running) void host?.stop();
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+  const timer = setInterval(() => {
+    monitor = monitor.then(verifyIntent).catch((error: unknown) => {
+      if (!abort.signal.aborted) {
+        failure =
+          error instanceof Error
+            ? error
+            : new Error("Cannot read managed host intent.", { cause: error });
+        onSignal();
+      }
+    });
+  }, 250);
+  timer.unref();
+  try {
+    await verifyIntent();
+    try {
+      await verifyRuntime(plan);
+    } catch (error) {
+      await observe(
+        "failed",
+        attempts,
+        error instanceof HostError ? error.code : "RUNTIME_UNAVAILABLE",
+      );
+      return spec.platform === "darwin" ? 0 : 2;
+    }
+    host = new L1Host({
+      stateDir: manifest.stateDir,
+      env: input.env,
+      binaryPath: manifest.kernel,
+      nodeBin: manifest.nodeBin,
+      ...(manifest.trustRoot !== undefined
+        ? { trustRoot: manifest.trustRoot }
+        : {}),
+      watchdogOptions: { supervised: true },
+      managedStart: {
+        runId,
+        afterLock: async () => {
+          await verifyIntent();
+          await observe("starting", attempts);
+        },
+        beforeKernel: verifyIntent,
+        beforeShutdown: async () => {
+          const current = await readIntent(plan);
+          if (
+            current?.desired !== "enabled" ||
+            current.pausedSession === session
+          )
+            return;
+          await withPlan(plan, async () => {
+            const latest = await readIntent(plan);
+            if (
+              latest?.desired === "enabled" &&
+              latest.startEpoch === startEpoch
+            ) {
+              await writeIntent(plan, { ...latest, pausedSession: session });
+            }
+          });
+        },
+      },
+    });
+    await host.start(abort.signal);
+    running = true;
+    await verifyIntent();
+    abort.signal.throwIfAborted();
+    await observe("ready", attempts);
+    await host.waitForStop();
+    if (failure) throw failure;
+    await observe("stopped", attempts);
+    return 0;
+  } catch (error) {
+    await host?.stop();
+    if (abort.signal.aborted && failure === undefined) {
+      await observe("stopped", attempts);
+      return 0;
+    }
+    const permanent =
+      (error instanceof L1EndpointError && error.code === "LOCK_HELD") ||
+      (error instanceof HostError && error.code === "CONFLICT");
+    await observe(
+      "failed",
+      attempts,
+      permanent ? "WORKBENCH_CONFLICT" : "HOST_START_FAILED",
+    );
+    if (permanent) return spec.platform === "darwin" ? 0 : 3;
+    throw error;
+  } finally {
+    clearInterval(timer);
+    await monitor;
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
+  }
+}

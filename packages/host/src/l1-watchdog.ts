@@ -5,6 +5,7 @@ import {
 } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { HostError } from "@ipab/host-client";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   KernelApiError,
@@ -546,8 +547,10 @@ export class L1KernelWatchdog {
       this.options.supervised &&
       (initialProbe.state === "healthy" || initialProbe.state === "busy")
     ) {
-      throw new Error(
+      throw new HostError(
         "A kernel already owns this workbench. Stop the existing kernel before starting the supervised host.",
+        3,
+        "CONFLICT",
       );
     }
     if (initialProbe.state === "healthy") {

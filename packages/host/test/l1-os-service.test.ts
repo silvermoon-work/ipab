@@ -1,247 +1,208 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildLaunchdServiceSpec,
-  buildSystemdUserServiceSpec,
-  buildWindowsScmServiceSpec,
-  DEFAULT_LAUNCHD_THROTTLE_INTERVAL_SEC,
-  DEFAULT_SYSTEMD_START_LIMIT_BURST,
-  DEFAULT_SYSTEMD_START_LIMIT_INTERVAL_SEC,
-  DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC,
-  DEFAULT_WINDOWS_FAILURE_RESET_SEC,
   escapeSystemdArg,
   escapeXml,
   formatOsServiceSpecHuman,
   generateOsServiceSpec,
-  normalizeStateDirForPlatform,
   parseOsServicePlatform,
-  PROHIBITED_WINDOWS_SERVICE_ACCOUNTS,
   quoteWindowsArg,
-  validateWindowsServiceAccount,
+  renderOsServiceSpec,
 } from "../src/l1-os-service.js";
+import { posixServiceCommands } from "../src/l1-os-service-native.js";
+
+const bound = {
+  key: "a".repeat(32),
+  generation: "generation",
+  workingDirectory: "/home/alice/IPAB Host",
+};
 
 describe("l1-os-service", { tags: ["unit"] }, () => {
   it("parses supported OS platforms and rejects unknown values", () => {
-    expect(parseOsServicePlatform("darwin")).toBe("darwin");
-    expect(parseOsServicePlatform(" LINUX ")).toBe("linux");
     expect(parseOsServicePlatform("Win32")).toBe("win32");
     expect(() => parseOsServicePlatform("freebsd")).toThrow(
       /Unsupported OS service platform/,
     );
   });
 
-  it("normalizes stateDir across target platforms and rejects unsafe values", () => {
-    expect(normalizeStateDirForPlatform("/Users/alice/./.ipab", "darwin")).toBe(
-      "/Users/alice/.ipab",
-    );
-    expect(normalizeStateDirForPlatform("/home/alice//state/.", "linux")).toBe(
-      "/home/alice/state",
-    );
-    expect(
-      normalizeStateDirForPlatform("C:\\Users\\alice\\.ipab\\.", "win32"),
-    ).toBe("C:\\Users\\alice\\.ipab");
-    expect(
-      normalizeStateDirForPlatform("\\\\server\\share\\ipab", "win32"),
-    ).toBe("\\\\server\\share\\ipab");
-    expect(normalizeStateDirForPlatform("relative/state", "linux")).toContain(
-      "state",
-    );
-    expect(normalizeStateDirForPlatform("relative\\state", "win32")).toContain(
-      "state",
-    );
-
-    expect(() => normalizeStateDirForPlatform("   ", "linux")).toThrow(
-      /must not be empty/,
-    );
-    expect(() =>
-      normalizeStateDirForPlatform("/tmp/bad\u0000dir", "linux"),
-    ).toThrow(/control characters/);
-    expect(() =>
-      normalizeStateDirForPlatform("/tmp/bad\ndir", "darwin"),
-    ).toThrow(/control characters/);
-  });
-
-  it("escapes XML, systemd, and Windows command arguments safely", () => {
+  it("escapes XML, systemd and Windows argv without shell interpolation", () => {
     expect(escapeXml(`a & b <c> "d" 'e'`)).toBe(
       "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;",
     );
-
     expect(escapeSystemdArg(`/opt/ipab "dir"\\$HOME%i`)).toBe(
       `"/opt/ipab \\"dir\\"\\\\$$HOME%%i"`,
-    );
-
-    expect(quoteWindowsArg("ipab")).toBe("ipab");
-    expect(quoteWindowsArg("C:\\Program Files\\IPAB\\ipab.exe")).toBe(
-      '"C:\\Program Files\\IPAB\\ipab.exe"',
     );
     expect(quoteWindowsArg('C:\\dir with space\\a"b\\')).toBe(
       '"C:\\dir with space\\a\\"b\\\\"',
     );
     expect(quoteWindowsArg('C:\\space\\a\\"b')).toBe('"C:\\space\\a\\\\\\"b"');
+    expect(() => quoteWindowsArg("a\u0000b")).toThrow(/control characters/);
+    expect(() => generateOsServiceSpec({ stateDir: " " })).toThrow(/nonempty/);
   });
 
-  it("generates deterministic macOS launchd LaunchAgent plist with XML safety", () => {
-    const spec = buildLaunchdServiceSpec({
-      stateDir: "/Users/alice/A & B <state>",
-      execPath: "/opt/node/bin/node",
-      cliEntryPath: "/opt/ipab/dist/bin.js",
-      initTrust: true,
-    });
-
-    expect(spec.platform).toBe("darwin");
-    expect(spec.manager).toBe("launchd");
-    expect(spec.runAtLoad).toBe(true);
-    expect(spec.keepAlive).toEqual({ successfulExit: false });
-    expect(spec.throttleIntervalSec).toBe(
-      DEFAULT_LAUNCHD_THROTTLE_INTERVAL_SEC,
+  it("renders a bound launchd Aqua LaunchAgent with XML-safe argv", () => {
+    const spec = renderOsServiceSpec(
+      {
+        platform: "darwin",
+        stateDir: "/Users/alice/A & B <state>",
+        execPath: "/opt/node/bin/node",
+        cliEntryPath: "/opt/ipab/dist/main.js",
+      },
+      bound,
     );
-    expect(spec.managesIndividualApps).toBe(false);
-    expect(spec.plistPath).toBe(`~/Library/LaunchAgents/${spec.label}.plist`);
-    expect(spec.programArguments).toEqual([
-      "/opt/node/bin/node",
-      "/opt/ipab/dist/bin.js",
-      "host",
-      "run",
-      "--state-dir",
-      "/Users/alice/A & B <state>",
-      "--init-trust",
-    ]);
-    expect(spec.content).toContain("<key>RunAtLoad</key>\n    <true/>");
-    expect(spec.content).toContain("<key>SuccessfulExit</key>\n      <false/>");
+    expect(spec).toMatchObject({
+      schemaVersion: 2,
+      platform: "darwin",
+      manager: "launchd",
+      preview: false,
+      managesIndividualApps: false,
+    });
+    expect(spec.content).toContain('<plist version="1.0">');
     expect(spec.content).toContain(
-      `<key>ThrottleInterval</key>\n    <integer>${String(DEFAULT_LAUNCHD_THROTTLE_INTERVAL_SEC)}</integer>`,
+      "<key>LimitLoadToSessionType</key><string>Aqua</string>",
+    );
+    expect(spec.content).toContain("<key>RunAtLoad</key><true/>");
+    expect(spec.content).toContain(
+      "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>",
+    );
+    expect(spec.content).toContain(
+      "<key>ThrottleInterval</key><integer>10</integer>",
     );
     expect(spec.content).toContain(
       "<string>/Users/alice/A &amp; B &lt;state&gt;</string>",
     );
-
-    const repeated = buildLaunchdServiceSpec({
-      stateDir: "/Users/alice/A & B <state>",
-      execPath: "/opt/node/bin/node",
-      cliEntryPath: "/opt/ipab/dist/bin.js",
-      initTrust: true,
-    });
-    expect(repeated).toEqual(spec);
-
-    expect(() =>
-      buildLaunchdServiceSpec({
-        stateDir: "/Users/alice/.ipab",
-        throttleIntervalSec: 0,
-      }),
-    ).toThrow(/throttleIntervalSec/);
+    expect(spec.programArguments).toEqual([
+      "/opt/node/bin/node",
+      "/opt/ipab/dist/main.js",
+      "host",
+      "run",
+      "--managed-generation",
+      "generation",
+      "--state-dir",
+      "/Users/alice/A & B <state>",
+    ]);
   });
 
-  it("generates deterministic Linux systemd --user unit with quoting and stop-timeout floor", () => {
-    const spec = buildSystemdUserServiceSpec({
-      stateDir: "/home/alice/my state/$ipab",
-      execPath: "/usr/local/bin/ipab",
+  it("binds Linux startup and teardown to the graphical session and quotes argv", () => {
+    const spec = renderOsServiceSpec(
+      {
+        platform: "linux",
+        stateDir: "/home/alice/my state/$ipab%i",
+        execPath: "/opt/node/bin/node",
+        cliEntryPath: "/opt/ipab/dist/main.js",
+      },
+      bound,
+    );
+    const sections = Object.fromEntries(
+      spec.content
+        .trim()
+        .split(/\n\n/)
+        .map((section) => {
+          const [name, ...lines] = section.split("\n");
+          return [
+            name!,
+            Object.fromEntries(
+              lines.map((line) => {
+                expect(line).toMatch(/^[a-zA-Z]+=/);
+                const index = line.indexOf("=");
+                return [line.slice(0, index), line.slice(index + 1)];
+              }),
+            ),
+          ];
+        }),
+    );
+    expect(sections).toMatchObject({
+      "[Unit]": {
+        PartOf: "graphical-session.target",
+        StartLimitIntervalSec: "120",
+        StartLimitBurst: "5",
+      },
+      "[Service]": {
+        Restart: "on-failure",
+        RestartSec: "5s",
+        KillMode: "mixed",
+        TimeoutStopSec: "30s",
+      },
+      "[Install]": { WantedBy: "graphical-session.target" },
     });
-
-    expect(spec.platform).toBe("linux");
-    expect(spec.manager).toBe("systemd-user");
-    expect(spec.restart).toBe("on-failure");
-    expect(spec.killMode).toBe("mixed");
-    expect(spec.startLimitIntervalSec).toBe(
-      DEFAULT_SYSTEMD_START_LIMIT_INTERVAL_SEC,
-    );
-    expect(spec.startLimitBurst).toBe(DEFAULT_SYSTEMD_START_LIMIT_BURST);
-    expect(spec.timeoutStopSec).toBe(DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC);
-    expect(spec.managesIndividualApps).toBe(false);
-    expect(spec.unitPath).toBe(`~/.config/systemd/user/${spec.unitName}`);
-    expect(spec.content).toContain("Restart=on-failure");
-    expect(spec.content).toContain("KillMode=mixed");
-    expect(spec.content).toContain(
-      `StartLimitIntervalSec=${String(DEFAULT_SYSTEMD_START_LIMIT_INTERVAL_SEC)}`,
-    );
-    expect(spec.content).toContain(
-      `StartLimitBurst=${String(DEFAULT_SYSTEMD_START_LIMIT_BURST)}`,
-    );
-    expect(spec.content).toContain(
-      `TimeoutStopSec=${String(DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC)}s`,
-    );
-    expect(spec.execStart).toContain('"/home/alice/my state/$$ipab"');
-
-    expect(() =>
-      buildSystemdUserServiceSpec({
-        stateDir: "/home/alice/.ipab",
-        timeoutStopSec: 5,
-      }),
-    ).toThrow(/timeoutStopSec must be an integer >= 10/);
+    expect(spec.content).toContain('"/home/alice/my state/$$ipab%%i"');
   });
 
-  it("generates Windows SCM spec for workbench user and explicitly rejects LocalSystem", () => {
-    for (const prohibited of PROHIBITED_WINDOWS_SERVICE_ACCOUNTS) {
-      expect(() => validateWindowsServiceAccount(prohibited)).toThrow(
-        /prohibited Windows service account/i,
-      );
-      expect(() =>
-        validateWindowsServiceAccount(prohibited.toLowerCase()),
-      ).toThrow(/prohibited Windows service account/i);
-    }
-
-    const withDomain = buildWindowsScmServiceSpec({
-      stateDir: "C:\\Users\\Alice Smith\\.ipab",
-      execPath: "C:\\Program Files\\IPAB\\ipab.exe",
-      env: { USERDOMAIN: "CORP", USERNAME: "alice" },
+  it("previews the current-user WinExe login chain without SCM or credentials", () => {
+    const stateDir = "C:\\Users\\Alice Smith\\workbench";
+    const spec = generateOsServiceSpec({ stateDir, platform: "win32" });
+    expect(spec).toMatchObject({
+      schemaVersion: 2,
+      manager: "windows-startup",
+      targetKind: "winexe",
+      preview: true,
+      trigger: "current-user-logon",
+      recovery: { maxAttempts: 5, windowSeconds: 120 },
     });
-    expect(withDomain.platform).toBe("win32");
-    expect(withDomain.manager).toBe("windows-scm");
-    expect(withDomain.serviceAccount).toBe("CORP\\alice");
-    expect(withDomain.managesIndividualApps).toBe(false);
-    expect(withDomain.failureResetSec).toBe(DEFAULT_WINDOWS_FAILURE_RESET_SEC);
-    expect(withDomain.binPath).toContain('"C:\\Program Files\\IPAB\\ipab.exe"');
-    expect(withDomain.binPath).toContain('"C:\\Users\\Alice Smith\\.ipab"');
-    expect(withDomain.content).toContain("sc.exe failure");
-    expect(withDomain.content).toContain("sc.exe failureflag");
-    expect(withDomain.nestedJobCompatibility).toContain("Nested Job Objects");
-
-    const localUser = buildWindowsScmServiceSpec({
-      stateDir: "C:\\Users\\alice\\.ipab",
-      env: { USERNAME: "alice" },
-    });
-    expect(localUser.serviceAccount).toBe(".\\alice");
-
-    const placeholderUser = buildWindowsScmServiceSpec({
-      stateDir: "C:\\Users\\alice\\.ipab",
-      env: {},
-    });
-    expect(placeholderUser.serviceAccount).toBe(".\\<WORKBENCH_USER>");
-
+    expect(spec.installArgv).toEqual([
+      "ipab",
+      "host",
+      "service-install",
+      "--state-dir",
+      spec.stateDir,
+    ]);
+    if (process.platform !== "win32")
+      expect(spec.stateDir).toBe("<TARGET_STATE_DIR>");
+    expect(formatOsServiceSpecHuman(spec)).toContain(
+      `ipab 'host' 'service-install' '--state-dir' '${spec.stateDir}'`,
+    );
+    expect(formatOsServiceSpecHuman(spec)).not.toMatch(
+      /New-Service|sc\.exe|Get-Credential/,
+    );
     expect(() =>
-      buildWindowsScmServiceSpec({
-        stateDir: "C:\\Users\\alice\\.ipab",
-        serviceAccount: "LocalSystem",
-      }),
-    ).toThrow(/LocalSystem/);
+      generateOsServiceSpec({ stateDir, serviceAccount: ".\\alice" }),
+    ).toThrow(/were removed/);
+    expect(() =>
+      generateOsServiceSpec({ stateDir, failureResetSec: 120 }),
+    ).toThrow(/were removed/);
+    expect(() => generateOsServiceSpec({ stateDir, initTrust: true })).toThrow(
+      /initialize Trust explicitly/,
+    );
   });
 
-  it("dispatches generateOsServiceSpec and formats human output for all three platforms", () => {
-    const darwin = generateOsServiceSpec({
-      platform: "darwin",
-      stateDir: "/Users/alice/.ipab",
-    });
-    const linux = generateOsServiceSpec({
-      platform: "linux",
-      stateDir: "/home/alice/.ipab",
-    });
-    const win32 = generateOsServiceSpec({
-      platform: "win32",
-      stateDir: "C:\\Users\\alice\\.ipab",
-      serviceAccount: ".\\alice",
-    });
-    const defaultHost = generateOsServiceSpec({
-      stateDir: "C:\\Users\\alice\\.ipab",
-      serviceAccount: ".\\alice",
-    });
-
-    expect(darwin.manager).toBe("launchd");
-    expect(linux.manager).toBe("systemd-user");
-    expect(win32.manager).toBe("windows-scm");
-    expect(["launchd", "systemd-user", "windows-scm"]).toContain(
-      defaultHost.manager,
+  it("uses the generated POSIX labels for registration, recovery and teardown", () => {
+    const darwin = renderOsServiceSpec(
+      { platform: "darwin", stateDir: "/Users/alice/ipab" },
+      bound,
     );
-
-    expect(formatOsServiceSpecHuman(darwin)).toContain("Plist Path:");
-    expect(formatOsServiceSpecHuman(linux)).toContain("Unit Path:");
-    expect(formatOsServiceSpecHuman(win32)).toContain("Service Name:");
+    const linux = renderOsServiceSpec(
+      { platform: "linux", stateDir: "/home/alice/ipab" },
+      bound,
+    );
+    if (darwin.platform !== "darwin" || linux.platform !== "linux")
+      throw new Error("Unexpected adapter");
+    const plist = `/Users/alice/Library/LaunchAgents/${darwin.label}.plist`;
+    const launchd = posixServiceCommands(darwin, plist, "gui/501");
+    expect(launchd.activate({ loaded: false, failed: false })).toEqual([
+      ["bootstrap", "gui/501", plist],
+    ]);
+    expect(launchd.activate({ loaded: true, failed: true })).toEqual([
+      ["kickstart", `gui/501/${darwin.label}`],
+    ]);
+    expect(launchd.unload(true)).toEqual([
+      ["bootout", `gui/501/${darwin.label}`],
+    ]);
+    const systemd = posixServiceCommands(linux, linux.unitPath);
+    expect([
+      ...systemd.prepare,
+      ...systemd.register,
+      ...systemd.activate({ loaded: true, failed: false }),
+    ]).toEqual([
+      ["daemon-reload"],
+      ["enable", linux.unitName],
+      ["start", linux.unitName],
+    ]);
+    expect(systemd.activate({ loaded: true, failed: true })).toEqual([
+      ["reset-failed", linux.unitName],
+      ["start", linux.unitName],
+    ]);
+    expect([...systemd.disable, ...systemd.unload(false)]).toEqual([
+      ["disable", linux.unitName],
+      ["daemon-reload"],
+    ]);
   });
 });

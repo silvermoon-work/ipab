@@ -342,6 +342,7 @@ for (const name of names) {
         const serviceSpec = JSON.parse(serviceSpecRes.stdout);
         assert.equal(serviceSpec.platform, "linux");
         assert.equal(serviceSpec.manager, "systemd-user");
+        assert.equal(serviceSpec.schemaVersion, 2);
         assert.equal(serviceSpec.managesIndividualApps, false);
 
         // GW-29: Packaged CLI gateway/remote command surface & zero local fallback
@@ -354,6 +355,32 @@ for (const name of names) {
           USERPROFILE: join(cliSmokeDir, "gw-cfg"),
         };
         const cliBin = join("node_modules", name, entry);
+        const serviceEnv = {
+          ...isolatedEnv,
+          LOCALAPPDATA: join(cliSmokeDir, "local-app-data"),
+          XDG_STATE_HOME: join(cliSmokeDir, "user-state"),
+        };
+        const serviceStatus = spawnSync(
+          process.execPath,
+          [
+            cliBin,
+            "host",
+            "service-status",
+            "--state-dir",
+            join(cliSmokeDir, "uninitialized-workbench"),
+            "--json",
+          ],
+          {
+            cwd: cliSmokeDir,
+            env: serviceEnv,
+            encoding: "utf8",
+            windowsHide: true,
+            timeout: 30_000,
+          },
+        );
+        if (serviceStatus.error) throw serviceStatus.error;
+        assert.equal(serviceStatus.status, 0, serviceStatus.stderr);
+        assert.equal(JSON.parse(serviceStatus.stdout).registration, "absent");
 
         const gwHelp = spawnSync(
           process.execPath,

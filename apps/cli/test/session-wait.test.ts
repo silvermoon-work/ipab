@@ -141,6 +141,49 @@ describe("ipab session wait", { tags: ["unit"] }, () => {
     expect(emitted[0]!.text).toContain("Timed out");
     expect(emitted[0]!.text).toContain("nextSeq=3");
   });
+
+  it.each([
+    [true, "Activity act-1 terminated (reason=unknown, nextSeq=4)"],
+    [false, "No new events for act-1 (nextSeq=4)"],
+  ] as const)(
+    "stops draining an empty page (terminated=%s) and reports the final cursor",
+    async (terminated, text) => {
+      const empty = { activityId: "act-1", events: [], timedOut: false };
+      const activityWait = vi
+        .fn<WorkbenchClient["activityWait"]>()
+        .mockResolvedValueOnce({
+          ...empty,
+          nextSeq: 3,
+          snapshotTail: 4,
+          hasMore: true,
+          terminated: false,
+          reason: null,
+        })
+        .mockResolvedValueOnce({
+          ...empty,
+          nextSeq: 4,
+          snapshotTail: 4,
+          hasMore: true,
+          terminated,
+          reason: null,
+        });
+      const { ctx, emitted } = makeCtx(activityWait, {}, false);
+      expect(await runSessionCommand(ctx)).toBe(0);
+      expect(activityWait).toHaveBeenCalledTimes(2);
+      expect(activityWait).toHaveBeenLastCalledWith({
+        activityId: "act-1",
+        afterSeq: 3,
+        snapshotTail: 4,
+        timeoutMs: 0,
+      });
+      expect(emitted).toEqual([
+        {
+          data: { ...empty, nextSeq: 4, terminated, reason: null },
+          text,
+        },
+      ]);
+    },
+  );
 });
 
 describe("ipab open webUrl & --no-browser", { tags: ["unit"] }, () => {

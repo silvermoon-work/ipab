@@ -867,11 +867,16 @@ describe(
           "utf8",
         );
         let rejectLate!: (e: Error) => void;
+        let markStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+          markStarted = resolve;
+        });
         const gwLate = new GatewayLifecycle({
           controller: {
             start: () =>
               new Promise<void>((_r, rej) => {
                 rejectLate = rej;
+                markStarted();
               }),
             stop: () => Promise.resolve(),
           },
@@ -879,7 +884,7 @@ describe(
           stopTimeoutMs: 50,
         });
         const initLate = gwLate.startAsync(root);
-        await new Promise((r) => setTimeout(r, 15));
+        await started;
         const stopLate = gwLate.stop();
         rejectLate(new Error("late fail"));
         await Promise.all([initLate, stopLate]);

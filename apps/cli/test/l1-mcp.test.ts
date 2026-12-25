@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { computeSidHash, computeStateHash, HostError } from "@ipab/host-client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -109,6 +110,165 @@ function createMockWorkbenchClient() {
   };
   return client;
 }
+
+describe("MCP error and session boundaries", { tags: ["mock"] }, () => {
+  it("reports strict tool validation and redacts multiline uncoded errors", async () => {
+    const port = createMockWorkbenchClient();
+    const server = createL1McpServer({
+      client: port as unknown as WorkbenchClient,
+    });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    try {
+      await Promise.all([
+        server.connect(serverTransport),
+        client.connect(clientTransport),
+      ]);
+      const invalid = await client.callTool({
+        name: "service_list",
+        arguments: { extra: true },
+      });
+      expect(invalid.isError).toBe(true);
+      expect(parseToolJson(invalid)).toMatchObject({
+        error: { code: "VALIDATION_ERROR" },
+      });
+      expect(port.serviceList).not.toHaveBeenCalled();
+
+      port.serviceList.mockRejectedValueOnce(
+        new Error("Service unavailable\r\ninternal details"),
+      );
+      const failure = await client.callTool({ name: "service_list" });
+      expect(failure.isError).toBe(true);
+      expect(parseToolJson(failure)).toEqual({
+        error: { code: "TOOL_EXECUTION_ERROR", message: "Service unavailable" },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it.each([
+    [
+      "explicit absent overrides replace",
+      { expect: "absent", replace: true },
+      { kind: "absent" },
+    ],
+    [
+      "explicit any overrides replace",
+      { expect: "any", replace: false },
+      { kind: "any" },
+    ],
+    ["legacy replace without expect", { replace: true }, { kind: "any" }],
+    [
+      "exact expected CID overrides replace",
+      {
+        expect: "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y",
+        replace: true,
+      },
+      {
+        kind: "equal",
+        cid: "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y",
+      },
+    ],
+    ["safe default", {}, { kind: "absent" }],
+  ] as const)(
+    "maps fs_set conditions: %s",
+    async (_label, flags, condition) => {
+      const port = createMockWorkbenchClient();
+      const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      port.content.commit.mockResolvedValue({
+        headCid: cid,
+        previousHead: cid,
+        cursor: "b:2",
+      });
+      const server = createL1McpServer({
+        client: port as unknown as WorkbenchClient,
+      });
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "test-client", version: "1.0.0" });
+      try {
+        await Promise.all([
+          server.connect(serverTransport),
+          client.connect(clientTransport),
+        ]);
+        const result = await client.callTool({
+          name: "fs_set",
+          arguments: { path: "/docs", source: cid, ...flags },
+        });
+        expect(parseToolJson(result)).toMatchObject({ path: "/docs", cid });
+        expect(port.content.commit).toHaveBeenCalledExactlyOnceWith(
+          {
+            expectedHead: null,
+            changes: [{ kind: "bind", path: "/docs", cid, expect: condition }],
+          },
+          undefined,
+        );
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    },
+  );
+
+  it("settles a scoped stdio session after a transport error and removes stdin listeners", async () => {
+    const port = createMockWorkbenchClient();
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    const stdin = new PassThrough();
+    const onPreviousClose = vi.fn();
+    serverTransport.onclose = onPreviousClose;
+    const finished = runL1McpStdio({
+      target: { kind: "remote", name: "lab" },
+      withWorkbenchFn: (_target, call) =>
+        call(port as unknown as WorkbenchClient),
+      transport: serverTransport,
+      stdin,
+    });
+    try {
+      await client.connect(clientTransport);
+      expect(stdin.listenerCount("end")).toBe(1);
+      serverTransport.onerror?.(new Error("stdio disconnected"));
+      await finished;
+      expect(onPreviousClose).toHaveBeenCalledTimes(1);
+      expect(stdin.listenerCount("end")).toBe(0);
+      expect(stdin.listenerCount("close")).toBe(0);
+    } finally {
+      await client.close();
+      await serverTransport.close();
+      await finished;
+      stdin.destroy();
+    }
+  });
+
+  it("does not enter offline fallback after a scoped transport starts", async () => {
+    const port = createMockWorkbenchClient();
+    const [, transport] = InMemoryTransport.createLinkedPair();
+    const offline = new HostError(
+      "disconnected",
+      1,
+      "REMOTE_UNAVAILABLE",
+      "transport",
+    );
+    const start = vi.spyOn(transport, "start").mockRejectedValue(offline);
+    const close = vi
+      .spyOn(transport, "close")
+      .mockRejectedValue(new Error("already disconnected"));
+    await expect(
+      runL1McpStdio({
+        target: { kind: "remote", name: "lab" },
+        withWorkbenchFn: (_target, call) =>
+          call(port as unknown as WorkbenchClient),
+        transport,
+      }),
+    ).rejects.toBe(offline);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe(
   "l1-mcp control shell tools and stdio runner",

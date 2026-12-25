@@ -129,4 +129,43 @@ describe("bundle diff failure cleanup", { tags: ["mock"] }, () => {
     });
     expect(stop).not.toHaveBeenCalled();
   });
+
+  it("reports a selected state path that is a file before trying to start L0", async () => {
+    await expect(
+      diffBundles(cid, cid, {
+        ...options(),
+        stateDir: join(stateDir, "first.car"),
+      }),
+    ).rejects.toMatchObject({
+      code: "BUNDLE_DIFF_READ",
+      details: { side: "base" },
+      message: "base: Selected local state path is not a directory.",
+    });
+    expect(ensureKernel).not.toHaveBeenCalled();
+  });
+
+  it("does not emit success when cancellation arrives during owned-kernel cleanup", async () => {
+    const controller = new AbortController();
+    const stop = vi.fn(() => {
+      controller.abort();
+      return Promise.resolve();
+    });
+    ensureKernel.mockResolvedValue({
+      started: true,
+      stop,
+      client: {
+        downloadCar: () => ({
+          stream: Readable.from([contents], { objectMode: false }),
+        }),
+      },
+    });
+    await expect(
+      diffBundles(cid, cid, options(controller.signal)),
+    ).rejects.toMatchObject({
+      code: "BUNDLE_DIFF_READ",
+      details: undefined,
+      message: "Bundle comparison cancelled.",
+    });
+    expect(stop).toHaveBeenCalledOnce();
+  });
 });

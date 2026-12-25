@@ -1,7 +1,15 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { CarWriter } from "@ipld/car";
 import * as dagPb from "@ipld/dag-pb";
 import { HostFailureError } from "@ipab/host-client";
 import { UnixFS } from "ipfs-unixfs";
@@ -12,6 +20,8 @@ import { runCli, type IO } from "../src/cli.js";
 import type { WorkbenchClient } from "../src/workbench-client.js";
 import { parse } from "../src/cli/parse.js";
 import {
+  bundleImportKernel,
+  bundleInspectKernel,
   fsGet,
   fsLs,
   fsRm,
@@ -22,6 +32,8 @@ import {
   uploadCarWithProbe,
   type ContentClient,
 } from "../src/kernel-content.js";
+import { buildBundle } from "../src/authoring.js";
+import { makeBundle } from "./bundle-diff-fixture.js";
 
 function createTestIO(): {
   io: IO;
@@ -68,6 +80,29 @@ async function makeDirBlock(
   );
   const cid = CID.createV1(dagPb.code, await sha256.digest(bytes));
   return { cid, bytes };
+}
+
+function contentClient(
+  overrides: Partial<Omit<ContentClient, "content">>,
+  content: Partial<ContentClient["content"]>,
+): ContentClient {
+  const unexpected = () => {
+    throw new Error("Unexpected content client call");
+  };
+  return {
+    uploadFile: unexpected,
+    uploadCar: unexpected,
+    downloadFile: unexpected,
+    downloadCar: unexpected,
+    ...overrides,
+    content: {
+      inspect: unexpected,
+      list: unexpected,
+      probe: unexpected,
+      commit: unexpected,
+      ...content,
+    },
+  };
 }
 
 describe(
@@ -150,6 +185,104 @@ describe(
 );
 
 describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
+  it("uses the supplied signal when inspecting the pinned CAR root", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ipab-inspect-pinned-"));
+    try {
+      const source = await makeBundle(join(root, "source"), "Pinned bundle");
+      const built = await buildBundle(source, {
+        output: join(root, "bundle.car"),
+      });
+      const bytes = await readFile(built.output);
+      const inspect = vi
+        .fn<ContentClient["content"]["inspect"]>()
+        .mockResolvedValue({
+          rootCid: built.cid,
+          cid: built.cid,
+          node: { kind: "directory", entries: "3", invalidManifest: false },
+        });
+      const downloadCar = vi
+        .fn<ContentClient["downloadCar"]>()
+        .mockResolvedValue({
+          rootCid: built.cid,
+          nodeCid: built.cid,
+          stream: Readable.from([bytes], { objectMode: false }),
+        });
+      const client = contentClient({ downloadCar }, { inspect });
+      const signal = new AbortController().signal;
+      const target = { root: null, path: "/pinned" };
+      await expect(
+        bundleInspectKernel(client, target, { signal }),
+      ).resolves.toMatchObject({
+        kind: "content-bundle",
+        sourceKind: "cid",
+        cid: built.cid,
+        manifest: { title: "Pinned bundle" },
+      });
+      expect(inspect).toHaveBeenCalledExactlyOnceWith({ target }, { signal });
+      expect(downloadCar).toHaveBeenCalledExactlyOnceWith({
+        target: { root: built.cid, path: "/" },
+        signal,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a downloaded CAR with valid framing but no blocks", async () => {
+    const root = await makeDirBlock([]);
+    const { writer, out } = CarWriter.create([root.cid]);
+    const closing = writer.close();
+    const bytes: Uint8Array[] = [];
+    for await (const chunk of out) bytes.push(chunk);
+    await closing;
+    const cid = root.cid.toString();
+    const client = contentClient(
+      {
+        downloadCar: vi.fn<ContentClient["downloadCar"]>().mockResolvedValue({
+          rootCid: cid,
+          nodeCid: cid,
+          stream: Readable.from(bytes, { objectMode: false }),
+        }),
+      },
+      {
+        inspect: vi
+          .fn<ContentClient["content"]["inspect"]>()
+          .mockResolvedValue({
+            rootCid: cid,
+            cid,
+            node: { kind: "directory", entries: "0", invalidManifest: false },
+          }),
+      },
+    );
+    await expect(
+      bundleInspectKernel(client, { root: cid, path: "/" }),
+    ).rejects.toThrow("Cannot read or verify bundle content.");
+  });
+
+  it("does not import a linked directory even when its destination is valid", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ipab-linked-import-"));
+    try {
+      const bundle = await makeBundle(join(root, "source"), "Bundle");
+      const link = join(root, "linked");
+      // Directory junctions require no elevated symlink privilege on Windows.
+      await symlink(
+        bundle,
+        link,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const uploadCar = vi.fn();
+      const content = { probe: vi.fn() };
+      const client = contentClient({ uploadCar }, content);
+      await expect(bundleImportKernel(client, link)).rejects.toThrow(
+        "not a symbolic link",
+      );
+      expect(uploadCar).not.toHaveBeenCalled();
+      expect(content.probe).not.toHaveBeenCalled();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("uploadCarWithProbe skips complete subtrees and uploads only missing blocks", async () => {
     const leafA = await makeRawBlock("leaf-a");
     const leafB = await makeRawBlock("leaf-b");

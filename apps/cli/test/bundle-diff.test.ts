@@ -199,6 +199,21 @@ describe("bundle diff", { tags: ["unit"] }, () => {
     });
   });
 
+  it("preserves surrogate pairs and CRLF across patch output chunk boundaries", async () => {
+    const prefix = "x".repeat(16_382);
+    const payload = `${prefix}\u{1f600}\n${prefix}\r\n`;
+    await writeFile(join(target, "long-lines.txt"), payload);
+    const patch = `+${prefix}\u{1f600}\n+${prefix}\r\n`;
+    expect(await diffBundles(base, target, options(false))).toContain(patch);
+    expect(
+      JSON.parse(await diffBundles(base, target, options())),
+    ).toMatchObject({
+      added: includes([
+        partial({ path: "long-lines.txt", patch: contains(patch) }),
+      ]),
+    });
+  });
+
   it("merges touching context, splits distant hunks and falls back without dropping lines", () => {
     const old = Array.from({ length: 28 }, (_, i) => `line ${i + 1}\n`);
     const next = [...old];
@@ -334,6 +349,7 @@ describe("bundle diff", { tags: ["unit"] }, () => {
       "first.txt": shared,
       "second.txt": shared,
     });
+
     const built = await buildBundle(source, {
       output: join(root, "shared.car"),
     });
@@ -357,6 +373,22 @@ describe("bundle diff", { tags: ["unit"] }, () => {
     expect(
       await diffBundles(base, target, options(), { output: encoded + 1 }),
     ).toBe(result);
+  });
+
+  it("reports both the CAR framing and per-block byte limits on the input side", async () => {
+    const car = await buildBundle(base, { output: join(root, "base.car") });
+    for (const [limits, message] of [
+      [{ bytes: 0, blocks: 1 }, "CAR input byte budget exceeded."],
+      [{ blockBytes: 1 }, "CAR block/byte budget exceeded."],
+    ] as const) {
+      await expect(
+        diffBundles(car.output, target, options(), limits),
+      ).rejects.toMatchObject({
+        code: "BUNDLE_DIFF_LIMIT",
+        message: `base: ${message}`,
+        details: { side: "base" },
+      });
+    }
   });
 
   it("rejects links, unsupported references, wrong options and missing inputs", async () => {

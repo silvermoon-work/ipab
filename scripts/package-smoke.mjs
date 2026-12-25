@@ -371,7 +371,6 @@ for (const name of names) {
             "--json",
           ],
           {
-            cwd: cliSmokeDir,
             env: serviceEnv,
             encoding: "utf8",
             windowsHide: true,

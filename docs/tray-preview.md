@@ -1,0 +1,38 @@
+# IPAB Tray 开发预览
+
+`@ipab/tray` 是独立的可选桌面进程，不随 `@ipab/cli` 安装，也不发布到
+npm。退出托盘关闭它的本机客户端，不停止 L1 Host。托盘不会因查询失败而拉起 Host；
+未获得可信停止证据时显示异常，而不是未运行。
+
+在仓库使用指定 Node 和 pnpm：
+
+```sh
+pnpm exec turbo run build --filter=@ipab/tray
+pnpm --filter @ipab/tray run build-native
+```
+
+第二条命令输出当前平台的预览目录。Windows 使用 .NET Framework 4.8 x64
+编译 `ipab-tray.exe`；macOS 14+ 使用 Swift／AppKit 生成 `IPAB Tray.app`；Linux
+复制 `ipab-tray`，运行时需要系统 Python 3、PyGObject、GTK3 和已有本机会话总线
+及 StatusNotifier Host。选择工作台用 `--state-dir ABS`，未提供时沿用
+`IPAB_STATE_DIR` 和常规工作台默认位置。托盘不会创建工作台。macOS 可用
+`open -a "<预览目录>/IPAB Tray.app" --args --state-dir "<绝对路径>"`。
+
+`node-path.txt` 指向构建时的绝对 Node 安装路径；保留完整预览目录，只从自己控制
+的位置运行。`build-manifest.json` 记录工作树提交信息和每个文件的 SHA-256。
+预览不是已签名安装包，不支持托盘登录自启，也不包含独立的轮转诊断文件。
+启动、停止和重启菜单保持禁用，直到 Task #16 的受管原子控制接口可用。
+
+System Console 必须已安装且已授信。托盘沿用同一工作台的本机 IPC 和既有
+`activityOpen`，由系统默认浏览器打开；它不会安装应用或调整授信。文件管理器只
+打开当前工作台和已有、可核验的 `logs` 子目录。
+
+无托盘环境、托盘停止或预览不可用时，可直接使用 CLI：
+
+```sh
+ipab host status --json
+ipab open /ipab/apps/system-console --app system-console --singleton
+```
+
+此预览尚未完成 Windows 全链零闪窗实测或 macOS/Linux 目标平台完整回放；
+不能用本地构建或无桌面测试替代交付验收。

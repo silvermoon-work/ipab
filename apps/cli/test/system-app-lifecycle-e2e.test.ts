@@ -833,6 +833,11 @@ describe(
           const beforeRejectedRollbacks = await readTreeHead();
           expect(beforeRejectedRollbacks).toBeTruthy();
           const { workbenchScope, ...unscopedReceipt } = upgradeReceipt;
+          const { cid: previousCid, ...fromWithoutCid } = upgradeReceipt.from;
+          expect(previousCid).toBe(carV1.cid);
+          const { updatedAt, ...receiptWithoutUpdatedAt } = upgradeReceipt;
+          expect(updatedAt).toBeTruthy();
+          const differentTarget = { ...upgradeReceipt.to, cid: carV1.cid };
           const legacyScope = `swarm:${statusJson.deviceId}:${statusJson.stateHash}`;
           const corruptCar = path.join(workDir, "corrupt-retained.car");
           await writeFile(corruptCar, carV2.bytes);
@@ -846,6 +851,18 @@ describe(
               /unsupported legacy format/,
             ],
             [{ ...upgradeReceipt, workbenchScope: "" }, /malformed/],
+            [
+              { ...upgradeReceipt, from: fromWithoutCid, to: differentTarget },
+              /malformed/,
+            ],
+            [
+              {
+                ...upgradeReceipt,
+                to: { ...upgradeReceipt.to, cid: "not-a-cid" },
+              },
+              /malformed/,
+            ],
+            [{ ...receiptWithoutUpdatedAt, to: differentTarget }, /malformed/],
             [
               {
                 ...upgradeReceipt,
@@ -861,7 +878,12 @@ describe(
               /different device or workbench state/,
             ],
             [
-              { ...upgradeReceipt, name: "another-app", workbenchScope },
+              {
+                ...upgradeReceipt,
+                name: "another-app",
+                workbenchScope,
+                to: differentTarget,
+              },
               /belongs to app "another-app"/,
             ],
           ] as const;
@@ -876,7 +898,6 @@ describe(
               systemAppReceiptPath(stateDir, receiptId),
               JSON.stringify({
                 ...receipt,
-                to: { ...receipt.to, cid: carV1.cid },
                 receiptId,
                 createdAt: "2099-01-01T00:00:00.000Z",
               }),
@@ -898,13 +919,16 @@ describe(
                 attempt.io,
                 process.env,
               ),
+              attempt.stderr.join("\n"),
             ).toBe(1);
             expect(attempt.stderr.join("\n")).toMatch(diagnostic);
+            expect(await readTreeHead()).toBe(beforeRejectedRollbacks);
           }
           const localReceipts = await listSystemAppReceipts(stateDir, {
             workbenchScope: scope,
             name: "console",
           });
+          expect(localReceipts[0]?.receiptId).toBe(upgradeReceiptId);
           for (const receiptId of rejectedIds) {
             expect(
               localReceipts.map((receipt) => receipt.receiptId),

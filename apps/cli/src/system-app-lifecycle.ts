@@ -41,11 +41,13 @@ import {
   compareSemver,
   DEFAULT_RELEASE_MANIFEST_URL,
   evaluateSystemAppCompatibility,
+  isValidCid,
   OFFICIAL_REDIRECT_ALLOWED_HOSTS,
   parseReleaseManifestJson,
   parseSystemAppManifestJson,
   selectReleaseManifestEntry,
   systemAppManifestMatchesReleaseEntry,
+  validateSystemAppManifest,
   type CompatibilityResult,
   type HostCompatibilityTarget,
   type ReleaseManifest,
@@ -659,36 +661,127 @@ async function atomicWritePrivateFile(
   }
 }
 
-function isValidReceiptObject(
-  parsed: unknown,
-  expectedReceiptId?: string,
-): parsed is SystemAppReceipt {
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return false;
-  }
-  const rec = parsed as Record<string, unknown>;
+function isReceiptRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isReceiptCid(value: unknown): value is string {
+  return typeof value === "string" && isValidCid(value);
+}
+
+function isNullableReceiptCid(value: unknown): boolean {
+  return value === null || isReceiptCid(value);
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isReceiptTimestamp(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString() === value;
+}
+
+function isOneOf(value: unknown, ...allowed: string[]): boolean {
+  return typeof value === "string" && allowed.includes(value);
+}
+
+function isReceiptSnapshot(value: unknown): value is SystemAppVersionSnapshot {
   if (
-    rec.format !== 3 ||
-    typeof rec.receiptId !== "string" ||
-    !RECEIPT_ID_RE.test(rec.receiptId) ||
-    typeof rec.workbenchScope !== "string" ||
-    !WORKBENCH_SCOPE_RE.test(rec.workbenchScope) ||
-    typeof rec.name !== "string" ||
-    rec.name.length === 0 ||
-    typeof rec.createdAt !== "string" ||
-    typeof rec.from !== "object" ||
-    rec.from === null ||
-    typeof rec.to !== "object" ||
-    rec.to === null ||
-    typeof (rec.to as Record<string, unknown>).cid !== "string" ||
-    !Array.isArray(rec.bindingTransitions)
+    !isReceiptRecord(value) ||
+    !isNullableReceiptCid(value.cid) ||
+    !isNullableString(value.version) ||
+    !(
+      value.sha256 === null ||
+      (typeof value.sha256 === "string" && /^[0-9a-f]{64}$/.test(value.sha256))
+    ) ||
+    !isNullableString(value.carPath)
   ) {
     return false;
   }
-  if (expectedReceiptId && rec.receiptId !== expectedReceiptId) {
+  if (value.manifest === null) return true;
+  try {
+    validateSystemAppManifest(value.manifest);
+    return true;
+  } catch {
     return false;
   }
-  return true;
+}
+
+function isReceiptBindingEntry(value: unknown): boolean {
+  return (
+    isReceiptRecord(value) &&
+    isReceiptRecord(value.binding) &&
+    (value.binding.kind === "fallback" ||
+      (value.binding.kind === "schema" &&
+        isReceiptCid(value.binding.schemaCid))) &&
+    typeof value.route === "string" &&
+    isNullableReceiptCid(value.before) &&
+    isNullableReceiptCid(value.expected) &&
+    isNullableReceiptCid(value.target) &&
+    isOneOf(
+      value.action,
+      "create",
+      "switch-same-app",
+      "conflict-other-app",
+      "unchanged",
+      "cleanup-added",
+      "ambiguous-receipt",
+    ) &&
+    isOneOf(
+      value.outcome,
+      "pending",
+      "applied",
+      "conflict",
+      "failed",
+      "skipped",
+      "unchanged",
+    ) &&
+    isNullableReceiptCid(value.observedAfter) &&
+    typeof value.provenNullToTarget === "boolean" &&
+    (value.error === undefined || typeof value.error === "string")
+  );
+}
+
+function isValidReceiptObject(
+  rec: unknown,
+  expectedReceiptId: string,
+): rec is SystemAppReceipt {
+  return (
+    isReceiptRecord(rec) &&
+    rec.format === 3 &&
+    rec.receiptId === expectedReceiptId &&
+    isOneOf(rec.operation, "install", "upgrade", "rollback") &&
+    isOneOf(rec.status, "intent", "partial", "completed", "failed") &&
+    typeof rec.workbenchScope === "string" &&
+    WORKBENCH_SCOPE_RE.test(rec.workbenchScope) &&
+    typeof rec.name === "string" &&
+    rec.name.length > 0 &&
+    isReceiptTimestamp(rec.createdAt) &&
+    isReceiptTimestamp(rec.updatedAt) &&
+    isNullableString(rec.manifestSource) &&
+    isReceiptSnapshot(rec.from) &&
+    isReceiptSnapshot(rec.to) &&
+    isReceiptCid(rec.to.cid) &&
+    isNullableReceiptCid(rec.beforeHead) &&
+    isNullableReceiptCid(rec.afterRegistrationHead) &&
+    isNullableReceiptCid(rec.afterHead) &&
+    isOneOf(
+      rec.registrationOutcome,
+      "pending",
+      "applied",
+      "unchanged",
+      "conflict",
+      "failed",
+    ) &&
+    isOneOf(rec.bindingsPolicy, "applied", "skipped", "partial") &&
+    Array.isArray(rec.bindingTransitions) &&
+    rec.bindingTransitions.every(isReceiptBindingEntry) &&
+    (rec.rollbackOfReceiptId === undefined ||
+      (typeof rec.rollbackOfReceiptId === "string" &&
+        RECEIPT_ID_RE.test(rec.rollbackOfReceiptId)))
+  );
 }
 
 export async function readSystemAppReceiptById(
@@ -716,9 +809,8 @@ export async function readSystemAppReceiptById(
     throw new HostError(`Local system-app receipt at "${path}" is malformed.`);
   }
   if (
-    typeof parsed === "object" &&
-    parsed !== null &&
-    ("swarmScope" in parsed || ("format" in parsed && parsed.format === 2))
+    isReceiptRecord(parsed) &&
+    ("swarmScope" in parsed || parsed.format === 2)
   ) {
     throw new HostError(
       `Local system-app receipt at "${path}" uses an unsupported legacy format. Generate a new receipt with the current IPAB version.`,

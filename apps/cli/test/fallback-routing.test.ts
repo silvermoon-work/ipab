@@ -79,49 +79,71 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
   const treeTargets = opts.treeTargets ?? {};
   let head = HEAD_CID;
 
-  const inspect = vi
-    .fn()
-    .mockImplementation(
-      (req: { target: { root: string | null; path: string } }) => {
-        const { root, path } = req.target;
-        if (root === null && path === "/") {
-          return Promise.resolve({
-            rootCid: head,
-            cid: head,
-            node: { kind: "directory", entries: "1", invalidManifest: false },
-          });
+  const inspect = vi.fn(
+    (req: { target: { root: string | null; path: string } }) => {
+      const { root, path } = req.target;
+      if (root === null && path === "/") {
+        return Promise.resolve({
+          rootCid: head,
+          cid: head,
+          node: { kind: "directory", entries: "1", invalidManifest: false },
+        });
+      }
+      if (root === null && path in treeTargets) {
+        const t = treeTargets[path]!;
+        return Promise.resolve({
+          rootCid: head,
+          cid: t.cid,
+          node: {
+            kind: t.kind,
+            tid: t.tid ?? null,
+            invalidManifest: t.invalidManifest ?? false,
+            size: t.size ?? null,
+            entries: t.kind === "bundle" || t.kind === "directory" ? "1" : null,
+          },
+        });
+      }
+      if ((root === null || root === HEAD_CID) && path in links) {
+        const cid = links[path]!;
+        if (unreadableCids.has(cid)) {
+          return Promise.reject(
+            new HostFailureError({
+              code: "content.notFound",
+              message: `Block ${cid} missing`,
+              httpStatus: 404,
+              detail: null,
+            }),
+          );
         }
-        if (root === null && path in treeTargets) {
-          const t = treeTargets[path]!;
-          return Promise.resolve({
-            rootCid: head,
-            cid: t.cid,
-            node: {
-              kind: t.kind,
-              tid: t.tid ?? null,
-              invalidManifest: t.invalidManifest ?? false,
-              size: t.size ?? null,
-              entries:
-                t.kind === "bundle" || t.kind === "directory" ? "1" : null,
-            },
-          });
+        const n = nodes[cid] ?? { kind: "bundle" as const };
+        return Promise.resolve({
+          rootCid: HEAD_CID,
+          cid,
+          node: {
+            kind: n.kind,
+            tid: n.tid ?? null,
+            invalidManifest: n.invalidManifest ?? false,
+            size: n.size ?? null,
+            entries: n.kind === "bundle" || n.kind === "directory" ? "1" : null,
+          },
+        });
+      }
+      if (root !== null && path === "/") {
+        if (unreadableCids.has(root)) {
+          return Promise.reject(
+            new HostFailureError({
+              code: "content.notFound",
+              message: `Block ${root} missing`,
+              httpStatus: 404,
+              detail: null,
+            }),
+          );
         }
-        if ((root === null || root === HEAD_CID) && path in links) {
-          const cid = links[path]!;
-          if (unreadableCids.has(cid)) {
-            return Promise.reject(
-              new HostFailureError({
-                code: "content.notFound",
-                message: `Block ${cid} missing`,
-                httpStatus: 404,
-                detail: null,
-              }),
-            );
-          }
-          const n = nodes[cid] ?? { kind: "bundle" as const };
+        const n = nodes[root];
+        if (n) {
           return Promise.resolve({
-            rootCid: HEAD_CID,
-            cid,
+            rootCid: root,
+            cid: root,
             node: {
               kind: n.kind,
               tid: n.tid ?? null,
@@ -132,43 +154,17 @@ function createCatalogHarness(opts: CatalogHarnessOptions = {}) {
             },
           });
         }
-        if (root !== null && path === "/") {
-          if (unreadableCids.has(root)) {
-            return Promise.reject(
-              new HostFailureError({
-                code: "content.notFound",
-                message: `Block ${root} missing`,
-                httpStatus: 404,
-                detail: null,
-              }),
-            );
-          }
-          const n = nodes[root];
-          if (n) {
-            return Promise.resolve({
-              rootCid: root,
-              cid: root,
-              node: {
-                kind: n.kind,
-                tid: n.tid ?? null,
-                invalidManifest: n.invalidManifest ?? false,
-                size: n.size ?? null,
-                entries:
-                  n.kind === "bundle" || n.kind === "directory" ? "1" : null,
-              },
-            });
-          }
-        }
-        return Promise.reject(
-          new HostFailureError({
-            code: "content.notFound",
-            message: `Path ${path} not found`,
-            httpStatus: 404,
-            detail: null,
-          }),
-        );
-      },
-    );
+      }
+      return Promise.reject(
+        new HostFailureError({
+          code: "content.notFound",
+          message: `Path ${path} not found`,
+          httpStatus: 404,
+          detail: null,
+        }),
+      );
+    },
+  );
 
   const list = vi
     .fn()

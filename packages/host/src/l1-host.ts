@@ -1,5 +1,6 @@
 import path, { join } from "node:path";
 import {
+  HostApiError,
   HostError,
   isL1TransportUnavailableError,
   L1_API_VERSION,
@@ -59,6 +60,12 @@ export interface L1HostOptions {
   readonly bootReconcileMaxAttempts?: number;
   readonly bootReconcileRetryDelayMs?: number;
   readonly watchdogOptions?: Partial<L1WatchdogOptions>;
+  readonly managedStart?: {
+    readonly runId: string;
+    readonly afterLock: () => Promise<void>;
+    readonly beforeKernel: () => Promise<void>;
+    readonly beforeShutdown: () => Promise<void>;
+  };
   readonly endpointDeps?: DeriveL1EndpointDeps;
   readonly gatewayOptions?: GatewayLifecycleOptions;
   readonly activityOptions?: Partial<
@@ -260,10 +267,14 @@ export class L1Host {
     const verifyDirectory = this.options.verifyDirectory ?? true;
     const lock = await acquireWorkbenchLock(this.stateDir, {
       verifyDirectory,
+      ...(this.options.managedStart
+        ? { workbenchRunId: this.options.managedStart.runId }
+        : {}),
     });
     this.lock = lock;
 
     try {
+      await this.options.managedStart?.afterLock();
       if (verifyDirectory) {
         // Pre-create and harden `<stateDir>/runtime` before spawning ipab-kernel.
         // On elevated Windows accounts (e.g. GitHub Actions windows-latest),
@@ -331,6 +342,7 @@ export class L1Host {
       });
       this.watchdog = watchdog;
 
+      await this.options.managedStart?.beforeKernel();
       const info = await watchdog.start(signal);
       this.kernelInfo = info;
 
@@ -488,7 +500,18 @@ export class L1Host {
 
       const hostApi = createL1HostApi({
         getStatus: () => this.getStatus(),
-        requestShutdown: () => {
+        requestShutdown: async (expectedWorkbenchRunId) => {
+          if (
+            expectedWorkbenchRunId !== undefined &&
+            this.lock?.workbenchRunId !== expectedWorkbenchRunId
+          ) {
+            throw new HostApiError(
+              "CONFLICT",
+              "Host changed before shutdown; no stop was requested.",
+              409,
+            );
+          }
+          await this.options.managedStart?.beforeShutdown();
           setImmediate(() => {
             void this.stop();
           });
@@ -599,6 +622,7 @@ export class L1Host {
       },
       capabilities: {
         activityExpectedSessionId: true,
+        shutdownExpectedWorkbenchRunId: true,
       },
     };
   }

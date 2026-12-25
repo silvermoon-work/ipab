@@ -152,13 +152,14 @@ ipab config unset bundle.outputDir --json
   `nextCommand`（离线命令
   `bundle build`、`bundle diff`、`bundle assemble --no-import`、
   `config`、`doctor`、`host service-spec`、`trust init` 不依赖运行中宿主）。
-- `host stop` 异步触发优雅停机（立即返回 `{ "stopping": true }`）；如需确认
+- 未托管的 `host stop` 异步触发优雅停机（立即返回
+  `{ "stopping": true }`）；如需确认
   宿主与底层 `ipab-kernel` 已彻底退出，可随后执行 `ipab host status --json`
   验证返回 `HOST_NOT_RUNNING`。
-- `host service-spec`
-  生成只读、确定性的 OS 托管配置（`--platform darwin|linux|win32`、
-  `--exec-path`、`--account`、`--trust-root`、`--node-bin`、`--init-trust`；
-  Windows SCM 禁止 `LocalSystem`）。
+- `host service-spec` 只读预览当前用户登录托管；`host service-install`
+  注册并后台启动已初始化的工作台。`host service-status` 查看就绪，
+  托管 `host stop` 等待退出并暂停本次登录，`host service-start` 恢复，
+  `host service-uninstall` 移除注册并保留工作台数据。
 
 ## 常驻服务编排（`service`）
 
@@ -258,7 +259,7 @@ ipab --state-dir ./tmp-trust-state trust approve <APP_CID> --json
 
 - **命令守卫与幂等性**：
   - `--init-trust` 必须与 `--trust-root <PATH>` 搭配使用；缺少 `--trust-root`
-    时 `host run` / `host service-spec` 会直接返回 `INVALID_ARGUMENT`（退出码
+    时 `host run` 会直接返回 `INVALID_ARGUMENT`（退出码
     2）。
   - `trust enroll` / `trust approve` / `trust revoke` 仅连接已运行的本地 Host
     （不会隐式拉起宿主）；宿主未运行时保留 `HOST_NOT_RUNNING`，并在人类与

@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ActivityEventLogError,
+  DEFAULT_ACTIVITY_WAIT_MAX_BYTES,
   L1ActivityEventLog,
   MAX_ACTIVITY_EVENT_PAYLOAD_BYTES,
+  MAX_ACTIVITY_WAIT_TIMEOUT_MS,
 } from "../src/l1-activity-event-log.js";
 import { L1Store } from "../src/l1-store.js";
 
@@ -238,5 +240,93 @@ describe("L1ActivityEventLog", { tags: ["unit"] }, () => {
     }, 20);
     const res = await pending;
     expect(res.timedOut).toBe(true);
+    await expect(log.wait({ activityId: "act-1" })).resolves.toMatchObject({
+      events: [],
+      timedOut: true,
+    });
+  });
+
+  it.each([
+    [{ activityId: " " }, /activityId/],
+    [{ afterSeq: -1 }, /afterSeq/],
+    [{ afterSeq: 0.5 }, /afterSeq/],
+    [{ timeoutMs: -1 }, /timeoutMs/],
+    [{ timeoutMs: 0.5 }, /timeoutMs/],
+    [{ timeoutMs: MAX_ACTIVITY_WAIT_TIMEOUT_MS + 1 }, /timeoutMs/],
+    [{ maxBytes: 0 }, /maxBytes/],
+    [{ maxBytes: 0.5 }, /maxBytes/],
+    [{ maxBytes: DEFAULT_ACTIVITY_WAIT_MAX_BYTES + 1 }, /maxBytes/],
+  ] as const)("rejects invalid poll limits %j", async (override, message) => {
+    const result = log.wait({ activityId: "act-1", ...override });
+    await expect(result).rejects.toThrow(message);
+    await expect(result).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+  });
+
+  it.each([0, 1.5, 3])(
+    "rejects snapshot tail %s outside the captured cursor window",
+    async (snapshotTail) => {
+      for (const payload of ["one", "two"]) {
+        log.appendEvent({ activityId: "act-1", kind: "message", payload });
+      }
+      await expect(
+        log.wait({ activityId: "act-1", afterSeq: 1, snapshotTail }),
+      ).rejects.toMatchObject({
+        code: "INVALID_CURSOR",
+        details: { afterSeq: 1, currentTail: 2, snapshotTail },
+      });
+    },
+  );
+
+  it("isolates cancelled waiters without losing an event for a surviving waiter", async () => {
+    const input = { activityId: "act-1", timeoutMs: 5_000 };
+    const cancelled = new AbortController();
+    await expect(log.wait(input, AbortSignal.abort())).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    const first = log.wait(input, cancelled.signal);
+    const second = log.wait(input, new AbortController().signal);
+    cancelled.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    const { event } = log.appendEvent({
+      activityId: "act-1",
+      kind: "context",
+      payload: null,
+    });
+    await expect(second).resolves.toMatchObject({
+      events: [event],
+      timedOut: false,
+    });
+  });
+
+  it("does not append invalid payloads or make a sealed activity writable again", async () => {
+    const append = (activityId: string, payload: unknown) =>
+      log.appendEvent({ activityId, kind: "message", payload });
+    expect(() => append(" ", null)).toThrowError(
+      expect.objectContaining({ code: "INVALID_INPUT" }),
+    );
+    expect(() => append("missing", null)).toThrowError(
+      expect.objectContaining({ code: "ACTIVITY_NOT_FOUND" }),
+    );
+    const circular: { ref?: object } = {};
+    circular.ref = circular;
+    expect(() => append("act-1", circular)).toThrowError(
+      expect.objectContaining({ code: "INVALID_INPUT" }),
+    );
+    const { event } = store.appendTerminalActivityEvent({
+      activityId: "act-1",
+      reason: "host_shutdown",
+      at: new Date(2_000).toISOString(),
+    });
+    expect(() => append("act-1", null)).toThrowError(
+      expect.objectContaining({ code: "ACTIVITY_NOT_RUNNING" }),
+    );
+    await expect(log.wait({ activityId: "act-1" })).resolves.toMatchObject({
+      events: [event],
+      nextSeq: 1,
+      reason: "host_shutdown",
+      terminated: true,
+    });
   });
 });

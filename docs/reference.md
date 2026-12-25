@@ -54,7 +54,7 @@ ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]
 - `open`、`exec`、`service register`、`service update` 支持在 `--`
   后附带透传给 App 的参数（`-- ARGS...`）。
 - 仅限本地工作台的命令（不可与 `--remote` 联用）：
-  - `host run`、`host service-spec`
+  - `host run`、`host service-spec`、`host service-install|service-start|service-status|service-uninstall`
   - `trust init`、`trust enroll`、`trust approve`、`trust revoke`
   - `config list|get|set|unset`、`doctor`、`bundle build`、`bundle diff`
   - `gateway status`、`gateway identity init|import|rotate|show`
@@ -247,7 +247,10 @@ Gateway 后启用）。
 | `ipab host run [--init-trust] [--trust-root PATH] [--node-bin PATH] [--lease-ttl-ms N] [--max-bg-activities N] [--bg-idle-ttl-ms N] [--maintenance-interval-ms N]` | 是   | （仅本地）在前台运行 L1 宿主壳。`--trust-root <PATH>` 须指向只读 Ed25519 冷根公钥 JWK 文件；`--init-trust` 必须与 `--trust-root <PATH>` 联用 |
 | `ipab host status`                                                                                                                                                 | 是   | 检查运行中的 L1 宿主壳与 L0 内核看门狗状态                                                                                                   |
 | `ipab host stop`                                                                                                                                                   | 是   | 有序关闭运行中的 L1 宿主壳                                                                                                                   |
-| `ipab host service-spec [--platform darwin\|linux\|win32] [--exec-path PATH] [--account USER] [--trust-root PATH] [--node-bin PATH] [--init-trust]`                | 是   | （仅本地）渲染只读、确定性的系统守护配置（`launchd`、`systemd --user` 或 Windows SCM）                                                       |
+| `ipab host service-spec [--platform darwin\|linux\|win32] [--exec-path PATH] [--trust-root PATH] [--node-bin PATH]`                                                | 是   | 只读预览当前用户登录托管；目标机运行 `service-install` 绑定真实路径                                                                          |
+| `ipab host service-install [--trust-root PATH] [--node-bin PATH]`                                                                                                  | 是   | 注册并后台启动已初始化的工作台                                                                                                               |
+| `ipab host service-start` / `ipab host service-status`                                                                                                             | 是   | 显式恢复或查看注册及实际 IPC 就绪状态                                                                                                        |
+| `ipab host service-uninstall`                                                                                                                                      | 是   | 停止并移除托管注册，保留工作台数据和 Trust                                                                                                   |
 
 ```sh
 ipab trust init
@@ -256,6 +259,22 @@ ipab host status --json
 ipab host service-spec --platform linux
 ipab host stop
 ```
+
+在正常登录的非提升账户下使用托管：macOS 14+ 需要 Aqua GUI 用户域；
+Linux 需要 systemd 252+ 用户总线及活动的 `graphical-session.target`；
+Windows 11 x64 需要 Explorer Startup 和系统 .NET Framework 4.x 编译器。
+不保证登录前运行。`host stop` 对已托管的宿主等待退出，并暂停本次登录；
+前台宿主仍采用原停机请求契约。移除后重装可更新已固定的 Node/CLI 路径。
+`service-status` 在受管进程尚未退出时报告 `stopping`；停机超时报告
+`failed` / `STOP_TIMEOUT`，并保留暂停。只有原生管理器确认退出且该代次不再持有
+工作台锁时才报告 `stopped`。卸载超时保留 `removing` 并报告 `STOP_TIMEOUT`；
+确认进程退出后，重试 `service-uninstall` 完成清理。
+
+`service-spec` JSON 升为 `schemaVersion: 2`，安装与恢复操作使用
+`installArgv`、`startArgv`、`uninstallArgv`。Windows 导出
+`WindowsStartupServiceSpec`，不再导出 SCM 类型、构造器、账户或命令字段；
+旧 `--account` 不再接受。预览不能直接注册为服务。遗留 SCM 注册由其原安装者
+检查并移除，IPAB 不接管或修改系统服务。
 
 ### `service` — 常驻 L1 服务编排
 

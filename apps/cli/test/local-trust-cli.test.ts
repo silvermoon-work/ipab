@@ -769,7 +769,7 @@ describe("pre-target fail-fast CLI validation", { tags: ["unit"] }, () => {
     expect(errObj.error.message).toContain("--trust-root");
   });
 
-  it("fails fast with exit code 2 when host service-spec --init-trust omits --trust-root, and succeeds when provided", async () => {
+  it("rejects implicit Trust initialization in service-spec even when a root is provided", async () => {
     const stateDir = await makeTempDir();
     const failIo = createMemoryIO();
     const failCode = await runCli(
@@ -778,7 +778,7 @@ describe("pre-target fail-fast CLI validation", { tags: ["unit"] }, () => {
       {},
     );
     expect(failCode).toBe(2);
-    expect(failIo.stderr.join("\n")).toContain("--trust-root");
+    expect(failIo.stderr.join("\n")).toContain("initialize Trust explicitly");
 
     const okIo = createMemoryIO();
     const okCode = await runCli(
@@ -797,9 +797,8 @@ describe("pre-target fail-fast CLI validation", { tags: ["unit"] }, () => {
       okIo.io,
       {},
     );
-    expect(okCode).toBe(0);
-    expect(okIo.stdout.join("")).toContain("--trust-root");
-    expect(okIo.stdout.join("")).toContain("--init-trust");
+    expect(okCode).toBe(2);
+    expect(okIo.stdout.join("")).toContain("initialize Trust explicitly");
   });
 
   it.each([

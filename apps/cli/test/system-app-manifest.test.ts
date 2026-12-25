@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_RELEASE_MANIFEST_URL,
   OFFICIAL_RELEASE_DOWNLOAD_PREFIX,
@@ -22,7 +22,9 @@ import {
 } from "../src/system-app-manifest.js";
 import {
   fetchStrictHttpsBytes,
+  loadReleaseManifest,
   planBindingChanges,
+  type FetchLike,
 } from "../src/system-app-lifecycle.js";
 
 const VALID_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
@@ -540,6 +542,138 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
     );
   });
 
+  it.each([
+    ["a non-object root", null, /must be a JSON object/],
+    [
+      "an unknown root field",
+      { format: 1, extra: true },
+      /unknown field "extra"/,
+    ],
+    ["no apps object", { format: 1, apps: [] }, /apps must be an object/],
+    [
+      "an unsafe app name",
+      { format: 1, apps: { "../console": [] } },
+      /invalid app name/,
+    ],
+    [
+      "an empty release history",
+      { format: 1, apps: { console: [] } },
+      /non-empty array/,
+    ],
+    [
+      "an invalid release entry",
+      { format: 1, apps: { console: [null] } },
+      /console.*must be an object/,
+    ],
+  ] as const)("rejects %s in a release manifest", (_, input, error) => {
+    expect(() => parseReleaseManifestJson(JSON.stringify(input))).toThrow(
+      error,
+    );
+  });
+
+  it.each([
+    ["version", 1, /version must be a valid SemVer/],
+    ["cid", "not-a-cid", /cid must be a valid CID/],
+    ["sha256", "A".repeat(64), /sha256 must be 64 lowercase hex chars/],
+    ["url", null, /url must be a string/],
+    ["url", "not a URL", /not a valid URL/],
+    [
+      "url",
+      "https://example.com/releases/latest/download/app.car",
+      /fixed release tag/,
+    ],
+    ["kernelAbi", "any ABI", /kernelAbi must be a valid SemVer range/],
+    [
+      "minKernelVersion",
+      "^0.3.0",
+      /minKernelVersion must be a valid exact SemVer/,
+    ],
+    ["l1ApiVersion", false, /l1ApiVersion must be a valid SemVer range/],
+    [
+      "bindings",
+      [{ kind: "fallback" }, { kind: "fallback" }],
+      /duplicate fallback binding/,
+    ],
+    ["unexpected", true, /unknown field "unexpected"/],
+  ] as const)(
+    "rejects malformed release entry field %s (%j)",
+    (key, value, error) => {
+      const valid = makeReleaseManifest().apps.console![0]!;
+      expect(() =>
+        makeReleaseManifest({
+          apps: { console: [{ ...valid, [key]: value }] },
+        }),
+      ).toThrow(error);
+    },
+  );
+
+  it("rejects ambiguous release precedence but lets an explicit version select a build", () => {
+    const entry = makeReleaseManifest().apps.console![0]!;
+    const versions = [
+      { ...entry, version: "0.1.0+first" },
+      { ...entry, version: "0.1.0+second", cid: OTHER_CID },
+    ];
+    const host: HostCompatibilityTarget = {
+      kernelAbiVersion: "1.0.0",
+      kernelVersion: "0.3.0",
+      l1ApiVersion: "1.0.0",
+    };
+
+    expect(() => selectReleaseManifestEntry("console", versions, host)).toThrow(
+      /ambiguous release selection/i,
+    );
+    expect(
+      selectReleaseManifestEntry("console", versions, host, "0.1.0+second")
+        .entry.cid,
+    ).toBe(OTHER_CID);
+    expect(() =>
+      selectReleaseManifestEntry("console", versions, host, "^2.0.0"),
+    ).toThrow(/No release of "console" matches --version.*Available:/);
+    expect(() =>
+      selectReleaseManifestEntry("console", versions, host, "nightly"),
+    ).toThrow(/Invalid --version "nightly"/);
+    expect(() =>
+      selectReleaseManifestEntry(
+        "console",
+        [{ ...entry, version: "0.1.0-rc.1" }],
+        host,
+      ),
+    ).toThrow(/No stable release found.*--version <exact>/);
+  });
+
+  it("requires a pinned official CAR for the default manifest but allows custom HTTPS sources", async () => {
+    const valid = makeReleaseManifest().apps.console![0]!;
+    const fetchImpl = vi.fn<FetchLike>(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            format: 1,
+            apps: {
+              console: [{ ...valid, url: "https://custom.example/app.car" }],
+            },
+          }),
+        ),
+      ),
+    );
+    await expect(loadReleaseManifest({}, { fetchImpl })).rejects.toThrow(
+      /must start with/,
+    );
+    const manifestUrl = "https://custom.example/release-manifest.json";
+    await expect(
+      loadReleaseManifest({ manifestUrl }, { fetchImpl }),
+    ).resolves.toMatchObject({
+      source: manifestUrl,
+      isOfficial: false,
+      manifest: {
+        apps: { console: [{ url: "https://custom.example/app.car" }] },
+      },
+    });
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      DEFAULT_RELEASE_MANIFEST_URL,
+      manifestUrl,
+    ]);
+  });
+
   it("compares bindings, checks manifest agreement, and plans CAS binding diffs", () => {
     const manifest = makeSystemAppManifest();
     const rm = makeReleaseManifest();
@@ -647,6 +781,70 @@ describe("system-app-manifest unit tests", { tags: ["unit"] }, () => {
       currentAppCid: OTHER_CID,
       targetAppCid: null,
     });
+  });
+
+  it("fails closed on bad redirect responses and follows no unbounded redirects", async () => {
+    const options = {
+      maxBytes: 16,
+      timeoutMs: 5_000,
+      label: "manifest",
+      allowedHosts: new Set(["github.com"]),
+    };
+    const fetchImpl = vi.fn(() =>
+      Promise.resolve(
+        new Response(null, {
+          status: 307,
+          headers: { location: "/loop" },
+        }),
+      ),
+    );
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/loop", {
+        ...options,
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/Too many redirects/);
+    expect(fetchImpl.mock.calls.length).toBeGreaterThan(1);
+    expect(fetchImpl.mock.calls.length).toBeLessThan(20);
+
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/moved", {
+        ...options,
+        fetchImpl: () => Promise.resolve(new Response(null, { status: 308 })),
+      }),
+    ).rejects.toThrow(/missing Location header/);
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/missing", {
+        ...options,
+        fetchImpl: () =>
+          Promise.resolve(
+            new Response("not a manifest", {
+              status: 404,
+              statusText: "Not Found",
+            }),
+          ),
+      }),
+    ).rejects.toThrow(/Failed to fetch manifest \(404 Not Found\)/);
+  });
+
+  it("forwards caller cancellation to manifest transport", async () => {
+    const caller = new AbortController();
+    const fetchImpl = vi.fn((_url: string | URL, request?: RequestInit) => {
+      caller.abort(new Error("cancelled by caller"));
+      request?.signal?.throwIfAborted();
+      return Promise.resolve(new Response("unexpected successful transfer"));
+    });
+    await expect(
+      fetchStrictHttpsBytes("https://github.com/manifest", {
+        maxBytes: 1024,
+        timeoutMs: 5_000,
+        label: "manifest",
+        allowedHosts: null,
+        signal: caller.signal,
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/Failed to fetch manifest.*cancelled by caller/);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it("enforces HTTPS-only, redirect allowlists, and byte limits in fetchStrictHttpsBytes", async () => {

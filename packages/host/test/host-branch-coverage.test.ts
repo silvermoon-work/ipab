@@ -26,6 +26,82 @@ function makeTempPipeEndpoint(prefix: string): string {
 }
 
 describe("Host branch coverage polish", { tags: ["unit"] }, () => {
+  it("dispatches bounded requests over the local endpoint and can be restarted after closing", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "ipab-ipc-handler-"));
+    const endpoint =
+      process.platform === "win32"
+        ? makeTempPipeEndpoint("handler")
+        : path.join(root, "private", "host.sock");
+    const server = new L1IpcServer({
+      endpoint,
+      verifyDirectory: false,
+      handler: (method, route, body) => {
+        if (route === "/error")
+          return Promise.reject(new Error("handler error"));
+        return Promise.resolve({ method, route, body });
+      },
+    });
+    const request = (method: string, route: string, payload?: string) =>
+      new Promise<{ code: number | undefined; body: string }>(
+        (resolve, reject) => {
+          const req = http.request(
+            {
+              socketPath: endpoint,
+              path: route,
+              method,
+              agent: false,
+              ...(payload !== undefined
+                ? {
+                    headers: {
+                      "Content-Type": MEDIA_TYPE_JSON,
+                      "Content-Length": Buffer.byteLength(payload),
+                    },
+                  }
+                : {}),
+            },
+            (res) => {
+              res.setEncoding("utf8");
+              let body = "";
+              res.on("data", (chunk: string) => {
+                body += chunk;
+              });
+              res.on("end", () => {
+                resolve({ code: res.statusCode, body });
+              });
+              res.on("error", reject);
+            },
+          );
+          req.on("error", reject);
+          req.end(payload);
+        },
+      );
+    try {
+      await server.start();
+      await server.start();
+      const echo = await request("POST", "/echo?ignored=1", '{"value":2}');
+      expect(echo.code).toBe(200);
+      expect(JSON.parse(echo.body)).toEqual({
+        method: "POST",
+        route: "/echo",
+        body: { value: 2 },
+      });
+      expect((await request("POST", "/echo", "{")).code).toBe(400);
+      expect((await request("GET", "/error")).code).toBe(500);
+      await server.stop();
+      await server.start();
+      const restarted = await request("GET", "/echo");
+      expect(restarted.code).toBe(200);
+      expect(JSON.parse(restarted.body)).toEqual({
+        method: "GET",
+        route: "/echo",
+        body: {},
+      });
+    } finally {
+      await server.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("covers doctorDevice with fix=true and doctorText formatting branches", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "ipab-doc-cov-"));
     try {

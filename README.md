@@ -38,8 +38,9 @@ Handoff Note 协同工作。
   窗口）、事件长轮询（`ipab session wait`）及离线可用的版本 CAS `Handoff Note`。
 - **原生 MCP 控制桥与三平台 OS 托管描述**：`ipab mcp` 提供轻量 stdio
   MCP 控制壳；
-  `ipab host service-spec` 只读导出 macOS `launchd`、Linux `systemd --user` 与
-  Windows SCM（显式禁止 `LocalSystem`）托管配置，仅托管单一 L1 宿主进程。
+  `ipab host service-install` 显式启用当前用户登录托管：macOS LaunchAgent、
+  Linux `systemd --user`、Windows Startup 无控制台监督器。`service-spec`
+  只读预览，安装 npm 包不会启用托管。
 - **清晰的内容与宿主边界**：保留 Rust `ipab-store`（L0 `ipab-kernel`）、Kernel
   ABI 与离线内容工具链（`@ipab/bundle` / `@ipab/bundle-builder`）；旧版
   TypeScript `@ipab/hub` / `@ipab/hub-protocol` / `@ipab/ipfs-store` 已退出主仓
@@ -78,11 +79,16 @@ ipab host run
 # 在另一个终端确认宿主就绪
 ipab host status --json
 
-# 只读导出三平台 OS 托管描述（launchd / systemd --user / Windows SCM）
+# 只读预览当前用户登录托管配置
 ipab host service-spec --platform darwin
 ipab host service-spec --platform linux
-ipab host service-spec --platform win32 --account .\alice
+ipab host service-spec --platform win32
 ```
+
+初始化工作台并结束前台 Host 后，使用 `ipab host service-install` 注册并启动。
+`ipab host service-status` 检查注册和 IPC 就绪；`ipab host stop` 暂停本次登录，
+`ipab host service-start` 显式恢复；`ipab host service-uninstall` 移除登录托管，
+保留内容与 Trust。自定义工作台须对各命令使用相同的 `--state-dir`。
 
 ### 3. 单机单树内容面与接入 MCP
 

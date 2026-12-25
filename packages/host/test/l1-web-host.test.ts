@@ -1,7 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { L1ActivityEventLog } from "../src/l1-activity-event-log.js";
@@ -34,6 +31,14 @@ function parseCap(webUrl: string): {
   const activityId = u.pathname.replace(/^\/a\//, "");
   const cap = u.hash.replace(/^#/, "");
   return { origin: u.origin, activityId, cap };
+}
+
+function gate() {
+  let release!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { opened, release };
 }
 
 function rawHttpRequest(opts: {
@@ -77,7 +82,6 @@ function rawHttpRequest(opts: {
 }
 
 describe("L1WebHost", { tags: ["unit"] }, () => {
-  let dir: string;
   let store: L1Store;
   let eventLog: L1ActivityEventLog;
   let webHost: L1WebHost;
@@ -86,7 +90,7 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
   let rpcHandler: (activityId: string, rpc: Record<string, unknown>) => unknown;
   let notifyLog: Array<{ activityId: string; rpc: Record<string, unknown> }>;
 
-  function seedRunningActivity(activityId = "act-1", runId = "run-1"): void {
+  function seedActivity(activityId: string): void {
     store.createActivity({
       activityId,
       appCid: "bafyapp1",
@@ -95,11 +99,14 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       processState: "running",
       linkState: "detached",
     });
+  }
+
+  function seedRun(activityId: string, runId: string, runGeneration = 1): void {
     const run = store.createRunIntent({
       runId,
       ownerKind: "activity",
       ownerId: activityId,
-      runGeneration: 1,
+      runGeneration,
       appCid: "bafyapp1",
       argv: [],
       approvedEpoch: "1",
@@ -108,9 +115,55 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     store.updateRun(run.runId, { status: "running", sessionId: "sess-1" });
   }
 
+  function seedRunningActivity(activityId = "act-1", runId = "run-1"): void {
+    seedActivity(activityId);
+    seedRun(activityId, runId);
+  }
+
+  function browser(activity = "act-1", run = "run-1") {
+    const { origin, activityId, cap } = parseCap(
+      webHost.issueUrl(activity, run),
+    );
+    const headers = {
+      Origin: origin,
+      "Content-Type": "application/json",
+      Authorization: `IpabCap ${cap}`,
+    };
+    return {
+      origin,
+      async post(
+        action: string,
+        body: unknown = {},
+        overrides: RequestInit = {},
+      ) {
+        return await fetch(`${origin}/api/a/${activityId}/${action}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          ...overrides,
+        });
+      },
+    };
+  }
+
+  async function expectJson(res: Response, status: number, body: object) {
+    expect(res.status).toBe(status);
+    expect(await res.json()).toMatchObject(body);
+  }
+
+  async function sandboxPath(res: Response): Promise<string> {
+    expect(res.status).toBe(200);
+    const { status, selectedResource } = (await res.json()) as {
+      status: string;
+      selectedResource: { sandboxUrl: string };
+    };
+    expect(status).toBe("ready");
+    expect(selectedResource.sandboxUrl).toMatch(/^\/sandbox\/[A-Za-z0-9_-]+$/);
+    return selectedResource.sandboxUrl;
+  }
+
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "ipab-web-host-"));
-    store = new L1Store(join(dir, "state.db"));
+    store = new L1Store(":memory:");
     eventLog = new L1ActivityEventLog({ store });
     attachedCalls = [];
     detachedCalls = [];
@@ -216,10 +269,10 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
             ) ?? null;
           return { activity, activeRun, attachments: [] };
         },
-        request: (activityId, payload) => {
+        request: async (activityId, payload) => {
           const rpc = unb64(payload.data);
-          const reply = rpcHandler(activityId, rpc);
-          return Promise.resolve({ data: b64(reply) });
+          const reply = await rpcHandler(activityId, rpc);
+          return { data: b64(reply) };
         },
         notify: (activityId, payload) => {
           notifyLog.push({ activityId, rpc: unb64(payload.data) });
@@ -243,6 +296,7 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
       eventLog,
       reconnectGraceMs: 120,
       heartbeatIntervalMs: 500,
+      maxConcurrentRpcPerTab: 2,
     });
   });
 
@@ -250,7 +304,726 @@ describe("L1WebHost", { tags: ["unit"] }, () => {
     await webHost.stop();
     eventLog.dispose();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("shares concurrent listener startup and closes live streams on shutdown", async () => {
+    seedRunningActivity();
+    const [first, second] = await Promise.all([
+      webHost.ensureStarted(),
+      webHost.ensureStarted(),
+    ]);
+    expect(second).toBe(first);
+    const tab = await browser().post("attach");
+    expect(tab.headers.get("x-accel-buffering")).toBe("no");
+    const frames = tab.text();
+    await webHost.stop();
+    const lines = (await frames).trimEnd().split("\n");
+    expect(JSON.parse(lines[0]!)).toMatchObject({ type: "ready" });
+    expect(JSON.parse(lines.at(-1)!)).toEqual({
+      type: "terminal",
+      reason: "host_shutdown",
+    });
+    expect(webHost.hasBrowserAttachment("act-1")).toBe(false);
+    await expect(webHost.ensureStarted()).rejects.toMatchObject({
+      code: "WEB_HOST_STOPPED",
+    });
+  });
+
+  it("serves static assets and declines unknown routes, methods and unauthorized runs", async () => {
+    seedRunningActivity();
+    seedActivity("no-run");
+    await webHost.ensureStarted();
+    const client = browser();
+
+    for (const [path, mediaType, contents] of [
+      ["shell.js", "text/javascript", WEB_HOST_SHELL_JS],
+      ["shell.css", "text/css", WEB_HOST_SHELL_CSS],
+    ] as const) {
+      const asset = await fetch(`${client.origin}/assets/${path}`);
+      expect(asset.status).toBe(200);
+      expect(asset.headers.get("content-type")).toContain(mediaType);
+      expect(await asset.text()).toBe(contents);
+    }
+    await expectJson(await fetch(`${client.origin}/assets/missing`), 404, {
+      error: "Not found",
+    });
+    await expectJson(await client.post("missing"), 404, { error: "Not found" });
+    await expectJson(
+      await client.post("bootstrap", {}, { method: "PUT" }),
+      405,
+      { error: "Method not allowed" },
+    );
+
+    await expectJson(
+      await client.post(
+        "bootstrap",
+        {},
+        {
+          headers: {
+            Origin: client.origin,
+            "Content-Type": "application/json",
+          },
+        },
+      ),
+      403,
+      { error: "Activity unavailable" },
+    );
+    for (const unauthorized of [
+      browser("no-run"),
+      browser("act-1", "old-run"),
+    ]) {
+      await expectJson(await unauthorized.post("bootstrap"), 403, {
+        error: "Activity unavailable",
+      });
+    }
+  });
+
+  it("rejects malformed JSON before processing actions and bounds attach bodies independently", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    await expectJson(await client.post("bootstrap", {}, { body: "{" }), 400, {
+      code: "INVALID_INPUT",
+      error: "Invalid JSON body.",
+    });
+    for (const body of [null, false, []]) {
+      await expectJson(await client.post("bootstrap", body), 400, {
+        code: "INVALID_INPUT",
+        error: "JSON body must be an object.",
+      });
+    }
+    await expectJson(
+      await client.post("attach", { padding: "x".repeat(4096) }),
+      413,
+      {
+        code: "PAYLOAD_TOO_LARGE",
+      },
+    );
+    expect(attachedCalls).toEqual([]);
+    await expectJson(await client.post("bootstrap", {}, { body: " " }), 200, {
+      status: "ready",
+    });
+  });
+
+  it("reports a missing session and consistently refuses actions after lifecycle termination", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    store.updateRun("run-1", { sessionId: null });
+    await expectJson(await client.post("bootstrap"), 200, {
+      status: "protocol_error",
+      message: "Activity has no active L0 session.",
+    });
+    await expectJson(await client.post("rpc"), 409, { code: -32000 });
+
+    for (const [lifecycle, reason] of [
+      ["blocked_trust", "trust_revoked"],
+      ["stopped", "exited"],
+    ] as const) {
+      store.updateActivity("act-1", { lifecycle });
+      await expectJson(await client.post("bootstrap"), 200, {
+        status: "terminated",
+        reason,
+        selectedResource: null,
+      });
+      await expectJson(await client.post("rpc"), 409, {
+        ok: false,
+        code: -32000,
+      });
+      await expectJson(await client.post("event"), 409, {
+        code: "ACTIVITY_TERMINATED",
+      });
+      const tab = await client.post("attach");
+      expect(tab.status).toBe(200);
+      expect(await tab.text()).toBe(
+        `${JSON.stringify({ type: "terminal", reason })}\n`,
+      );
+    }
+    expect(attachedCalls).toEqual([]);
+    expect(notifyLog).toEqual([]);
+  });
+
+  it("validates event input and deduplicates submission IDs after trimming", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    await expectJson(
+      await client.post("event", { kind: "terminal", submissionId: "x" }),
+      400,
+      {
+        code: "INVALID_INPUT",
+        error: 'Event kind must be "message" or "context".',
+      },
+    );
+    await expectJson(
+      await client.post("event", { kind: "context", submissionId: "  " }),
+      400,
+      {
+        code: "INVALID_INPUT",
+        error: "submissionId must be a non-empty string.",
+      },
+    );
+    await expectJson(
+      await client.post("event", { kind: "context", submissionId: "  ctx " }),
+      200,
+      {
+        seq: 1,
+        idempotentReplay: false,
+      },
+    );
+    await expectJson(
+      await client.post("event", {
+        kind: "context",
+        submissionId: "ctx",
+        payload: { changed: true },
+      }),
+      200,
+      {
+        seq: 1,
+        idempotentReplay: true,
+      },
+    );
+    const { events } = await eventLog.wait({
+      activityId: "act-1",
+      afterSeq: 0,
+      timeoutMs: 0,
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: "context", payload: {} });
+  });
+
+  it("returns a conflict when the event log seals after request authentication", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const appendEvent = eventLog.appendEvent.bind(eventLog);
+    vi.spyOn(eventLog, "appendEvent").mockImplementationOnce((input) => {
+      store.appendTerminalActivityEvent({
+        activityId: input.activityId,
+        reason: "killed",
+      });
+      return appendEvent(input);
+    });
+    await expectJson(
+      await browser().post("event", { kind: "message", submissionId: "late" }),
+      409,
+      { ok: false, code: "ACTIVITY_NOT_RUNNING" },
+    );
+    const { events } = await eventLog.wait({
+      activityId: "act-1",
+      afterSeq: 0,
+      timeoutMs: 0,
+    });
+    expect(events.map(({ kind, reason }) => [kind, reason])).toEqual([
+      ["terminal", "killed"],
+    ]);
+  });
+
+  it("invalidates expired, superseded and terminal sandbox tickets without affecting another activity", async () => {
+    seedRunningActivity();
+    seedRunningActivity("other", "other-run");
+    await webHost.ensureStarted();
+    const client = browser();
+    const expired = await sandboxPath(await client.post("bootstrap"));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+    try {
+      const res = await fetch(`${client.origin}${expired}`);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("Sandbox document expired.");
+    } finally {
+      clock.mockRestore();
+    }
+
+    const stale = await sandboxPath(await client.post("bootstrap"));
+    seedRun("act-1", "run-2", 2);
+    const staleRes = await fetch(`${client.origin}${stale}`);
+    expect(staleRes.status).toBe(404);
+    expect(await staleRes.text()).toBe("Activity is no longer active.");
+
+    const current = browser("act-1", "run-2");
+    const terminal = await sandboxPath(await current.post("bootstrap"));
+    const other = await sandboxPath(
+      await browser("other", "other-run").post("bootstrap"),
+    );
+    store.appendTerminalActivityEvent({
+      activityId: "act-1",
+      reason: "killed",
+    });
+    const terminalRes = await fetch(`${client.origin}${terminal}`);
+    expect(terminalRes.status).toBe(404);
+    expect(await terminalRes.text()).toBe("Activity is no longer active.");
+    await expectJson(await current.post("bootstrap"), 200, {
+      status: "terminated",
+      reason: "killed",
+    });
+
+    webHost.onActivityTerminated("act-1", "killed");
+    const otherRes = await fetch(`${client.origin}${other}`);
+    expect(otherRes.status).toBe(200);
+    expect(await otherRes.text()).toContain("<h1>Hello</h1>");
+  });
+
+  it("prunes expired sandbox tickets and evicts only the oldest live ticket at capacity", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    const mint = async () => sandboxPath(await client.post("bootstrap"));
+    const expired = await mint();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+    try {
+      const oldest = await mint();
+      const second = await mint();
+      const expiredResponse = await fetch(`${client.origin}${expired}`);
+      expect(expiredResponse.status).toBe(404);
+      expect(await expiredResponse.text()).toBe(
+        "Sandbox document expired or already consumed.",
+      );
+      // Fill the remaining 126 slots, then mint once more to exceed the limit.
+      for (let i = 0; i < 127; i++) {
+        await mint();
+      }
+      const evicted = await fetch(`${client.origin}${oldest}`);
+      expect(evicted.status).toBe(404);
+      expect(await evicted.text()).toBe(
+        "Sandbox document expired or already consumed.",
+      );
+      const retained = await fetch(`${client.origin}${second}`);
+      expect(retained.status).toBe(200);
+      expect(await retained.text()).toContain("<h1>Hello</h1>");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("retries a rejected initialization and retains resource declarations when a later page fails", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    const baseHandler = rpcHandler;
+    let attempts = 0;
+    const cursors: unknown[] = [];
+    rpcHandler = (activity, rpc) => {
+      if (rpc.method === "initialize" && ++attempts === 1) {
+        return {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          error: { code: -32603, message: "Not ready yet" },
+        };
+      }
+      if (rpc.method === "tools/list") {
+        return { jsonrpc: "2.0", id: rpc.id, result: null };
+      }
+      if (rpc.method === "resources/list") {
+        const { cursor } = rpc.params as { cursor?: unknown };
+        cursors.push(cursor);
+        return cursor
+          ? {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: { code: -32603, message: "Page unavailable" },
+            }
+          : {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                resources: [
+                  { uri: "ui://demo/editor.html", mimeType: "text/html" },
+                ],
+                nextCursor: "next",
+              },
+            };
+      }
+      return baseHandler(activity, rpc);
+    };
+    const read = {
+      method: "resources/read",
+      params: { uri: "ui://demo/editor.html" },
+    };
+    await expectJson(await client.post("rpc"), 403, {
+      ok: false,
+      code: -32601,
+    });
+    expect(attempts).toBe(0);
+    await expectJson(await client.post("rpc", read), 409, {
+      ok: false,
+      error: "MCP UI session is not ready.",
+    });
+    expect(notifyLog).toEqual([]);
+    await expectJson(await client.post("bootstrap"), 200, {
+      status: "ready",
+      selectedResource: { uri: "ui://demo/editor.html" },
+    });
+    await expectJson(await client.post("rpc", read), 200, { ok: true });
+    expect(attempts).toBe(2);
+    expect(cursors).toEqual([undefined, "next"]);
+    expect(notifyLog.map(({ rpc }) => rpc.method)).toEqual([
+      "notifications/initialized",
+    ]);
+  });
+
+  it("uses deduplicated tool UI declarations when listing resources is unusable", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    const uri = "ui://demo/editor.html";
+    const baseHandler = rpcHandler;
+    rpcHandler = (activity, rpc) => {
+      if (rpc.method === "tools/list") {
+        const { cursor } = rpc.params as { cursor?: unknown };
+        return cursor
+          ? {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: { code: -32603, message: "Page unavailable" },
+            }
+          : {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: "open_editor", _meta: { ui: { resourceUri: uri } } },
+                  { name: "another_editor", _meta: { "ui/resourceUri": uri } },
+                ],
+                nextCursor: "next",
+              },
+            };
+      }
+      if (rpc.method === "resources/list") {
+        return { jsonrpc: "2.0", id: rpc.id, result: false };
+      }
+      return baseHandler(activity, rpc);
+    };
+    await expectJson(await client.post("bootstrap"), 200, {
+      status: "ready",
+      uiResources: [{ uri, name: "open_editor" }],
+    });
+    await expectJson(
+      await client.post("rpc", { method: "tools/call", params: {} }),
+      403,
+      { ok: false, code: -32602 },
+    );
+    await expectJson(
+      await client.post("rpc", {
+        method: "tools/call",
+        params: { name: "another_editor" },
+      }),
+      200,
+      { ok: true, result: { content: [{ text: "called:another_editor" }] } },
+    );
+  });
+
+  it("merges paginated MCP declarations and serves a selected HTML blob after prior initialization", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    const editor = "ui://demo/editor.html";
+    const preview = "ui://demo/preview.html";
+    const help = "ui://demo/help.html";
+    const notes = "file:///notes.txt";
+    const pages: unknown[] = [];
+    const html = "<main>Preview ✓</main>";
+    const baseHandler = rpcHandler;
+    rpcHandler = (activity, rpc) => {
+      const params = rpc.params as Record<string, unknown>;
+      const respond = (result: unknown) => ({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result,
+      });
+      switch (rpc.method) {
+        case "initialize":
+          return {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: {
+              code: -32600,
+              message: "Server has already been initialized",
+            },
+          };
+        case "tools/list":
+          pages.push([rpc.method, params.cursor]);
+          return respond(
+            params.cursor === "more-tools"
+              ? {
+                  tools: [
+                    {
+                      name: "preview",
+                      _meta: {
+                        ui: { resourceUri: preview },
+                        "ui/resourceUri": preview,
+                      },
+                    },
+                    { _meta: { "ui/resourceUri": help } },
+                  ],
+                }
+              : {
+                  tools: [
+                    null,
+                    { name: "plain" },
+                    { name: "editor", _meta: { "ui/resourceUri": editor } },
+                  ],
+                  nextCursor: "more-tools",
+                },
+          );
+        case "resources/list":
+          pages.push([rpc.method, params.cursor]);
+          return respond(
+            params.cursor === "more-resources"
+              ? {
+                  resources: [
+                    false,
+                    {},
+                    { uri: preview, name: "Other name", mimeType: "text/html" },
+                    { uri: "ui://demo/auto.html" },
+                  ],
+                }
+              : {
+                  resources: [
+                    { uri: notes, mimeType: "text/plain" },
+                    { uri: "ui://demo/plain.txt", mimeType: "text/plain" },
+                  ],
+                  nextCursor: "more-resources",
+                },
+          );
+        case "resources/read":
+          return respond({
+            contents:
+              params.uri === notes
+                ? [{ uri: notes, text: "notes", mimeType: "text/plain" }]
+                : [
+                    null,
+                    { uri: preview, mimeType: "text/plain", text: "skip" },
+                    {
+                      uri: preview,
+                      blob: Buffer.from(html).toString("base64"),
+                    },
+                  ],
+          });
+        default:
+          return baseHandler(activity, rpc);
+      }
+    };
+    const response = await client.post("bootstrap", { resourceUri: preview });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      selectedResource: { sandboxUrl: string };
+    };
+    expect(body).toMatchObject({
+      status: "ready",
+      uiResources: [
+        { uri: editor, name: "editor", mimeType: "text/html;profile=mcp-app" },
+        { uri: preview, name: "preview", mimeType: "text/html" },
+        { uri: help, name: help, mimeType: "text/html;profile=mcp-app" },
+        {
+          uri: "ui://demo/auto.html",
+          name: "ui://demo/auto.html",
+          mimeType: "text/html",
+        },
+      ],
+      selectedResource: { uri: preview, mimeType: "text/html" },
+    });
+    expect(pages).toEqual([
+      ["tools/list", undefined],
+      ["tools/list", "more-tools"],
+      ["resources/list", undefined],
+      ["resources/list", "more-resources"],
+    ]);
+    expect(notifyLog).toEqual([]);
+    const document = await fetch(
+      `${client.origin}${body.selectedResource.sandboxUrl}`,
+    );
+    expect(document.status).toBe(200);
+    expect(await document.text()).toBe(html);
+    await expectJson(
+      await client.post("rpc", {
+        method: "tools/call",
+        params: { name: "plain" },
+      }),
+      200,
+      { ok: true },
+    );
+    await expectJson(
+      await client.post("rpc", {
+        method: "resources/read",
+        params: { uri: notes },
+      }),
+      200,
+      {
+        ok: true,
+        result: { contents: [{ text: "notes" }] },
+      },
+    );
+    await expectJson(
+      await client.post("rpc", {
+        method: "resources/read",
+        params: { uri: "file:///unknown.txt" },
+      }),
+      403,
+      { code: -32602 },
+    );
+    await expectJson(
+      await client.post("rpc", { method: "resources/read", params: [] }),
+      403,
+      { code: -32602 },
+    );
+    await expectJson(
+      await client.post("bootstrap", { resourceUri: notes }),
+      400,
+      {
+        error: `Requested UI resource "${notes}" is not declared by this activity.`,
+      },
+    );
+  });
+
+  it("reports failed MCP reads and allows retry without discarding successful negotiation", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    const baseHandler = rpcHandler;
+    const reads = [
+      { error: { code: -32603, message: "temporarily unavailable" } },
+      { result: null },
+      { result: { contents: [] } },
+      { result: { contents: [{ mimeType: "text/html" }] } },
+    ];
+    rpcHandler = (activity, rpc) => {
+      if (rpc.method !== "resources/read") return baseHandler(activity, rpc);
+      const read = reads.shift();
+      if (read) return { jsonrpc: "2.0", id: rpc.id, ...read };
+      throw new Error("read transport interrupted");
+    };
+    await expectJson(await client.post("bootstrap"), 200, {
+      status: "protocol_error",
+      message:
+        'Failed to read UI resource "ui://demo/editor.html": temporarily unavailable',
+      selectedResource: null,
+    });
+    for (let i = 0; i < 3; i++) {
+      await expectJson(await client.post("bootstrap"), 200, {
+        status: "protocol_error",
+        message:
+          'UI resource "ui://demo/editor.html" did not return valid HTML content.',
+        selectedResource: null,
+      });
+    }
+    await expectJson(await client.post("bootstrap"), 200, {
+      status: "protocol_error",
+      message: "read transport interrupted",
+    });
+    rpcHandler = baseHandler;
+    await expectJson(await client.post("bootstrap"), 200, { status: "ready" });
+    expect(notifyLog.map(({ rpc }) => rpc.method)).toEqual([
+      "notifications/initialized",
+    ]);
+  });
+
+  it("limits concurrency per tab and drops late RPC results after trust revocation", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    await expectJson(await client.post("bootstrap"), 200, { status: "ready" });
+    const first = gate();
+    const second = gate();
+    const bothStarted = gate();
+    let starts = 0;
+    const baseHandler = rpcHandler;
+    rpcHandler = async (activity, rpc) => {
+      const params = rpc.params as { arguments?: { slot?: number } };
+      if (rpc.method === "tools/call" && params.arguments?.slot) {
+        starts++;
+        if (starts === 2) bothStarted.release();
+        await (params.arguments.slot === 1 ? first.opened : second.opened);
+      }
+      return baseHandler(activity, rpc);
+    };
+    const call = (tabId: string, slot = 0) =>
+      client.post("rpc", {
+        method: "tools/call",
+        params: { name: "open_editor", arguments: { slot } },
+        tabId,
+      });
+    const pendingFirst = call("a", 1);
+    const pendingSecond = call("a", 2);
+    try {
+      await Promise.race([
+        bothStarted.opened,
+        ...[pendingFirst, pendingSecond].map(async (pending) => {
+          const res = await pending;
+          throw new Error(
+            `RPC ended before both reached the session (${res.status.toString()})`,
+          );
+        }),
+      ]);
+      await expectJson(await call("a"), 429, { ok: false, code: -32000 });
+      await expectJson(await call("b"), 200, { ok: true });
+      first.release();
+      await expectJson(await pendingFirst, 200, { ok: true });
+      await expectJson(await call("a"), 200, { ok: true });
+      store.updateActivity("act-1", { lifecycle: "blocked_trust" });
+      second.release();
+      await expectJson(await pendingSecond, 409, {
+        ok: false,
+        error: "Activity terminated before RPC completed.",
+      });
+    } finally {
+      first.release();
+      second.release();
+      await Promise.allSettled([pendingFirst, pendingSecond]);
+    }
+  });
+
+  it("maps MCP frame errors and transport failures without exhausting tab capacity", async () => {
+    seedRunningActivity();
+    await webHost.ensureStarted();
+    const client = browser();
+    const baseHandler = rpcHandler;
+    let forwarded = 0;
+    rpcHandler = (activity, rpc) => {
+      if (rpc.method !== "tools/call") return baseHandler(activity, rpc);
+      forwarded++;
+      const { arguments: args } = rpc.params as {
+        arguments?: { scenario?: string };
+      };
+      switch (args?.scenario) {
+        case "big-response":
+          return { jsonrpc: "2.0", id: rpc.id, result: "x".repeat(65_536) };
+        case "bad-envelope":
+          return [];
+        case "incomplete-error":
+          return { jsonrpc: "2.0", id: rpc.id, error: { code: "unknown" } };
+        case "disconnect":
+          throw new Error("MCP transport disconnected");
+        default:
+          return baseHandler(activity, rpc);
+      }
+    };
+    const call = (args: Record<string, unknown>) =>
+      client.post("rpc", {
+        method: "tools/call",
+        params: { name: "open_editor", arguments: args },
+      });
+    await expectJson(await call({ value: "✓".repeat(23_000) }), 200, {
+      ok: false,
+      code: -32600,
+      error: "MCP request exceeds Kernel single-frame limit (65536 bytes).",
+    });
+    expect(forwarded).toBe(0);
+    for (const [scenario, status, error] of [
+      [
+        "big-response",
+        200,
+        "MCP response exceeds Kernel single-frame limit (65536 bytes).",
+      ],
+      ["bad-envelope", 200, "Session reply is not a JSON-RPC object."],
+      ["incomplete-error", 200, "MCP error response"],
+      ["disconnect", 502, "MCP transport disconnected"],
+    ] as const) {
+      await expectJson(await call({ scenario }), status, {
+        ok: false,
+        code: -32000,
+        error,
+      });
+    }
+    await expectJson(await call({}), 200, { ok: true });
   });
 
   it("binds lazily on 127.0.0.1, enforces security headers, Host, Origin, CORS, and capability", async () => {

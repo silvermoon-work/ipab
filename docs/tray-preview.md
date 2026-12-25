@@ -20,7 +20,10 @@ pnpm --filter @ipab/tray run build-native
 
 `node-path.txt` 指向构建时的绝对 Node 安装路径；保留完整预览目录，只从自己控制
 的位置运行。`build-manifest.json` 记录工作树提交信息和每个文件的 SHA-256。
-预览不是已签名安装包，不支持托盘登录自启，也不包含独立的轮转诊断文件。
+预览不是已签名安装包，也不包含独立的轮转诊断文件。菜单中的
+`Start IPAB Tray at login` 默认关闭；启用后在当前用户的 Windows Startup、
+macOS LaunchAgents 或 Linux XDG autostart 目录注册预览的绝对路径与工作台，
+不改变 Host 的托管设置。移动或移除预览前先取消勾选；退出托盘不清除登录项。
 启动、停止和重启菜单保持禁用，直到 Task #16 的受管原子控制接口可用。
 
 System Console 必须已安装且已授信。托盘沿用同一工作台的本机 IPC 和既有
@@ -35,4 +38,5 @@ ipab open /ipab/apps/system-console --app system-console --singleton
 ```
 
 此预览尚未完成 Windows 全链零闪窗实测或 macOS/Linux 目标平台完整回放；
+日常 CI 的 Linux 托盘作业在 Xvfb 和私有 D-Bus 上执行 GTK3 回放及降级测试。
 不能用本地构建或无桌面测试替代交付验收。

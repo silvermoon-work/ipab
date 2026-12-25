@@ -45,6 +45,16 @@ jobs:
           TURBO_CONCURRENCY: "2"
           VITEST_MAX_WORKERS: "1"
         run: pnpm check-ci
+      - run: pnpm --filter @ipab/tray run build-native
+      - name: Windows tray Startup and mutex contracts
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'DesktopSessionTest.exe'
+          & $csc /nologo /target:exe /platform:x64 /noconfig /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /main:DesktopSessionTest "/out:$exe" apps\tray\native\windows\Tray.cs apps\tray\native\windows\DesktopSession.cs apps\tray\native\windows\DesktopSessionTest.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe
+          exit $LASTEXITCODE
   compatibility:
     name: Node.js ${{ matrix.node-version }}
     runs-on: ubuntu-latest
@@ -79,9 +89,51 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build and run core-regression scenarios
         run: pnpm build && pnpm test-e2e-core
+  tray-linux:
+    name: Linux tray adapter
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec turbo run build --filter=@ipab/tray
+      - run: pnpm --filter @ipab/tray run build-native
+      - run:
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          dbus-x11 gir1.2-gtk-3.0 python3-gi xauth xvfb
+      - run: /usr/bin/python3 -B apps/tray/native/linux/test_tray.py -v
+      - run:
+          xvfb-run -a dbus-run-session -- /usr/bin/python3 -B
+          apps/tray/native/linux/test_desktop_bus.py -v
+  tray-macos:
+    name: macOS tray adapter
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec turbo run build --filter=@ipab/tray
+      - run: pnpm --filter @ipab/tray run build-native
+      - name: Validate the generated Aqua LaunchAgent
+        run: |
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/login-agent-test" apps/tray/native/macos/LoginAgent.swift apps/tray/native/macos/LoginAgentTest.swift
+          "$RUNNER_TEMP/login-agent-test"
   ci-verification:
     name: CI verification (v2)
-    needs: [check, check-windows, compatibility, e2e-core]
+    needs:
+      [check, check-windows, compatibility, e2e-core, tray-linux, tray-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -92,8 +144,10 @@ jobs:
           CHECK_WINDOWS_RESULT: ${{ needs.check-windows.result }}
           COMPATIBILITY_RESULT: ${{ needs.compatibility.result }}
           E2E_CORE_RESULT: ${{ needs.e2e-core.result }}
+          TRAY_LINUX_RESULT: ${{ needs.tray-linux.result }}
+          TRAY_MACOS_RESULT: ${{ needs.tray-macos.result }}
         run: |
-          if [ "$CHECK_RESULT" != success ] || [ "$CHECK_WINDOWS_RESULT" != success ] || [ "$COMPATIBILITY_RESULT" != success ] || [ "$E2E_CORE_RESULT" != success ]; then
+          if [ "$CHECK_RESULT" != success ] || [ "$CHECK_WINDOWS_RESULT" != success ] || [ "$COMPATIBILITY_RESULT" != success ] || [ "$E2E_CORE_RESULT" != success ] || [ "$TRAY_LINUX_RESULT" != success ] || [ "$TRAY_MACOS_RESULT" != success ]; then
             echo "::error::Every required daily validation job and matrix must succeed."
             exit 1
           fi

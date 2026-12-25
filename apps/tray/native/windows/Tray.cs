@@ -25,10 +25,13 @@ internal sealed class Tray : ApplicationContext
     private readonly ToolStripMenuItem kernel = new ToolStripMenuItem();
     private readonly ToolStripMenuItem running = new ToolStripMenuItem();
     private readonly ToolStripMenuItem detail = new ToolStripMenuItem();
+    private readonly ToolStripMenuItem login = new ToolStripMenuItem("Start IPAB Tray at login");
     private readonly Process bridge;
     private readonly StreamWriter input;
     private long inSeq, outSeq, revision, requestId, pending, ageLimit, pendingLimit, lastTick;
-    private string scope, pendingAction;
+    private string scope, canonicalScope, pendingAction;
+    private DesktopSession desktop;
+    private bool scopeVerified;
     private bool launched, stopping;
     private object[] allowed = new object[0];
 
@@ -99,6 +102,10 @@ internal sealed class Tray : ApplicationContext
         AddAction("state", "Open state directory");
         AddAction("logs", "Open Host logs");
         menu.Items.Add(new ToolStripSeparator());
+        login.Enabled = false;
+        login.Click += delegate { Login(true); };
+        menu.Opening += delegate { Login(false); };
+        menu.Items.Add(login);
         menu.Items.Add("Exit IPAB Tray", null, delegate { ExitThread(); });
         tray.ContextMenuStrip = menu;
         Status("Checking", "Unknown", "Unknown", "Waiting for local IPC", SystemIcons.Information);
@@ -115,7 +122,7 @@ internal sealed class Tray : ApplicationContext
         tray.Visible = true;
     }
 
-    private static string Quote(string value)
+    internal static string Quote(string value)
     {
         return "\"" + Regex.Replace(value, "(\\\\*)(\"|$)", delegate(Match match) {
             return new string('\\', match.Groups[1].Length * 2) +
@@ -203,13 +210,40 @@ internal sealed class Tray : ApplicationContext
                     throw new InvalidDataException();
             }
             scope = label;
+            var directory = Field(frame, "scopeDirectory") as string;
+            if (directory != null && (!Path.IsPathRooted(directory) ||
+                (canonicalScope != null && canonicalScope != directory)))
+                throw new InvalidDataException();
+            scopeVerified = directory != null;
+            if (scopeVerified && desktop == null)
+            {
+                canonicalScope = directory;
+                try
+                {
+                    desktop = new DesktopSession(Application.ExecutablePath, directory,
+                        Environment.GetFolderPath(Environment.SpecialFolder.Startup));
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    Disconnected("Cannot acquire the tray session lock; reopen IPAB Tray");
+                    return;
+                }
+                if (!desktop.Acquired)
+                {
+                    MessageBox.Show("IPAB Tray is already running for this workbench.", "IPAB Tray",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    ExitThread();
+                    return;
+                }
+            }
             workspace.Text = "Workbench: " + scope.Replace("&", "&&");
             allowed = permitted;
             ageLimit = clock.ElapsedMilliseconds + 7000 - receivedAge;
             Status(state == "online" ? "Online" : state == "fault" ? "Fault" :
                 state == "stopping" ? "Stopping" : "Checking", l0, count == null ? "Unknown" : count.ToString(),
-                Hint(Field(frame, "reason") as string), state == "online" ? SystemIcons.Information :
+                pending != 0 ? "Working…" : Hint(Field(frame, "reason") as string), state == "online" ? SystemIcons.Information :
                     state == "fault" ? SystemIcons.Warning : SystemIcons.Question);
+            login.Enabled = scopeVerified;
         }
         else if (kind == "reply" || kind == "launch")
         {
@@ -261,7 +295,7 @@ internal sealed class Tray : ApplicationContext
             }
             else
             {
-                var expected = pendingAction == "logs" ? Path.Combine(scope, "logs") : scope;
+                var expected = pendingAction == "logs" ? Path.Combine(canonicalScope, "logs") : canonicalScope;
                 if (target != "directory" || !Directory.Exists(value) ||
                     (File.GetAttributes(value) & FileAttributes.ReparsePoint) != 0 ||
                     !String.Equals(Path.GetFullPath(value).TrimEnd('\\'), Path.GetFullPath(expected).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
@@ -280,7 +314,7 @@ internal sealed class Tray : ApplicationContext
     private void AddAction(string name, string text)
     {
         actions.Add(name, new ToolStripMenuItem(text, null, delegate {
-            if (pending != 0 || Array.IndexOf(allowed, name) < 0) return;
+            if (pending != 0 || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0) return;
             pendingAction = name;
             pending = ++requestId;
             pendingLimit = clock.ElapsedMilliseconds + (name == "openConsole" ? 10000 : 5000);
@@ -296,6 +330,31 @@ internal sealed class Tray : ApplicationContext
     {
         foreach (var item in actions)
             item.Value.Enabled = pending == 0 && Array.IndexOf(allowed, item.Key) >= 0;
+    }
+
+    private void Login(bool toggle)
+    {
+        login.Text = "Start IPAB Tray at login";
+        login.Enabled = scopeVerified && desktop != null && clock.ElapsedMilliseconds < ageLimit;
+        if (!login.Enabled)
+        {
+            login.Checked = false;
+            return;
+        }
+        try
+        {
+            login.Checked = toggle ? desktop.Toggle() : desktop.Enabled();
+        }
+        catch (IOException) { LoginUnavailable(); }
+        catch (UnauthorizedAccessException) { LoginUnavailable(); }
+        catch (System.Runtime.InteropServices.COMException) { LoginUnavailable(); }
+    }
+
+    private void LoginUnavailable()
+    {
+        login.Text = "Start IPAB Tray at login (check Startup folder)";
+        login.Checked = false;
+        login.Enabled = false;
     }
 
     private void Send(object message)
@@ -326,6 +385,7 @@ internal sealed class Tray : ApplicationContext
             allowed = new object[0];
             ageLimit = 0;
             Status("Checking", "Unknown", "Unknown", "Refreshing local IPC", SystemIcons.Question);
+            Login(false);
             Send(new { kind = "refresh" });
         }
         lastTick = now;
@@ -334,6 +394,7 @@ internal sealed class Tray : ApplicationContext
             ageLimit = 0;
             allowed = new object[0];
             Status("Fault", "Unknown", "Unknown", "Local status expired", SystemIcons.Warning);
+            Login(false);
         }
         if (pending != 0 && now >= pendingLimit)
         {
@@ -345,11 +406,17 @@ internal sealed class Tray : ApplicationContext
 
     private void Disconnected()
     {
+        Disconnected("Local client disconnected; reopen IPAB Tray");
+    }
+
+    private void Disconnected(string message)
+    {
         if (stopping) return;
         allowed = new object[0];
         pending = ageLimit = 0;
         timer.Stop();
-        Status("Fault", "Unknown", "Unknown", "Local client disconnected; reopen IPAB Tray", SystemIcons.Warning);
+        Status("Fault", "Unknown", "Unknown", message, SystemIcons.Warning);
+        Login(false);
         try { input.Dispose(); }
         catch (IOException) { }
     }
@@ -358,6 +425,7 @@ internal sealed class Tray : ApplicationContext
     {
         stopping = true;
         timer.Dispose();
+        if (desktop != null) desktop.Dispose();
         tray.Visible = false;
         tray.Dispose();
         menu.Dispose();

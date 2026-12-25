@@ -60,11 +60,13 @@ if (process.platform === "win32") {
       "/noconfig",
       "/r:System.dll",
       "/r:System.Core.dll",
+      "/r:Microsoft.CSharp.dll",
       "/r:System.Web.Extensions.dll",
       "/r:System.Windows.Forms.dll",
       "/r:System.Drawing.dll",
       `/out:${join(out, "ipab-tray.exe")}`,
       join(pkg, "native", "windows", "Tray.cs"),
+      join(pkg, "native", "windows", "DesktopSession.cs"),
     ],
     { stdio: "inherit", windowsHide: true },
   );
@@ -89,6 +91,7 @@ if (process.platform === "win32") {
       "-o",
       executable,
       join(pkg, "native", "macos", "main.swift"),
+      join(pkg, "native", "macos", "LoginAgent.swift"),
     ],
     {
       stdio: "inherit",

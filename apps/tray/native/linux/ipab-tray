@@ -1,10 +1,14 @@
 #!/usr/bin/python3
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -16,6 +20,8 @@ MENU = "com.canonical.dbusmenu"
 ITEM_PATH = "/StatusNotifierItem"
 MENU_PATH = "/Menu"
 MAX_FRAME = 65536
+LOGIN_ITEM = 12
+EXIT_ITEM = 13
 ACTIONS = {
     6: "openConsole", 7: "start", 8: "stop", 9: "restart",
     10: "state", 11: "logs",
@@ -61,6 +67,88 @@ def fail(message):
           file=sys.stderr)
 
 
+def desktop_entry(glib, executable, scope):
+    def quote_arg(value):
+        if not value.is_absolute() or any(ord(char) < 32 or ord(char) == 127 for char in str(value)):
+            raise ValueError("Invalid autostart path")
+        escaped = re.sub(r'([\\\"`$])', r'\\\1', str(value)).replace("%", "%%")
+        return f'"{escaped}"'
+
+    entry = glib.KeyFile.new()
+    group = "Desktop Entry"
+    entry.set_string(group, "Type", "Application")
+    entry.set_string(group, "Name", "IPAB Tray")
+    entry.set_string(group, "Exec",
+                     f"/usr/bin/python3 {quote_arg(executable)} --state-dir {quote_arg(scope)}")
+    entry.set_boolean(group, "Terminal", False)
+    return entry.to_data()[0].encode("utf-8")
+
+
+class Autostart:
+    def __init__(self, glib, executable, scope, config_home):
+        if not config_home.is_absolute():
+            raise ValueError("Invalid XDG config directory")
+        key = hashlib.sha256(os.fsencode(scope)).hexdigest()
+        self.path = config_home / "autostart" / f"ipab-tray-{key}.desktop"
+        self.expected = desktop_entry(glib, executable, scope)
+
+    def check_directory(self):
+        directory = self.path.parent
+        info = directory.lstat()
+        if (directory.resolve(strict=True) != directory or not stat.S_ISDIR(info.st_mode) or
+                info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            raise PermissionError("Unsafe autostart directory")
+
+    def enabled(self):
+        try:
+            self.check_directory()
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd, "rb") as entry:
+            info = os.fstat(entry.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                    info.st_mode & 0o022 or entry.read(len(self.expected) + 1) != self.expected):
+                raise PermissionError("Conflicting autostart entry")
+        return True
+
+    def toggle(self):
+        if self.enabled():
+            self.path.unlink()
+            return False
+        if self.path.parent.resolve() != self.path.parent:
+            raise PermissionError("Unsafe autostart directory")
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.check_directory()
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".ipab-tray-") as entry:
+            entry.write(self.expected)
+            entry.flush()
+            os.fsync(entry.fileno())
+            # Publish the complete entry without replacing an existing entry.
+            os.link(entry.name, self.path)
+        return self.enabled()
+
+
+def lock_session(runtime, session_id, scope):
+    root = Path(runtime)
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise PermissionError("Invalid tray runtime directory")
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError("Unsafe tray runtime directory")
+    key = hashlib.sha256(os.fsencode(session_id) + b"\0" + os.fsencode(scope)).hexdigest()
+    fd = os.open(root / f"ipab-tray-{key}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError("Unsafe tray instance lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
 def valid_target(action, target, value, scope):
     if not isinstance(value, str):
         return False
@@ -87,10 +175,16 @@ class Tray:
         self.bus = None
         self.child = None
         self.exiting = False
+        self.client_disconnected = False
         self.scope = None
+        self.scope_directory = None
+        self.autostart = None
+        self.login_enabled = None
+        self.lock = None
         self.seq = self.received = self.request_id = self.revision = 0
         self.pending = None
         self.valid_until = 0
+        self.last_tick = None
         self.allowed = set()
         self.icon = "dialog-question"
         self.labels = {
@@ -98,7 +192,8 @@ class Tray:
             4: "Running services: Unknown", 5: "Waiting for local IPC",
             6: "Open System Console", 7: "Start Host (managed control unavailable)",
             8: "Stop Host", 9: "Restart Host", 10: "Open state directory",
-            11: "Open Host logs", 12: "Exit IPAB Tray",
+            11: "Open Host logs", LOGIN_ITEM: "Start IPAB Tray at login",
+            EXIT_ITEM: "Exit IPAB Tray",
         }
 
     def start(self):
@@ -223,11 +318,19 @@ class Tray:
                 if len(line) > MAX_FRAME + 1 or not line.endswith(b"\n"):
                     break
                 payload = json.loads(line.decode("utf-8"))
-                self.glib.idle_add(self.receive, payload)
+                consumed = threading.Event()
+                self.glib.idle_add(self.consume, payload, consumed)
+                consumed.wait()
         except (OSError, ValueError):
             pass
         finally:
             self.glib.idle_add(self.disconnected)
+
+    def consume(self, payload, consumed):
+        try:
+            return self.receive(payload)
+        finally:
+            consumed.set()
 
     def item_property(self, _bus, _sender, _path, _interface, name):
         kind, value = {
@@ -246,9 +349,15 @@ class Tray:
     def props(self, item, keys=()):
         data = {} if item == 0 else {
             "label": self.glib.Variant("s", self.labels[item]),
-            "enabled": self.glib.Variant("b", item == 12 or (
-                self.pending is None and ACTIONS.get(item) in self.allowed)),
+            "enabled": self.glib.Variant("b", item == EXIT_ITEM or
+                (item == LOGIN_ITEM and self.login_enabled is not None) or
+                (self.pending is None and ACTIONS.get(item) in self.allowed)),
         }
+        if item == 0:
+            data["children-display"] = self.glib.Variant("s", "submenu")
+        if item == LOGIN_ITEM:
+            data["toggle-type"] = self.glib.Variant("s", "checkmark")
+            data["toggle-state"] = self.glib.Variant("i", int(self.login_enabled is True))
         return data if not keys else {key: value for key, value in data.items() if key in keys}
 
     def menu_call(self, _bus, _sender, _path, _interface, method, parameters, call):
@@ -268,6 +377,9 @@ class Tray:
         elif method == "GetProperty" and known(args[0]) and args[1] in self.props(args[0]):
             call.return_value(variant("(v)", (self.props(args[0])[args[1]],)))
         elif method == "AboutToShow" and known(args[0]):
+            before = self.before()
+            self.refresh_login()
+            self.emit(before)
             call.return_value(variant("(b)", (False,)))
         elif method == "Event" and known(args[0]):
             call.return_value(None)
@@ -292,8 +404,19 @@ class Tray:
         return {key: self.props(key) for key in self.labels}
 
     def activate(self, item):
-        if item == 12:
+        if item == EXIT_ITEM:
             self.exit()
+            return
+        if item == LOGIN_ITEM and self.autostart and self.login_enabled is not None:
+            before = self.before()
+            try:
+                self.login_enabled = self.autostart.toggle()
+                self.labels[5] = ("Tray login startup enabled" if self.login_enabled else
+                                  "Tray login startup disabled")
+            except OSError:
+                self.refresh_login()
+                self.labels[5] = "Could not change tray login startup; check the XDG autostart entry"
+            self.emit(before)
             return
         action = ACTIONS.get(item)
         if self.exiting or self.pending or action not in self.allowed or time.monotonic() >= self.valid_until:
@@ -359,6 +482,21 @@ class Tray:
                 type(revision) is not int or revision <= 0 or not isinstance(allowed, list) or
                 any(item not in ("state", "logs", "openConsole") for item in allowed)):
             raise ValueError()
+        directory = frame.get("scopeDirectory")
+        if directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()
+                                      or self.scope_directory not in (None, directory)):
+            raise ValueError()
+        if directory is not None and self.lock is None:
+            session = os.environ.get("XDG_SESSION_ID") or (
+                self.address + " " + (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY", "")))
+            try:
+                self.lock = lock_session(os.environ.get("XDG_RUNTIME_DIR", ""), session, directory)
+            except BlockingIOError:
+                self.exit("Tray is already running for this workbench")
+                return
+            except OSError:
+                self.exit("Cannot acquire a private tray session lock; check XDG_RUNTIME_DIR")
+                return
         self.scope, self.revision = scope, revision
         self.valid_until = time.monotonic() + 7 - age
         self.allowed = set(allowed)
@@ -369,6 +507,25 @@ class Tray:
         self.labels[4] = "Running services: " + ("Unknown" if count is None else str(count))
         if not self.pending:
             self.labels[5] = "Check state and permissions with ipab host status --json" if frame.get("reason") else "Host management requires Task #16"
+        if directory is None:
+            self.autostart = None
+        elif self.autostart is None:
+            self.scope_directory = directory
+            config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            try:
+                self.autostart = Autostart(self.glib, Path(__file__).resolve(), Path(directory), config)
+            except (OSError, ValueError):
+                self.labels[5] = "Invalid tray login startup configuration"
+        self.refresh_login()
+
+    def refresh_login(self):
+        self.login_enabled = None
+        self.labels[LOGIN_ITEM] = "Start IPAB Tray at login"
+        if self.autostart:
+            try:
+                self.login_enabled = self.autostart.enabled()
+            except OSError:
+                self.labels[LOGIN_ITEM] += " (conflicting or inaccessible entry)"
 
     def handle_action(self, kind, frame):
         request, action, until, launched = self.pending
@@ -385,7 +542,7 @@ class Tray:
             self.pending = (request, action, until, True)
             value, target = frame["value"], frame["target"]
             success = False
-            if valid_target(action, target, value, self.scope):
+            if valid_target(action, target, value, self.scope_directory or self.scope):
                 try:
                     uri = value if target == "browser" else Path(value).as_uri()
                     success = self.gio.AppInfo.launch_default_for_uri(uri, None)
@@ -394,8 +551,17 @@ class Tray:
             self.send(kind="ack", id=request, launched=success)
 
     def tick(self):
+        if self.client_disconnected:
+            return False
         before = self.before()
         now = time.monotonic()
+        wall = time.time()
+        if self.last_tick and (now - self.last_tick[0] > 2 or
+                               abs((wall - self.last_tick[1]) - (now - self.last_tick[0])) > 2):
+            self.valid_until = 0
+            self.reset("Refreshing local IPC", checking=True)
+            self.send(kind="refresh")
+        self.last_tick = (now, wall)
         if self.valid_until and self.valid_until <= now:
             self.valid_until = 0
             self.reset("Local status expired")
@@ -405,19 +571,25 @@ class Tray:
         self.emit(before)
         return not self.exiting
 
-    def reset(self, message):
+    def reset(self, message, checking=False):
         self.allowed.clear()
-        self.labels.update({2: "Host: Fault", 3: "Kernel: Unknown",
+        self.autostart = None
+        self.refresh_login()
+        self.labels.update({2: "Host: Checking" if checking else "Host: Fault", 3: "Kernel: Unknown",
                             4: "Running services: Unknown", 5: message})
-        if self.icon != "dialog-warning":
-            self.icon = "dialog-warning"
+        icon = "dialog-question" if checking else "dialog-warning"
+        if self.icon != icon:
+            self.icon = icon
             self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewIcon", None)
         self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewTitle", None)
 
     def disconnected(self):
-        if not self.exiting:
+        if not self.exiting and not self.client_disconnected:
+            self.client_disconnected = True
             before = self.before()
             self.pending = None
+            self.valid_until = 0
+            self.last_tick = None
             self.reset("Local client disconnected; reopen IPAB Tray")
             self.emit(before)
             try:
@@ -437,6 +609,9 @@ class Tray:
                 self.child.stdin.close()
             except OSError:
                 fail("Could not close the local client pipe")
+        if self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
         self.gtk.main_quit()
 
 

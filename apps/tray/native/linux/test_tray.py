@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -68,6 +70,79 @@ class TrayTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as other:
             self.assertTrue(validate("state", "directory", first, first))
             self.assertFalse(validate("state", "directory", other, first))
+
+    def test_autostart_round_trips_literal_arguments_and_only_removes_its_own_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / 'tray $`%"\\ launcher'
+            scope = root / '工作台 $(discard) `%f"\\'
+            result = root / "arguments"
+            executable.write_text(
+                "#!/usr/bin/python3\nimport json, sys\nfrom pathlib import Path\n"
+                f"Path({str(result)!r}).write_text(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            executable.chmod(0o700)
+            entry = tray_module.Autostart(GLib, executable, scope, root)
+            self.assertFalse(entry.enabled())
+            self.assertTrue(entry.toggle())
+            self.assertIn(b"Terminal=false\n", entry.path.read_bytes())
+            info = Gio.DesktopAppInfo.new_from_filename(str(entry.path))
+            self.assertIsNotNone(info)
+            self.assertTrue(info.launch([], None))
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    args = json.loads(result.read_text())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    time.sleep(0.01)
+            else:
+                self.fail("Desktop entry did not launch the executable")
+            self.assertEqual(args, ["--state-dir", str(scope)])
+            self.assertFalse(entry.toggle())
+            self.assertFalse(entry.path.exists())
+            conflict = b"[Desktop Entry]\nType=Application\nName=Existing\nExec=/usr/bin/true\n"
+            entry.path.write_bytes(conflict)
+            with self.assertRaises(PermissionError):
+                entry.toggle()
+            self.assertEqual(entry.path.read_bytes(), conflict)
+
+    def test_autostart_rejects_symlinked_entry_or_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            other = root / "other"
+            other.mkdir()
+            entry = tray_module.Autostart(GLib, root / "tray", root / "state", root)
+            entry.path.parent.symlink_to(other, target_is_directory=True)
+            with self.assertRaises(PermissionError):
+                entry.toggle()
+            self.assertEqual(list(other.iterdir()), [])
+            entry.path.parent.unlink()
+            entry.path.parent.mkdir()
+            target = other / "entry"
+            target.write_bytes(entry.expected)
+            entry.path.symlink_to(target)
+            with self.assertRaises(OSError):
+                entry.toggle()
+            self.assertEqual(target.read_bytes(), entry.expected)
+
+    def test_graphical_session_lock_cannot_cross_scope_or_follow_a_symlink(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            first = tray_module.lock_session(runtime, "session", "/state")
+            entry, = Path(runtime).iterdir()
+            try:
+                with self.assertRaises(BlockingIOError):
+                    tray_module.lock_session(runtime, "session", "/state")
+                os.close(tray_module.lock_session(runtime, "session", "/other"))
+                os.close(tray_module.lock_session(runtime, "other", "/state"))
+            finally:
+                os.close(first)
+            os.close(tray_module.lock_session(runtime, "session", "/state"))
+            entry.unlink()
+            entry.symlink_to("/dev/null")
+            with self.assertRaises(OSError):
+                tray_module.lock_session(runtime, "session", "/state")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ const identity = {
 };
 const check = vi.fn<Awaited<ReturnType<typeof bindScope>>["check"]>();
 const diagnostic = vi.fn<Awaited<ReturnType<typeof bindScope>>["diagnostic"]>();
+const scope = { identity, canonicalDirectory: dir, check, diagnostic };
 const observe = vi.mocked(observeWorkbench);
 const open = vi.mocked(openSystemConsole);
 
@@ -55,7 +56,7 @@ afterEach(() => {
 
 describe("private tray bridge", { tags: ["mock"] }, () => {
   it("binds permissions to a stable revision, rejects managed operations and acknowledges one launch", async () => {
-    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    vi.mocked(bindScope).mockResolvedValue(scope);
     diagnostic.mockResolvedValue(dir);
     observe.mockResolvedValue({
       kind: "sample",
@@ -70,6 +71,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
         host: "online",
         revision: 2,
         running: 0,
+        scopeDirectory: dir,
       });
       bridge.send({
         kind: "request",
@@ -124,7 +126,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   });
 
   it("clears the menu when the workbench changes without attempting an open", async () => {
-    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    vi.mocked(bindScope).mockResolvedValue(scope);
     observe.mockResolvedValue({
       kind: "sample",
       health: { host: "online", kernel: "healthy" },
@@ -176,7 +178,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   });
 
   it("uses the resampled generation for opening and reports the native handoff", async () => {
-    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    vi.mocked(bindScope).mockResolvedValue(scope);
     observe
       .mockResolvedValueOnce({ kind: "resample", reason: "generation-changed" })
       .mockResolvedValue({
@@ -238,7 +240,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   });
 
   it("reports missing diagnostic paths without dispatch and does not retry on EOF", async () => {
-    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    vi.mocked(bindScope).mockResolvedValue(scope);
     observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
     diagnostic
       .mockRejectedValueOnce(new Error("details never forwarded"))
@@ -275,7 +277,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   });
 
   it("disables all operations when a resampled Host answers for another workbench", async () => {
-    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    vi.mocked(bindScope).mockResolvedValue(scope);
     observe
       .mockResolvedValueOnce({ kind: "resample", reason: "generation-changed" })
       .mockResolvedValueOnce({ kind: "fault", reason: "scope-mismatch" });
@@ -296,7 +298,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   });
 
   it("cancels the private input when the native reader disconnects", async () => {
-    vi.mocked(bindScope).mockResolvedValue({ identity, check, diagnostic });
+    vi.mocked(bindScope).mockResolvedValue(scope);
     observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
     const bridge = fixture();
     try {

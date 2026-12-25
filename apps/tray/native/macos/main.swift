@@ -14,6 +14,7 @@ private struct Snapshot: Decodable {
     let revision: Int
     let sampledAt: Double
     let scopeLabel: String
+    let scopeDirectory: String?
     let host: String
     let kernel: String
     let running: Int?
@@ -43,7 +44,7 @@ private enum BridgeError: Error {
     case installation, frame
 }
 
-private final class Tray: NSObject, NSApplicationDelegate {
+private final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let app = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
     private let labels = (1...5).map { _ in NSMenuItem() }
@@ -51,6 +52,7 @@ private final class Tray: NSObject, NSApplicationDelegate {
     private let pipeIn = Pipe()
     private let pipeOut = Pipe()
     private let bridge = Process()
+    private let login = NSMenuItem(title: "Start IPAB Tray at login", action: nil, keyEquivalent: "")
     private var timer: Timer?
     private var received = 0
     private var seq = 0
@@ -58,12 +60,15 @@ private final class Tray: NSObject, NSApplicationDelegate {
     private var revision = 0
     private var pending: Pending?
     private var scope: String?
+    private var canonicalScope: String?
+    private var loginAgent: LoginAgent?
     private var allowed: Set<String> = []
     private var validUntil: TimeInterval = 0
     private var disconnected = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.autoenablesItems = false
+        menu.delegate = self
         for label in labels {
             label.isEnabled = false
             menu.addItem(label)
@@ -78,6 +83,10 @@ private final class Tray: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        login.target = self
+        login.action = #selector(toggleLogin)
+        login.isEnabled = false
+        menu.addItem(login)
         let quit = NSMenuItem(title: "Exit IPAB Tray", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
@@ -208,12 +217,31 @@ private final class Tray: NSObject, NSApplicationDelegate {
             guard age >= 0, age < 7 else { return }
             validUntil = ProcessInfo.processInfo.systemUptime + 7 - age
             scope = snapshot.scopeLabel
+            if let directory = snapshot.scopeDirectory {
+                guard directory.hasPrefix("/"), canonicalScope == nil || canonicalScope == directory else {
+                    disconnect("Workbench identity changed; reopen IPAB Tray")
+                    return
+                }
+                canonicalScope = directory
+                if loginAgent == nil, let executable = Bundle.main.executablePath {
+                    do {
+                        loginAgent = try LoginAgent(executable: executable, workbench: directory,
+                            directory: FileManager.default.homeDirectoryForCurrentUser
+                                .appendingPathComponent("Library/LaunchAgents", isDirectory: true))
+                    } catch {
+                        labels[4].title = "Invalid LaunchAgent configuration"
+                    }
+                }
+            } else {
+                loginAgent = nil
+            }
             revision = snapshot.revision
             labels[0].title = "Workbench: " + snapshot.scopeLabel
             allowed = Set(snapshot.allowed)
             status(snapshot.host, snapshot.kernel, snapshot.running,
                    pending != nil ? "Working…" : snapshot.reason == nil ? "Host management requires Task #16" :
                    "Check state and permissions with ipab host status --json")
+            refreshLogin()
             return
         }
         guard frame.kind == "reply" || frame.kind == "launch" else {
@@ -250,7 +278,7 @@ private final class Tray: NSObject, NSApplicationDelegate {
                   let url = URL(string: value), let port = url.port, port <= 65535 else { return nil }
             return url
         }
-        guard target == "directory", value.hasPrefix("/"), let scope,
+        guard target == "directory", value.hasPrefix("/"), let scope = canonicalScope,
               FileManager.default.isReadableFile(atPath: value) else { return nil }
         let expected = URL(fileURLWithPath: scope, isDirectory: true).resolvingSymlinksInPath()
         let location = action == "logs" ? expected.appendingPathComponent("logs", isDirectory: true) : expected
@@ -264,6 +292,28 @@ private final class Tray: NSObject, NSApplicationDelegate {
     private func enableActions() {
         for (action, item) in items {
             item.isEnabled = pending == nil && allowed.contains(action)
+        }
+
+        func menuWillOpen(_ menu: NSMenu) {
+            refreshLogin()
+        }
+
+        @objc private func toggleLogin() {
+            refreshLogin(toggle: true)
+        }
+
+        private func refreshLogin(toggle: Bool = false) {
+            login.title = "Start IPAB Tray at login"
+            login.state = .off
+            login.isEnabled = false
+            guard !disconnected, ProcessInfo.processInfo.systemUptime < validUntil, let loginAgent else { return }
+            do {
+                let enabled = toggle ? try loginAgent.toggle() : try loginAgent.enabled()
+                login.state = enabled ? .on : .off
+                login.isEnabled = true
+            } catch {
+                login.title += " (check LaunchAgents folder)"
+            }
         }
     }
 
@@ -285,6 +335,7 @@ private final class Tray: NSObject, NSApplicationDelegate {
             validUntil = 0
             allowed.removeAll()
             status("fault", "unknown", nil, "Local status expired")
+            refreshLogin()
         }
         if let pending, now >= pending.deadline {
             self.pending = nil
@@ -298,6 +349,7 @@ private final class Tray: NSObject, NSApplicationDelegate {
         allowed.removeAll()
         if !disconnected {
             status("checking", "unknown", nil, "Refreshing local IPC")
+            refreshLogin()
             send(["kind": "refresh"])
         }
     }
@@ -309,6 +361,7 @@ private final class Tray: NSObject, NSApplicationDelegate {
         allowed.removeAll()
         pending = nil
         status("fault", "unknown", nil, message)
+        refreshLogin()
         do { try pipeIn.fileHandleForWriting.close() }
         catch { NSLog("IPAB Tray: could not close local client input") }
     }

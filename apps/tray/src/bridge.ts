@@ -98,6 +98,7 @@ export async function serveTray(
       revision,
       sampledAt,
       scopeLabel: dir,
+      scopeDirectory: scopeChanged ? undefined : scope?.canonicalDirectory,
       host,
       kernel: health?.kernel ?? "unknown",
       running: item?.kind === "sample" ? item.running : null,

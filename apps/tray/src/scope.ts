@@ -74,6 +74,7 @@ export async function bindScope(dir: string) {
   await check(false);
   return {
     identity: endpoint,
+    canonicalDirectory: initial.real,
     check,
     async diagnostic(action: "state" | "logs") {
       await check(true);

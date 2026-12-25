@@ -351,6 +351,8 @@ describe("bundle diff", { tags: ["unit"] }, () => {
       diffBundles(base, target, options(), { output: encoded }),
     ).rejects.toMatchObject({
       code: "BUNDLE_DIFF_LIMIT",
+      message: "Output byte budget exceeded.",
+      details: undefined,
     });
     expect(
       await diffBundles(base, target, options(), { output: encoded + 1 }),

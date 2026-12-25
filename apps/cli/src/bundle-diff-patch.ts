@@ -1,5 +1,13 @@
 import { ContentBundleError } from "@ipab/bundle";
 
+export type DiffSide = "base" | "target";
+
+export class TextLineLimitError extends ContentBundleError {
+  constructor(readonly side: DiffSide) {
+    super("LIMIT_EXCEEDED", "Text line budget exceeded.");
+  }
+}
+
 export function diffLimit(message: string): never {
   throw new ContentBundleError("LIMIT_EXCEEDED", message);
 }
@@ -18,13 +26,13 @@ function patchPath(prefix: string, path: string): string {
     : label;
 }
 
-function lines(text: string, limit: number): string[] {
+function lines(text: string, limit: number, side: DiffSide): string[] {
   let count = text.endsWith("\n") || !text ? 0 : 1;
   for (let i = 0; i < text.length; i++) {
     if (text.charCodeAt(i) === 10 && ++count > limit)
-      diffLimit("Text line budget exceeded.");
+      throw new TextLineLimitError(side);
   }
-  if (count > limit) diffLimit("Text line budget exceeded.");
+  if (count > limit) throw new TextLineLimitError(side);
   return text.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
 }
 
@@ -102,8 +110,8 @@ export function writePatch(
   budget: { cells: number },
   write: (part: string) => void,
 ): void {
-  const a = lines(before ?? "", lineLimit);
-  const b = lines(after ?? "", lineLimit);
+  const a = lines(before ?? "", lineLimit, "base");
+  const b = lines(after ?? "", lineLimit, "target");
   const edits = editScript(a, b, budget);
   write(`--- ${before === null ? "/dev/null" : patchPath("a", path)}\n`);
   write(`+++ ${after === null ? "/dev/null" : patchPath("b", path)}\n`);

@@ -18,9 +18,14 @@ import {
   readCarStream,
   selectedTree,
 } from "./authoring.js";
-import { diffLimit, escapeTerminal, writePatch } from "./bundle-diff-patch.js";
+import {
+  diffLimit,
+  escapeTerminal,
+  TextLineLimitError,
+  writePatch,
+  type DiffSide as Side,
+} from "./bundle-diff-patch.js";
 
-type Side = "base" | "target";
 type Ref =
   { kind: "cid"; cid: CID } | { kind: "directory" | "car"; path: string };
 type Options = {
@@ -79,6 +84,8 @@ function classifyError(
     return cause;
   if (options.signal.aborted || nodeError(cause, "ABORTED"))
     return failure("READ", "Bundle comparison cancelled.", side);
+  if (cause instanceof TextLineLimitError)
+    return failure("LIMIT", cause.message, cause.side);
   if (nodeError(cause, "LIMIT_EXCEEDED"))
     return failure(
       "LIMIT",

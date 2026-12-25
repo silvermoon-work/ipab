@@ -308,6 +308,11 @@ describe(
           const plain = join(root, "plain");
           await writeFile(broken, "not a CAR");
           await mkdir(plain);
+          const small = await makeBundle(join(root, "small"), "Line budget");
+          const long = await makeBundle(join(root, "long"), "Line budget", {
+            "a.txt": "ordinary change before the failure\n",
+            "more.txt": "x\n".repeat(500_001),
+          });
           const cases = [
             {
               args: cids,
@@ -365,6 +370,20 @@ describe(
               side: "target",
               code: "REFERENCE",
               message: /inside an input Bundle directory/u,
+            },
+            {
+              args: [small, long],
+              dir: absent,
+              side: "target",
+              code: "LIMIT",
+              message: /Text line budget exceeded\./u,
+            },
+            {
+              args: [long, small],
+              dir: absent,
+              side: "base",
+              code: "LIMIT",
+              message: /Text line budget exceeded\./u,
             },
           ];
           for (const { args, dir, envState, side, code, message } of cases) {

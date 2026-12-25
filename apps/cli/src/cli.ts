@@ -58,6 +58,7 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "config unset",
   "doctor",
   "bundle build",
+  "bundle diff",
   "gateway status",
   "gateway identity init",
   "gateway identity import",

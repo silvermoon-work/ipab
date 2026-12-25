@@ -73,7 +73,7 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
     `ipab://` URI, or explicit local path)
   - `template list|show|publish|rm|render`
   - `skill list|resolve|set|rm [NAME] [--schema SCHEMA]...|sync [NAMES...] [--agent AGENT]... [--replace] [--dry-run] [--yes]`
-  - `bundle build|assemble|inspect|import`
+  - `bundle build|assemble|inspect|diff|import`
   - `store usage|gc`
   - `profile show [--swarm SWARM]` /
     `profile set [--name NAME] [--description TEXT] [--swarm SWARM]`
@@ -100,6 +100,22 @@ control-plane privileges (`daemon.observe`, `session.close`,
 `session.note.edit`, and `privileged-console` `session.embed`) for that exact
 canonical CID—`ipab/apps/console` alone never grants privileges. `skills/ipab`
 is bundled offline inside `@ipab/cli`.
+
+## Offline Bundle comparison
+
+`ipab bundle diff BASE TARGET` compares old to new. Both inputs may be local
+Bundle directories, `.car` files, or Bundle root CIDs in the selected
+`--state-dir`. No running Host is required. Directory/CAR inputs need no store
+and CID reads never fall back to another store or the network.
+
+```sh
+ipab bundle diff ./before ./after.car --json
+```
+
+Changes and no changes both exit `0`; runtime failures exit `1`, and syntax
+errors exit `2`. See the
+[Bundle diff reference](../../docs/reference.md#bundle-diff--离线版本对比) for
+the v1 JSON schema, resource limits, and CID example.
 
 ## Explicit Bundle results
 

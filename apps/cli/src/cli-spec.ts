@@ -38,7 +38,7 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   },
   bundle: {
     path: "bundle",
-    summary: "Build, assemble, inspect, and import Content Bundles",
+    summary: "Build, assemble, inspect, compare, and import Content Bundles",
   },
   app: {
     path: "app",
@@ -351,6 +351,25 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     examples: [
       "ipab bundle inspect ./my-bundle.car --json",
       "ipab bundle inspect /docs/guide --json",
+    ],
+  },
+  "bundle diff": {
+    path: "bundle diff",
+    usage: "ipab bundle diff BASE TARGET",
+    summary: "Compare local Content Bundles offline without a running L1 Host",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    arguments: [
+      "BASE TARGET  Compare old to new: local Bundle root CID, Bundle directory, or .car (mix freely)",
+      "CID reads use the selected --state-dir; directory and CAR reads need no store",
+      "Exit codes: 0 comparison complete, 1 input or runtime failure, 2 syntax error",
+    ],
+    examples: [
+      "ipab --state-dir ./state bundle diff <baseCid> <targetCid>",
+      "ipab bundle diff ./before ./after.car --json",
     ],
   },
   "bundle import": {

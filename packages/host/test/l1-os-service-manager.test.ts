@@ -584,6 +584,19 @@ describe(
         });
         running = false;
         mode = "inactive";
+        system.inspectLock.mockResolvedValue({
+          status: "live",
+          metadata: { pid: 123, workbenchRunId: exampleRunId },
+        });
+        expect(await inspectHostService(input)).toMatchObject({
+          phase: "failed",
+          ready: false,
+          error: { code: "STOP_TIMEOUT" },
+        });
+        system.inspectLock.mockResolvedValue({
+          status: "live",
+          metadata: { pid: 124, workbenchRunId: "independent-foreground" },
+        });
         expect(await inspectHostService(input)).toMatchObject({
           phase: "stopped",
           ready: false,
@@ -593,6 +606,51 @@ describe(
         expect(system.start).not.toHaveBeenCalled();
       },
     );
+
+    it("keeps an uninstall tombstone and diagnoses a live managed lock until retry", async () => {
+      await installHostService(input);
+      system.shutdown.mockImplementationOnce(async () => {
+        running = false;
+        mode = "inactive";
+      });
+      system.inspectLock.mockResolvedValue({
+        status: "live",
+        metadata: { pid: 123, workbenchRunId: exampleRunId },
+      });
+      let now = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => now);
+      system.delay.mockImplementation(async (ms) => {
+        now += ms;
+      });
+
+      await expect(uninstallHostService(input)).rejects.toMatchObject({
+        code: "STOP_TIMEOUT",
+      });
+      await expect(readFile(artifact)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(await get("intent.json")).toMatchObject({
+        desired: "removing",
+        stopTimedOut: true,
+      });
+      expect(await inspectHostService(input)).toMatchObject({
+        phase: "removing",
+        ready: false,
+        error: { code: "STOP_TIMEOUT" },
+      });
+      await expect(startHostService(input)).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+
+      system.inspectLock.mockResolvedValue({ status: "missing" });
+      const report = await inspectHostService(input);
+      expect(report.phase).toBe("removing");
+      expect(report.error).toBeUndefined();
+      expect(await uninstallHostService(input)).toMatchObject({
+        registration: "absent",
+        phase: "not-installed",
+      });
+    });
 
     it.each([
       ["linux", "SIGTERM", "starting"],
@@ -1189,6 +1247,20 @@ describe(
       expect(await inspectHostService(input)).toMatchObject({
         phase: "stopped",
       });
+    });
+
+    it("does not satisfy an older start with readiness from an explicit resume", async () => {
+      fakeReady = false;
+      system.delay.mockImplementationOnce(async () => {
+        expect(await stopHostService(input)).toBe(true);
+        fakeReady = true;
+        expect(await startHostService(input)).toMatchObject({ ready: true });
+      });
+
+      await expect(installHostService(input)).rejects.toMatchObject({
+        code: "START_CANCELLED",
+      });
+      expect(await inspectHostService(input)).toMatchObject({ ready: true });
     });
 
     it("validates the argv bound to a managed launch before touching the kernel", async () => {

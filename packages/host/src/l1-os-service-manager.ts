@@ -471,7 +471,8 @@ async function readIntent(plan: Plan): Promise<Intent | undefined> {
     !UUID.test(startEpoch) ||
     (pausedSession !== undefined && typeof pausedSession !== "string") ||
     (stopTimedOut !== undefined &&
-      (stopTimedOut !== true || typeof pausedSession !== "string"))
+      (stopTimedOut !== true ||
+        (desired === "enabled" && typeof pausedSession !== "string")))
   ) {
     throw serviceFailure(
       "CONFLICT",
@@ -613,19 +614,38 @@ async function probeIpc(plan: Plan): Promise<L1IpcClient | undefined> {
   return new L1IpcClient({ stateDir: plan.manifest.stateDir });
 }
 
+async function managedTreeRunning(
+  plan: Plan,
+  nativeRunning: boolean,
+): Promise<boolean> {
+  if (nativeRunning) return true;
+  const record = await readJson(path.join(plan.directory, "run.json"));
+  if (record?.generation !== plan.manifest.generation) return false;
+  const lock = await inspectWorkbenchLock(plan.manifest.stateDir);
+  return (
+    lock.status === "live" &&
+    record.workbenchRunId === lock.metadata.workbenchRunId
+  );
+}
+
 async function inspectPlan(
   plan: Plan,
   knownSession?: string,
 ): Promise<ServiceReport> {
   const base = { manager: plan.spec.manager, key: plan.manifest.key };
   const intent = await readIntent(plan);
-  if (intent?.desired === "removing")
+  if (intent?.desired === "removing") {
+    const timedOut =
+      intent.stopTimedOut &&
+      (await managedTreeRunning(plan, (await nativePresence(plan)).running));
     return {
       ...base,
       registration: "disabled",
       phase: "removing",
       ready: false,
+      ...(timedOut ? { error: STOP_TIMEOUT } : {}),
     };
+  }
   const registered = await registration(plan);
   if (registered === "disabled")
     return {
@@ -656,16 +676,17 @@ async function inspectPlan(
   const session =
     knownSession ?? (await loginSession(plan.spec, plan.directory));
   if (intent.pausedSession === session) {
+    const running = await managedTreeRunning(plan, native.running);
     return {
       ...base,
       registration: native.enabled ? "enabled" : "disabled",
-      phase: native.running
+      phase: running
         ? intent.stopTimedOut
           ? "failed"
           : "stopping"
         : "stopped",
       ready: false,
-      ...(native.running && intent.stopTimedOut ? { error: STOP_TIMEOUT } : {}),
+      ...(running && intent.stopTimedOut ? { error: STOP_TIMEOUT } : {}),
     };
   }
   if (!native.enabled && !native.running)
@@ -879,21 +900,33 @@ async function register(plan: Plan): Promise<void> {
     );
 }
 
-async function waitReady(plan: Plan, session: string): Promise<ServiceReport> {
+interface PendingStart {
+  readonly plan: Plan;
+  readonly session: string;
+  readonly startEpoch: string;
+}
+
+async function waitReady({
+  plan,
+  session,
+  startEpoch,
+}: PendingStart): Promise<ServiceReport> {
   const end = performance.now() + START_MS;
   do {
     const report = await inspectPlan(plan, session);
-    if (report.ready || report.phase === "failed") return report;
+    const intent = await readIntent(plan);
     if (
-      report.phase === "removing" ||
-      (await readIntent(plan))?.pausedSession === session
+      intent?.desired !== "enabled" ||
+      intent.startEpoch !== startEpoch ||
+      intent.pausedSession === session
     ) {
       throw serviceFailure(
         "START_CANCELLED",
         "Wait for managed IPC",
-        "Another command stopped or removed the managed host.",
+        "Another command stopped, removed, or replaced this start.",
       );
     }
+    if (report.ready || report.phase === "failed") return report;
     await delay(500);
   } while (performance.now() < end);
   throw serviceFailure(
@@ -901,11 +934,6 @@ async function waitReady(plan: Plan, session: string): Promise<ServiceReport> {
     "Wait for managed IPC",
     "Host did not become ready; run service-status and inspect the OS manager.",
   );
-}
-
-interface PendingStart {
-  readonly plan: Plan;
-  readonly session: string;
 }
 
 async function startLocked(
@@ -935,7 +963,7 @@ async function startLocked(
     if (report.phase === "stopping" || report.error?.code === "STOP_TIMEOUT")
       throw stopTimeout();
     if (report.phase === "starting" || report.phase === "recovering")
-      return { plan, session };
+      return { plan, session, startEpoch: intent.startEpoch };
   }
   await ensureNoForeignHost(plan);
   if (install) await register(plan);
@@ -947,10 +975,11 @@ async function startLocked(
     );
   }
   const { spec, manifest } = plan;
+  const startEpoch = randomUUID();
   await writeIntent(plan, {
     generation: manifest.generation,
     desired: "enabled",
-    startEpoch: randomUUID(),
+    startEpoch,
   });
   if (spec.platform === "win32")
     await activateWindows(plan.directory, manifest.key);
@@ -961,15 +990,13 @@ async function startLocked(
         await nativePresence(plan),
       ),
     );
-  return { plan, session };
+  return { plan, session, startEpoch };
 }
 
 function finishStart(
   result: ServiceReport | PendingStart,
 ): Promise<ServiceReport> {
-  return "plan" in result
-    ? waitReady(result.plan, result.session)
-    : Promise.resolve(result);
+  return "plan" in result ? waitReady(result) : Promise.resolve(result);
 }
 
 export async function installHostService(
@@ -1169,10 +1196,7 @@ function stopTimeout(): HostError {
   );
 }
 
-async function stopManaged(
-  plan: Plan,
-  session: string | undefined,
-): Promise<void> {
+async function stopManaged(plan: Plan, intent: Intent): Promise<void> {
   const end = performance.now() + STOP_MS;
   const record = await readJson(path.join(plan.directory, "run.json"));
   const ipc =
@@ -1204,17 +1228,17 @@ async function stopManaged(
         throw error;
     }
   }
+  const session = intent.pausedSession;
   do {
-    const presence = await nativePresence(plan);
-    if (!presence.running) {
-      if (
-        session === undefined ||
-        (await readIntent(plan))?.pausedSession === session
-      )
-        return;
-    }
+    if (
+      !(await managedTreeRunning(plan, (await nativePresence(plan)).running)) &&
+      (session === undefined ||
+        (await readIntent(plan))?.pausedSession === session)
+    )
+      return;
     await delay(250);
   } while (performance.now() < end);
+  await writeIntent(plan, { ...intent, stopTimedOut: true });
   throw stopTimeout();
 }
 
@@ -1241,13 +1265,7 @@ export async function stopHostService(input: ServiceInputs): Promise<boolean> {
       pausedSession: session,
     };
     await writeIntent(plan, paused);
-    try {
-      await stopManaged(plan, session);
-    } catch (error) {
-      if (error instanceof HostError && error.code === "STOP_TIMEOUT")
-        await writeIntent(plan, { ...paused, stopTimedOut: true });
-      throw error;
-    }
+    await stopManaged(plan, paused);
     return true;
   });
 }
@@ -1261,11 +1279,12 @@ export async function uninstallHostService(
     const { spec, manifest, directory } = plan;
     const present = await registration(plan);
     const intent = await readIntent(plan);
-    await writeIntent(plan, {
+    const removing: Intent = {
       generation: manifest.generation,
       desired: "removing",
       startEpoch: intent?.startEpoch ?? randomUUID(),
-    });
+    };
+    await writeIntent(plan, removing);
     if (present !== "absent") {
       if (spec.platform === "win32") {
         if (
@@ -1290,7 +1309,7 @@ export async function uninstallHostService(
         await removeFile(plan.artifact);
       }
     }
-    await stopManaged(plan, undefined);
+    await stopManaged(plan, removing);
     if (spec.platform !== "win32") {
       const loaded =
         spec.platform === "darwin" && (await nativePresence(plan)).loaded;

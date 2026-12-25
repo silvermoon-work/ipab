@@ -177,6 +177,7 @@ let loaded: boolean;
 let running: boolean;
 let enabled: boolean;
 let failed: boolean;
+let linuxStartAttempts: number;
 let mode: "active" | "activating" | "deactivating" | "inactive" | undefined;
 let failStep: string | undefined;
 let fakeReady: boolean;
@@ -294,6 +295,7 @@ describe(
       await writeFile(system.kernel, "", { mode: 0o700 });
       configure("linux");
       loaded = running = enabled = failed = held = false;
+      linuxStartAttempts = 0;
       mode = failStep = fragment = undefined;
       unsafeDirectory = undefined;
       managerOutput = shellAction = shellReadback = undefined;
@@ -386,8 +388,13 @@ describe(
               break;
             case "reset-failed":
               failed = false;
+              linuxStartAttempts = 0;
               break;
             case "start":
+              if (++linuxStartAttempts > 5) {
+                failed = true;
+                throw Object.assign(new Error("start-limit-hit"), { code: 1 });
+              }
               if (fakeReady) await ready();
               break;
             default:
@@ -518,10 +525,14 @@ describe(
         const generation = await managed();
         expect(await runManagedHost(input, generation)).toBe(0);
         expect(system.start).not.toHaveBeenCalled();
+        if (target === "linux") linuxStartAttempts = 5;
         expect(await startHostService(input)).toMatchObject({ ready: true });
         expect(await get("intent.json")).not.toMatchObject({
           startEpoch: original.startEpoch,
         });
+        const resumed = await get("intent.json");
+        expect(await startHostService(input)).toMatchObject({ ready: true });
+        expect(await get("intent.json")).toEqual(resumed);
         expect(await uninstallHostService(input)).toMatchObject({
           registration: "absent",
         });
@@ -538,6 +549,7 @@ describe(
                 ["daemon-reload"],
                 ["enable", `ipab-host-${key}.service`],
                 ["start", `ipab-host-${key}.service`],
+                ["reset-failed", `ipab-host-${key}.service`],
                 ["start", `ipab-host-${key}.service`],
                 ["disable", `ipab-host-${key}.service`],
                 ["daemon-reload"],
@@ -550,6 +562,33 @@ describe(
         );
       },
     );
+
+    it("keeps Linux paused and does not start when resetting the native budget fails", async () => {
+      await installHostService(input);
+      expect(await stopHostService(input)).toBe(true);
+      linuxStartAttempts = 5;
+      const paused = await get("intent.json");
+      const beforeResume = commands().length;
+      const unit = `ipab-host-${key}.service`;
+
+      failStep = "reset-failed";
+      await expect(startHostService(input)).rejects.toMatchObject({
+        code: "MANAGER_ERROR",
+      });
+      expect(commands().slice(beforeResume)).toEqual([["reset-failed", unit]]);
+      expect(await get("intent.json")).toEqual(paused);
+      expect(await inspectHostService(input)).toMatchObject({
+        phase: "stopped",
+        ready: false,
+      });
+
+      failStep = undefined;
+      expect(await startHostService(input)).toMatchObject({ ready: true });
+      expect(commands().slice(beforeResume + 1)).toEqual([
+        ["reset-failed", unit],
+        ["start", unit],
+      ]);
+    });
 
     it.each(["linux", "win32"] as const)(
       "finds a %s registration in the platform default user directories",
@@ -820,6 +859,7 @@ describe(
       async (target, signal, phase) => {
         configure(target);
         await installHostService(input);
+        const nativeCommands = commands();
         const generation = await managed();
         const trigger = () => {
           Reflect.apply(process.listeners(signal).at(-1)!, process, []);
@@ -865,6 +905,7 @@ describe(
         expect((await get("run.json")).workbenchRunId).not.toBe(
           first.workbenchRunId,
         );
+        expect(commands()).toEqual(nativeCommands);
       },
     );
 

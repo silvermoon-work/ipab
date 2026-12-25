@@ -368,10 +368,8 @@ export function posixServiceCommands(
 ): {
   prepare: readonly string[][];
   register: readonly string[][];
-  activate: (status: {
-    loaded: boolean;
-    failed: boolean;
-  }) => readonly string[][];
+  reset: readonly string[][];
+  activate: (loaded: boolean) => readonly string[][];
   disable: readonly string[][];
   unload: (loaded: boolean) => readonly string[][];
 } {
@@ -380,10 +378,9 @@ export function posixServiceCommands(
     return {
       prepare: [],
       register: [],
-      activate: (status) =>
-        status.loaded
-          ? [["kickstart", target]]
-          : [["bootstrap", domain, artifact]],
+      reset: [],
+      activate: (loaded) =>
+        loaded ? [["kickstart", target]] : [["bootstrap", domain, artifact]],
       disable: [],
       unload: (loaded) => (loaded ? [["bootout", target]] : []),
     };
@@ -391,10 +388,8 @@ export function posixServiceCommands(
   return {
     prepare: [["daemon-reload"]],
     register: [["enable", spec.unitName]],
-    activate: (status) => [
-      ...(status.failed ? [["reset-failed", spec.unitName]] : []),
-      ["start", spec.unitName],
-    ],
+    reset: [["reset-failed", spec.unitName]],
+    activate: () => [["start", spec.unitName]],
     disable: [["disable", spec.unitName]],
     unload: () => [["daemon-reload"]],
   };

@@ -981,20 +981,23 @@ async function startLocked(
   }
   const { spec, manifest } = plan;
   const startEpoch = randomUUID();
-  await writeIntent(plan, {
+  const nextIntent: Intent = {
     generation: manifest.generation,
     desired: "enabled",
     startEpoch,
-  });
-  if (spec.platform === "win32")
+  };
+  if (spec.platform === "win32") {
+    await writeIntent(plan, nextIntent);
     await activateWindows(plan.directory, manifest.key);
-  else
-    await executePosixCommands(
-      spec,
-      posixServiceCommands(spec, plan.artifact).activate(
-        await nativePresence(plan),
-      ),
-    );
+  } else {
+    const commands = posixServiceCommands(spec, plan.artifact);
+    const native = await nativePresence(plan);
+    // systemd retains the start-limit counter even after a clean stop.
+    if (spec.platform === "linux" && (intent || native.failed))
+      await executePosixCommands(spec, commands.reset);
+    await writeIntent(plan, nextIntent);
+    await executePosixCommands(spec, commands.activate(native.loaded));
+  }
   return { plan, session, startEpoch };
 }
 

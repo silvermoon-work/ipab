@@ -256,10 +256,8 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
       throw new Error("Unexpected adapter");
     const plist = `/Users/alice/Library/LaunchAgents/${darwin.label}.plist`;
     const launchd = posixServiceCommands(darwin, plist, "gui/501");
-    expect(launchd.activate({ loaded: false, failed: false })).toEqual([
-      ["bootstrap", "gui/501", plist],
-    ]);
-    expect(launchd.activate({ loaded: true, failed: true })).toEqual([
+    expect(launchd.activate(false)).toEqual([["bootstrap", "gui/501", plist]]);
+    expect(launchd.activate(true)).toEqual([
       ["kickstart", `gui/501/${darwin.label}`],
     ]);
     expect(launchd.unload(true)).toEqual([
@@ -270,13 +268,13 @@ describe("l1-os-service", { tags: ["unit"] }, () => {
     expect([
       ...systemd.prepare,
       ...systemd.register,
-      ...systemd.activate({ loaded: true, failed: false }),
+      ...systemd.activate(true),
     ]).toEqual([
       ["daemon-reload"],
       ["enable", linux.unitName],
       ["start", linux.unitName],
     ]);
-    expect(systemd.activate({ loaded: true, failed: true })).toEqual([
+    expect([...systemd.reset, ...systemd.activate(true)]).toEqual([
       ["reset-failed", linux.unitName],
       ["start", linux.unitName],
     ]);

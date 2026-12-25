@@ -722,11 +722,22 @@ export async function dispatchHostApiRequest(
       isStreamingBody: Boolean(route.isStreamingBody),
     },
   );
-  const releaseRegistry = registry.register(callCtrl.controller, () => {
-    if (!res.writableEnded && !res.destroyed) {
-      res.destroy();
-    }
-  });
+  const releaseRegistry = registry.register(
+    callCtrl.controller,
+    isShutdownRoute
+      ? undefined
+      : () => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        },
+  );
+  if (isShutdownRoute) {
+    // The pause monitor can start teardown before the response is queued.
+    // Keep this request in the bounded drain until HTTP closes its socket
+    // after flushing Connection: close (or the peer disconnects).
+    req.socket.once("close", releaseRegistry);
+  }
 
   const ctx: HostCallContext = {
     source: "local",
@@ -740,6 +751,6 @@ export async function dispatchHostApiRequest(
   } finally {
     detachDisconnect();
     callCtrl.dispose();
-    releaseRegistry();
+    if (!isShutdownRoute) releaseRegistry();
   }
 }

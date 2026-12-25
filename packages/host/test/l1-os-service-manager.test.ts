@@ -1744,9 +1744,113 @@ describe(
       });
     });
 
+    it.each(["status", "shutdown"] as const)(
+      "accepts a %s connection reset after the recovered run records an orderly exit",
+      async (request) => {
+        configure("win32");
+        await installHostService(input);
+        const recoveredRunId = "recovered-run";
+        await put("run.json", {
+          ...(await get("run.json")),
+          workbenchRunId: recoveredRunId,
+        });
+        const disconnect = async (): Promise<never> => {
+          expect(await get("intent.json")).toMatchObject({
+            pausedSession: session,
+          });
+          system.delay.mockImplementationOnce(async () => {
+            await put("run.json", {
+              ...(await get("run.json")),
+              phase: "stopped",
+            });
+            running = false;
+          });
+          throw Object.assign(new Error("socket hang up"), {
+            code: "ECONNRESET",
+          });
+        };
+        if (request === "status") {
+          system.status.mockImplementationOnce(disconnect);
+        } else {
+          system.status.mockResolvedValueOnce({
+            ...(await system.status()),
+            workbenchRunId: recoveredRunId,
+          });
+          system.shutdown.mockImplementationOnce(disconnect);
+        }
+        await expect(stopHostService(input)).resolves.toBe(true);
+        if (request === "shutdown") {
+          expect(system.shutdown).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ expectedWorkbenchRunId: recoveredRunId }),
+          );
+        } else {
+          expect(system.shutdown).not.toHaveBeenCalled();
+        }
+        expect(await inspectHostService(input)).toMatchObject({
+          phase: "stopped",
+        });
+      },
+    );
+
+    it.each([
+      { phase: "failed" },
+      { phase: "stopped", workbenchRunId: "different-run" },
+      { phase: "stopped", startEpoch: "different-epoch" },
+    ])(
+      "preserves a connection reset on unrelated or failed exit: %j",
+      async (patch) => {
+        await installHostService(input);
+        const reset = Object.assign(new Error("socket hang up"), {
+          code: "ECONNRESET",
+        });
+        system.shutdown.mockImplementationOnce(async () => {
+          await put("run.json", { ...(await get("run.json")), ...patch });
+          running = false;
+          throw reset;
+        });
+        await expect(stopHostService(input)).rejects.toBe(reset);
+      },
+    );
+
+    it("does not accept a reset after the pause has been replaced", async () => {
+      await installHostService(input);
+      const reset = Object.assign(new Error("socket hang up"), {
+        code: "ECONNRESET",
+      });
+      system.shutdown.mockImplementationOnce(async () => {
+        await put("run.json", { ...(await get("run.json")), phase: "stopped" });
+        const intent = await get("intent.json");
+        delete intent.pausedSession;
+        await put("intent.json", intent);
+        running = false;
+        throw reset;
+      });
+      await expect(stopHostService(input)).rejects.toBe(reset);
+    });
+
+    it("times out if a reset leaves the managed supervisor running", async () => {
+      await installHostService(input);
+      let now = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => now);
+      system.delay.mockImplementation((ms) => {
+        now += ms;
+        return Promise.resolve();
+      });
+      system.shutdown.mockRejectedValueOnce(
+        Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+      );
+      await expect(stopHostService(input)).rejects.toMatchObject({
+        code: "STOP_TIMEOUT",
+      });
+      expect(await get("intent.json")).toMatchObject({
+        pausedSession: session,
+        stopTimedOut: true,
+      });
+    });
+
     it("records unexpected IPC shutdown errors without claiming a stopped host", async () => {
       await installHostService(input);
-      const denied = new HostError("denied", 1, "CONFLICT", "host-service");
+      const denied = new L1IpcError("ECONNRESET", "business error", 409);
       system.shutdown.mockRejectedValueOnce(denied);
       await expect(stopHostService(input)).rejects.toBe(denied);
       await expect(inspectHostService(input)).resolves.toMatchObject({

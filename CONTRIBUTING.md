@@ -45,7 +45,10 @@ pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true
   Gateway 库（`@ipab/gateway`，`private: true`，编译期嵌入 `@ipab/host` 与
   `@ipab/cli`、不独立发布到 npm）。`@ipab/app-protocol`、`@ipab/bundle` 与
   `@ipab/bundle-builder` 已迁出主仓并通过 npm catalog 消费。
-- `apps/`：1 个可执行应用包（`@ipab/cli`，客户端 CLI 与内置 stdio MCP 控制桥）。
+- `apps/`：`@ipab/cli` 提供 CLI 与内置 stdio MCP 控制桥；
+  私有 `@ipab/tray` 目前仅包含可独立测试的本机 IPC 观测和 System
+  Console 打开逻辑，
+  不提供桌面入口或 Host 管理能力，也不发布到 npm。
 - `skills/ipab`、`scenarios/`：配套 Agent Skill 规范与 Tier 2 黑盒 Scenario
   Bundles（非代码 workspace）。
 - `extract/`：非 npm 待抽离资产暂存区（原根级

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
+  createOpenActivityRequest,
   HostError,
   syntax,
   type ActivityEventRecord,
@@ -959,16 +960,17 @@ export async function runSessionCommand(
         extraArgv,
         { readOnly: resolved.readOnly },
       );
-      return client.activityOpen({
-        appCid: resolved.appCid,
-        targetId: openTarget,
-        canonicalTargetIdentity: openTarget,
-        argv,
-        singleton: Boolean(parsed.options.singleton),
-        forceNew: Boolean(parsed.options["force-new"]),
-        participantId,
-        ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
-      });
+      return client.activityOpen(
+        createOpenActivityRequest({
+          appCid: resolved.appCid,
+          targetId: openTarget,
+          argv,
+          singleton: Boolean(parsed.options.singleton),
+          forceNew: Boolean(parsed.options["force-new"]),
+          participantId,
+          ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+        }),
+      );
     });
     emit(res, formatOpenResult(res));
     if (

@@ -13,4 +13,5 @@ export {
   buildWindowsPowerShellEnv,
   resolveWindowsSystemExecutable,
 } from "./l1-windows-acl.js";
+export * from "./open-request.js";
 export * from "./workbench-client.js";

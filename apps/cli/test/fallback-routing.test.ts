@@ -506,17 +506,20 @@ describe(
   "WI94 ipab open routing matrix and fail-closed invariants",
   { tags: ["unit"] },
   () => {
-    it("routes all 4 non-bound root kinds to fallback with --read-only injected", async () => {
+    it("routes non-bound targets to fallback and forwards only named file basenames", async () => {
       const targets: Array<{
         path: string;
         kind: "bundle" | "directory" | "file" | "block";
         tid?: string | null;
         invalidManifest?: boolean;
+        targetName?: string;
       }> = [
         { path: "/unbound-bundle", kind: "bundle", tid: UNBOUND_SCHEMA_CID },
         { path: "/malformed-bundle", kind: "bundle", invalidManifest: true },
         { path: "/plain-dir", kind: "directory" },
-        { path: "/plain-file.txt", kind: "file" },
+        { path: "/qa/good.yaml", kind: "file", targetName: "good.yaml" },
+        { path: "/qa/notes.txt", kind: "file", targetName: "notes.txt" },
+        { path: TARGET_CID, kind: "file" },
         { path: "/raw-block", kind: "block" },
       ];
 
@@ -527,6 +530,7 @@ describe(
           },
           nodes: {
             [FALLBACK_APP_CID]: { kind: "bundle" },
+            [TARGET_CID]: { kind: t.kind },
           },
           swarmTargets: {
             [t.path]: {
@@ -549,7 +553,14 @@ describe(
         expect(activityOpen).toHaveBeenCalledWith(
           expect.objectContaining({
             appCid: FALLBACK_APP_CID,
-            argv: ["--app-cid", FALLBACK_APP_CID, "--read-only", TARGET_CID],
+            canonicalTargetIdentity: t.path,
+            argv: [
+              "--app-cid",
+              FALLBACK_APP_CID,
+              "--read-only",
+              TARGET_CID,
+              ...(t.targetName ? [`--ipab-target-name=${t.targetName}`] : []),
+            ],
           }),
         );
       }

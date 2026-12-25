@@ -17,7 +17,7 @@ import {
 const OLD_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 const NEW_CID = "bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly";
 const RECEIPT_ID = "rcpt_000000000000000000000001";
-const CREATED_AT = "2026-12-20T00:00:00Z";
+const CREATED_AT = "2026-12-20T00:00:00.000Z";
 
 function mockWorkbench(stateDir: string) {
   const ipc = new L1IpcClient({ endpoint: path.join(stateDir, "unused.sock") });

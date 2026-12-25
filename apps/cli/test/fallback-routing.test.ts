@@ -681,36 +681,105 @@ describe(
       expect(activityOpen).not.toHaveBeenCalled();
     });
 
-    it("fails closed when exact schema binding points to a non-Bundle instead of falling back", async () => {
-      const { client, activityOpen } = createCatalogHarness({
-        links: {
-          [`/ipab/bindings/${SCHEMA_CID}`]: EXACT_APP_CID,
-          [KERNEL_OPEN_FALLBACK_PATH]: FALLBACK_APP_CID,
-        },
-        nodes: {
-          [EXACT_APP_CID]: { kind: "file", size: 8 },
-          [FALLBACK_APP_CID]: { kind: "bundle" },
-        },
-        swarmTargets: {
-          "/typed-bundle": {
-            cid: TARGET_CID,
-            kind: "bundle",
-            tid: SCHEMA_CID,
+    it.each([
+      { kind: "file", size: 8 },
+      { kind: "directory", invalidManifest: true },
+    ] as const)(
+      "fails closed when the exact binding points to an invalid App (%j)",
+      async (node) => {
+        const { client, activityOpen } = createCatalogHarness({
+          links: {
+            [`/ipab/bindings/${SCHEMA_CID}`]: EXACT_APP_CID,
+            [KERNEL_OPEN_FALLBACK_PATH]: FALLBACK_APP_CID,
           },
-        },
-      });
+          nodes: {
+            [EXACT_APP_CID]: node,
+            [FALLBACK_APP_CID]: { kind: "bundle" },
+          },
+          swarmTargets: {
+            "/typed-bundle": {
+              cid: TARGET_CID,
+              kind: "bundle",
+              tid: SCHEMA_CID,
+            },
+          },
+        });
 
-      const { io, err } = createTestIO();
-      const code = await runCli(
-        ["open", "/typed-bundle", "--no-browser"],
-        io,
-        {},
-        { workbenchClient: client },
-      );
-      expect(code).toBe(1);
-      expect(err.join("\n")).toContain("valid App Bundle");
-      expect(activityOpen).not.toHaveBeenCalled();
-    });
+        const { io, err } = createTestIO();
+        const code = await runCli(
+          ["open", "/typed-bundle", "--no-browser"],
+          io,
+          {},
+          { workbenchClient: client },
+        );
+        expect(code).toBe(1);
+        expect(err.join("\n")).toContain("valid App Bundle");
+        expect(activityOpen).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["/plain", "file", null, "WRONG_KIND"],
+      ["/untyped", "bundle", null, "WRONG_KIND"],
+      ["/typed", "bundle", SCHEMA_CID, "NOT_FOUND"],
+    ] as const)(
+      "reports why %s cannot be opened without an App route",
+      async (path, kind, tid, code) => {
+        const { client, activityOpen } = createCatalogHarness({
+          swarmTargets: { [path]: { cid: TARGET_CID, kind, tid } },
+        });
+        const { io, out, err } = createTestIO();
+        expect(
+          await runCli(
+            ["open", path, "--json"],
+            io,
+            {},
+            {
+              workbenchClient: client,
+            },
+          ),
+        ).toBe(1);
+        expect(err).toEqual([]);
+        expect(out).toHaveLength(1);
+        expect(JSON.parse(out[0]!)).toMatchObject({
+          error: {
+            code,
+            message: expect.stringContaining(
+              KERNEL_OPEN_FALLBACK_PATH,
+            ) as unknown,
+          },
+        });
+        expect(activityOpen).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["/plain", "file", null],
+      ["/untyped", "bundle", null],
+    ] as const)(
+      "refuses to resolve a schema route for %s without a declared TID",
+      async (path, kind, tid) => {
+        const { client, inspect } = createCatalogHarness({
+          swarmTargets: { [path]: { cid: TARGET_CID, kind, tid } },
+        });
+        const { io, out, err } = createTestIO();
+        expect(
+          await runCli(
+            ["binding", "resolve", path],
+            io,
+            {},
+            {
+              workbenchClient: client,
+            },
+          ),
+        ).toBe(1);
+        expect(out).toEqual([]);
+        expect(err).toEqual([
+          `Error: Target "${path}" is not a Content Bundle with a Schema TID.`,
+        ]);
+        expect(inspect).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it("fails closed on dangling /ipab/open/fallback or non-directory /ipab/open", async () => {
       const dangling = createCatalogHarness({
@@ -778,3 +847,94 @@ describe(
     });
   },
 );
+
+describe("catalog CLI compare-and-swap mutations", { tags: ["mock"] }, () => {
+  const schemaPath = `/ipab/bindings/${SCHEMA_CID}`;
+  it.each([
+    [["binding", "set", SCHEMA_CID, "next"], schemaPath, "bind"],
+    [["binding", "rm", SCHEMA_CID], schemaPath, "remove"],
+    [["binding", "fallback", "set", "next"], KERNEL_OPEN_FALLBACK_PATH, "bind"],
+    [["binding", "fallback", "rm"], KERNEL_OPEN_FALLBACK_PATH, "remove"],
+    [["app", "set", "current", OVERRIDE_APP_CID], "/ipab/apps/current", "bind"],
+    [["app", "rm", "current"], "/ipab/apps/current", "remove"],
+  ] as const)(
+    "forwards exact HEAD and previous root for %j",
+    async (argv, path, kind) => {
+      const { client, commit } = createCatalogHarness({
+        links: {
+          [schemaPath]: EXACT_APP_CID,
+          [KERNEL_OPEN_FALLBACK_PATH]: EXACT_APP_CID,
+          "/ipab/apps/current": EXACT_APP_CID,
+          "/ipab/apps/next": OVERRIDE_APP_CID,
+        },
+        nodes: { [OVERRIDE_APP_CID]: { kind: "bundle" } },
+      });
+      const { io, out } = createTestIO();
+      expect(
+        await runCli(
+          [...argv, "--expect", EXACT_APP_CID, "--expected-head", HEAD_CID],
+          io,
+          {},
+          { workbenchClient: client },
+        ),
+      ).toBe(0);
+      expect(commit).toHaveBeenCalledExactlyOnceWith(
+        {
+          expectedHead: HEAD_CID,
+          changes: [
+            {
+              kind,
+              path,
+              expect: { kind: "equal", cid: EXACT_APP_CID },
+              ...(kind === "bind" ? { cid: OVERRIDE_APP_CID } : {}),
+            },
+          ],
+        },
+        undefined,
+      );
+      expect(out).toHaveLength(1);
+      expect(out[0]).toContain(path);
+      expect(out[0]).toContain(NEXT_HEAD_CID);
+    },
+  );
+
+  it("reports an absent binding without mistaking it for a runtime error", async () => {
+    const { client, inspect } = createCatalogHarness();
+    const { io, out, err } = createTestIO();
+    expect(
+      await runCli(
+        ["binding", "resolve", SCHEMA_CID],
+        io,
+        {},
+        {
+          workbenchClient: client,
+        },
+      ),
+    ).toBe(0);
+    expect(out).toEqual([
+      `No binding found for schema ${SCHEMA_CID} (${schemaPath}).`,
+    ]);
+    expect(err).toEqual([]);
+    inspect.mockRejectedValueOnce(
+      new HostFailureError({
+        code: "content.wrongKind",
+        message: "Parent is not a directory",
+        httpStatus: 409,
+        detail: null,
+      }),
+    );
+    out.length = 0;
+    expect(
+      await runCli(
+        ["binding", "resolve", SCHEMA_CID],
+        io,
+        {},
+        {
+          workbenchClient: client,
+        },
+      ),
+    ).toBe(1);
+    expect(out).toEqual([]);
+    expect(err[0]).toContain("Parent is not a directory");
+  });
+});

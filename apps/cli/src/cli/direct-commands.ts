@@ -170,6 +170,30 @@ export async function runDirectCommand(
     return 0;
   }
 
+  if (parsed.path === "bundle diff") {
+    const { diffBundles } = await import("../bundle-diff.js");
+    const controller = new AbortController();
+    const abort = () => {
+      controller.abort();
+    };
+    process.on("SIGINT", abort);
+    process.on("SIGTERM", abort);
+    try {
+      io.out(
+        await diffBundles(first!, second!, {
+          stateDir: resolveLocalStateDir(),
+          env,
+          json: Boolean(parsed.flags.json),
+          signal: controller.signal,
+        }),
+      );
+      return 0;
+    } finally {
+      process.off("SIGINT", abort);
+      process.off("SIGTERM", abort);
+    }
+  }
+
   if (parsed.path === "bundle inspect") {
     const inspectTarget = first!;
     if (looksLikeLocalPath(inspectTarget)) {

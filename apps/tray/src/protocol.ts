@@ -28,7 +28,13 @@ export async function* readFrames(input: AsyncIterable<Buffer>) {
 }
 
 export type Action =
-  "openConsole" | "state" | "logs" | "start" | "stop" | "restart";
+  | "openConsole"
+  | "state"
+  | "logs"
+  | "diagnostics"
+  | "start"
+  | "stop"
+  | "restart";
 
 export type Request =
   | { kind: "refresh" }
@@ -75,6 +81,7 @@ export function decodeRequest(value: unknown, lastSeq: number) {
     (action === "openConsole" ||
       action === "state" ||
       action === "logs" ||
+      action === "diagnostics" ||
       action === "start" ||
       action === "stop" ||
       action === "restart")

@@ -51,10 +51,26 @@ jobs:
         run: |
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $exe = Join-Path $env:RUNNER_TEMP 'DesktopSessionTest.exe'
-          & $csc /nologo /target:exe /platform:x64 /noconfig /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /main:DesktopSessionTest "/out:$exe" apps\tray\native\windows\Tray.cs apps\tray\native\windows\DesktopSession.cs apps\tray\native\windows\DesktopSessionTest.cs
+          & $csc /nologo /target:exe /platform:x64 /noconfig /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /main:DesktopSessionTest "/out:$exe" apps\tray\native\windows\Tray.cs apps\tray\native\windows\DesktopSession.cs apps\tray\native\windows\RuntimePreflight.cs apps\tray\native\windows\DesktopSessionTest.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe
-          exit $LASTEXITCODE
+          $fixture = Join-Path $env:LOCALAPPDATA "ipab-tray-ci-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          $runtime = Join-Path $fixture 'node.exe'
+          try {
+            Copy-Item -LiteralPath (node -p "process.execPath") -Destination $runtime
+            $version = node -p "process.version"
+            Push-Location -LiteralPath $fixture
+            try {
+              & $exe $runtime $version
+              $result = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            Remove-Item -LiteralPath $runtime
+            Remove-Item -LiteralPath $fixture
+          }
+          exit $result
   compatibility:
     name: Node.js ${{ matrix.node-version }}
     runs-on: ubuntu-latest

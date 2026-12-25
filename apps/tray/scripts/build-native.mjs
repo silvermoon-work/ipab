@@ -59,6 +59,7 @@ writeFileSync(
   join(resources, "node-path.txt"),
   `${realpathSync(process.execPath)}\n`,
 );
+writeFileSync(join(resources, "node-version.txt"), `${process.version}\n`);
 
 if (process.platform === "win32") {
   if (process.arch !== "x64" || !process.env.WINDIR) {
@@ -89,6 +90,7 @@ if (process.platform === "win32") {
       `/out:${join(out, "ipab-tray.exe")}`,
       join(pkg, "native", "windows", "Tray.cs"),
       join(pkg, "native", "windows", "DesktopSession.cs"),
+      join(pkg, "native", "windows", "RuntimePreflight.cs"),
     ],
     { stdio: "inherit", windowsHide: true },
   );

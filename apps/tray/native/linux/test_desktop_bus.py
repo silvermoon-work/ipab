@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shutil
@@ -7,7 +8,7 @@ import threading
 import time
 import unittest
 
-from test_tray import Gio, GLib, tray_module as tray
+from test_tray import Gio, GLib, install_fixture, tray_module as tray
 
 
 VARIANT = GLib.Variant
@@ -21,14 +22,22 @@ WATCHER_XML = f"""<node><interface name="{tray.WATCHER}">
 
 BRIDGE = """
 import json
+from pathlib import Path
 import sys
 import time
 
 def send(seq, kind, **fields):
     print(json.dumps(dict(v=1, seq=seq, kind=kind, **fields)), flush=True)
 
-send(1, "snapshot", revision=2, sampledAt=int(time.time()*1000), scopeLabel=sys.argv[2],
-     scopeDirectory=sys.argv[2], host="online", kernel="healthy", running=2, allowed=["state"])
+if sys.argv[1] == "--record-diagnostic":
+    Path("recorded-diagnostic").write_text(json.dumps(sys.argv[2:]))
+    sys.exit(0)
+
+def snapshot(seq, **fields):
+    send(seq, "snapshot", revision=2, sampledAt=int(time.time()*1000), scopeLabel=sys.argv[2],
+         scopeDirectory=sys.argv[2], host="online", kernel="healthy", running=2, allowed=["state"], **fields)
+
+snapshot(1)
 for line in sys.stdin:
     request = json.loads(line)
     if request["kind"] == "request":
@@ -37,6 +46,7 @@ for line in sys.stdin:
     elif request["kind"] == "ack":
         assert request["launched"] is False
         send(3, "reply", id=request["id"], result="failed", code="DISPATCH_FAILED")
+        snapshot(4, reason="MANAGED_UNAVAILABLE")
 """
 
 
@@ -47,10 +57,8 @@ class DesktopBusTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
-        self.executable = self.root / "ipab-tray"
+        self.executable, _ = install_fixture(self.root)
         shutil.copyfile(tray.__file__, self.executable)
-        (self.root / "node-path.txt").write_text("/usr/bin/python3\n")
-        (self.root / "dist").mkdir()
         (self.root / "dist" / "bridge.js").write_text(BRIDGE)
         self.child = None
         self.bus = Gio.DBusConnection.new_for_address_sync(
@@ -117,6 +125,16 @@ class DesktopBusTest(unittest.TestCase):
 
     def test_graphical_session_required(self):
         self.assert_degraded(self.run_tray(DISPLAY="", WAYLAND_DISPLAY=""), "No graphical session")
+        self.assert_recorded("LINUX_NO_GRAPHICS", "--state-dir", str(self.root))
+
+    def test_unsafe_artifact_cannot_record_degradation_or_start_client(self):
+        self.root.joinpath("node-version.txt").chmod(0o666)
+        self.assert_degraded(self.run_tray(DISPLAY="", WAYLAND_DISPLAY=""), "No graphical session")
+        self.assertFalse((self.root / "recorded-diagnostic").exists())
+        self.run_tray()
+        _, error = self.child.communicate(timeout=3)
+        self.assertEqual(self.child.returncode, 1)
+        self.assertIn("unsafe tray installation", error)
 
     def test_existing_bus_required(self):
         self.assert_degraded(self.run_tray(DBUS_SESSION_BUS_ADDRESS=""), "No existing local Unix")
@@ -127,6 +145,10 @@ class DesktopBusTest(unittest.TestCase):
             ["/usr/bin/python3", "-S", self.executable],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assert_degraded(start, "PyGObject or GTK3 is unavailable")
+        self.assert_recorded("LINUX_MISSING_DEPENDENCIES")
+
+    def assert_recorded(self, *args):
+        self.assertEqual(json.loads((self.root / "recorded-diagnostic").read_text()), list(args))
 
     def test_no_watcher(self):
         self.assert_degraded(self.run_tray(), "No usable StatusNotifier watcher or host")
@@ -173,12 +195,14 @@ class DesktopBusTest(unittest.TestCase):
         click(12)
         self.assertEqual(menu("GetProperty", VARIANT("(is)", (12, "toggle-state"))), (0,))
         click(10)
-        self.wait_for(lambda: label(5) == "Check the default browser or file manager")
+        self.wait_for(lambda: label(5) == "Check Host registration with ipab host service-status")
+        self.assertEqual(label(tray.RESULT_ITEM), "Check the default browser or file manager")
         start = time.monotonic()
         self.host = False
         self.bus.emit_signal(None, tray.WATCHER_PATH, tray.WATCHER,
                              "StatusNotifierHostUnregistered", None)
         self.assert_degraded(start, "StatusNotifier host unregistered")
+        self.assert_recorded("LINUX_TRAY_LOST", "--state-dir", str(self.root))
 
 
 if __name__ == "__main__":

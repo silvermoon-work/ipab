@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -25,11 +24,12 @@ internal sealed class Tray : ApplicationContext
     private readonly ToolStripMenuItem kernel = new ToolStripMenuItem();
     private readonly ToolStripMenuItem running = new ToolStripMenuItem();
     private readonly ToolStripMenuItem detail = new ToolStripMenuItem();
+    private readonly ToolStripMenuItem actionDetail = new ToolStripMenuItem { Available = false };
     private readonly ToolStripMenuItem login = new ToolStripMenuItem("Start IPAB Tray at login");
     private readonly Process bridge;
-    private readonly StreamWriter input;
+    private readonly TextWriter input;
     private long inSeq, outSeq, revision, requestId, pending, ageLimit, pendingLimit, lastTick;
-    private string scope, canonicalScope, pendingAction;
+    private string scope, canonicalScope, diagnosticDirectory, pendingAction, pendingDiagnosticDirectory;
     private DesktopSession desktop;
     private bool scopeVerified;
     private bool launched, stopping, confirming;
@@ -43,52 +43,44 @@ internal sealed class Tray : ApplicationContext
         try
         {
             if (args.Length != 0 && (args.Length != 2 || args[0] != "--state-dir"))
-                throw new InvalidDataException();
-            using (var context = new Tray(args)) Application.Run(context);
+                throw new InvalidDataException("Use IPAB Tray with no arguments, or with --state-dir and an absolute workbench path.");
+            var start = new RuntimePreflight().Bridge(AppDomain.CurrentDomain.BaseDirectory, args);
+            using (var context = new Tray(start)) Application.Run(context);
             return 0;
         }
-        catch (IOException)
+        catch (IOException error)
         {
-            return StartupFailure();
+            return StartupFailure(error.Message);
         }
-        catch (System.ComponentModel.Win32Exception)
+        catch (InvalidDataException error)
         {
-            return StartupFailure();
+            return StartupFailure(error.Message);
         }
-        catch (UnauthorizedAccessException)
+        catch (System.ComponentModel.Win32Exception error)
         {
-            return StartupFailure();
+            return StartupFailure(error.Message);
+        }
+        catch (UnauthorizedAccessException error)
+        {
+            return StartupFailure(error.Message);
         }
     }
 
-    private static int StartupFailure()
+    private static int StartupFailure(string reason)
     {
-        MessageBox.Show("Could not start the local client. Check the tray installation, Node path and --state-dir.",
+        MessageBox.Show("Could not start the local client.\n\n" + reason,
             "IPAB Tray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         return 1;
     }
 
-    private Tray(string[] args)
+    internal Tray(TextWriter writer) : this()
     {
-        var root = AppDomain.CurrentDomain.BaseDirectory;
-        var node = File.ReadAllText(Path.Combine(root, "node-path.txt"), Utf8).TrimEnd('\r', '\n');
-        if (!Regex.IsMatch(node, @"\A[A-Za-z]:\\") || !File.Exists(node))
-            throw new InvalidDataException();
-        var script = Path.Combine(root, "dist", "bridge.js");
-        if (!File.Exists(script)) throw new FileNotFoundException();
-        var start = new ProcessStartInfo(node, Quote(script) +
-            (args.Length == 0 ? "" : " --state-dir " + Quote(args[1]))) {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = root,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
-        };
-        var environment = new List<string>();
-        foreach (DictionaryEntry item in start.EnvironmentVariables)
-            environment.Add((string)item.Key);
-        foreach (var name in environment)
-            if (name.StartsWith("NODE_", StringComparison.OrdinalIgnoreCase))
-                start.EnvironmentVariables.Remove(name);
+        input = writer;
+    }
 
-        foreach (var label in new[] { workspace, host, kernel, running, detail })
+    private Tray()
+    {
+        foreach (var label in new[] { workspace, host, kernel, running, detail, actionDetail })
         {
             label.Enabled = false;
             menu.Items.Add(label);
@@ -101,6 +93,7 @@ internal sealed class Tray : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         AddAction("state", "Open state directory");
         AddAction("logs", "Open Host logs");
+        AddAction("diagnostics", "Open Tray diagnostics");
         menu.Items.Add(new ToolStripSeparator());
         login.Enabled = false;
         login.Click += delegate { Login(true); };
@@ -109,7 +102,10 @@ internal sealed class Tray : ApplicationContext
         menu.Items.Add("Exit IPAB Tray", null, delegate { ExitThread(); });
         tray.ContextMenuStrip = menu;
         Status("Checking", "Unknown", "Unknown", "Waiting for local IPC", SystemIcons.Information);
+    }
 
+    private Tray(ProcessStartInfo start) : this()
+    {
         var handle = dispatch.Handle;
         bridge = Process.Start(start);
         input = new StreamWriter(bridge.StandardInput.BaseStream, Utf8) { AutoFlush = true, NewLine = "\n" };
@@ -155,6 +151,7 @@ internal sealed class Tray : ApplicationContext
             }
         }
         catch (IOException) { }
+        catch (InvalidDataException) { }
         catch (ArgumentException) { }
         catch (InvalidOperationException) { }
         catch (System.Reflection.TargetInvocationException) { }
@@ -178,7 +175,7 @@ internal sealed class Tray : ApplicationContext
         return value is long ? (long)value : 0;
     }
 
-    private void Receive(Dictionary<string, object> frame)
+    internal void Receive(Dictionary<string, object> frame)
     {
         if (stopping) return;
         var sequence = Number(frame, "seq");
@@ -214,6 +211,16 @@ internal sealed class Tray : ApplicationContext
             if (directory != null && (!Path.IsPathRooted(directory) ||
                 (canonicalScope != null && canonicalScope != directory)))
                 throw new InvalidDataException();
+            var diagnosticField = Field(frame, "diagnosticDirectory");
+            var diagnostic = diagnosticField as string;
+            if ((diagnosticField != null && (!RuntimePreflight.IsAbsolutePath(diagnostic) ||
+                    diagnostic == Path.GetPathRoot(diagnostic))) ||
+                (diagnostic == null && Array.IndexOf(permitted, "diagnostics") >= 0) ||
+                (diagnostic != null && directory != null &&
+                    (String.Equals(diagnostic.TrimEnd('\\'), directory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ||
+                     String.Equals(diagnostic.TrimEnd('\\'), Path.Combine(directory, "logs"), StringComparison.OrdinalIgnoreCase))))
+                throw new InvalidDataException();
+            diagnosticDirectory = diagnostic;
             scopeVerified = directory != null;
             if (scopeVerified && desktop == null)
             {
@@ -241,7 +248,7 @@ internal sealed class Tray : ApplicationContext
             ageLimit = clock.ElapsedMilliseconds + 7000 - receivedAge;
             Status(state == "off" ? "Not running" : Char.ToUpperInvariant(state[0]) + state.Substring(1),
                 l0, count == null ? "Unknown" : count.ToString(),
-                pending != 0 ? "Working…" : Hint(Field(frame, "reason") as string), state == "online" ? SystemIcons.Information :
+                Hint(Field(frame, "reason") as string), state == "online" ? SystemIcons.Information :
                     state == "fault" ? SystemIcons.Warning : state == "off" ? SystemIcons.Error : SystemIcons.Question);
             login.Enabled = scopeVerified;
         }
@@ -251,9 +258,9 @@ internal sealed class Tray : ApplicationContext
             if (kind == "reply")
             {
                 var result = Field(frame, "result") as string;
-                detail.Text = result == "done" ? (ControlSeconds(pendingAction) != 0 ?
+                ActionStatus(result == "done" ? (ControlSeconds(pendingAction) != 0 ?
                     "Managed Host action completed" : "Handed off to the default application") :
-                    Hint(Field(frame, "code") as string);
+                    Hint(Field(frame, "code") as string));
                 pending = 0;
                 EnableActions();
             }
@@ -273,6 +280,7 @@ internal sealed class Tray : ApplicationContext
         {
             case null: return "";
             case "MANAGED_UNAVAILABLE": return "Check Host registration with ipab host service-status";
+            case "managed-ipc-conflict": return "Managed Host and local IPC disagree; check ipab host service-status";
             case "MANAGED_CONFLICT": return "Managed Host changed; review its status and retry";
             case "MANAGED_FAILED":
             case "START_UNCONFIRMED":
@@ -282,6 +290,7 @@ internal sealed class Tray : ApplicationContext
             case "NO_WEB_URL": return "No browser entry; check the Console version and session";
             case "LOGS_UNAVAILABLE": return "No accessible Host logs; use System Console or CLI";
             case "DISPATCH_FAILED": return "Check the system default browser or file manager";
+            case "DIAGNOSTICS_UNAVAILABLE": return "Tray diagnostics unavailable; check the path and permissions";
             case "STATE_UNAVAILABLE": return "State directory unavailable; check the path and permissions";
             case "scope-mismatch": return "Workbench identity changed; reopen IPAB Tray";
             case "TIMEOUT":
@@ -299,6 +308,11 @@ internal sealed class Tray : ApplicationContext
             {
                 var match = Regex.Match(value, @"\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})/a/(?!\.{1,2}#)(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-F]{2})+#v1\.[A-Za-z0-9_-]{43}\z");
                 if (target != "browser" || !match.Success || int.Parse(match.Groups[1].Value) > 65535) return false;
+            }
+            else if (pendingAction == "diagnostics")
+            {
+                if (target != "directory" || diagnosticDirectory != pendingDiagnosticDirectory ||
+                    !MatchesDiagnosticDirectory(pendingDiagnosticDirectory, value)) return false;
             }
             else
             {
@@ -318,41 +332,69 @@ internal sealed class Tray : ApplicationContext
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    internal static bool MatchesDiagnosticDirectory(string expected, string value)
+    {
+        if (expected == null || !String.Equals(expected, value, StringComparison.Ordinal) ||
+            !RuntimePreflight.IsAbsolutePath(value)) return false;
+        try
+        {
+            for (var current = value; current != null; current = Path.GetDirectoryName(current))
+                if ((File.GetAttributes(current) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                    return false;
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    internal string ActionResultText { get { return actionDetail.Text; } }
+    internal string StatusDetailText { get { return detail.Text; } }
+
+    private void ActionStatus(string message)
+    {
+        actionDetail.Text = "Action: " + message.Replace("&", "&&");
+        actionDetail.Available = true;
+    }
+
     private void AddAction(string name, string text)
     {
-        actions.Add(name, new ToolStripMenuItem(text, null, delegate {
-            if (confirming || pending != 0 || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0) return;
-            var observedRevision = revision;
-            var confirmed = name == "stop" || name == "restart";
-            if (confirmed)
-            {
-                confirming = true;
-                DialogResult choice;
-                try
-                {
-                    choice = MessageBox.Show(text + "?\n\nWorkbench: " + canonicalScope +
-                        "\n\nThis interrupts sessions and running services.", "IPAB Tray",
-                        MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-                }
-                finally { confirming = false; }
-                if (choice != DialogResult.OK || stopping) return;
-                if (observedRevision != revision || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0)
-                {
-                    detail.Text = Hint("MANAGED_CONFLICT");
-                    return;
-                }
-            }
-            pendingAction = name;
-            pending = ++requestId;
-            var seconds = ControlSeconds(name);
-            pendingLimit = clock.ElapsedMilliseconds + (seconds != 0 ? 1000 * seconds :
-                name == "openConsole" ? 10000 : 5000);
-            launched = false;
-            detail.Text = "Working…";
-            EnableActions();
-            Send(new { kind = "request", id = pending, revision = observedRevision, action = name, confirmed });
-        }));
+        actions.Add(name, new ToolStripMenuItem(text, null, delegate { InvokeAction(name); }));
         menu.Items.Add(actions[name]);
+    }
+
+    internal void InvokeAction(string name)
+    {
+        if (confirming || pending != 0 || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0) return;
+        var observedRevision = revision;
+        var confirmed = name == "stop" || name == "restart";
+        if (confirmed)
+        {
+            confirming = true;
+            DialogResult choice;
+            try
+            {
+                choice = MessageBox.Show(actions[name].Text + "?\n\nWorkbench: " + canonicalScope +
+                    "\n\nThis interrupts sessions and running services.", "IPAB Tray",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            }
+            finally { confirming = false; }
+            if (choice != DialogResult.OK || stopping) return;
+            if (observedRevision != revision || clock.ElapsedMilliseconds >= ageLimit || Array.IndexOf(allowed, name) < 0)
+            {
+                ActionStatus(Hint("MANAGED_CONFLICT"));
+                return;
+            }
+        }
+        pendingAction = name;
+        pendingDiagnosticDirectory = name == "diagnostics" ? diagnosticDirectory : null;
+        pending = ++requestId;
+        var seconds = ControlSeconds(name);
+        pendingLimit = clock.ElapsedMilliseconds + (seconds != 0 ? 1000 * seconds :
+            name == "openConsole" ? 10000 : 5000);
+        launched = false;
+        ActionStatus("Working…");
+        EnableActions();
+        Send(new { kind = "request", id = pending, revision = observedRevision, action = name, confirmed });
     }
 
     private static int ControlSeconds(string name)
@@ -433,7 +475,7 @@ internal sealed class Tray : ApplicationContext
         if (pending != 0 && now >= pendingLimit)
         {
             pending = 0;
-            detail.Text = Hint("ACTION_TIMEOUT");
+            ActionStatus(Hint("ACTION_TIMEOUT"));
             EnableActions();
         }
     }
@@ -447,6 +489,7 @@ internal sealed class Tray : ApplicationContext
     {
         if (stopping) return;
         allowed = new object[0];
+        if (pending != 0) ActionStatus("Action not confirmed; local client disconnected");
         pending = ageLimit = 0;
         timer.Stop();
         Status("Fault", "Unknown", "Unknown", message, SystemIcons.Warning);
@@ -465,7 +508,7 @@ internal sealed class Tray : ApplicationContext
         menu.Dispose();
         try { input.Dispose(); }
         catch (IOException) { }
-        bridge.Dispose();
+        if (bridge != null) bridge.Dispose();
         dispatch.Dispose();
         base.ExitThreadCore();
     }

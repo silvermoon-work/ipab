@@ -18,9 +18,12 @@ pnpm --filter @ipab/tray run build-native
 `IPAB_STATE_DIR` 和常规工作台默认位置。托盘不会创建工作台。macOS 可用
 `open -a "<预览目录>/IPAB Tray.app" --args --state-dir "<绝对路径>"`。
 
-`node-path.txt` 指向构建时的绝对 Node 安装路径；保留完整预览目录，只从自己控制
-的位置运行。`build-manifest.json` 记录工作树提交信息和每个文件的 SHA-256。
-预览不是已签名安装包，也不包含独立的轮转诊断文件。菜单中的
+`node-path.txt` 和 `node-version.txt` 绑定构建时的绝对 Node 路径与精确版本。
+保留完整预览目录，放在其他普通用户不可修改或替换的本地目录（Windows 使用
+支持 ACL 的本地卷）；启动前托盘会校验制品和 Node 路径权限及 Node 版本。
+若被拒绝，改用受保护目录和正确的 Node 重新构建，不会回退到 PATH。
+`build-manifest.json` 记录工作树提交信息和每个文件的 SHA-256。预览不是已签名
+安装包。菜单中的
 `Start IPAB Tray at login` 默认关闭；启用后在当前用户的 Windows Startup、
 macOS LaunchAgents 或 Linux XDG autostart 目录注册预览的绝对路径与工作台，
 不改变 Host 的托管设置。移动或移除预览前先取消勾选；退出托盘不清除登录项。
@@ -31,7 +34,12 @@ macOS LaunchAgents 或 Linux XDG autostart 目录注册预览的绝对路径与�
 
 System Console 必须已安装且已授信。托盘沿用同一工作台的本机 IPC 和既有
 `activityOpen`，由系统默认浏览器打开；它不会安装应用或调整授信。文件管理器只
-打开当前工作台和已有、可核验的 `logs` 子目录。
+打开当前工作台和已有、可核验的 `logs` 子目录。「Open tray diagnostics」
+在线和离线均可用，打开专用的用户私有 `ipab/tray/<scope-key>/logs`；
+路径基于 Windows `%LOCALAPPDATA%/IPAB Desktop`、macOS
+`~/Library/Application Support` 或 Linux `$XDG_STATE_HOME`
+（默认 `~/.local/state`）。诊断只保存时间、状态、匿名代次及动作结果代码，
+保留两个各不超过 1 MiB 的文件，不写 Console URL 或应用输出。
 
 无托盘环境、托盘停止或预览不可用时，可直接使用 CLI：
 

@@ -3,12 +3,14 @@ import { applyManaged, inspectManaged } from "@ipab/host/managed-service";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serveTray } from "../src/bridge.js";
 import { openSystemConsole } from "../src/console.js";
+import { openDiagnostics } from "../src/diagnostics.js";
 import { observeWorkbench } from "../src/observe.js";
 import { bindScope } from "../src/scope.js";
 
 vi.mock("../src/scope.js");
 vi.mock("../src/observe.js");
 vi.mock("../src/console.js");
+vi.mock("../src/diagnostics.js");
 vi.mock("@ipab/host/managed-service", () => ({
   applyManaged: vi.fn(),
   inspectManaged: vi.fn(),
@@ -118,6 +120,145 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     },
   );
 
+  it.each([
+    ["starting", "first", "starting", undefined],
+    ["recovering", "first", "recovering", undefined],
+    ["stopping", "first", "stopping", undefined],
+    ["ready", "older", "fault", "managed-ipc-conflict"],
+    ["ready", "first", "online", undefined],
+  ] as const)(
+    "merges a healthy IPC sample with management phase %s for generation %s",
+    async (phase, workbenchRunId, host, reason) => {
+      vi.mocked(bindScope).mockResolvedValue(scope);
+      observe.mockResolvedValue({
+        kind: "sample",
+        health: { host: "online", kernel: "healthy" },
+        runId: "first",
+        running: 3,
+      });
+      vi.mocked(inspectManaged).mockResolvedValue({
+        report: {
+          manager: "windows-startup",
+          key: "managed-key",
+          registration: "enabled",
+          ready: phase === "ready",
+          phase,
+          workbenchRunId,
+        },
+        idle: false,
+        version: {
+          generation: "installed",
+          revision: "observed",
+          startEpoch: "epoch",
+          workbenchRunId,
+        },
+      });
+      const bridge = fixture();
+      try {
+        await bridge.wait({
+          kind: "snapshot",
+          revision: 2,
+          host,
+          ...(reason ? { reason } : {}),
+          running: host === "online" ? 3 : null,
+          allowed:
+            host === "online"
+              ? ["state", "logs", "openConsole", "stop", "restart"]
+              : host === "starting" || host === "recovering"
+                ? ["state", "logs", "stop"]
+                : ["state", "logs"],
+        });
+        if (host !== "online") {
+          bridge.send({
+            kind: "request",
+            revision: 2,
+            id: 1,
+            action: "openConsole",
+            confirmed: false,
+          });
+          await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+          expect(open).not.toHaveBeenCalled();
+        }
+      } finally {
+        bridge.input.end();
+        await bridge.finished;
+      }
+    },
+  );
+
+  it("dispatches the same private tray diagnostics online and offline without Host control", async () => {
+    const directory = "/isolated/tray/diagnostics";
+    const write = vi.fn().mockResolvedValue(undefined);
+    const reveal = vi.fn().mockResolvedValue(directory);
+    vi.mocked(openDiagnostics).mockResolvedValue({
+      directory,
+      write,
+      reveal,
+    });
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    observe.mockResolvedValue({
+      kind: "sample",
+      health: { host: "online", kernel: "healthy" },
+      runId: "private-run-id",
+      running: 0,
+    });
+    const bridge = fixture();
+    try {
+      await bridge.wait({
+        kind: "snapshot",
+        host: "online",
+        diagnosticDirectory: directory,
+      });
+      for (const [id, revision] of [
+        [1, 2],
+        [2, 3],
+      ] as const) {
+        bridge.send({
+          kind: "request",
+          id,
+          revision,
+          action: "diagnostics",
+          confirmed: false,
+        });
+        await bridge.wait({
+          kind: "launch",
+          id,
+          target: "directory",
+          value: directory,
+        });
+        if (id === 1)
+          observe.mockResolvedValue({
+            kind: "fault",
+            reason: "endpoint-unavailable",
+          });
+        bridge.send({ kind: "ack", id, launched: true });
+        await bridge.wait({ kind: "reply", id, result: "done" });
+        if (id === 1)
+          await bridge.wait({
+            kind: "snapshot",
+            host: "fault",
+            diagnosticDirectory: directory,
+          });
+      }
+      expect(reveal).toHaveBeenCalledTimes(2);
+      expect(applyManaged).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledWith({
+        event: "status",
+        host: "online",
+        generation: 1,
+      });
+      expect(write).toHaveBeenCalledWith({
+        event: "action",
+        action: "diagnostics",
+        result: "done",
+      });
+      expect(JSON.stringify(write.mock.calls)).not.toContain("private-run-id");
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
   it("only shows an unmanaged workbench as off after two idle samples", async () => {
     vi.mocked(bindScope).mockResolvedValue(scope);
     observe.mockResolvedValue({
@@ -140,6 +281,205 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       await bridge.finished;
     }
   });
+
+  it("keeps Host status and controls available when diagnostics initialization fails", async () => {
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    vi.mocked(openDiagnostics).mockRejectedValue(
+      new Error("private storage exception"),
+    );
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    observe.mockResolvedValue({
+      kind: "sample",
+      health: { host: "stopping", kernel: "unknown", reason: "shutdown" },
+      runId: "first",
+      running: null,
+    });
+    const bridge = fixture();
+    try {
+      await bridge.wait({
+        kind: "snapshot",
+        host: "stopping",
+        reason: "shutdown",
+        allowed: ["state", "logs"],
+      });
+      expect(stderr).toHaveBeenCalledExactlyOnceWith(
+        "IPAB Tray: private diagnostic storage unavailable.\n",
+      );
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+      stderr.mockRestore();
+    }
+  });
+
+  it("does not dispatch an unavailable diagnostics directory and does not leak storage errors", async () => {
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const write = vi
+      .fn()
+      .mockRejectedValue(new Error("private diagnostic record"));
+    vi.mocked(openDiagnostics).mockResolvedValue({
+      directory: "/isolated/tray/diagnostics",
+      write,
+      reveal: vi.fn().mockRejectedValue(new Error("private replacement path")),
+    });
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    observe.mockResolvedValue({
+      kind: "fault",
+      reason: "endpoint-unavailable",
+    });
+    const bridge = fixture();
+    try {
+      await bridge.wait({
+        kind: "snapshot",
+        revision: 2,
+        host: "fault",
+        allowed: ["state", "logs", "diagnostics"],
+      });
+      bridge.send({
+        kind: "request",
+        id: 1,
+        revision: 2,
+        action: "diagnostics",
+        confirmed: false,
+      });
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "failed",
+        code: "DIAGNOSTICS_UNAVAILABLE",
+      });
+      expect(stderr).toHaveBeenCalledExactlyOnceWith(
+        "IPAB Tray: private diagnostic storage unavailable.\n",
+      );
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+      stderr.mockRestore();
+    }
+  });
+
+  it("returns a timeout without dispatch when diagnostics validation outlives its request", async () => {
+    const fx = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const dir = "/isolated/tray/diagnostics";
+    vi.mocked(openDiagnostics).mockResolvedValue({
+      directory: dir,
+      write: vi.fn().mockResolvedValue(undefined),
+      reveal: () => {
+        fx.abort();
+        return Promise.resolve(dir);
+      },
+    });
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    observe.mockResolvedValue({
+      kind: "fault",
+      reason: "endpoint-unavailable",
+    });
+    const bridge = fixture();
+    try {
+      await bridge.wait({ kind: "snapshot", revision: 2, host: "fault" });
+      timeout.mockReturnValueOnce(fx.signal);
+      bridge.send({
+        kind: "request",
+        id: 1,
+        revision: 2,
+        action: "diagnostics",
+        confirmed: false,
+      });
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "timeout",
+        code: "ACTION_TIMEOUT",
+      });
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+      timeout.mockRestore();
+    }
+  });
+
+  it("only acts on an acknowledgement for the outstanding request", async () => {
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    diagnostic.mockResolvedValue(dir);
+    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
+    const bridge = fixture();
+    try {
+      await bridge.wait({ kind: "snapshot", revision: 2, host: "fault" });
+      const request = {
+        kind: "request",
+        id: 1,
+        revision: 2,
+        action: "state",
+        confirmed: false,
+      };
+      bridge.send(request);
+      await bridge.wait({ kind: "launch", id: 1, target: "directory" });
+      bridge.send(request);
+      bridge.send({ kind: "ack", id: 7, launched: false });
+      bridge.send({ kind: "ack", id: 1, launched: true });
+      await bridge.wait({ kind: "reply", id: 1, result: "done" });
+      expect(diagnostic).toHaveBeenCalledExactlyOnceWith("state");
+    } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
+
+  it.each([
+    ["ready", "first", "other", "sample"],
+    ["ready", "first", "first", "absent"],
+    ["failed", "first", "first", "sample"],
+  ] as const)(
+    "reports conflict for a %s record with report=%s, version=%s and IPC=%s",
+    async (phase, reportId, versionId, sample) => {
+      vi.mocked(bindScope).mockResolvedValue(scope);
+      observe.mockResolvedValue(
+        sample === "sample"
+          ? {
+              kind: "sample",
+              health: { host: "online", kernel: "healthy" },
+              runId: "first",
+              running: 3,
+            }
+          : { kind: "fault", reason: "endpoint-unavailable" },
+      );
+      vi.mocked(inspectManaged).mockResolvedValue({
+        report: {
+          manager: "windows-startup",
+          registration: "enabled",
+          phase,
+          ready: phase === "ready",
+          workbenchRunId: reportId,
+        },
+        idle: false,
+        version: {
+          generation: "installed",
+          revision: "observed",
+          startEpoch: "epoch",
+          workbenchRunId: versionId,
+        },
+      });
+      const bridge = fixture();
+      try {
+        await bridge.wait({
+          kind: "snapshot",
+          host: "fault",
+          reason: "managed-ipc-conflict",
+          allowed: ["state", "logs"],
+          kernel: "unknown",
+          running: null,
+        });
+      } finally {
+        bridge.input.end();
+        await bridge.finished;
+      }
+    },
+  );
 
   it("requires confirmation and uses only the stop continuation for restart", async () => {
     const version = {

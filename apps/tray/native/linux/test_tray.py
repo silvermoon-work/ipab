@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gi.repository import Gio, GLib
 
@@ -16,6 +16,27 @@ loader = importlib.machinery.SourceFileLoader("ipab_tray", str(Path(__file__).wi
 spec = importlib.util.spec_from_loader(loader.name, loader)
 tray_module = importlib.util.module_from_spec(spec)
 loader.exec_module(tray_module)
+
+
+def install_fixture(root):
+    executable = root / "ipab-tray"
+    executable.write_text("")
+    node = root / "node"
+    node.write_text(
+        '#!/bin/sh\n'
+        'test -z "${NODE_OPTIONS+x}" || exit 3\n'
+        'if [ "$1" = --version ]; then printf "v24.1.2\\n"; exit; fi\n'
+        'exec /usr/bin/python3 "$@"\n'
+    )
+    node.chmod(0o700)
+    (root / "node-path.txt").write_text(str(node) + "\n")
+    (root / "node-version.txt").write_text("v24.1.2\n")
+    for relative in ["package.json", "dist/bridge.js", "node_modules/@ipab/host/package.json",
+                     "node_modules/@ipab/host-client/package.json"]:
+        file = root / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("{}")
+    return executable, node
 
 
 class Bus:
@@ -38,6 +59,7 @@ class TrayTest(unittest.TestCase):
     def setUp(self):
         self.tray = tray_module.Tray(Gio, GLib, None, "", [], 0)
         self.tray.bus = Bus()
+        self.tray.child = Mock()
 
     def test_snapshot_changes_the_live_dbus_menu_without_counting_unknown_as_zero(self):
         frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
@@ -90,6 +112,55 @@ class TrayTest(unittest.TestCase):
         self.tray.activate(9)
         self.tray.send.assert_called_once_with(kind="request", id=1, revision=2,
                                                action="restart", confirmed=True)
+
+    def test_reply_and_following_snapshot_preserve_the_action_result_independently(self):
+        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
+                     host="online", kernel="healthy", running=0, scopeLabel="/state",
+                     allowed=["start"])
+        self.tray.receive(frame)
+        self.tray.send = Mock()
+        self.tray.activate(7)
+        reply = dict(v=1, seq=2, kind="reply", id=1, result="failed", code="MANAGED_CONFLICT")
+        self.tray.receive(reply)
+        self.tray.receive(dict(frame, seq=3, reason="MANAGED_UNAVAILABLE"))
+        self.tray.receive(dict(reply, seq=4))
+        self.tray.receive(dict(frame, seq=5, reason="MANAGED_UNAVAILABLE"))
+        self.assertEqual(self.tray.labels[5], "Check Host registration with ipab host service-status")
+        self.assertEqual(self.tray.labels[tray_module.RESULT_ITEM],
+                         "Managed Host changed; review its status and retry")
+        self.assertIsNone(self.tray.pending)
+        self.tray.send.assert_called_once()
+
+    def test_diagnostics_never_use_state_path_and_require_exact_real_snapshot_path(self):
+        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
+                     host="off", kernel="unknown", running=None, scopeLabel="/state",
+                     allowed=["diagnostics"])
+        item = tray_module.DIAGNOSTICS_ITEM
+        self.tray.receive(frame)
+        self.assertFalse(self.tray.props(item)["enabled"].unpack())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            diagnostics = root / "logs"
+            diagnostics.mkdir()
+            link = root / "link"
+            link.symlink_to(diagnostics)
+            self.tray.receive(dict(frame, seq=2, diagnosticDirectory=str(diagnostics)))
+            self.tray.send = Mock()
+            self.tray.gio = SimpleNamespace(AppInfo=Mock())
+            self.tray.activate(item)
+            self.tray.receive(dict(v=1, seq=3, kind="launch", id=1, target="directory",
+                                   value=str(diagnostics) + "/"))
+            self.tray.send.assert_called_with(kind="ack", id=1, launched=False)
+            self.tray.gio.AppInfo.launch_default_for_uri.assert_not_called()
+            self.assertFalse(tray_module.valid_target("diagnostics", "directory", str(link),
+                                                      "/state", str(link)))
+            self.tray.receive(dict(v=1, seq=4, kind="reply", id=1, result="failed"))
+            self.tray.activate(item)
+            self.tray.receive(dict(v=1, seq=5, kind="launch", id=2, target="directory",
+                                   value=str(diagnostics)))
+            self.tray.gio.AppInfo.launch_default_for_uri.assert_called_once_with(diagnostics.as_uri(), None)
+            self.tray.receive(dict(frame, seq=6, diagnosticDirectory="relative"))
+            self.assertTrue(self.tray.client_disconnected)
 
     def test_browser_and_directory_handoffs_are_narrow(self):
         url = "http://127.0.0.1:8080/a/activity#v1." + "a" * 43
@@ -174,6 +245,82 @@ class TrayTest(unittest.TestCase):
             entry.symlink_to("/dev/null")
             with self.assertRaises(OSError):
                 tray_module.lock_session(runtime, "session", "/state")
+
+
+class PreflightTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.executable, self.node = install_fixture(self.root)
+
+    def preflight(self, seconds=3):
+        return tray_module.preflight(self.executable, time.monotonic() + seconds)
+
+    def test_pins_exact_version_and_strips_node_environment(self):
+        with patch.dict(os.environ, {"NODE_OPTIONS": "--require /must-not-be-loaded"}):
+            command, env, root = self.preflight()
+        self.assertEqual(command, [self.node, self.root / "dist" / "bridge.js"])
+        self.assertEqual(root, self.root)
+        self.assertNotIn("NODE_OPTIONS", env)
+        (self.root / "node-version.txt").write_text("v24.1.3\n")
+        with self.assertRaisesRegex(RuntimeError, "version does not match"):
+            self.preflight()
+
+    def test_rejects_out_of_budget_or_excess_output_version_probe(self):
+        self.node.write_text("#!/bin/sh\nwhile :; do printf X; done\n")
+        with self.assertRaisesRegex(RuntimeError, "version does not match"):
+            self.preflight()
+        self.node.write_text("#!/bin/sh\nsleep 20\n")
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "probe timed out"):
+            self.preflight(0.2)
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_rejects_untrusted_artifact_before_running_node(self):
+        for relative in ("", "dist", "dist/bridge.js", "node-path.txt", "node-version.txt",
+                         "node_modules/@ipab/host-client/package.json"):
+            with self.subTest(relative=relative):
+                path = self.root / relative
+                mode = path.stat().st_mode
+                path.chmod(mode | 0o020)
+                try:
+                    with patch.object(tray_module, "verify_node_version") as probe:
+                        with self.assertRaisesRegex(RuntimeError, "unsafe tray installation"):
+                            self.preflight()
+                        probe.assert_not_called()
+                finally:
+                    path.chmod(mode)
+        path = self.root / "dist" / "bridge.js"
+        path.unlink()
+        path.symlink_to(self.root / "package.json")
+        with self.assertRaisesRegex(RuntimeError, "unsafe tray installation"):
+            self.preflight()
+
+    def test_rejects_symlink_non_executable_and_writable_node_paths(self):
+        node_path = self.root / "node-path.txt"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        outside = Path(directory.name)
+        self.node = self.node.rename(outside / self.node.name)
+        node_path.write_text(str(self.node) + "\n")
+        for mode in (0o600, 0o702):
+            self.node.chmod(mode)
+            with self.assertRaisesRegex(RuntimeError, "unsafe configured Node executable"):
+                self.preflight()
+        self.node.chmod(0o700)
+        outside.chmod(0o722)
+        with self.assertRaisesRegex(RuntimeError, "unsafe configured Node executable"):
+            self.preflight()
+        outside.chmod(0o700)
+        alias = outside / "alias"
+        alias.symlink_to(self.node)
+        node_path.write_text(str(alias) + "\n")
+        with self.assertRaisesRegex(RuntimeError, "unsafe configured Node executable"):
+            self.preflight()
+        node_path.write_text("node\n")
+        with self.assertRaisesRegex(RuntimeError, "Invalid tray Node configuration"):
+            self.preflight()
 
 
 if __name__ == "__main__":

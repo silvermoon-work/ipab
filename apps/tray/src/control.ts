@@ -43,6 +43,7 @@ export async function controlHost(
   check: (verifyAcl: boolean) => Promise<void>,
   signal: AbortSignal,
 ) {
+  const previousRunId = version.workbenchRunId;
   try {
     signal.throwIfAborted();
     if (action !== "start") {
@@ -58,7 +59,7 @@ export async function controlHost(
     const started = await applyManaged(input, "start", key, version, signal);
     signal.throwIfAborted();
     const runId = started.report.workbenchRunId;
-    if (started.report.ready && runId && runId !== version.workbenchRunId) {
+    if (started.report.ready && runId && runId !== previousRunId) {
       const status = await client.hostStatus({ signal });
       await check(false);
       if (

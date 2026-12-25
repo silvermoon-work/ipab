@@ -1,5 +1,7 @@
 import AppKit
+import CryptoKit
 import Darwin
+import Security
 
 private let actions: [(String, String)] = [
     ("openConsole", "Open System Console"),
@@ -7,7 +9,8 @@ private let actions: [(String, String)] = [
     ("stop", "Stop Host"),
     ("restart", "Restart Host"),
     ("state", "Open state directory"),
-    ("logs", "Open Host logs")
+    ("logs", "Open Host logs"),
+    ("diagnostics", "Open Tray diagnostics")
 ]
 
 private struct Snapshot: Decodable {
@@ -15,6 +18,7 @@ private struct Snapshot: Decodable {
     let sampledAt: Double
     let scopeLabel: String
     let scopeDirectory: String?
+    let diagnosticDirectory: String?
     let host: String
     let kernel: String
     let running: Int?
@@ -37,18 +41,256 @@ private struct Pending {
     let id: Int
     let action: String
     let deadline: TimeInterval
+    let diagnosticDirectory: String?
     var launched = false
 }
 
 private enum BridgeError: Error {
-    case installation, frame
+    case frame
+}
+
+enum TrayStartupError: Error, Equatable {
+    case unsafeArtifact, unsafeNode, configuration, nodeVersion, nodeProbe, instanceLock
+
+    var message: String {
+        switch self {
+        case .unsafeArtifact:
+            return "Unsafe tray installation: check bundle ownership, permissions, and symbolic links"
+        case .unsafeNode:
+            return "Unsafe Node executable: check its path, ownership, and permissions"
+        case .configuration:
+            return "Invalid tray client or Node configuration; rebuild or reinstall IPAB Tray"
+        case .nodeVersion:
+            return "Node version does not match the tray build; reinstall with the exact build version"
+        case .nodeProbe:
+            return "Could not verify the installed Node version within the startup limit"
+        case .instanceLock:
+            return "Could not secure the workbench lock in this GUI session; reopen IPAB Tray"
+        }
+    }
+}
+
+private func absolutePath(_ path: String) -> Bool {
+    path.hasPrefix("/") && !path.utf8.contains(where: { $0 < 32 || $0 == 127 })
+}
+
+private func samePath(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.utf8.elementsEqual(rhs.utf8)
+}
+
+private func realDirectory(_ path: String) -> Bool {
+    guard absolutePath(path), let resolved = realpath(path, nil) else { return false }
+    defer { free(resolved) }
+    var isDirectory: ObjCBool = false
+    return String(validatingUTF8: resolved).map { samePath(path, $0) } == true &&
+        FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) &&
+        isDirectory.boolValue && access(path, R_OK | X_OK) == 0
+}
+
+final class WorkbenchInstanceLock {
+    private let descriptor: Int32
+
+    private init(_ descriptor: Int32) {
+        self.descriptor = descriptor
+    }
+
+    deinit {
+        close(descriptor)
+    }
+
+    static func claim(_ workbench: String) throws -> WorkbenchInstanceLock? {
+        var session: SecuritySessionId = 0
+        var attributes: SessionAttributeBits = []
+        guard SessionGetInfo(callerSecuritySession, &session, &attributes) == errSecSuccess,
+              attributes.contains(.sessionHasGraphicAccess) else { throw TrayStartupError.instanceLock }
+        let size = confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
+        guard size > 0 else { throw TrayStartupError.instanceLock }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, size) == size,
+              let resolved = realpath(String(cString: buffer), nil) else { throw TrayStartupError.instanceLock }
+        defer { free(resolved) }
+        return try claim(workbench, session: session, directory: String(cString: resolved))
+    }
+
+    static func claim(_ workbench: String, session: UInt32, directory: String) throws -> WorkbenchInstanceLock? {
+        guard realDirectory(workbench), realDirectory(directory) else { throw TrayStartupError.instanceLock }
+        var info = stat()
+        guard lstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+            throw TrayStartupError.instanceLock
+        }
+        let hash = SHA256.hash(data: Data(workbench.utf8)).map { String(format: "%02x", $0) }.joined()
+        let path = directory + "/ipab-tray-\(session)-\(hash).lock"
+        let fd = Darwin.open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw TrayStartupError.instanceLock }
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0, info.st_nlink == 1 else {
+            close(fd)
+            throw TrayStartupError.instanceLock
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let busy = errno == EWOULDBLOCK
+            close(fd)
+            if busy { return nil }
+            throw TrayStartupError.instanceLock
+        }
+        // Leave the file in place so contenders always lock the same inode.
+        return WorkbenchInstanceLock(fd)
+    }
+}
+
+struct TrayRuntime {
+    let node: URL
+    let script: URL
+    let resources: URL
+    let environment: [String: String]
+
+    init(bundle: URL, environment: [String: String], probeSeconds: TimeInterval = 2) throws {
+        let root = bundle.path
+        guard root.hasSuffix(".app") else { throw TrayStartupError.unsafeArtifact }
+        try Self.checkAncestors(root, directory: true, error: .unsafeArtifact)
+        try Self.checkTree(root)
+        resources = bundle.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let path = try Self.readConfig(resources.appendingPathComponent("node-path.txt"), limit: 4096)
+        let expected = try Self.readConfig(resources.appendingPathComponent("node-version.txt"), limit: 128)
+        guard expected.range(of: #"\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z"#,
+                             options: .regularExpression) != nil else { throw TrayStartupError.configuration }
+        try Self.checkAncestors(path, directory: false, error: .unsafeNode)
+        guard access(path, X_OK) == 0 else { throw TrayStartupError.unsafeNode }
+        node = URL(fileURLWithPath: path)
+        script = resources.appendingPathComponent("dist/bridge.js")
+        try Self.checkItem(script.path, directory: false, error: .configuration)
+        guard access(script.path, R_OK) == 0 else { throw TrayStartupError.configuration }
+        self.environment = environment.filter { !$0.key.hasPrefix("NODE_") && !$0.key.hasPrefix("DYLD_") }
+        try Self.verifyVersion(node, expected: expected, resources: resources,
+                               environment: self.environment, seconds: probeSeconds)
+    }
+
+    private static func readConfig(_ url: URL, limit: Int) throws -> String {
+        do {
+            try checkItem(url.path, directory: false, error: .configuration)
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard var data = try file.read(upToCount: limit + 1), data.count <= limit else {
+                throw TrayStartupError.configuration
+            }
+            if data.last == 10 { data.removeLast() }
+            guard !data.isEmpty, !data.contains(where: { $0 < 32 || $0 == 127 }),
+                  let value = String(data: data, encoding: .utf8) else { throw TrayStartupError.configuration }
+            return value
+        } catch {
+            throw TrayStartupError.configuration
+        }
+    }
+
+    private static func checkAncestors(_ path: String, directory: Bool, error: TrayStartupError) throws {
+        guard absolutePath(path), path != "/" else { throw error }
+        let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw error }
+        try checkItem("/", directory: true, error: error)
+        var current = ""
+        for (index, component) in parts.enumerated() {
+            current += "/\(component)"
+            try checkItem(current, directory: directory || index < parts.count - 1, error: error)
+        }
+    }
+
+    @discardableResult
+    private static func checkItem(_ path: String, directory: Bool? = nil, error: TrayStartupError) throws -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_uid == 0 || info.st_uid == geteuid(),
+              info.st_mode & 0o022 == 0 else { throw error }
+        let type = info.st_mode & mode_t(S_IFMT)
+        guard type == mode_t(S_IFDIR) || type == mode_t(S_IFREG) else { throw error }
+        guard noWriteGrant(path) else { throw error }
+        let isDirectory = type == mode_t(S_IFDIR)
+        guard directory.map({ $0 == isDirectory }) != false else { throw error }
+        return isDirectory
+    }
+
+    private static func noWriteGrant(_ path: String) -> Bool {
+        guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+        defer { acl_free(acl) }
+        guard acl_valid(acl) == 0 else { return false }
+        var entry: acl_entry_t?
+        var index = ACL_FIRST_ENTRY
+        let writes = [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD,
+                      ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER]
+        while acl_get_entry(acl, index, &entry) == 0 {
+            index = ACL_NEXT_ENTRY
+            var tag: acl_tag_t = 0
+            guard let entry, acl_get_tag_type(entry, &tag) == 0 else { return false }
+            if tag == ACL_EXTENDED_DENY { continue }
+            var permissions: acl_permset_t?
+            guard tag == ACL_EXTENDED_ALLOW, acl_get_permset(entry, &permissions) == 0,
+                  let permissions, writes.allSatisfy({ acl_get_perm_np(permissions, $0) == 0 }) else {
+                return false
+            }
+        }
+        return errno == EINVAL
+    }
+
+    private static func checkTree(_ root: String) throws {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else {
+            throw TrayStartupError.unsafeArtifact
+        }
+        for name in names {
+            let path = root + "/" + name
+            if try checkItem(path, error: .unsafeArtifact) {
+                try checkTree(path)
+            }
+        }
+    }
+
+    private static func verifyVersion(_ node: URL, expected: String, resources: URL,
+                                      environment: [String: String], seconds: TimeInterval) throws {
+        let process = Process()
+        let pipe = Pipe()
+        let output = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(output, F_SETFL, O_NONBLOCK) != -1 else { throw TrayStartupError.nodeProbe }
+        process.executableURL = node
+        process.arguments = ["--version"]
+        process.currentDirectoryURL = resources
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        do { try process.run() } catch { throw TrayStartupError.nodeProbe }
+        defer {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 256)
+        var eof = false
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if !eof {
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(output, $0.baseAddress, $0.count) }
+                if count > 0 {
+                    data.append(contentsOf: buffer.prefix(count))
+                    guard data.count <= 256 else { throw TrayStartupError.nodeVersion }
+                } else if count == 0 {
+                    eof = true
+                } else if errno != EAGAIN && errno != EINTR {
+                    throw TrayStartupError.nodeProbe
+                }
+            }
+            if eof && !process.isRunning {
+                guard process.terminationStatus == 0, data == Data((expected + "\n").utf8) else {
+                    throw TrayStartupError.nodeVersion
+                }
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        throw TrayStartupError.nodeProbe
+    }
 }
 
 @MainActor
 final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     let menu = NSMenu()
-    private let labels = (1...5).map { _ in NSMenuItem() }
+    private let labels = (1...6).map { _ in NSMenuItem() }
     private var items: [String: NSMenuItem] = [:]
     private let pipeIn = Pipe()
     private let pipeOut = Pipe()
@@ -62,6 +304,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pending: Pending?
     private var scope: String?
     private var canonicalScope: String?
+    private var diagnosticDirectory: String?
+    private var instanceLock: WorkbenchInstanceLock?
     private var loginAgent: LoginAgent?
     private var allowed: Set<String> = []
     private var validUntil: TimeInterval = 0
@@ -73,6 +317,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let write: ((Data) throws -> Void)?
     private let confirm: ((String, String) -> Bool)?
     private let loginDirectory: URL
+    private let claimInstance: (String) throws -> WorkbenchInstanceLock?
+    private let onDuplicate: ((String) -> Void)?
 
     init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          wallTime: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
@@ -80,13 +326,17 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
          write: ((Data) throws -> Void)? = nil,
          confirm: ((String, String) -> Bool)? = nil,
          loginDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)) {
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true),
+         claimInstance: @escaping (String) throws -> WorkbenchInstanceLock? = WorkbenchInstanceLock.claim,
+         onDuplicate: ((String) -> Void)? = nil) {
         self.uptime = uptime
         self.wallTime = wallTime
         self.open = open
         self.write = write
         self.confirm = confirm
         self.loginDirectory = loginDirectory
+        self.claimInstance = claimInstance
+        self.onDuplicate = onDuplicate
         super.init()
     }
 
@@ -98,6 +348,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(label)
         }
         labels[0].title = "Workbench"
+        labels[5].isHidden = true
         menu.addItem(.separator())
         for (name, title) in actions {
             let item = NSMenuItem(title: title, action: #selector(activate(_:)), keyEquivalent: "")
@@ -124,7 +375,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try startBridge()
         } catch {
-            disconnect("Could not start the local client; check the tray installation")
+            disconnect((error as? TrayStartupError)?.message ??
+                       "Could not start the local client; check the tray installation")
             return
         }
         let tick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -150,18 +402,14 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startBridge() throws {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard args.isEmpty || (args.count == 2 && args[0] == "--state-dir"),
-              let root = Bundle.main.resourceURL else { throw BridgeError.installation }
-        let configuration = root.appendingPathComponent("node-path.txt")
-        let node = try String(contentsOf: configuration, encoding: .utf8)
-            .trimmingCharacters(in: .newlines)
-        let script = root.appendingPathComponent("dist/bridge.js")
-        guard node.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: node),
-              FileManager.default.isReadableFile(atPath: script.path) else { throw BridgeError.installation }
-        bridge.executableURL = URL(fileURLWithPath: node)
-        bridge.arguments = [script.path] + args
-        bridge.currentDirectoryURL = root
-        bridge.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("NODE_") }
+        guard args.isEmpty || (args.count == 2 && args[0] == "--state-dir") else {
+            throw TrayStartupError.configuration
+        }
+        let runtime = try TrayRuntime(bundle: Bundle.main.bundleURL, environment: ProcessInfo.processInfo.environment)
+        bridge.executableURL = runtime.node
+        bridge.arguments = [runtime.script.path] + args
+        bridge.currentDirectoryURL = runtime.resources
+        bridge.environment = runtime.environment
         bridge.standardInput = pipeIn
         bridge.standardOutput = pipeOut
         bridge.standardError = FileHandle.nullDevice
@@ -214,26 +462,41 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             confirming = false
             guard accepted else { return }
             guard !disconnected, observedRevision == revision, allowed.contains(action), uptime() < validUntil else {
-                labels[4].title = "Managed Host changed; review its status and retry"
+                actionStatus("Managed Host changed; review its status and retry")
                 return
-            }
-
-            private func confirmControl(_ title: String, _ scope: String) -> Bool {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = title + "?"
-                alert.informativeText = "Workbench: \(scope)\n\nThis interrupts sessions and running services."
-                alert.addButton(withTitle: "Cancel")
-                alert.addButton(withTitle: title).keyEquivalent = ""
-                return alert.runModal() == .alertSecondButtonReturn
             }
         }
         request += 1
         pending = Pending(id: request, action: action,
-                          deadline: uptime() + (controlSeconds(action) ?? (action == "openConsole" ? 10 : 5)))
-        labels[4].title = "Working…"
+                          deadline: uptime() + (controlSeconds(action) ?? (action == "openConsole" ? 10 : 5)),
+                          diagnosticDirectory: action == "diagnostics" ? diagnosticDirectory : nil)
+        actionStatus("Working…")
         enableActions()
         send(["kind": "request", "id": request, "revision": observedRevision, "action": action, "confirmed": confirmed])
+    }
+
+    private func confirmControl(_ title: String, _ scope: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title + "?"
+        alert.informativeText = "Workbench: \(scope)\n\nThis interrupts sessions and running services."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: title).keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func refuseDuplicate(_ directory: String) {
+        disconnect("IPAB Tray is already running for this workbench")
+        if let onDuplicate {
+            onDuplicate(directory)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "IPAB Tray is already running"
+        alert.informativeText = "Workbench: \(directory)"
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        NSApp.terminate(nil)
     }
 
     private func controlSeconds(_ action: String) -> TimeInterval? {
@@ -284,7 +547,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   ["online", "checking", "fault", "off", "starting", "recovering", "stopping"].contains(snapshot.host),
                   ["healthy", "unhealthy", "unknown"].contains(snapshot.kernel),
                   (snapshot.running ?? 0) >= 0,
-                  snapshot.allowed.allSatisfy({ items[$0] != nil }) else {
+                  snapshot.allowed.allSatisfy({ items[$0] != nil }),
+                  snapshot.diagnosticDirectory.map(absolutePath) != false else {
                 disconnect("Invalid local client snapshot")
                 return
             }
@@ -293,9 +557,22 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             validUntil = uptime() + 7 - age
             scope = snapshot.scopeLabel
             if let directory = snapshot.scopeDirectory {
-                guard directory.hasPrefix("/"), canonicalScope == nil || canonicalScope == directory else {
+                guard absolutePath(directory), canonicalScope.map({ samePath($0, directory) }) != false else {
                     disconnect("Workbench identity changed; reopen IPAB Tray")
                     return
+                }
+                if instanceLock == nil {
+                    // Use the bridge's canonical binding, not the spelling of the launch arguments.
+                    do {
+                        guard let lock = try claimInstance(directory) else {
+                            refuseDuplicate(directory)
+                            return
+                        }
+                        instanceLock = lock
+                    } catch {
+                        disconnect(TrayStartupError.instanceLock.message)
+                        return
+                    }
                 }
                 canonicalScope = directory
                 if loginAgent == nil, let executable = Bundle.main.executablePath {
@@ -309,12 +586,17 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 loginAgent = nil
             }
+            diagnosticDirectory = snapshot.diagnosticDirectory
             revision = snapshot.revision
             labels[0].title = "Workbench: " + snapshot.scopeLabel
             allowed = Set(snapshot.allowed)
+            if instanceLock == nil { allowed.removeAll() }
+            if diagnosticDirectory == nil { allowed.remove("diagnostics") }
             status(snapshot.host, snapshot.kernel, snapshot.running,
-                   pending != nil ? "Working…" : snapshot.reason == "MANAGED_UNAVAILABLE" ?
-                   "Check Host registration with ipab host service-status" : snapshot.reason == nil ? "" :
+                   snapshot.reason == "MANAGED_UNAVAILABLE" ?
+                   "Check Host registration with ipab host service-status" :
+                   snapshot.reason == "managed-ipc-conflict" ?
+                   "Managed Host and local IPC disagree; check ipab host service-status" : snapshot.reason == nil ? "" :
                    "Check state and permissions with ipab host status --json")
             refreshLogin()
             return
@@ -341,46 +623,51 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard var pending, pending.id == id, uptime() < pending.deadline else { return }
         if frame.kind == "reply" {
             self.pending = nil
+            let message: String
             switch frame.code {
-            case "TRUST_DENIED": labels[4].title = "Check System Console trust for this workbench"
-            case "CONSOLE_NOT_INSTALLED": labels[4].title = "Install a compatible System Console"
-            case "LOGS_UNAVAILABLE": labels[4].title = "No accessible logs; check System Console or CLI"
-            case "DISPATCH_FAILED": labels[4].title = "Check the default browser or file manager"
-            case "MANAGED_CONFLICT": labels[4].title = "Managed Host changed; review its status and retry"
+            case "TRUST_DENIED": message = "Check System Console trust for this workbench"
+            case "CONSOLE_NOT_INSTALLED": message = "Install a compatible System Console"
+            case "LOGS_UNAVAILABLE": message = "No accessible logs; check System Console or CLI"
+            case "DIAGNOSTICS_UNAVAILABLE": message = "No accessible tray diagnostics; check tray storage permissions"
+            case "DISPATCH_FAILED": message = "Check the default browser or file manager"
+            case "MANAGED_CONFLICT": message = "Managed Host changed; review its status and retry"
             case "MANAGED_FAILED", "START_UNCONFIRMED", "STOP_UNCONFIRMED":
-                labels[4].title = "Managed action not confirmed; check ipab host service-status"
-            default: labels[4].title = frame.result == "done" ?
+                message = "Managed action not confirmed; check ipab host service-status"
+            default: message = frame.result == "done" ?
                 (controlSeconds(pending.action) == nil ? "Handed off to the default application" : "Managed Host action completed") :
                 "Action unavailable; check ipab host status --json"
             }
+            actionStatus(message)
             enableActions()
         } else if !pending.launched && controlSeconds(pending.action) == nil {
             pending.launched = true
             self.pending = pending
-            let url = launchURL(action: pending.action, target: frame.target, value: frame.value)
+            let url = launchURL(pending, target: frame.target, value: frame.value)
             let launched = url.map { open($0) } ?? false
             send(["kind": "ack", "id": pending.id, "launched": launched])
         }
     }
 
-    private func launchURL(action: String, target: String?, value: String?) -> URL? {
+    private func launchURL(_ pending: Pending, target: String?, value: String?) -> URL? {
         guard let value else { return nil }
-        if action == "openConsole" {
+        if pending.action == "openConsole" {
             let pattern = #"\Ahttp://127\.0\.0\.1:[1-9][0-9]{0,4}/a/(?!\.{1,2}#)(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-F]{2})+#v1\.[A-Za-z0-9_-]{43}\z"#
             guard target == "browser", value.range(of: pattern, options: .regularExpression) != nil,
                   let url = URL(string: value), let port = url.port, port <= 65535 else { return nil }
             return url
         }
-        guard target == "directory", value.hasPrefix("/"), let scope = canonicalScope,
-              FileManager.default.isReadableFile(atPath: value) else { return nil }
-        let expected = URL(fileURLWithPath: scope, isDirectory: true)
-        guard expected.resolvingSymlinksInPath().path == expected.path else { return nil }
-        let location = action == "logs" ? expected.appendingPathComponent("logs", isDirectory: true) : expected
-        let selected = URL(fileURLWithPath: value, isDirectory: true)
-        var isDirectory: ObjCBool = false
-        return selected.path == location.path && selected.resolvingSymlinksInPath().path == location.path &&
-            FileManager.default.fileExists(atPath: selected.path, isDirectory: &isDirectory) && isDirectory.boolValue
-            ? selected : nil
+        guard target == "directory" else { return nil }
+        let expected: String
+        if pending.action == "diagnostics" {
+            guard let requested = pending.diagnosticDirectory, let current = diagnosticDirectory,
+                  samePath(requested, current) else { return nil }
+            expected = requested
+        } else {
+            guard let scope = canonicalScope, realDirectory(scope) else { return nil }
+            expected = pending.action == "logs" ? scope + "/logs" : scope
+        }
+        guard samePath(value, expected), realDirectory(expected) else { return nil }
+        return URL(fileURLWithPath: expected, isDirectory: true)
     }
 
     private func enableActions() {
@@ -424,6 +711,11 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enableActions()
     }
 
+    private func actionStatus(_ detail: String) {
+        labels[5].title = detail
+        labels[5].isHidden = false
+    }
+
     func tick() {
         let now = uptime()
         if validUntil != 0 && now >= validUntil {
@@ -434,7 +726,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let pending, now >= pending.deadline {
             self.pending = nil
-            labels[4].title = "Action timed out"
+            actionStatus("Action timed out")
             enableActions()
         }
     }
@@ -454,6 +746,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         disconnected = true
         timer?.invalidate()
         allowed.removeAll()
+        if pending != nil { actionStatus("Action interrupted by local client disconnect") }
         pending = nil
         status("fault", "unknown", nil, message)
         refreshLogin()

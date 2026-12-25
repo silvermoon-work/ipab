@@ -79,6 +79,54 @@ describe("managed tray control", { tags: ["mock"] }, () => {
     }
   });
 
+  it.each([
+    ["old", { result: "failed", code: "START_UNCONFIRMED" }],
+    ["new", { result: "done" }],
+  ])(
+    "restarts using the stop version but compares ready generation %s with the original",
+    async (runId, expected) => {
+      const beforeStop = { ...version, workbenchRunId: "old" };
+      const afterStop = { ...version, revision: "paused" };
+      mutate
+        .mockResolvedValueOnce({
+          report: { ...report, phase: "stopped", ready: false },
+          version: afterStop,
+        })
+        .mockResolvedValueOnce({
+          report: { ...report, workbenchRunId: runId },
+        });
+      status.mockResolvedValueOnce({ ...healthy, workbenchRunId: runId });
+      const signal = new AbortController().signal;
+      await expect(
+        controlHost(
+          input,
+          { hostStatus: status },
+          identity,
+          "restart",
+          report.key,
+          beforeStop,
+          check,
+          signal,
+        ),
+      ).resolves.toEqual(expected);
+      expect(mutate).toHaveBeenNthCalledWith(
+        1,
+        input,
+        "stop",
+        report.key,
+        beforeStop,
+        signal,
+      );
+      expect(mutate).toHaveBeenNthCalledWith(
+        2,
+        input,
+        "start",
+        report.key,
+        afterStop,
+        signal,
+      );
+    },
+  );
   it("does not initiate a second mutation without the stop continuation or after cancellation", async () => {
     const stopped = { ...report, phase: "stopped", ready: false } as const;
     mutate.mockResolvedValueOnce({ report: stopped });

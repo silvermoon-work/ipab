@@ -3,6 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { L1IpcClient } from "@ipab/host-client";
 import { openSystemConsole } from "./console.js";
 import { controlHost, managementReader, type Management } from "./control.js";
+import { isDegradedCode, openDiagnostics } from "./diagnostics.js";
 import { observeWorkbench, type Observation } from "./observe.js";
 import {
   decodeRequest,
@@ -39,8 +40,20 @@ export async function serveTray(
     if (!signal.aborted) output.write(line);
   }
 
-  function reply(id: number, result: string, code?: string) {
-    send({ kind: "reply", id, result, code });
+  let diagnostics: Awaited<ReturnType<typeof openDiagnostics>> | undefined;
+  let diagnosticWrites: Promise<void> | undefined;
+  let warned = false;
+  function warnDiagnostics() {
+    if (warned) return;
+    warned = true;
+    process.stderr.write(
+      "IPAB Tray: private diagnostic storage unavailable.\n",
+    );
+  }
+  function record(
+    event: Parameters<NonNullable<typeof diagnostics>["write"]>[0],
+  ) {
+    diagnosticWrites = diagnostics?.write(event).catch(warnDiagnostics);
   }
   let scope: Awaited<ReturnType<typeof bindScope>> | undefined;
   try {
@@ -59,6 +72,14 @@ export async function serveTray(
       reason: "STATE_UNAVAILABLE",
     });
   }
+  if (scope) {
+    try {
+      diagnostics = await openDiagnostics(scope.identity.stateHash);
+      record({ event: "startup" });
+    } catch {
+      warnDiagnostics();
+    }
+  }
   const client =
     scope && new L1IpcClient({ endpoint: scope.identity.endpoint });
   const serviceInput = { stateDir: dir, env: process.env };
@@ -74,6 +95,8 @@ export async function serveTray(
   let active: Pending | undefined;
   let management: Management | undefined;
   let missingRounds = 0;
+  let generation = 0;
+  let lastRun: string | undefined;
 
   function snapshot(
     sampledAt: number,
@@ -83,12 +106,13 @@ export async function serveTray(
     observation = item;
     management = managed;
     const report = managed?.report;
+    const phase = report?.phase;
     const health = item?.kind === "sample" ? item.health : undefined;
     available = scopeChanged ? [] : ["state", "logs"];
-    if (health?.host === "online") available.push("openConsole");
+    if (!scopeChanged && diagnostics) available.push("diagnostics");
     let host: string =
       health?.host ?? (item?.kind === "fault" ? "fault" : "checking");
-    let reason =
+    let reason: string | undefined =
       health && "reason" in health
         ? health.reason
         : item && "reason" in item
@@ -97,23 +121,42 @@ export async function serveTray(
     const endpointAbsent =
       item?.kind === "fault" && item.reason === "endpoint-unavailable";
     missingRounds = endpointAbsent && managed?.idle ? missingRounds + 1 : 0;
-    if (endpointAbsent && managed) {
-      if (
-        managed.report.phase === "starting" ||
-        managed.report.phase === "recovering" ||
-        managed.report.phase === "stopping"
-      ) {
-        host = managed.report.phase;
-        reason = undefined;
-      } else if (
-        managed.idle &&
-        (managed.report.phase === "stopped" ||
-          (managed.report.registration === "absent" && missingRounds >= 2))
-      ) {
-        host = "off";
-        reason = undefined;
-      }
+    if (
+      phase === "ready" &&
+      (endpointAbsent ||
+        (item?.kind === "sample" &&
+          (report?.workbenchRunId !== item.runId ||
+            (managed?.version?.workbenchRunId !== undefined &&
+              managed.version.workbenchRunId !== item.runId))))
+    ) {
+      host = "fault";
+      reason = "managed-ipc-conflict";
+    } else if (
+      (host === "online" || endpointAbsent) &&
+      (phase === "starting" || phase === "recovering" || phase === "stopping")
+    ) {
+      host = phase;
+      reason = undefined;
+    } else if (
+      host === "online" &&
+      phase !== undefined &&
+      phase !== "ready" &&
+      (managed?.version?.workbenchRunId !== undefined ||
+        phase === "removing" ||
+        (managed?.idle && report?.registration === "enabled"))
+    ) {
+      host = "fault";
+      reason = "managed-ipc-conflict";
+    } else if (
+      endpointAbsent &&
+      managed?.idle &&
+      (phase === "stopped" ||
+        (report?.registration === "absent" && missingRounds >= 2))
+    ) {
+      host = "off";
+      reason = undefined;
     }
+    if (!scopeChanged && host === "online") available.push("openConsole");
     if (
       !scopeChanged &&
       managed?.version &&
@@ -130,9 +173,12 @@ export async function serveTray(
         (report.phase === "ready" &&
           item?.kind === "sample" &&
           item.runId === managed.version.workbenchRunId &&
+          report.workbenchRunId === item.runId &&
           host !== "stopping") ||
         ((host === "starting" || host === "recovering") &&
-          (managed.idle || !!managed.version.workbenchRunId))
+          (item?.kind === "sample"
+            ? item.runId === managed.version.workbenchRunId
+            : managed.idle || !!managed.version.workbenchRunId))
       ) {
         available.push("stop");
         if (report.phase === "ready") available.push("restart");
@@ -154,6 +200,15 @@ export async function serveTray(
     if (previous !== signature) {
       revision++;
       previous = signature;
+      if (item?.kind === "sample" && item.runId !== lastRun) {
+        lastRun = item.runId;
+        generation++;
+      }
+      record({
+        event: "status",
+        host,
+        ...(item?.kind === "sample" ? { generation } : {}),
+      });
     }
     send({
       kind: "snapshot",
@@ -161,9 +216,14 @@ export async function serveTray(
       sampledAt,
       scopeLabel: dir,
       scopeDirectory: scopeChanged ? undefined : scope?.canonicalDirectory,
+      diagnosticDirectory: scopeChanged ? undefined : diagnostics?.directory,
       host,
-      kernel: health?.kernel ?? "unknown",
-      running: item?.kind === "sample" ? item.running : null,
+      kernel:
+        reason === "managed-ipc-conflict"
+          ? "unknown"
+          : (health?.kernel ?? "unknown"),
+      running:
+        host === "online" && item?.kind === "sample" ? item.running : null,
       managed: report?.registration ?? "unknown",
       allowed: available,
       reason: hint,
@@ -193,10 +253,13 @@ export async function serveTray(
       if (sample.kind === "resample") {
         const secondStart = Date.now();
         await scope.check(false);
-        const second = await observeWorkbench(client, scope.identity, signal);
+        const [second, secondManaged] = await Promise.all([
+          observeWorkbench(client, scope.identity, signal),
+          readManagement(signal),
+        ]);
         if (second.kind === "fault" && second.reason === "scope-mismatch")
           scopeChanged = true;
-        snapshot(secondStart, second, managed);
+        snapshot(secondStart, second, secondManaged);
       }
     } catch {
       scopeChanged = true;
@@ -210,6 +273,15 @@ export async function serveTray(
     const { id } = request;
     if (id <= requestId) return;
     requestId = id;
+    function reply(id: number, result: string, code?: string) {
+      send({ kind: "reply", id, result, code });
+      record({
+        event: "action",
+        action: request.action,
+        result,
+        ...(code === undefined ? {} : { code }),
+      });
+    }
     const run = observation;
     const managed = management;
     const control =
@@ -269,7 +341,11 @@ export async function serveTray(
         return;
       }
       let payload: { target: "browser" | "directory"; value: string };
-      if (request.action === "state" || request.action === "logs") {
+      if (request.action === "diagnostics" && diagnostics) {
+        await scope.check(true);
+        payload = { target: "directory", value: await diagnostics.reveal() };
+        await scope.check(false);
+      } else if (request.action === "state" || request.action === "logs") {
         payload = {
           target: "directory",
           value: await scope.diagnostic(request.action),
@@ -302,6 +378,10 @@ export async function serveTray(
         return;
       }
       expires.throwIfAborted();
+      if (scopeChanged) {
+        reply(id, "denied", "ACTION_UNAVAILABLE");
+        return;
+      }
       const launched = await new Promise<boolean>((resolve, reject) => {
         const abort = () => {
           reject(new Error("DISPATCH_TIMEOUT"));
@@ -327,7 +407,9 @@ export async function serveTray(
             ? "ACTION_TIMEOUT"
             : request.action === "logs"
               ? "LOGS_UNAVAILABLE"
-              : "STATE_UNAVAILABLE",
+              : request.action === "diagnostics"
+                ? "DIAGNOSTICS_UNAVAILABLE"
+                : "STATE_UNAVAILABLE",
         );
       }
     } finally {
@@ -355,13 +437,24 @@ export async function serveTray(
     lifetime.abort();
     clearInterval(timer);
     output.off("error", disconnect);
+    await diagnosticWrites;
   }
 }
 
 if (import.meta.main) {
   async function main() {
+    const args = process.argv.slice(2);
+    if (args[0] === "--record-diagnostic") {
+      const code = isDegradedCode(args[1]);
+      if (process.platform !== "linux" || !code)
+        throw new Error("INVALID_DESKTOP_DIAGNOSTIC");
+      const scope = await bindScope(selectStateDir(args.slice(2), process.env));
+      const diagnostic = await openDiagnostics(scope.identity.stateHash);
+      await diagnostic.write({ event: "desktop", code });
+      return;
+    }
     await serveTray(
-      selectStateDir(process.argv.slice(2), process.env),
+      selectStateDir(args, process.env),
       process.stdin,
       process.stdout,
     );

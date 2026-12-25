@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import stat
 import subprocess
 import sys
@@ -22,10 +24,13 @@ MENU_PATH = "/Menu"
 MAX_FRAME = 65536
 LOGIN_ITEM = 12
 EXIT_ITEM = 13
+DIAGNOSTICS_ITEM = 14
+RESULT_ITEM = 15
 ACTIONS = {
     6: "openConsole", 7: "start", 8: "stop", 9: "restart",
-    10: "state", 11: "logs",
+    10: "state", 11: "logs", DIAGNOSTICS_ITEM: "diagnostics",
 }
+NODE_VERSION = re.compile(rb"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?\n")
 CONTROL_SECONDS = {"start": 60, "stop": 30, "restart": 90}
 BROWSER = re.compile(
     r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/a/(?!\.{1,2}#)"
@@ -66,6 +71,145 @@ def fail(message):
     print(f"IPAB Tray: {message}. Use ipab host status --json or "
           "ipab open /ipab/apps/system-console --app system-console --singleton.",
           file=sys.stderr)
+
+
+def absolute_path(value):
+    return (isinstance(value, str) and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            and Path(value).is_absolute() and not value.startswith("//")
+            and str(Path(value)) == value and ".." not in Path(value).parts)
+
+
+def trusted_mode(info, directory, sticky_ancestor=False):
+    mode = info.st_mode
+    if (info.st_uid not in (0, os.geteuid()) or
+            not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode))):
+        return False
+    # A root-owned sticky ancestor (for example /tmp) protects its trusted-owned
+    # child from renames by other users. It cannot be the artifact root itself.
+    return not mode & 0o022 or (directory and sticky_ancestor and info.st_uid == 0
+                               and bool(mode & stat.S_ISVTX))
+
+
+def verify_path(path, directory):
+    for parent in reversed(path.parents):
+        if not trusted_mode(parent.lstat(), True, sticky_ancestor=True):
+            raise PermissionError()
+    info = path.lstat()
+    if not trusted_mode(info, directory):
+        raise PermissionError()
+    return info
+
+
+def verify_artifact(executable, deadline):
+    if not absolute_path(str(executable)):
+        raise PermissionError()
+    root = executable.parent
+    verify_path(root, True)
+    # Node resolves imports within the entire installed tree, not only dist/bridge.js.
+    directories = [root]
+    while directories:
+        with os.scandir(directories.pop()) as entries:
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Tray installation verification exceeded the startup budget")
+                info = entry.stat(follow_symlinks=False)
+                directory = stat.S_ISDIR(info.st_mode)
+                if not trusted_mode(info, directory):
+                    raise PermissionError()
+                if directory:
+                    directories.append(Path(entry.path))
+    for required in (executable, root / "package.json", root / "dist" / "bridge.js",
+                     root / "node_modules" / "@ipab" / "host" / "package.json",
+                     root / "node_modules" / "@ipab" / "host-client" / "package.json"):
+        if not stat.S_ISREG(required.lstat().st_mode):
+            raise PermissionError()
+    return root
+
+
+def read_config(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as config:
+        if not trusted_mode(os.fstat(config.fileno()), False):
+            raise PermissionError()
+        value = config.read(limit + 1)
+    if len(value) > limit:
+        raise ValueError()
+    return value
+
+
+def stop_probe(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def verify_node_version(node, expected, environment, cwd, deadline):
+    message = "Configured Node version does not match node-version.txt; rebuild IPAB Tray"
+    with subprocess.Popen([node, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=environment, cwd=cwd,
+                          start_new_session=True) as process:
+        output = b""
+        try:
+            while len(output) <= len(expected):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(node, 1)
+                chunk = os.read(process.stdout.fileno(), len(expected) + 1 - len(output))
+                if not chunk:
+                    if process.wait(timeout=max(0, deadline - time.monotonic())) == 0 and output == expected:
+                        return
+                    break
+                output += chunk
+            raise RuntimeError(message)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Configured Node version probe timed out; reinstall or rebuild IPAB Tray") from None
+        finally:
+            if process.returncode is None:
+                stop_probe(process)
+
+
+def preflight(executable, deadline):
+    try:
+        root = verify_artifact(executable, deadline)
+        value = read_config(root / "node-path.txt", 4096).decode("utf-8")
+        expected = read_config(root / "node-version.txt", 128)
+    except OSError:
+        raise RuntimeError("Incomplete or unsafe tray installation; check artifact ownership and permissions") from None
+    except ValueError:
+        raise RuntimeError("Invalid tray Node configuration; rebuild IPAB Tray") from None
+    if not value.endswith("\n") or not absolute_path(value[:-1]) or not NODE_VERSION.fullmatch(expected):
+        raise RuntimeError("Invalid tray Node configuration; rebuild IPAB Tray")
+    node = Path(value[:-1])
+    try:
+        if not verify_path(node, False).st_mode & 0o111 or not os.access(node, os.X_OK):
+            raise PermissionError()
+    except OSError:
+        raise RuntimeError("Missing or unsafe configured Node executable; check path ownership and permissions") from None
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("NODE_")}
+    if deadline <= time.monotonic():
+        raise RuntimeError("Tray installation verification exceeded the startup budget")
+    try:
+        verify_node_version(node, expected, environment, root, min(deadline, time.monotonic() + 1))
+    except OSError:
+        raise RuntimeError("Could not execute configured Node; check runtime and permissions") from None
+    return [node, root / "dist" / "bridge.js"], environment, root
+
+
+def record_degradation(installation, args, code, timeout):
+    if timeout <= 0:
+        return
+    command, environment, root = installation
+    try:
+        with subprocess.Popen([*command, "--record-diagnostic", code, *args], cwd=root,
+                              env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                stop_probe(process)
+    except OSError:
+        pass
 
 
 def desktop_entry(glib, executable, scope):
@@ -150,35 +294,44 @@ def lock_session(runtime, session_id, scope):
         raise
 
 
-def valid_target(action, target, value, scope):
+def valid_target(action, target, value, scope, diagnostic_directory=None):
     if not isinstance(value, str):
         return False
     if action == "openConsole":
         match = BROWSER.fullmatch(value)
         return target == "browser" and match is not None and int(match[1]) <= 65535
-    if action not in ("state", "logs") or target != "directory":
+    if action not in ("state", "logs", "diagnostics") or target != "directory":
         return False
     try:
+        if action == "diagnostics":
+            if value != diagnostic_directory or not absolute_path(value):
+                return False
+            directory = Path(value)
+            return directory.resolve(strict=True) == directory and directory.is_dir()
         expected = Path(scope).resolve(strict=True)
         if action == "logs":
             expected /= "logs"
         return (Path(value).is_absolute() and Path(value).is_dir() and
                 Path(value) == expected and Path(value).resolve(strict=True) == expected)
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         return False
 
 
 class Tray:
-    def __init__(self, gio, glib, gtk, address, args, deadline):
+    def __init__(self, gio, glib, gtk, address, args, deadline, installation=None):
         self.gio, self.glib, self.gtk = gio, glib, gtk
         self.address, self.deadline = address, deadline
         self.args = args
+        self.installation = installation
+        self.degradation = None
+        self.started = False
         self.bus = None
         self.child = None
         self.exiting = False
         self.client_disconnected = False
         self.scope = None
         self.scope_directory = None
+        self.diagnostic_directory = None
         self.autostart = None
         self.confirming = False
         self.login_enabled = None
@@ -192,9 +345,11 @@ class Tray:
         self.labels = {
             1: "Workbench", 2: "Host: Checking", 3: "Kernel: Unknown",
             4: "Running services: Unknown", 5: "Waiting for local IPC",
+            RESULT_ITEM: "",
             6: "Open System Console", 7: "Start Host",
             8: "Stop Host", 9: "Restart Host", 10: "Open state directory",
-            11: "Open Host logs", LOGIN_ITEM: "Start IPAB Tray at login",
+            11: "Open Host logs", DIAGNOSTICS_ITEM: "Open tray diagnostics",
+            LOGIN_ITEM: "Start IPAB Tray at login",
             EXIT_ITEM: "Exit IPAB Tray",
         }
 
@@ -213,34 +368,34 @@ class Tray:
     def expire_startup(self):
         if self.child is None:
             self.cancellable.cancel()
-            self.exit("Could not register a desktop tray within 5 seconds")
+            self.exit("Could not register a desktop tray within 5 seconds", "LINUX_NO_TRAY")
         return False
 
     def connected(self, source, result):
         try:
             self.bus = self.gio.DBusConnection.new_for_address_finish(result)
             self.bus.set_exit_on_close(False)
-            self.bus.connect("closed", lambda *_: self.exit("Session bus disconnected"))
+            self.bus.connect("closed", lambda *_: self.exit("Session bus disconnected", "LINUX_TRAY_LOST"))
             self.bus.signal_subscribe(
                 "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
                 "/org/freedesktop/DBus", WATCHER, self.gio.DBusSignalFlags.NONE,
-                lambda *_: self.exit("StatusNotifier watcher changed"))
+                lambda *_: self.exit("StatusNotifier watcher changed", "LINUX_TRAY_LOST"))
             self.bus.signal_subscribe(
                 WATCHER, WATCHER, "StatusNotifierHostUnregistered",
                 WATCHER_PATH, None, self.gio.DBusSignalFlags.NONE,
-                lambda *_: self.exit("StatusNotifier host unregistered"))
+                lambda *_: self.exit("StatusNotifier host unregistered", "LINUX_TRAY_LOST"))
             self.bus.call(
                 WATCHER, WATCHER_PATH, "org.freedesktop.DBus.Properties", "Get",
                 self.glib.Variant("(ss)", (WATCHER, "IsStatusNotifierHostRegistered")),
                 None, self.gio.DBusCallFlags.NO_AUTO_START, self.budget(),
                 self.cancellable, self.checked_host)
         except self.glib.Error:
-            self.exit("No usable local session bus")
+            self.exit("No usable local session bus", "LINUX_NO_SESSION_BUS")
 
     def checked_host(self, bus, result):
         try:
             if bus.call_finish(result).unpack() != (True,):
-                self.exit("No registered StatusNotifier host")
+                self.exit("No registered StatusNotifier host", "LINUX_NO_TRAY")
                 return
             for path, xml, method, prop in [
                 (ITEM_PATH, ITEM_XML, None, self.item_property),
@@ -254,14 +409,14 @@ class Tray:
                 self.gio.DBusCallFlags.NO_AUTO_START, self.budget(),
                 self.cancellable, self.registered)
         except self.glib.Error:
-            self.exit("No usable StatusNotifier watcher or host")
+            self.exit("No usable StatusNotifier watcher or host", "LINUX_NO_TRAY")
 
     def registered(self, bus, result):
         try:
             bus.call_finish(result)
             self.check_registration(self.budget(), self.registration_confirmed)
         except self.glib.Error:
-            self.exit("Could not register the desktop tray")
+            self.exit("Could not register the desktop tray", "LINUX_NO_TRAY")
 
     def check_registration(self, timeout, callback):
         self.bus.call(
@@ -280,20 +435,17 @@ class Tray:
             return
         try:
             if not self.has_registration(bus, result):
-                self.exit("StatusNotifier registration was not confirmed")
+                self.exit("StatusNotifier registration was not confirmed", "LINUX_NO_TRAY")
                 return
-            root = Path(__file__).resolve().parent
-            node = Path((root / "node-path.txt").read_text(encoding="utf-8").rstrip("\r\n"))
-            if not node.is_absolute() or not node.is_file():
-                raise ValueError()
-            environment = {k: v for k, v in os.environ.items() if not k.startswith("NODE_")}
+            command, environment, root = self.installation
             self.child = subprocess.Popen(
-                [node, root / "dist" / "bridge.js", *self.args],
+                [*command, *self.args],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=environment, cwd=root)
         except (self.glib.Error, OSError, ValueError):
             self.exit("Could not register the tray or start the local client")
             return
+        self.started = True
         threading.Thread(target=self.read_bridge, daemon=True).start()
         self.glib.timeout_add(500, self.tick)
         self.glib.timeout_add(2000, self.poll_registration)
@@ -312,7 +464,7 @@ class Tray:
                 return
         except self.glib.Error:
             pass
-        self.exit("StatusNotifier host or registration disappeared")
+        self.exit("StatusNotifier host or registration disappeared", "LINUX_TRAY_LOST")
 
     def read_bridge(self):
         try:
@@ -413,11 +565,11 @@ class Tray:
             before = self.before()
             try:
                 self.login_enabled = self.autostart.toggle()
-                self.labels[5] = ("Tray login startup enabled" if self.login_enabled else
-                                  "Tray login startup disabled")
+                self.labels[RESULT_ITEM] = ("Tray login startup enabled" if self.login_enabled else
+                                            "Tray login startup disabled")
             except OSError:
                 self.refresh_login()
-                self.labels[5] = "Could not change tray login startup; check the XDG autostart entry"
+                self.labels[RESULT_ITEM] = "Could not change tray login startup; check the XDG autostart entry"
             self.emit(before)
             return
         action = ACTIONS.get(item)
@@ -442,14 +594,14 @@ class Tray:
                 return
             if revision != self.revision or action not in self.allowed or time.monotonic() >= self.valid_until:
                 before = self.before()
-                self.labels[5] = "Managed Host changed; review its status and retry"
+                self.labels[RESULT_ITEM] = "Managed Host changed; review its status and retry"
                 self.emit(before)
                 return
         before = self.before()
         self.request_id += 1
         self.pending = (self.request_id, action,
                         time.monotonic() + CONTROL_SECONDS.get(action, 10 if action == "openConsole" else 5), False)
-        self.labels[5] = "Working…"
+        self.labels[RESULT_ITEM] = "Working…"
         self.emit(before)
         self.send(kind="request", id=self.request_id, revision=revision, action=action, confirmed=confirmed)
 
@@ -511,6 +663,9 @@ class Tray:
         if directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()
                                       or self.scope_directory not in (None, directory)):
             raise ValueError()
+        diagnostic_directory = frame.get("diagnosticDirectory")
+        if diagnostic_directory is not None and not absolute_path(diagnostic_directory):
+            raise ValueError()
         if directory is not None and self.lock is None:
             session = os.environ.get("XDG_SESSION_ID") or (
                 self.address + " " + (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY", "")))
@@ -525,16 +680,20 @@ class Tray:
         self.scope, self.revision = scope, revision
         self.valid_until = time.monotonic() + 7 - age
         self.allowed = set(allowed)
+        self.diagnostic_directory = diagnostic_directory
+        if diagnostic_directory is None:
+            self.allowed.discard("diagnostics")
         self.icon = icons[state]
         self.labels[1] = "Workbench: " + scope
         self.labels[2] = "Host: " + ("Not running" if state == "off" else state.capitalize())
         self.labels[3] = "Kernel: " + kernel.capitalize()
         self.labels[4] = "Running services: " + ("Unknown" if count is None else str(count))
-        if not self.pending:
-            reason = frame.get("reason")
-            self.labels[5] = ("Check Host registration with ipab host service-status"
-                              if reason == "MANAGED_UNAVAILABLE" else
-                              "Check state and permissions with ipab host status --json" if reason else "")
+        reason = frame.get("reason")
+        self.labels[5] = ("Check Host registration with ipab host service-status"
+                          if reason == "MANAGED_UNAVAILABLE" else
+                          "Managed Host and local IPC disagree; check ipab host service-status"
+                          if reason == "managed-ipc-conflict" else
+                          "Check state and permissions with ipab host status --json" if reason else "")
         if directory is None:
             self.autostart = None
         elif self.autostart is None:
@@ -559,10 +718,11 @@ class Tray:
         request, action, until, launched = self.pending
         if kind == "reply":
             self.pending = None
-            self.labels[5] = {
+            self.labels[RESULT_ITEM] = {
                 "TRUST_DENIED": "Check the System Console trust settings",
                 "CONSOLE_NOT_INSTALLED": "Install a compatible System Console",
                 "LOGS_UNAVAILABLE": "No accessible logs; check System Console or CLI",
+                "DIAGNOSTICS_UNAVAILABLE": "No accessible tray diagnostics; check tray installation and permissions",
                 "DISPATCH_FAILED": "Check the default browser or file manager",
                 "MANAGED_CONFLICT": "Managed Host changed; review its status and retry",
                 "MANAGED_FAILED": "Managed action not confirmed; check ipab host service-status",
@@ -575,7 +735,8 @@ class Tray:
             self.pending = (request, action, until, True)
             value, target = frame["value"], frame["target"]
             success = False
-            if valid_target(action, target, value, self.scope_directory or self.scope):
+            if valid_target(action, target, value, self.scope_directory or self.scope,
+                            self.diagnostic_directory):
                 try:
                     uri = value if target == "browser" else Path(value).as_uri()
                     success = self.gio.AppInfo.launch_default_for_uri(uri, None)
@@ -600,12 +761,13 @@ class Tray:
             self.reset("Local status expired")
         if self.pending and self.pending[2] <= now:
             self.pending = None
-            self.labels[5] = "Action timed out"
+            self.labels[RESULT_ITEM] = "Action timed out"
         self.emit(before)
         return not self.exiting
 
     def reset(self, message, checking=False):
         self.allowed.clear()
+        self.diagnostic_directory = None
         self.autostart = None
         self.refresh_login()
         self.labels.update({2: "Host: Checking" if checking else "Host: Fault", 3: "Kernel: Unknown",
@@ -620,6 +782,8 @@ class Tray:
         if not self.exiting and not self.client_disconnected:
             self.client_disconnected = True
             before = self.before()
+            if self.pending:
+                self.labels[RESULT_ITEM] = "Action not confirmed; reopen IPAB Tray"
             self.pending = None
             self.valid_until = 0
             self.last_tick = None
@@ -631,10 +795,11 @@ class Tray:
                 fail("Could not close the local client pipe")
         return False
 
-    def exit(self, message=None):
+    def exit(self, message=None, degradation=None):
         if self.exiting:
             return
         self.exiting = True
+        self.degradation = degradation
         if message:
             fail(message)
         if self.child:
@@ -649,28 +814,50 @@ class Tray:
 
 
 def main(args):
-    deadline = time.monotonic() + 4.8
+    start = time.monotonic()
+    deadline = start + 4.25
+    executable = Path(__file__).absolute()
+
+    def degraded(message, code):
+        fail(message)
+        try:
+            installation = preflight(executable, deadline)
+        except RuntimeError:
+            return 0  # There is no trusted client with which to record this degradation.
+        record_degradation(installation, args, code, min(0.6, start + 4.9 - time.monotonic()))
+        return 0
+
     if args and (len(args) != 2 or args[0] != "--state-dir"):
         fail("Expected only --state-dir ABS")
         return 2
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        fail("No graphical session")
-        return 0
+        return degraded("No graphical session", "LINUX_NO_GRAPHICS")
     try:
         import gi
         gi.require_version("Gtk", "3.0")
         from gi.repository import Gio, GLib, Gtk
     except (ImportError, ValueError):
-        fail("Python PyGObject or GTK3 is unavailable")
-        return 0
+        return degraded("Python PyGObject or GTK3 is unavailable", "LINUX_MISSING_DEPENDENCIES")
     if not Gtk.init_check()[0]:
-        fail("Cannot initialize the graphical session")
-        return 0
+        return degraded("Cannot initialize the graphical session", "LINUX_NO_GRAPHICS")
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
     if not re.fullmatch(r"unix:(?:path|abstract)=[^;]+", address):
-        fail("No existing local Unix session bus")
-        return 0
-    Tray(Gio, GLib, Gtk, address, args, deadline).start()
+        return degraded("No existing local Unix session bus", "LINUX_NO_SESSION_BUS")
+    try:
+        installation = preflight(executable, deadline)
+    except RuntimeError as error:
+        fail(error)
+        return 1
+    tray = Tray(Gio, GLib, Gtk, address, args, deadline, installation)
+    tray.start()
+    if tray.degradation:
+        if tray.started:
+            try:
+                installation = preflight(executable, time.monotonic() + 1)
+            except RuntimeError:
+                return 0
+        timeout = 0.6 if tray.started else min(0.6, start + 4.9 - time.monotonic())
+        record_degradation(installation, args, tray.degradation, timeout)
     return 0
 
 

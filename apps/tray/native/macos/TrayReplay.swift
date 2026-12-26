@@ -202,7 +202,8 @@ func runTrayReplay() throws {
     precondition(sent.count == count)
     confirmed = true
     let stop = menu.item(withTitle: "Stop Host")!
-    onConfirm = { try! snapshot(2) }
+    let runningRevision = sequence + 1
+    onConfirm = { try! snapshot(2, revision: runningRevision) }
     click("Stop Host")
     onConfirm = nil
     precondition(sent.count == count && notices.last?.0 == "Status changed")
@@ -210,7 +211,8 @@ func runTrayReplay() throws {
     precondition(sent.count == count && notices.last?.0 == "Status changed")
     for (title, action) in [("Stop Host", "stop"), ("Restart Host", "restart")] {
         click(title)
-        let id = request(action, confirmed: true, revision: sequence)
+        // The stop reply advances the frame sequence without rendering a new menu.
+        let id = request(action, confirmed: true, revision: runningRevision)
         if action == "restart" {
             try receive("reply", ["id": id, "result": "failed", "code": "START_UNCONFIRMED"])
             precondition(notices.last?.0 == "Restart failed")

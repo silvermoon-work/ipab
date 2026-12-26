@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type * as Fs from "node:fs/promises";
 import {
@@ -284,6 +284,10 @@ async function managed() {
   return String(manifest.generation);
 }
 
+function localTrustRoot() {
+  return path.join(input.stateDir, "local-trust", "root.jwk.json");
+}
+
 describe(
   "user service manager with isolated workbench and native adapters",
   { tags: ["mock"] },
@@ -310,6 +314,13 @@ describe(
       system.kernel = path.join(home, "kernel");
       await writeFile(input.entry, "", { mode: 0o700 });
       await writeFile(system.kernel, "", { mode: 0o700 });
+      await mkdir(path.dirname(localTrustRoot()), { mode: 0o700 });
+      await writeFile(
+        localTrustRoot(),
+        JSON.stringify(
+          generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }),
+        ),
+      );
       configure("linux");
       loaded = running = enabled = failed = held = false;
       linuxStartAttempts = 0;
@@ -617,7 +628,15 @@ describe(
             workbenchRunId: exampleRunId,
           },
         });
-        expect(await get("manifest.json")).toMatchObject({ kernel: kernelBin });
+        const root = await realpath(localTrustRoot());
+        const manifest = await get("manifest.json");
+        expect(manifest).toMatchObject({
+          kernel: kernelBin,
+          trustRoot: root,
+        });
+        expect(manifest.argv).toEqual(
+          expect.arrayContaining(["--trust-root", root]),
+        );
         expect(system.lock).toHaveBeenCalledTimes(1);
         expect(checkScope).toHaveBeenCalled();
         await expect(
@@ -641,6 +660,53 @@ describe(
         }
       },
     );
+
+    it("passes the discovered root to L1 at managed startup", async () => {
+      absentEndpoint();
+      publishLock = true;
+      await installManagedIfAbsent(input, key, new AbortController().signal);
+      await runManagedHost(input, await managed());
+      expect(system.start).toHaveBeenCalledWith(
+        expect.objectContaining({
+          trustRoot: await realpath(localTrustRoot()),
+        }),
+        expect.any(AbortSignal),
+      );
+    });
+
+    it.each(["missing", "invalid", "linked"])(
+      "refuses to register if the local public root becomes %s after preflight",
+      async (change) => {
+        absentEndpoint();
+        await preflightManagedInstall(input, key);
+        if (change === "invalid") {
+          await writeFile(localTrustRoot(), "{}");
+        } else if (change === "linked") {
+          const otherRoot = path.join(home, "other-root.jwk.json");
+          await rename(localTrustRoot(), otherRoot);
+          await link(otherRoot, localTrustRoot());
+        } else {
+          await unlink(localTrustRoot());
+        }
+        await expect(
+          installManagedIfAbsent(input, key, new AbortController().signal),
+        ).rejects.toMatchObject({ code: "INVALID_TRUST_ROOT" });
+        await expect(preflightManagedInstall(input, key)).rejects.toMatchObject(
+          {
+            code: "INVALID_TRUST_ROOT",
+          },
+        );
+        await expect(readFile(file("manifest.json"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        expect(commands()).toEqual([]);
+      },
+    );
+
+    it("does not change the CLI's explicit Trust configuration", async () => {
+      await installHostService(input);
+      expect(await get("manifest.json")).not.toHaveProperty("trustRoot");
+    });
 
     it.each(["plan", "same-name", "legacy", "other Host", "scope"] as const)(
       "rejects a competing %s introduced while acquiring the install lock",

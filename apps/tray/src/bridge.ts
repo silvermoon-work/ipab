@@ -241,6 +241,13 @@ export async function serveTray(
       );
       return "ready";
     } catch (error) {
+      if (
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        error.code === "INVALID_TRUST_ROOT"
+      )
+        return "Check Trust setup";
       return managementFailure(error);
     }
   }

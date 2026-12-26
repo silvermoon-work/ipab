@@ -33,6 +33,7 @@ type Reason =
   | "Action timed out"
   | "Scope unavailable"
   | "Runtime unavailable"
+  | "Check Trust setup"
   | "Host unhealthy"
   | "Status unavailable";
 

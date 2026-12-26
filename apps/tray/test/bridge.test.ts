@@ -295,13 +295,32 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       });
       running();
       inspect.mockResolvedValue(ready());
+      vi.mocked(probeConsole).mockResolvedValue("approved-console");
       completion.resolve({ report: ready().report, version: next });
       await bridge.wait({ kind: "reply", id: 1, result: "done" });
-      await bridge.snapshot("Running · 0 services", ["restart", "stop"]);
+      await bridge.snapshot("Running · 0 services", [
+        "openConsole",
+        "restart",
+        "stop",
+      ]);
       expect(apply).not.toHaveBeenCalled();
       expect(JSON.stringify(storage.write.mock.calls)).not.toContain(
         next.workbenchRunId,
       );
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("shows a Trust setup error instead of an unusable install action", async () => {
+    vi.mocked(preflightManagedInstall).mockRejectedValue(
+      Object.assign(new Error("private path"), { code: "INVALID_TRUST_ROOT" }),
+    );
+    const bridge = fixture();
+    try {
+      await bridge.snapshot("Error · Check Trust setup", ["logs"]);
+      expect(install).not.toHaveBeenCalled();
+      expect(JSON.stringify(bridge.frames)).not.toContain("private path");
     } finally {
       await bridge.close();
     }

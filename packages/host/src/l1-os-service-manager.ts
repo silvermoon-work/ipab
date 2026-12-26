@@ -1241,6 +1241,26 @@ async function installScope(input: ServiceInputs) {
 
 type InstallScope = Awaited<ReturnType<typeof installScope>>;
 
+async function discoverLocalTrustRoot(stateDir: string): Promise<string> {
+  const directory = path.join(stateDir, "local-trust");
+  const root = path.join(directory, "root.jwk.json");
+  const invalid = () =>
+    serviceFailure(
+      "INVALID_TRUST_ROOT",
+      "Check local Trust root",
+      "Initialize local Trust for this workbench or restore its regular public root key before installing.",
+    );
+  if (!(await existingPrivateDirectory(directory))) throw invalid();
+  try {
+    const stat = await lstat(root);
+    if (!stat.isFile() || stat.nlink !== 1) throw invalid();
+  } catch (error) {
+    if (missing(error)) throw invalid();
+    throw error;
+  }
+  return root;
+}
+
 async function resolveInstallRuntime(input: ServiceInputs) {
   const node = await realpath(process.execPath);
   const entry = await realpath(input.entry);
@@ -1266,9 +1286,14 @@ async function preliminaryPlan(
   input: ServiceInputs,
   directory: string,
   { currentOwner, requestedDir, stateDir, endpoint }: InstallScope,
+  discoverTrust = false,
 ): Promise<Plan> {
   const { node, entry, kernel, nodeBin, trustRoot } =
-    await resolveInstallRuntime(input);
+    await resolveInstallRuntime(
+      discoverTrust && input.trustRoot === undefined
+        ? { ...input, trustRoot: await discoverLocalTrustRoot(stateDir) }
+        : input,
+    );
   return buildPlan(
     directory,
     {
@@ -1470,6 +1495,7 @@ export async function preflightManagedInstall(
     input,
     path.join(resolvedBase, expectedKey),
     scope,
+    true,
   );
   await checkRuntimeAccess(plan);
   await assertFreshPlan(plan);
@@ -1505,7 +1531,7 @@ export async function installManagedIfAbsent(
       locked.endpoint.canonicalDir !== scope.endpoint.canonicalDir
     )
       throw managedConflict();
-    const preliminary = await preliminaryPlan(input, directory, locked);
+    const preliminary = await preliminaryPlan(input, directory, locked, true);
     await checkRuntimeAccess(preliminary);
     await assertFreshPlan(preliminary);
     const plan = await persistPlan(preliminary, async () => {

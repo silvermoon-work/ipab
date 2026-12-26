@@ -42,11 +42,19 @@ function fixture() {
   });
   let seq = 0;
   const send = (frame: Record<string, unknown>) => {
-    input.write(JSON.stringify({ v: 1, seq: ++seq, ...frame }) + "\n");
+    input.write(
+      JSON.stringify({
+        v: 1,
+        seq: ++seq,
+        ...(frame.kind === "request" ? { validBefore: Date.now() + 7000 } : {}),
+        ...frame,
+      }) + "\n",
+    );
   };
   const finished = serveTray(dir, input, output);
   return {
     send,
+    frames,
     finished,
     input,
     output,
@@ -58,6 +66,7 @@ function fixture() {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.resetAllMocks();
 });
 
@@ -187,6 +196,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   );
 
   it("dispatches the same private tray diagnostics online and offline without Host control", async () => {
+    vi.useFakeTimers();
     const directory = "/isolated/tray/diagnostics";
     const write = vi.fn().mockResolvedValue(undefined);
     const reveal = vi.fn().mockResolvedValue(directory);
@@ -233,12 +243,14 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
           });
         bridge.send({ kind: "ack", id, launched: true });
         await bridge.wait({ kind: "reply", id, result: "done" });
-        if (id === 1)
+        if (id === 1) {
+          await vi.advanceTimersByTimeAsync(3000);
           await bridge.wait({
             kind: "snapshot",
             host: "fault",
             diagnosticDirectory: directory,
           });
+        }
       }
       expect(reveal).toHaveBeenCalledTimes(2);
       expect(applyManaged).not.toHaveBeenCalled();
@@ -260,6 +272,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     }
   });
   it("only shows an unmanaged workbench as off after two idle samples", async () => {
+    vi.useFakeTimers();
     vi.mocked(bindScope).mockResolvedValue(scope);
     observe.mockResolvedValue({
       kind: "fault",
@@ -268,7 +281,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     const bridge = fixture();
     try {
       await bridge.wait({ kind: "snapshot", managed: "absent", host: "fault" });
-      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(3000);
       await bridge.wait({
         kind: "snapshot",
         managed: "absent",
@@ -645,6 +658,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
   });
 
   it("clears the menu when the workbench changes without attempting an open", async () => {
+    vi.useFakeTimers();
     vi.mocked(bindScope).mockResolvedValue(scope);
     observe.mockResolvedValue({
       kind: "sample",
@@ -652,11 +666,12 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       runId: "first",
       running: 4,
     });
+
     const bridge = fixture();
     try {
       await bridge.wait({ kind: "snapshot", host: "online" });
       check.mockRejectedValueOnce(new Error("details never forwarded"));
-      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(3000);
       await bridge.wait({
         kind: "snapshot",
         host: "fault",
@@ -674,6 +689,73 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       await bridge.wait({ kind: "reply", id: 1, result: "denied" });
       expect(open).not.toHaveBeenCalled();
     } finally {
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
+
+  it("times out an in-flight Host query, drops its late value and recovers on the fixed cadence", async () => {
+    vi.useFakeTimers();
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    const online = {
+      kind: "sample",
+      health: { host: "online", kernel: "healthy" },
+      runId: "first",
+      running: 4,
+    } as const;
+    type Sample = Awaited<ReturnType<typeof observeWorkbench>>;
+    let finish!: (sample: Sample) => void;
+    const stalled = new Promise<Sample>((resolve) => {
+      finish = resolve;
+    });
+    observe
+      .mockResolvedValueOnce(online)
+      .mockReturnValueOnce(stalled)
+      .mockResolvedValue({ ...online, running: 8 });
+    const bridge = fixture();
+    try {
+      await bridge.wait({ kind: "snapshot", host: "online", running: 4 });
+      const start = bridge.frames.find(
+        (frame) => frame.running === 4,
+      )?.sampledAt;
+      if (typeof start !== "number") throw new Error("Missing sample start");
+      const advanceTo = (offset: number) =>
+        vi.advanceTimersByTimeAsync(start + offset - Date.now());
+      bridge.send({ kind: "refresh" });
+      await advanceTo(3000);
+      expect(observe).toHaveBeenCalledTimes(2);
+      const signal = observe.mock.calls[1]?.[2];
+      await advanceTo(5499);
+      expect(signal?.aborted).toBe(false);
+      await advanceTo(5500);
+      expect(signal?.aborted).toBe(true);
+      await bridge.wait({
+        kind: "snapshot",
+        host: "fault",
+        reason: "timed-out",
+        running: null,
+      });
+      await advanceTo(11000);
+      expect(observe).toHaveBeenCalledTimes(2);
+      finish({ ...online, running: 99 });
+      await advanceTo(11999);
+      expect(bridge.frames).not.toContainEqual(
+        expect.objectContaining({ running: 99 }),
+      );
+      await advanceTo(12000);
+      await bridge.wait({ kind: "snapshot", host: "online", running: 8 });
+      bridge.send({
+        kind: "request",
+        id: 1,
+        revision: 4,
+        action: "openConsole",
+        confirmed: false,
+        validBefore: Date.now() - 1,
+      });
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      finish(online);
       bridge.input.end();
       await bridge.finished;
     }

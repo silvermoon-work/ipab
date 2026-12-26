@@ -335,6 +335,7 @@ class Tray:
         self.started = False
         self.bus = None
         self.child = None
+        self.bridge_input = None
         self.exiting = False
         self.client_disconnected = False
         self.scope = None
@@ -347,6 +348,7 @@ class Tray:
         self.seq = self.received = self.request_id = self.revision = 0
         self.pending = None
         self.valid_until = 0
+        self.sample_floor = 0
         self.last_tick = None
         self.allowed = set()
         self.icon = "dialog-question"
@@ -450,10 +452,13 @@ class Tray:
                 [*command, *self.args],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=environment, cwd=root)
+            self.bridge_input = self.child.stdin
+            os.set_blocking(self.bridge_input.fileno(), False)
         except (self.glib.Error, OSError, ValueError):
             self.exit("Could not register the tray or start the local client")
             return
         self.started = True
+        self.valid_until = time.monotonic() + 7
         threading.Thread(target=self.read_bridge, daemon=True).start()
         self.glib.timeout_add(500, self.tick)
         self.glib.timeout_add(2000, self.poll_registration)
@@ -614,15 +619,29 @@ class Tray:
         self.send(kind="request", id=self.request_id, revision=revision, action=action, confirmed=confirmed)
 
     def send(self, **frame):
+        if self.client_disconnected or self.exiting:
+            return
+        if frame["kind"] == "request":
+            frame["validBefore"] = int((time.time() + max(0, self.valid_until - time.monotonic())) * 1000)
         self.seq += 1
+        data = (json.dumps(dict(frame, v=1, seq=self.seq), separators=(",", ":")) + "\n").encode()
         try:
-            self.child.stdin.write((json.dumps(dict(frame, v=1, seq=self.seq)) + "\n").encode())
-            self.child.stdin.flush()
+            # Short frames fit in PIPE_BUF: the nonblocking write is all or nothing.
+            if len(data) > 512 or os.write(self.bridge_input.fileno(), data) != len(data):
+                self.disconnected()
+        except BlockingIOError:
+            if frame["kind"] != "refresh":
+                before = self.before()
+                self.pending = None
+                self.labels[RESULT_ITEM] = ("Local client busy; action not sent" if frame["kind"] == "request"
+                                            else "Handoff not confirmed; local client busy")
+                self.emit(before)
+            # A refresh can be dropped; polling does not depend on it.
         except (OSError, ValueError):
             self.disconnected()
 
     def receive(self, frame):
-        if self.exiting:
+        if self.exiting or self.client_disconnected:
             return False
         before = self.before()
         old_icon, old_title = self.icon, self.labels[2]
@@ -651,8 +670,12 @@ class Tray:
         return False
 
     def update(self, frame):
-        age = time.time() - frame["sampledAt"] / 1000
-        if not 0 <= age < 7:
+        sampled_at = frame["sampledAt"] / 1000
+        now = time.time()
+        if self.sample_floor > now:
+            self.sample_floor = 0
+        age = now - sampled_at
+        if sampled_at < self.sample_floor or not 0 <= age < 7:
             return
         state = frame["host"]
         kernel = frame["kernel"]
@@ -686,6 +709,7 @@ class Tray:
                 self.exit("Cannot acquire a private tray session lock; check XDG_RUNTIME_DIR")
                 return
         self.scope, self.revision = scope, revision
+        self.sample_floor = sampled_at
         self.valid_until = time.monotonic() + 7 - age
         self.allowed = set(allowed)
         self.diagnostic_directory = diagnostic_directory
@@ -743,8 +767,9 @@ class Tray:
             self.pending = (request, action, until, True)
             value, target = frame["value"], frame["target"]
             success = False
-            if valid_target(action, target, value, self.scope_directory or self.scope,
-                            self.diagnostic_directory):
+            if (time.monotonic() < self.valid_until and action in self.allowed and
+                    valid_target(action, target, value, self.scope_directory or self.scope,
+                                 self.diagnostic_directory)):
                 try:
                     uri = value if target == "browser" else Path(value).as_uri()
                     success = self.gio.AppInfo.launch_default_for_uri(uri, None)
@@ -760,7 +785,9 @@ class Tray:
         wall = time.time()
         if self.last_tick and (now - self.last_tick[0] > 2 or
                                abs((wall - self.last_tick[1]) - (now - self.last_tick[0])) > 2):
-            self.valid_until = 0
+            self.sample_floor = int(wall * 1000) / 1000
+            if not self.valid_until:
+                self.valid_until = now
             self.reset("Refreshing local IPC", checking=True)
             self.send(kind="refresh")
         self.last_tick = (now, wall)
@@ -797,11 +824,16 @@ class Tray:
             self.last_tick = None
             self.reset("Local client disconnected; reopen IPAB Tray")
             self.emit(before)
+            self.close_bridge_input()
+        return False
+
+    def close_bridge_input(self):
+        if self.bridge_input is not None:
             try:
-                self.child.stdin.close()
+                self.bridge_input.close()
             except OSError:
                 fail("Could not close the local client pipe")
-        return False
+            self.bridge_input = None
 
     def exit(self, message=None, degradation=None):
         if self.exiting:
@@ -810,11 +842,7 @@ class Tray:
         self.degradation = degradation
         if message:
             fail(message)
-        if self.child:
-            try:
-                self.child.stdin.close()
-            except OSError:
-                fail("Could not close the local client pipe")
+        self.close_bridge_input()
         if self.lock is not None:
             os.close(self.lock)
             self.lock = None

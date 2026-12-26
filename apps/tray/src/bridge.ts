@@ -97,12 +97,15 @@ export async function serveTray(
   let missingRounds = 0;
   let generation = 0;
   let lastRun: string | undefined;
+  let latestSampleAt = 0;
+  let wakeAt = 0;
 
   function snapshot(
     sampledAt: number,
     item?: Observation,
     managed?: Management,
   ) {
+    latestSampleAt = sampledAt;
     observation = item;
     management = managed;
     const report = managed?.report;
@@ -234,37 +237,46 @@ export async function serveTray(
     if (!scope || !client || checking || signal.aborted || scopeChanged) return;
     checking = true;
     const sampledAt = Date.now();
+    const deadline = new AbortController();
+    const round = AbortSignal.any([signal, deadline.signal]);
+    const roundTimer = setTimeout(() => {
+      deadline.abort();
+      if (!signal.aborted && sampledAt >= wakeAt)
+        snapshot(sampledAt, { kind: "fault", reason: "timed-out" });
+    }, 2500).unref();
     try {
-      await scope.check(false);
-    } catch {
-      scopeChanged = true;
-      snapshot(sampledAt, { kind: "fault", reason: "scope-mismatch" });
-      checking = false;
-      return;
-    }
-    try {
-      const [sample, managed] = await Promise.all([
-        observeWorkbench(client, scope.identity, signal),
-        readManagement(signal),
-      ]);
+      const currentScope = scope;
+      const currentClient = client;
+      async function sampleRound() {
+        await currentScope.check(false);
+        round.throwIfAborted();
+        return Promise.all([
+          observeWorkbench(currentClient, currentScope.identity, round),
+          readManagement(round).catch((error: unknown) => {
+            if (!round.aborted) throw error;
+            return undefined;
+          }),
+        ]);
+      }
+      let [sample, managed] = await sampleRound();
+      round.throwIfAborted();
+      if (sample.kind === "resample") {
+        if (sampledAt >= wakeAt) snapshot(sampledAt, sample, managed);
+        [sample, managed] = await sampleRound();
+        round.throwIfAborted();
+      }
       if (sample.kind === "fault" && sample.reason === "scope-mismatch")
         scopeChanged = true;
-      snapshot(sampledAt, sample, managed);
-      if (sample.kind === "resample") {
-        const secondStart = Date.now();
-        await scope.check(false);
-        const [second, secondManaged] = await Promise.all([
-          observeWorkbench(client, scope.identity, signal),
-          readManagement(signal),
-        ]);
-        if (second.kind === "fault" && second.reason === "scope-mismatch")
-          scopeChanged = true;
-        snapshot(secondStart, second, secondManaged);
-      }
+      if (scopeChanged || sampledAt >= wakeAt)
+        snapshot(sampledAt, sample, managed);
     } catch {
-      scopeChanged = true;
-      snapshot(sampledAt, { kind: "fault", reason: "scope-mismatch" });
+      if (!round.aborted) {
+        scopeChanged = true;
+        snapshot(sampledAt, { kind: "fault", reason: "scope-mismatch" });
+      }
     } finally {
+      clearTimeout(roundTimer);
+      // A non-abortable scope check must settle before another check can start.
       checking = false;
     }
   }
@@ -294,10 +306,20 @@ export async function serveTray(
       reply(id, "busy", "ACTION_IN_PROGRESS");
       return;
     }
+    function selectionIsCurrent() {
+      const now = Date.now();
+      return (
+        revision === request.revision &&
+        latestSampleAt >= wakeAt &&
+        now < request.validBefore &&
+        now >= latestSampleAt &&
+        now < latestSampleAt + 7000
+      );
+    }
     if (
       !scope ||
       !client ||
-      revision !== request.revision ||
+      !selectionIsCurrent() ||
       (control !== undefined && control !== "start" && !request.confirmed) ||
       !available.includes(request.action)
     ) {
@@ -323,7 +345,7 @@ export async function serveTray(
     try {
       if (control && managed?.version && managed.report.key) {
         await scope.check(true);
-        if (request.revision !== revision) {
+        if (!selectionIsCurrent()) {
           reply(id, "denied", "MANAGED_CONFLICT");
           return;
         }
@@ -353,7 +375,7 @@ export async function serveTray(
       } else if (request.action === "openConsole" && run?.kind === "sample") {
         await scope.check(true);
         expires.throwIfAborted();
-        if (request.revision !== revision) {
+        if (!selectionIsCurrent()) {
           reply(id, "denied", "ACTION_UNAVAILABLE");
           return;
         }
@@ -414,7 +436,6 @@ export async function serveTray(
       }
     } finally {
       active = undefined;
-      void refresh();
     }
   }
 
@@ -429,7 +450,7 @@ export async function serveTray(
       lastSeq = decoded.seq;
       const { request } = decoded;
       if (request.kind === "request") void action(request);
-      else if (request.kind === "refresh") void refresh();
+      else if (request.kind === "refresh") wakeAt = Date.now();
       else if (active?.id === request.id)
         active.acknowledge?.(request.launched);
     }

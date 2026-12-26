@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 @MainActor
 func runTrayReplay() throws {
@@ -20,6 +21,7 @@ func runTrayReplay() throws {
     }
     try manager.createDirectory(at: logs, withIntermediateDirectories: false)
     try runtimeReplay(root)
+    try backpressureReplay()
 
     var now: TimeInterval = 10
     var wall: TimeInterval = 100
@@ -187,6 +189,50 @@ func runTrayReplay() throws {
     precondition(control.menu.items[1].title == "Host: Not running")
     precondition(control.menu.items[5].title == "Managed Host action completed")
     print("macOS tray: runtime preflight, session locks, snapshots, actions, handoff boundaries, persistent replies and wake replay passed")
+}
+
+@MainActor
+private func backpressureReplay() throws {
+    let pipe = Pipe()
+    let fd = pipe.fileHandleForWriting.fileDescriptor
+    precondition(fcntl(fd, F_SETFL, O_NONBLOCK) == 0)
+    let byte = [UInt8](repeating: 0, count: 1)
+    while byte.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == 1 {}
+    precondition(errno == EAGAIN)
+
+    var now: TimeInterval = 10
+    var wall: TimeInterval = 100
+    let tray = Tray(uptime: { now }, wallTime: { wall }, pipeIn: pipe)
+    tray.configureMenu()
+    func sample(_ sequence: Int, _ time: TimeInterval, _ count: Int) throws {
+        tray.receiveLine(try JSONSerialization.data(withJSONObject: [
+            "v": 1, "seq": sequence, "kind": "snapshot", "revision": 1, "sampledAt": time * 1000,
+            "scopeLabel": "Replay", "host": "online", "kernel": "healthy", "running": count, "allowed": []
+        ]))
+    }
+    try sample(1, wall, 4)
+    wall += 1
+    now += 1
+    let start = ProcessInfo.processInfo.systemUptime
+    tray.wake()
+    tray.menuWillOpen(tray.menu)
+    precondition(tray.menu.items[1].title == "Host: Checking")
+    precondition(ProcessInfo.processInfo.systemUptime - start <= 1)
+
+    wall += 6
+    now += 6
+    tray.tick()
+    precondition(tray.menu.items[1].title == "Host: Fault")
+    precondition(tray.menu.items[3].title == "Running services: Unknown")
+    precondition(byte.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) } == -1 && errno == EAGAIN)
+    _ = try pipe.fileHandleForReading.read(upToCount: 1)
+    try sample(2, wall, 8)
+    try sample(3, wall - 1, 99)
+    precondition(tray.menu.items[3].title == "Running services: 8")
+    let quit = ProcessInfo.processInfo.systemUptime
+    tray.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    precondition(ProcessInfo.processInfo.systemUptime - quit <= 1)
+    print("macOS full pipe: native menu callback <= 1 s; expiry at 7 s; fresh snapshot replaces old values")
 }
 
 private func runtimeReplay(_ root: URL) throws {

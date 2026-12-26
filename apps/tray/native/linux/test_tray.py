@@ -84,6 +84,61 @@ class TrayTest(unittest.TestCase):
         self.tray.menu_call(None, None, None, None, "Event", parameters, call)
         self.assertEqual(call.result[0], "org.freedesktop.DBus.Error.InvalidArgs")
 
+    def test_full_pipe_does_not_stall_native_menu_and_expiry(self):
+        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
+                     host="online", kernel="healthy", running=4, scopeLabel="/state", allowed=[])
+        self.tray.receive(frame)
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.tray.bridge_input = os.fdopen(writer, "wb")
+        self.addCleanup(self.tray.close_bridge_input)
+        os.set_blocking(writer, False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(writer, b"\0")
+        loop = GLib.MainLoop()
+        marks = []
+        self.tray.last_tick = (time.monotonic() - 3, time.time() - 3)
+        start = time.monotonic()
+
+        def tick():
+            self.tray.tick()  # The wake refresh attempts a real write to the full pipe.
+            return False
+
+        def menu():
+            for _ in range(2):
+                call = Call()
+                self.tray.menu_call(None, None, None, None, "AboutToShow", GLib.Variant("(i)", (0,)), call)
+                marks.append((call.result.unpack(), time.monotonic() - start))
+            loop.quit()
+            return False
+
+        GLib.idle_add(tick)
+        GLib.idle_add(menu)
+        loop.run()
+        self.assertEqual([result for result, _ in marks], [(False,), (False,)])
+        self.assertLessEqual(max(elapsed for _, elapsed in marks), 1)
+        self.tray.valid_until = time.monotonic() - 0.01
+        self.tray.tick()
+        self.assertEqual(self.tray.labels[2], "Host: Fault")
+        self.assertEqual(self.tray.labels[4], "Running services: Unknown")
+        with self.assertRaises(BlockingIOError):
+            os.write(writer, b"\0")
+        os.read(reader, 4096)
+        self.tray.receive(dict(frame, seq=2, sampledAt=time.time() * 1000, running=8))
+        self.tray.receive(dict(frame, seq=3, running=99))
+        self.assertEqual(self.tray.labels[4], "Running services: 8")
+        exited = Mock()
+        self.tray.gtk = SimpleNamespace(main_quit=exited)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(writer, b"\0")
+        start = time.monotonic()
+        self.tray.activate(tray_module.EXIT_ITEM)
+        exited.assert_called_once()
+        self.assertLessEqual(time.monotonic() - start, 1)
+        print(f"Linux full pipe: native menu callbacks after {max(ms for _, ms in marks)*1000:.1f} ms; expiry, recovery and exit replayed")
+
     def test_uses_new_bus_registration_without_invoking_the_deprecated_binding(self):
         legacy = Mock(side_effect=DeprecationWarning("Gio.DBusConnection.register_object is deprecated"))
         current = Mock(return_value=1)

@@ -2,6 +2,7 @@ import {
   HostFailureError,
   L1IpcError,
   type Inspection,
+  type L1IpcCallOptions,
 } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { openSystemConsole } from "../src/console.js";
@@ -156,6 +157,57 @@ describe("same-generation Host observation", { tags: ["mock"] }, () => {
       await observeWorkbench({ hostStatus, serviceList }, expected, signal),
     ).toEqual({ kind: "fault", reason: "scope-mismatch" });
   });
+
+  it.each(["hostStatus", "serviceList"] as const)(
+    "treats a deadline during %s as a fault, not a stopped Host or a zero count",
+    async (phase) => {
+      const deadline = new AbortController();
+      const timeout = vi
+        .spyOn(AbortSignal, "timeout")
+        .mockReturnValueOnce(deadline.signal);
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      function stalled({ signal }: L1IpcCallOptions = {}): Promise<never> {
+        if (!signal) throw new Error("Missing round cancellation signal");
+        enter();
+        return new Promise((_, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              reject(new Error("Probe aborted"));
+            },
+            { once: true },
+          );
+        });
+      }
+      const client = {
+        hostStatus: vi.fn().mockResolvedValue(status),
+        serviceList: vi.fn().mockResolvedValue({ services: [svc("a", true)] }),
+      };
+      client[phase].mockImplementationOnce(stalled);
+      try {
+        const round = observeWorkbench(client, expected, signal);
+        await entered;
+        deadline.abort();
+        await expect(round).resolves.toEqual({
+          kind: "fault",
+          reason: "timed-out",
+        });
+        expect(client.hostStatus).toHaveBeenCalledTimes(1);
+        await expect(
+          observeWorkbench(client, expected, signal),
+        ).resolves.toMatchObject({
+          kind: "sample",
+          running: 1,
+        });
+      } finally {
+        deadline.abort();
+        timeout.mockRestore();
+      }
+    },
+  );
 });
 
 const app: Inspection = {

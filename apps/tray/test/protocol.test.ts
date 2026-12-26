@@ -39,6 +39,7 @@ describe("private tray transport", { tags: ["unit"] }, () => {
       revision: 1,
       action: "state",
       confirmed: false,
+      validBefore: 1234,
     };
     expect(decodeRequest(frame, 2)).toEqual({
       seq: 3,
@@ -48,6 +49,7 @@ describe("private tray transport", { tags: ["unit"] }, () => {
         revision: 1,
         action: "state",
         confirmed: false,
+        validBefore: 1234,
       },
     });
     expect(decodeRequest(frame, 3)).toBeNull();

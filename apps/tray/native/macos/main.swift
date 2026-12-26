@@ -292,7 +292,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menu = NSMenu()
     private let labels = (1...6).map { _ in NSMenuItem() }
     private var items: [String: NSMenuItem] = [:]
-    private let pipeIn = Pipe()
+    private let pipeIn: Pipe
     private let pipeOut = Pipe()
     private let bridge = Process()
     private let login = NSMenuItem(title: "Start IPAB Tray at login", action: nil, keyEquivalent: "")
@@ -309,6 +309,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loginAgent: LoginAgent?
     private var allowed: Set<String> = []
     private var validUntil: TimeInterval = 0
+    private var sampleFloor: TimeInterval = 0
     private var disconnected = false
     private var confirming = false
     private let uptime: () -> TimeInterval
@@ -324,6 +325,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
          wallTime: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
          open: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
          write: ((Data) throws -> Void)? = nil,
+         pipeIn: Pipe = Pipe(),
          confirm: ((String, String) -> Bool)? = nil,
          loginDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true),
@@ -333,6 +335,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.wallTime = wallTime
         self.open = open
         self.write = write
+        self.pipeIn = pipeIn
         self.confirm = confirm
         self.loginDirectory = loginDirectory
         self.claimInstance = claimInstance
@@ -387,6 +390,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             RunLoop.main.add(tick, forMode: mode)
         }
         timer = tick
+        validUntil = uptime() + 7
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
     }
@@ -413,6 +417,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bridge.standardInput = pipeIn
         bridge.standardOutput = pipeOut
         bridge.standardError = FileHandle.nullDevice
+        let input = pipeIn.fileHandleForWriting.fileDescriptor
+        guard fcntl(input, F_SETFL, O_NONBLOCK) != -1 else { throw BridgeError.frame }
         try bridge.run()
         let output = pipeOut.fileHandleForReading
         let ui = RunLoop.main
@@ -472,7 +478,9 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           diagnosticDirectory: action == "diagnostics" ? diagnosticDirectory : nil)
         actionStatus("Working…")
         enableActions()
-        send(["kind": "request", "id": request, "revision": observedRevision, "action": action, "confirmed": confirmed])
+        let validBefore = Int((wallTime() + max(0, validUntil - uptime())) * 1000)
+        send(["kind": "request", "id": request, "revision": observedRevision,
+              "action": action, "confirmed": confirmed, "validBefore": validBefore])
     }
 
     private func confirmControl(_ title: String, _ scope: String) -> Bool {
@@ -515,7 +523,21 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let write {
                 try write(data)
             } else {
-                try pipeIn.fileHandleForWriting.write(contentsOf: data)
+                // Short frames fit in PIPE_BUF: the nonblocking write is all or nothing.
+                guard data.count <= 512 else { throw BridgeError.frame }
+                let fd = pipeIn.fileHandleForWriting.fileDescriptor
+                let count = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+                if count == -1 && errno == EAGAIN {
+                    let kind = message["kind"] as? String
+                    if kind != "refresh" {
+                        pending = nil
+                        actionStatus(kind == "request" ? "Local client busy; action not sent" :
+                                        "Handoff not confirmed; local client busy")
+                        enableActions()
+                    }
+                    return
+                }
+                guard count == data.count else { throw BridgeError.frame }
             }
         } catch {
             disconnect("Local client disconnected; reopen IPAB Tray")
@@ -552,8 +574,12 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 disconnect("Invalid local client snapshot")
                 return
             }
-            let age = wallTime() - snapshot.sampledAt / 1000
-            guard age >= 0, age < 7 else { return }
+            let sampledAt = snapshot.sampledAt / 1000
+            let now = wallTime()
+            if sampleFloor > now { sampleFloor = 0 }
+            let age = now - sampledAt
+            guard sampledAt >= sampleFloor, age >= 0, age < 7 else { return }
+            sampleFloor = sampledAt
             validUntil = uptime() + 7 - age
             scope = snapshot.scopeLabel
             if let directory = snapshot.scopeDirectory {
@@ -642,7 +668,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !pending.launched && controlSeconds(pending.action) == nil {
             pending.launched = true
             self.pending = pending
-            let url = launchURL(pending, target: frame.target, value: frame.value)
+            let url = uptime() < validUntil && allowed.contains(pending.action)
+                ? launchURL(pending, target: frame.target, value: frame.value) : nil
             let launched = url.map { open($0) } ?? false
             send(["kind": "ack", "id": pending.id, "launched": launched])
         }
@@ -732,10 +759,12 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func wake() {
-        validUntil = 0
+        sampleFloor = (wallTime() * 1000).rounded(.down) / 1000
+        if validUntil == 0 { validUntil = uptime() }
         allowed.removeAll()
         if !disconnected {
             status("checking", "unknown", nil, "Refreshing local IPC")
+            loginAgent = nil
             refreshLogin()
             send(["kind": "refresh"])
         }

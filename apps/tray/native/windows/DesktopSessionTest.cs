@@ -2,11 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 internal static class DesktopSessionTest
 {
@@ -43,6 +46,9 @@ internal static class DesktopSessionTest
         {
             Session(root);
             Replay(root);
+            SlowHostReplay();
+            Backpressure(false);
+            Backpressure(true);
             Preflight(root, args);
             Console.WriteLine("Windows desktop session, protocol replay and runtime preflight passed");
         }
@@ -172,6 +178,176 @@ internal static class DesktopSessionTest
                 Rejected(delegate { tray.Receive(Snapshot(5, "off", @"C:relative", null)); }, "");
             }
             finally { tray.ExitThread(); }
+        }
+    }
+
+    private sealed class StalledWriter : StreamWriter
+    {
+        internal readonly ManualResetEventSlim Entered = new ManualResetEventSlim();
+        internal readonly ManualResetEventSlim Finished = new ManualResetEventSlim();
+
+        internal StalledWriter(Stream output) : base(output) { AutoFlush = true; }
+
+        public override void WriteLine(string line)
+        {
+            Entered.Set();
+            base.WriteLine(line);
+            Finished.Set();
+        }
+    }
+
+    private static void SlowHostReplay()
+    {
+        using (var tray = new Tray(new StringWriter()))
+        using (var tick = new System.Windows.Forms.Timer { Interval = 25 })
+        using (var timedOut = new ManualResetEventSlim())
+        {
+            var clock = Stopwatch.StartNew();
+            var host = new Thread(delegate() {
+                Thread.Sleep(2500);
+                timedOut.Set();
+            }) { IsBackground = true };
+            var online = Snapshot(1, "online", null, null);
+            online["allowed"] = new object[0];
+            online["running"] = 4;
+            tray.Receive(online);
+            long response = 0;
+            Exception failure = null;
+            tick.Tick += delegate {
+                try
+                {
+                    if (response == 0)
+                    {
+                        tray.Menu.Show(30, 30);
+                        tray.Menu.Close(ToolStripDropDownCloseReason.Keyboard);
+                        tray.Menu.Show(30, 30);
+                        response = clock.ElapsedMilliseconds;
+                        Assert(tray.Menu.Visible && !timedOut.IsSet && response <= 1000,
+                            "Native menu responds while awaiting the Host replay");
+                    }
+                    if (!timedOut.IsSet) return;
+                    var fault = Snapshot(2, "fault", null, "timed-out");
+                    fault["allowed"] = new object[0];
+                    tray.Receive(fault);
+                    Assert(tray.Menu.Visible && tray.Menu.Items[1].Text == "Host: Fault" &&
+                        tray.Menu.Items[3].Text == "Running services: Unknown", "Deadline result updates the live menu");
+                    online["seq"] = 3;
+                    online["sampledAt"] = fault["sampledAt"];
+                    online["running"] = 8;
+                    tray.Receive(online);
+                    Assert(tray.Menu.Visible && tray.Menu.Items[3].Text == "Running services: 8",
+                        "A fresh Host result recovers the live menu");
+                    tray.ExitThread();
+                }
+                catch (Exception error) { failure = error; tray.ExitThread(); }
+            };
+            host.Start();
+            tick.Start();
+            Application.Run(tray);
+            host.Join();
+            if (failure != null) throw failure;
+            Assert(response != 0, "Complete slow Host menu replay");
+            Console.WriteLine("Windows slow Host replay: menu open/close/reopen in {0} ms before the 2500 ms timeout",
+                response);
+        }
+    }
+
+    private static void Backpressure(bool exitWhileBlocked)
+    {
+        using (var pipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 4096))
+        using (var client = new AnonymousPipeClientStream(PipeDirection.In,
+            new SafePipeHandle(pipe.ClientSafePipeHandle.DangerousGetHandle(), false)))
+        {
+            var fill = new byte[4096];
+            pipe.Write(fill, 0, fill.Length);
+            var writer = new StalledWriter(pipe);
+            var clock = Stopwatch.StartNew();
+            var restore = new ManualResetEventSlim();
+            var reader = new Thread(delegate() {
+                restore.Wait(12000);
+                client.Read(fill, 0, fill.Length);
+            }) { IsBackground = true };
+            reader.Start();
+            try
+            {
+                using (var tray = new Tray(writer, background: true))
+                using (var tick = new System.Windows.Forms.Timer { Interval = 25 })
+                {
+                    var online = Snapshot(1, "online", null, null);
+                    online["running"] = 4;
+                    online["allowed"] = new object[0];
+                    tray.Receive(online);
+                    long started = 0, firstResponse = 0, expired = 0, restored = 0;
+                    Exception failure = null;
+                    tick.Tick += delegate {
+                        try
+                        {
+                            if (started == 0)
+                            {
+                                started = clock.ElapsedMilliseconds;
+                                tray.Wake();
+                                return;
+                            }
+                            if (firstResponse == 0 && writer.Entered.IsSet)
+                            {
+                                Assert(!writer.Finished.IsSet, "Windows test requires the pipe write to be blocked");
+                                var input = clock.ElapsedMilliseconds;
+                                tray.Menu.Show(30, 30);
+                                Assert(tray.Menu.Visible, "Native menu opens");
+                                tray.Menu.Close(ToolStripDropDownCloseReason.Keyboard);
+                                Assert(!tray.Menu.Visible, "Native menu closes on its keyboard path");
+                                tray.Menu.Show(30, 30);
+                                Assert(tray.Menu.Visible && !writer.Finished.IsSet, "Native menu reopens during backpressure");
+                                firstResponse = clock.ElapsedMilliseconds;
+                                Assert(firstResponse - input <= 1000 && firstResponse - started <= 1000,
+                                    "Menu input exceeded 1 second with refresh blocked");
+                                if (exitWhileBlocked)
+                                    tray.Menu.Items[tray.Menu.Items.Count - 1].PerformClick();
+                            }
+                            if (expired == 0 && tray.StatusDetailText == "Local status expired")
+                            {
+                                expired = clock.ElapsedMilliseconds;
+                                Assert(tray.Menu.Visible && tray.Menu.Items[3].Text == "Running services: Unknown" &&
+                                    !writer.Finished.IsSet && expired <= 10000, "Expire values while the menu remains open and the pipe blocked");
+                                restore.Set();
+                            }
+                            if (expired != 0 && writer.Finished.IsSet)
+                            {
+                                var fresh = Snapshot(2, "online", null, null);
+                                fresh["running"] = 8;
+                                fresh["allowed"] = new object[0];
+                                tray.Receive(fresh);
+                                restored = clock.ElapsedMilliseconds;
+                                Assert(tray.Menu.Visible && tray.Menu.Items[3].Text == "Running services: 8",
+                                    "Recovery updates the open native menu");
+                                tray.Menu.Items[tray.Menu.Items.Count - 1].PerformClick();
+                            }
+                            else if (clock.ElapsedMilliseconds > 10500)
+                                throw new InvalidOperationException("No native menu expiry/recovery");
+                        }
+                        catch (Exception error) { failure = error; tray.ExitThread(); }
+                    };
+                    tick.Start();
+                    Application.Run(tray);
+                    if (failure != null) throw failure;
+                    if (exitWhileBlocked)
+                    {
+                        Assert(firstResponse != 0 && !writer.Finished.IsSet && clock.ElapsedMilliseconds - started <= 1000,
+                            "Menu exit must not wait for the blocked pipe");
+                        Console.WriteLine("Windows stalled input: menu exit in {0} ms with write still blocked",
+                            clock.ElapsedMilliseconds - started);
+                        return;
+                    }
+                    Assert(firstResponse != 0 && expired != 0 && restored != 0, "Complete native menu timeline");
+                    Console.WriteLine("Windows stalled input: menu open/close/reopen {0} ms after wake; expiry {1} ms, recovery {2} ms",
+                        firstResponse - started, expired, restored);
+                }
+            }
+            finally
+            {
+                restore.Set();
+                reader.Join();
+            }
         }
     }
 

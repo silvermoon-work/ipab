@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -28,11 +29,12 @@ internal sealed class Tray : ApplicationContext
     private readonly ToolStripMenuItem login = new ToolStripMenuItem("Start IPAB Tray at login");
     private readonly Process bridge;
     private readonly TextWriter input;
-    private long inSeq, outSeq, revision, requestId, pending, ageLimit, pendingLimit, lastTick;
+    private readonly BlockingCollection<string> outbound;
+    private long inSeq, outSeq, revision, requestId, pending, ageLimit, pendingLimit, lastTick, sampleFloor;
     private string scope, canonicalScope, diagnosticDirectory, pendingAction, pendingDiagnosticDirectory;
     private DesktopSession desktop;
     private bool scopeVerified;
-    private bool launched, stopping, confirming;
+    private bool launched, stopping, confirming, disconnected;
     private object[] allowed = new object[0];
 
     [STAThread]
@@ -73,9 +75,15 @@ internal sealed class Tray : ApplicationContext
         return 1;
     }
 
-    internal Tray(TextWriter writer) : this()
+    internal Tray(TextWriter writer, bool background = false) : this()
     {
         input = writer;
+        if (background)
+        {
+            outbound = new BlockingCollection<string>(2);
+            StartWriter();
+            StartTimer();
+        }
     }
 
     private Tray()
@@ -106,16 +114,28 @@ internal sealed class Tray : ApplicationContext
 
     private Tray(ProcessStartInfo start) : this()
     {
-        var handle = dispatch.Handle;
         bridge = Process.Start(start);
-        input = new StreamWriter(bridge.StandardInput.BaseStream, Utf8) { AutoFlush = true, NewLine = "\n" };
+        input = new StreamWriter(bridge.StandardInput.BaseStream, Utf8) { NewLine = "\n" };
+        outbound = new BlockingCollection<string>(2);
         bridge.ErrorDataReceived += delegate { };
         bridge.BeginErrorReadLine();
-        var reader = new Thread(ReadBridge) { IsBackground = true };
-        reader.Start();
+        StartWriter();
+        new Thread(ReadBridge) { IsBackground = true }.Start();
+        StartTimer();
+        tray.Visible = true;
+    }
+
+    private void StartWriter()
+    {
+        var handle = dispatch.Handle;
+        new Thread(WriteBridge) { IsBackground = true }.Start();
+    }
+
+    private void StartTimer()
+    {
+        ageLimit = clock.ElapsedMilliseconds + 7000;
         timer.Tick += delegate { Tick(); };
         timer.Start();
-        tray.Visible = true;
     }
 
     internal static string Quote(string value)
@@ -128,6 +148,7 @@ internal sealed class Tray : ApplicationContext
 
     private void ReadBridge()
     {
+        var decoder = new JavaScriptSerializer { MaxJsonLength = 65536, RecursionLimit = 12 };
         try
         {
             using (var stream = new BufferedStream(bridge.StandardOutput.BaseStream))
@@ -143,7 +164,7 @@ internal sealed class Tray : ApplicationContext
                         bytes[length++] = (byte)next;
                         continue;
                     }
-                    var frame = json.DeserializeObject(Utf8.GetString(bytes, 0, length)) as Dictionary<string, object>;
+                    var frame = decoder.DeserializeObject(Utf8.GetString(bytes, 0, length)) as Dictionary<string, object>;
                     length = 0;
                     if (frame == null) throw new InvalidDataException();
                     dispatch.Invoke(new Action(delegate { Receive(frame); }));
@@ -157,9 +178,38 @@ internal sealed class Tray : ApplicationContext
         catch (System.Reflection.TargetInvocationException) { }
         finally
         {
-            try { dispatch.BeginInvoke(new Action(Disconnected)); }
-            catch (InvalidOperationException) { }
+            PostDisconnect();
         }
+    }
+
+    private void WriteBridge()
+    {
+        try
+        {
+            foreach (var line in outbound.GetConsumingEnumerable())
+            {
+                if (outbound.IsAddingCompleted) break;
+                input.WriteLine(line);
+                input.Flush();
+            }
+        }
+        catch (IOException) { PostDisconnect(); }
+        finally
+        {
+            try { input.Dispose(); }
+            catch (IOException) { PostDisconnect(); }
+        }
+    }
+
+    private void PostDisconnect()
+    {
+        try { dispatch.BeginInvoke(new Action(Disconnected)); }
+        catch (InvalidOperationException) { }
+    }
+
+    private static long WallMilliseconds()
+    {
+        return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
     }
 
     private static object Field(Dictionary<string, object> frame, string key)
@@ -177,7 +227,7 @@ internal sealed class Tray : ApplicationContext
 
     internal void Receive(Dictionary<string, object> frame)
     {
-        if (stopping) return;
+        if (stopping || disconnected) return;
         var sequence = Number(frame, "seq");
         if (Number(frame, "v") != 1 || sequence <= 0) throw new InvalidDataException();
         if (sequence <= inSeq) return;
@@ -186,8 +236,10 @@ internal sealed class Tray : ApplicationContext
         if (kind == "snapshot")
         {
             var sample = Number(frame, "sampledAt");
-            var receivedAge = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds - sample;
-            if (receivedAge < 0 || receivedAge >= 7000) return;
+            var now = WallMilliseconds();
+            if (sampleFloor > now) sampleFloor = 0;
+            var receivedAge = now - sample;
+            if (sample < sampleFloor || receivedAge < 0 || receivedAge >= 7000) return;
             revision = Number(frame, "revision");
             var label = Field(frame, "scopeLabel") as string;
             var state = Field(frame, "host") as string;
@@ -207,6 +259,7 @@ internal sealed class Tray : ApplicationContext
                     throw new InvalidDataException();
             }
             scope = label;
+            sampleFloor = sample;
             var directory = Field(frame, "scopeDirectory") as string;
             if (directory != null && (!Path.IsPathRooted(directory) ||
                 (canonicalScope != null && canonicalScope != directory)))
@@ -267,7 +320,8 @@ internal sealed class Tray : ApplicationContext
             else if (!launched && ControlSeconds(pendingAction) == 0)
             {
                 launched = true;
-                var ok = Launch(Field(frame, "target") as string, Field(frame, "value") as string);
+                var ok = clock.ElapsedMilliseconds < ageLimit && Array.IndexOf(allowed, pendingAction) >= 0 &&
+                    Launch(Field(frame, "target") as string, Field(frame, "value") as string);
                 Send(new { kind = "ack", id = pending, launched = ok });
             }
         }
@@ -349,6 +403,7 @@ internal sealed class Tray : ApplicationContext
 
     internal string ActionResultText { get { return actionDetail.Text; } }
     internal string StatusDetailText { get { return detail.Text; } }
+    internal ContextMenuStrip Menu { get { return menu; } }
 
     private void ActionStatus(string message)
     {
@@ -394,7 +449,8 @@ internal sealed class Tray : ApplicationContext
         launched = false;
         ActionStatus("Working…");
         EnableActions();
-        Send(new { kind = "request", id = pending, revision = observedRevision, action = name, confirmed });
+        var validBefore = WallMilliseconds() + Math.Max(0, ageLimit - clock.ElapsedMilliseconds);
+        Send(new { kind = "request", id = pending, revision = observedRevision, action = name, confirmed, validBefore });
     }
 
     private static int ControlSeconds(string name)
@@ -433,11 +489,17 @@ internal sealed class Tray : ApplicationContext
         login.Enabled = false;
     }
 
-    private void Send(object message)
+    private void Send(object message, bool refresh = false)
     {
+        if (stopping || disconnected || (refresh && outbound != null && outbound.Count != 0)) return;
         var frame = json.Deserialize<Dictionary<string, object>>(json.Serialize(message));
         frame["v"] = 1;
         frame["seq"] = ++outSeq;
+        if (outbound != null)
+        {
+            if (!outbound.TryAdd(json.Serialize(frame)) && !refresh) Disconnected();
+            return;
+        }
         try { input.WriteLine(json.Serialize(frame)); }
         catch (IOException) { Disconnected(); }
     }
@@ -458,11 +520,7 @@ internal sealed class Tray : ApplicationContext
         var now = clock.ElapsedMilliseconds;
         if (lastTick != 0 && now - lastTick > 2000)
         {
-            allowed = new object[0];
-            ageLimit = 0;
-            Status("Checking", "Unknown", "Unknown", "Refreshing local IPC", SystemIcons.Question);
-            Login(false);
-            Send(new { kind = "refresh" });
+            Wake();
         }
         lastTick = now;
         if (ageLimit != 0 && now >= ageLimit)
@@ -480,6 +538,18 @@ internal sealed class Tray : ApplicationContext
         }
     }
 
+    internal void Wake()
+    {
+        if (stopping || disconnected) return;
+        allowed = new object[0];
+        scopeVerified = false;
+        sampleFloor = WallMilliseconds();
+        if (ageLimit == 0) ageLimit = clock.ElapsedMilliseconds;
+        Status("Checking", "Unknown", "Unknown", "Refreshing local IPC", SystemIcons.Question);
+        Login(false);
+        Send(new { kind = "refresh" }, refresh: true);
+    }
+
     private void Disconnected()
     {
         Disconnected("Local client disconnected; reopen IPAB Tray");
@@ -487,15 +557,22 @@ internal sealed class Tray : ApplicationContext
 
     private void Disconnected(string message)
     {
-        if (stopping) return;
+        if (stopping || disconnected) return;
+        disconnected = true;
         allowed = new object[0];
         if (pending != 0) ActionStatus("Action not confirmed; local client disconnected");
         pending = ageLimit = 0;
         timer.Stop();
         Status("Fault", "Unknown", "Unknown", message, SystemIcons.Warning);
         Login(false);
-        try { input.Dispose(); }
-        catch (IOException) { }
+        if (outbound != null)
+        {
+            outbound.CompleteAdding();
+            // A disconnected child might still be holding a full input pipe.
+            try { if (bridge != null) bridge.Kill(); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { Trace.TraceWarning("Could not terminate the disconnected local client."); }
+        }
     }
 
     protected override void ExitThreadCore()
@@ -506,9 +583,12 @@ internal sealed class Tray : ApplicationContext
         tray.Visible = false;
         tray.Dispose();
         menu.Dispose();
-        try { input.Dispose(); }
-        catch (IOException) { }
-        if (bridge != null) bridge.Dispose();
+        if (outbound != null)
+        {
+            outbound.CompleteAdding();
+            if (bridge != null) ThreadPool.QueueUserWorkItem(delegate { bridge.Dispose(); });
+        }
+        else input.Dispose();
         dispatch.Dispose();
         base.ExitThreadCore();
     }

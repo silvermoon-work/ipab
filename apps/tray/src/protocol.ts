@@ -45,6 +45,7 @@ export type Request =
       revision: number;
       action: Action;
       confirmed: boolean;
+      validBefore: number;
     };
 
 function isCounter(value: unknown): value is number {
@@ -58,7 +59,17 @@ export function decodeRequest(value: unknown, lastSeq: number) {
   const fields: Record<string, unknown> = Object.fromEntries(
     Object.entries(value),
   );
-  const { v, seq, kind, id, revision, action, confirmed, launched } = fields;
+  const {
+    v,
+    seq,
+    kind,
+    id,
+    revision,
+    action,
+    confirmed,
+    launched,
+    validBefore,
+  } = fields;
   const size = Object.keys(fields).length;
   if (v !== 1 || !isCounter(seq)) throw new Error("INVALID_REQUEST");
   if (seq <= lastSeq) return null;
@@ -74,9 +85,10 @@ export function decodeRequest(value: unknown, lastSeq: number) {
     request = { kind, id, launched };
   } else if (
     kind === "request" &&
-    size === 7 &&
+    size === 8 &&
     isCounter(id) &&
     isCounter(revision) &&
+    isCounter(validBefore) &&
     typeof confirmed === "boolean" &&
     (action === "openConsole" ||
       action === "state" ||
@@ -86,7 +98,7 @@ export function decodeRequest(value: unknown, lastSeq: number) {
       action === "stop" ||
       action === "restart")
   ) {
-    request = { kind, id, revision, action, confirmed };
+    request = { kind, id, revision, action, confirmed, validBefore };
   } else {
     throw new Error("INVALID_REQUEST");
   }

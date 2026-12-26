@@ -254,6 +254,35 @@ afterEach(() => {
 });
 
 describe("private tray bridge", { tags: ["mock"] }, () => {
+  it.each([
+    { action: "state" as const, target: dir },
+    { action: "diagnostics" as const, target: diag },
+  ])(
+    "completes the $action directory action after native launch acknowledgement",
+    async ({ action, target }) => {
+      const bridge = fixture();
+      try {
+        const initial = await bridge.snapshot("Not installed", ["install"]);
+        const started = performance.now();
+        bridge.request(action, 1, initial.revision);
+        await bridge.wait({
+          kind: "launch",
+          id: 1,
+          target: "directory",
+          value: target,
+        });
+        expect(performance.now() - started).toBeLessThan(2000);
+        if (action === "state")
+          expect(diagnostic).toHaveBeenCalledWith("state");
+        else expect(storage.reveal).toHaveBeenCalledOnce();
+        bridge.ack(1);
+        await bridge.wait({ kind: "reply", id: 1, result: "done" });
+      } finally {
+        await bridge.close();
+      }
+    },
+  );
+
   it("installs once, preserves desktop diagnostics during start, and confirms the new instance", async () => {
     const completion =
       deferred<Awaited<ReturnType<typeof installManagedIfAbsent>>>();

@@ -398,7 +398,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var confirming = false
     private let uptime: () -> TimeInterval
     private let wallTime: () -> TimeInterval
-    private let open: @MainActor (URL) -> Bool
+    private let open: @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void
     private let write: ((Data) throws -> Void)?
     private let confirm: ((String, String) -> Bool)?
     private let present: ((String, String?) -> Void)?
@@ -409,7 +409,11 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          wallTime: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
-         open: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         open: @escaping @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void = { url, completion in
+             NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                 Task { @MainActor in completion(error == nil) }
+             }
+         },
          write: ((Data) throws -> Void)? = nil,
          pipeIn: Pipe = Pipe(),
          confirm: ((String, String) -> Bool)? = nil,
@@ -806,8 +810,18 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pending[slot] = selection
             let url = selection.generation == wakeGeneration && currentSample() && actions.values.contains(selection.action)
                 ? launchURL(selection, target: frame.target, value: frame.value) : nil
-            let launched = url.map { open($0) } ?? false
-            send(["kind": "ack", "id": selection.id, "launched": launched])
+            guard let url else {
+                send(["kind": "ack", "id": selection.id, "launched": false])
+                return
+            }
+            open(url) { [weak self] launched in
+                guard let self,
+                      !self.disconnected,
+                      let current = self.pending[slot],
+                      current.id == selection.id,
+                      self.uptime() < current.deadline else { return }
+                self.send(["kind": "ack", "id": selection.id, "launched": launched])
+            }
         }
     }
 

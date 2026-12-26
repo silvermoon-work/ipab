@@ -27,6 +27,7 @@ func runTrayReplay() throws {
     var confirmed = false
     var onConfirm: (() -> Void)?
     var launches: [URL] = []
+    var finishOpen: (@MainActor (Bool) -> Void)?
     var sent: [[String: Any]] = []
     var notices: [(String, String?)] = []
     var quits = 0
@@ -38,9 +39,9 @@ func runTrayReplay() throws {
         preconditionFailure("Expected shared snapshot fixture")
     }
     try backpressureReplay(fixture[2], workbench: workbench, locks: locks)
-    let tray = Tray(uptime: { now }, wallTime: { wall }, open: { url in
+    let tray = Tray(uptime: { now }, wallTime: { wall }, open: { url, completion in
         launches.append(url)
-        return true
+        finishOpen = completion
     }, write: { data in
         guard let message = try JSONSerialization.jsonObject(with: Data(data.dropLast())) as? [String: Any] else {
             preconditionFailure("Not an object")
@@ -171,6 +172,15 @@ func runTrayReplay() throws {
         try receive("launch", ["id": id + 1000, "target": target, "value": value])
         precondition(launches.count == count)
         try receive("launch", ["id": id, "target": target, "value": value])
+        if launches.count == count + 1 {
+            precondition(finishOpen != nil && sent.last?["launched"] == nil)
+            let started = ProcessInfo.processInfo.systemUptime
+            now += 1.5
+            tray.tick()
+            precondition(ProcessInfo.processInfo.systemUptime - started <= 1)
+            finishOpen?(allowed)
+            finishOpen = nil
+        }
         precondition(sent.last?["launched"] as? Bool == allowed && launches.count == count + (allowed ? 1 : 0))
         if allowed { precondition((target == "browser" ? launches.last?.absoluteString : launches.last?.path) == value) }
         try receive("launch", ["id": id, "target": target, "value": value])

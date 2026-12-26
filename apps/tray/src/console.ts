@@ -137,7 +137,7 @@ export async function openSystemConsole(
       createOpenActivityRequest({
         appCid: app.cid,
         targetId: consolePath,
-        argv: ["--app-cid", app.cid, app.cid],
+        argv: ["--app-cid", app.cid],
         singleton: true,
         forceNew: false,
         participantId,

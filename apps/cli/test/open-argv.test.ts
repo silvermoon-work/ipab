@@ -198,6 +198,40 @@ describe("ipab open launch argv", { tags: ["unit"] }, () => {
     });
   });
 
+  it.each([
+    ["/ipab/apps/system-console", ["--app-cid", APP_CID]],
+    ["/qa/console-copy", ["--app-cid", APP_CID, APP_CID]],
+  ])(
+    "only omits the positional CID for the registered Console at %s",
+    async (targetId, argv) => {
+      const { client, activityOpen } = createMockClient(() => ({
+        cid: APP_CID,
+        node: {
+          kind: "bundle",
+          manifest: { title: "System Console", entry: "dist/entry.mjs" },
+        },
+      }));
+      const { io, err } = createTestIO();
+      const code = await runCli(
+        ["open", targetId, "--app", "system-console", "--singleton"],
+        io,
+        { IPAB_NO_BROWSER: "1" },
+        { workbenchClient: client },
+      );
+
+      expect(code, err.join("\n")).toBe(0);
+      expect(activityOpen).toHaveBeenCalledExactlyOnceWith({
+        appCid: APP_CID,
+        targetId,
+        canonicalTargetIdentity: targetId,
+        argv,
+        singleton: true,
+        forceNew: false,
+        participantId: `cli-${process.pid}`,
+      });
+    },
+  );
+
   it("resolves bound App and target CID when --app is omitted", async () => {
     const { client, activityOpen } = createMockClient(
       ({ target }) => {

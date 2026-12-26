@@ -14,6 +14,7 @@ import {
 import {
   appInspect,
   fsStat,
+  KERNEL_APPS_PATH,
   parseKernelTarget,
   resolveOpenApp,
 } from "../kernel-content.js";
@@ -250,7 +251,7 @@ function assertNoReadOnlyOverride(argv: readonly string[]): void {
 
 export function buildOpenLaunchArgv(
   appCid: string,
-  targetCid: string,
+  targetCid: string | undefined,
   extraArgv: readonly string[],
   options: { readonly readOnly?: boolean; readonly targetName?: string } = {},
 ): string[] {
@@ -260,7 +261,7 @@ export function buildOpenLaunchArgv(
   }
   const readOnlyPrefix =
     readOnly && !hasExplicitReadOnlyArg(extraArgv) ? ["--read-only"] : [];
-  const targetArgv = [targetCid];
+  const targetArgv = targetCid === undefined ? [] : [targetCid];
   if (options.targetName) {
     targetArgv.push(`--ipab-target-name=${options.targetName}`);
   }
@@ -1024,9 +1025,14 @@ export async function runSessionCommand(
         resolved.route === "fallback" && targetStat.kind === "file"
           ? parsedTarget.path.split("/").at(-1)
           : undefined;
+      const opensConsoleItself =
+        explicitApp === "system-console" &&
+        parsedTarget.root === null &&
+        parsedTarget.path === `${KERNEL_APPS_PATH}/system-console` &&
+        targetStat.cid === resolved.appCid;
       const argv = buildOpenLaunchArgv(
         resolved.appCid,
-        targetStat.cid,
+        opensConsoleItself ? undefined : targetStat.cid,
         extraArgv,
         {
           readOnly: resolved.readOnly,

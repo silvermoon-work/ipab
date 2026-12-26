@@ -1,5 +1,10 @@
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   HostFailureError,
+  L1IpcClient,
   L1IpcError,
   type Inspection,
   type L1IpcCallOptions,
@@ -290,12 +295,72 @@ describe("existing System Console route", { tags: ["mock"] }, () => {
       appCid,
       targetId,
       canonicalTargetIdentity: targetId,
-      argv: ["--app-cid", appCid, appCid],
+      argv: ["--app-cid", appCid],
       singleton: true,
       forceNew: false,
       participantId: "tray",
     });
     expect(options?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("sends exactly the registered Console argv over local IPC", async () => {
+    const id = randomUUID();
+    const endpoint =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\ipab-tray-test-${id}`
+        : path.join(tmpdir(), `ipab-tray-${id.slice(0, 12)}.sock`);
+    const openRequests: string[] = [];
+    const responses = new Map<string, unknown>([
+      ["GET /v1/host/status", { ...status, endpoint }],
+      ["POST /v1/content/inspect", app],
+      ["POST /v1/trust/evaluate", { trusted: true, epoch: "1", barrier: "" }],
+      ["POST /v1/activities/open", { activityId: "activity one", webUrl: url }],
+    ]);
+    const server = createServer((req, res) => {
+      const route = `${req.method ?? ""} ${req.url ?? ""}`;
+      let body = "";
+      req.setEncoding("utf8").on("data", (chunk: string) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        if (route === "POST /v1/activities/open") {
+          openRequests.push(body);
+        }
+        res.writeHead(responses.has(route) ? 200 : 404, {
+          "Content-Type": "application/json",
+        });
+        res.end(JSON.stringify(responses.get(route) ?? { error: route }));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject).listen(endpoint, resolve);
+    });
+    try {
+      const client = new L1IpcClient({ endpoint });
+      expect(
+        await openSystemConsole(
+          client,
+          { ...expected, endpoint },
+          "tray",
+          signal,
+        ),
+      ).toEqual({ kind: "browser", url });
+      expect(openRequests.map((body): unknown => JSON.parse(body))).toEqual([
+        {
+          appCid: app.cid,
+          targetId: "/ipab/apps/system-console",
+          canonicalTargetIdentity: "/ipab/apps/system-console",
+          argv: ["--app-cid", app.cid],
+          singleton: true,
+          forceNew: false,
+          participantId: "tray",
+        },
+      ]);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
   });
 
   it("does not open when the workbench or Console registration changes", async () => {

@@ -835,7 +835,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       .mockReturnValueOnce(stalled)
       .mockResolvedValue({ ...online, running: 8 });
     const bridge = fixture();
-    const select = (id: number, revision: number) =>
+    const select = (id: number, revision: number) => {
       bridge.send({
         kind: "request",
         id,
@@ -843,12 +843,15 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
         action: "state",
         confirmed: false,
       });
+    };
     try {
       await bridge.wait({ kind: "snapshot", running: 4, revision: 2 });
       await vi.advanceTimersByTimeAsync(3000);
       expect(observe).toHaveBeenCalledTimes(2);
       select(1, 2);
-      await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => {
+        expect(diagnostic).toHaveBeenCalledTimes(1);
+      });
 
       bridge.send({ kind: "refresh" });
       await vi.advanceTimersByTimeAsync(1);

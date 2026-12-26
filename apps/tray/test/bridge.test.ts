@@ -761,6 +761,132 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     }
   });
 
+  it.each(["directory check", "online reply", "resample reply"] as const)(
+    "rejects an overdue %s before the timer callback can run",
+    async (phase) => {
+      vi.useFakeTimers();
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      vi.mocked(bindScope).mockResolvedValue(scope);
+      const online = {
+        kind: "sample",
+        health: { host: "online", kernel: "healthy" },
+        runId: "first",
+        running: 99,
+      } as const;
+      check.mockImplementationOnce(() => {
+        if (phase === "directory check") clock.mockReturnValue(2500);
+        return Promise.resolve();
+      });
+      observe.mockImplementationOnce(() => {
+        clock.mockReturnValue(2500);
+        return Promise.resolve(
+          phase === "resample reply"
+            ? { kind: "resample", reason: "generation-changed" }
+            : online,
+        );
+      });
+      const bridge = fixture();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.frames.slice(1)).toEqual([
+          expect.objectContaining({
+            kind: "snapshot",
+            host: "fault",
+            reason: "timed-out",
+            running: null,
+          }),
+        ]);
+        expect(check).toHaveBeenCalledTimes(1);
+        expect(observe).toHaveBeenCalledTimes(
+          phase === "directory check" ? 0 : 1,
+        );
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(bridge.frames).toHaveLength(2);
+      } finally {
+        bridge.input.end();
+        await bridge.finished;
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("discards a pre-wake round and selection but recovers on cadence after a wall-clock rollback", async () => {
+    vi.useFakeTimers();
+    vi.mocked(bindScope).mockResolvedValue(scope);
+    const online = {
+      kind: "sample",
+      health: { host: "online", kernel: "healthy" },
+      runId: "first",
+      running: 4,
+    } as const;
+    type Sample = Awaited<ReturnType<typeof observeWorkbench>>;
+    let finishSample!: (sample: Sample) => void;
+    const stalled = new Promise<Sample>((resolve) => {
+      finishSample = resolve;
+    });
+    let finishAction!: (path: string) => void;
+    diagnostic.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishAction = resolve;
+      }),
+    );
+    observe
+      .mockResolvedValueOnce(online)
+      .mockReturnValueOnce(stalled)
+      .mockResolvedValue({ ...online, running: 8 });
+    const bridge = fixture();
+    const select = (id: number, revision: number) =>
+      bridge.send({
+        kind: "request",
+        id,
+        revision,
+        action: "state",
+        confirmed: false,
+      });
+    try {
+      await bridge.wait({ kind: "snapshot", running: 4, revision: 2 });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(observe).toHaveBeenCalledTimes(2);
+      select(1, 2);
+      await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledTimes(1));
+
+      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(1);
+      const wakeWallTime = Date.now();
+      vi.setSystemTime(wakeWallTime - 60_000);
+      finishSample({ ...online, running: 99 });
+      finishAction(dir);
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      expect(
+        bridge.frames.filter((frame) => frame.kind === "snapshot"),
+      ).toHaveLength(2);
+      expect(bridge.frames).not.toContainEqual(
+        expect.objectContaining({ kind: "launch", id: 1 }),
+      );
+
+      await vi.advanceTimersByTimeAsync(3000);
+      const recovered = bridge.frames.find((frame) => frame.running === 8);
+      expect(recovered).toMatchObject({ host: "online", revision: 3 });
+      const sampledAt = recovered?.sampledAt;
+      if (typeof sampledAt !== "number")
+        throw new Error("Missing sample start");
+      expect(sampledAt).toBeLessThan(wakeWallTime);
+      expect(observe).toHaveBeenCalledTimes(3);
+      select(2, 2);
+      await bridge.wait({ kind: "reply", id: 2, result: "denied" });
+      diagnostic.mockResolvedValueOnce(dir);
+      select(3, 3);
+      await bridge.wait({ kind: "launch", id: 3 });
+      bridge.send({ kind: "ack", id: 3, launched: true });
+      await bridge.wait({ kind: "reply", id: 3, result: "done" });
+    } finally {
+      finishSample(online);
+      finishAction(dir);
+      bridge.input.end();
+      await bridge.finished;
+    }
+  });
+
   it("fails closed and sanitizes an unavailable workbench", async () => {
     vi.mocked(bindScope).mockRejectedValue(new Error("internal ACL details"));
     const bridge = fixture();

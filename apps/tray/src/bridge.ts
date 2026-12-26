@@ -98,7 +98,8 @@ export async function serveTray(
   let generation = 0;
   let lastRun: string | undefined;
   let latestSampleAt = 0;
-  let wakeAt = 0;
+  let wakeGeneration = 0;
+  let latestSampleGeneration = 0;
 
   function snapshot(
     sampledAt: number,
@@ -106,6 +107,7 @@ export async function serveTray(
     managed?: Management,
   ) {
     latestSampleAt = sampledAt;
+    latestSampleGeneration = wakeGeneration;
     observation = item;
     management = managed;
     const report = managed?.report;
@@ -193,6 +195,7 @@ export async function serveTray(
         ? "MANAGED_UNAVAILABLE"
         : undefined);
     const signature = JSON.stringify([
+      wakeGeneration,
       host,
       hint,
       available,
@@ -237,19 +240,28 @@ export async function serveTray(
     if (!scope || !client || checking || signal.aborted || scopeChanged) return;
     checking = true;
     const sampledAt = Date.now();
+    const roundGeneration = wakeGeneration;
+    const expiresAt = performance.now() + 2500;
     const deadline = new AbortController();
     const round = AbortSignal.any([signal, deadline.signal]);
-    const roundTimer = setTimeout(() => {
+    function timeOut() {
+      if (round.aborted) return;
       deadline.abort();
-      if (!signal.aborted && sampledAt >= wakeAt)
+      if (!signal.aborted && roundGeneration === wakeGeneration)
         snapshot(sampledAt, { kind: "fault", reason: "timed-out" });
-    }, 2500).unref();
+    }
+    function canSample() {
+      // A promise continuation can run before an overdue timer callback.
+      if (performance.now() >= expiresAt) timeOut();
+      return !round.aborted && roundGeneration === wakeGeneration;
+    }
+    const roundTimer = setTimeout(timeOut, 2500).unref();
     try {
       const currentScope = scope;
       const currentClient = client;
       async function sampleRound() {
         await currentScope.check(false);
-        round.throwIfAborted();
+        if (!canSample()) return;
         return Promise.all([
           observeWorkbench(currentClient, currentScope.identity, round),
           readManagement(round).catch((error: unknown) => {
@@ -258,19 +270,20 @@ export async function serveTray(
           }),
         ]);
       }
-      let [sample, managed] = await sampleRound();
-      round.throwIfAborted();
-      if (sample.kind === "resample") {
-        if (sampledAt >= wakeAt) snapshot(sampledAt, sample, managed);
-        [sample, managed] = await sampleRound();
-        round.throwIfAborted();
+      let result = await sampleRound();
+      if (!canSample() || !result) return;
+      if (result[0].kind === "resample") {
+        snapshot(sampledAt, ...result);
+        if (!canSample()) return;
+        result = await sampleRound();
+        if (!canSample() || !result) return;
       }
+      const [sample, managed] = result;
       if (sample.kind === "fault" && sample.reason === "scope-mismatch")
         scopeChanged = true;
-      if (scopeChanged || sampledAt >= wakeAt)
-        snapshot(sampledAt, sample, managed);
+      snapshot(sampledAt, sample, managed);
     } catch {
-      if (!round.aborted) {
+      if (canSample()) {
         scopeChanged = true;
         snapshot(sampledAt, { kind: "fault", reason: "scope-mismatch" });
       }
@@ -296,6 +309,7 @@ export async function serveTray(
     }
     const run = observation;
     const managed = management;
+    const actionGeneration = wakeGeneration;
     const control =
       request.action === "start" ||
       request.action === "stop" ||
@@ -310,7 +324,8 @@ export async function serveTray(
       const now = Date.now();
       return (
         revision === request.revision &&
-        latestSampleAt >= wakeAt &&
+        latestSampleGeneration === actionGeneration &&
+        actionGeneration === wakeGeneration &&
         now < request.validBefore &&
         now >= latestSampleAt &&
         now < latestSampleAt + 7000
@@ -400,7 +415,7 @@ export async function serveTray(
         return;
       }
       expires.throwIfAborted();
-      if (scopeChanged) {
+      if (scopeChanged || actionGeneration !== wakeGeneration) {
         reply(id, "denied", "ACTION_UNAVAILABLE");
         return;
       }
@@ -450,7 +465,7 @@ export async function serveTray(
       lastSeq = decoded.seq;
       const { request } = decoded;
       if (request.kind === "request") void action(request);
-      else if (request.kind === "refresh") wakeAt = Date.now();
+      else if (request.kind === "refresh") wakeGeneration++;
       else if (active?.id === request.id)
         active.acknowledge?.(request.launched);
     }

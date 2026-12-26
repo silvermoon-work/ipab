@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runtimeInputs } from "../src/runtime.js";
 
 const directories: string[] = [];
+const supervisor = "node_modules/@ipab/host/src/windows-host-supervisor.cs";
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -23,7 +24,7 @@ afterEach(async () => {
   );
 });
 
-async function preview() {
+async function preview(includeSupervisor = process.platform === "win32") {
   await mkdir("dist", { recursive: true });
   const root = await realpath(await mkdtemp(join("dist", "runtime-test-")));
   directories.push(root);
@@ -34,7 +35,9 @@ async function preview() {
   const kernel = `node_modules/@ipab/kernel-fixture/bin/ipab-kernel${process.platform === "win32" ? ".exe" : ""}`;
   const toPath = (relative: string) => join(root, ...relative.split("/"));
   const files: Record<string, string> = {};
-  for (const relative of [entry, manager, transitive, kernel]) {
+  const required = [entry, manager, transitive, kernel];
+  if (includeSupervisor) required.push(supervisor);
+  for (const relative of required) {
     const file = toPath(relative);
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, relative, { mode: 0o700 });
@@ -86,6 +89,25 @@ describe("preview installation runtime", { tags: ["unit"] }, () => {
       "RUNTIME_UNAVAILABLE",
     );
   });
+
+  it.skipIf(process.platform !== "win32")(
+    "rejects a Windows preview missing the supervisor, even if the inventory omits it",
+    async () => {
+      const incomplete = await preview(false);
+      await expect(runtimeInputs(incomplete.root)).rejects.toMatchObject({
+        message: "RUNTIME_UNAVAILABLE",
+        cause: { message: "Invalid runtime manifest" },
+      });
+
+      const complete = await preview();
+      await runtimeInputs(complete.root);
+      await rm(complete.toPath(supervisor));
+      await expect(runtimeInputs(complete.root)).rejects.toMatchObject({
+        message: "RUNTIME_UNAVAILABLE",
+        cause: { message: `Missing runtime file: ${supervisor}` },
+      });
+    },
+  );
 
   it("rejects an external link even with unchanged payload bytes", async () => {
     const artifact = await preview();

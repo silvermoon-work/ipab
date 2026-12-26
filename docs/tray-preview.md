@@ -24,6 +24,9 @@ pnpm --filter @ipab/tray run build-native
 若被拒绝，改用受保护目录和正确的 Node 重新构建，不会回退到 PATH。
 `build-manifest.json` 记录工作树提交信息和每个文件的 SHA-256。预览不是已签名
 安装包。预览包含与桥配套的 CLI、Host 和目标平台内核依赖，无需全局 `ipab`。
+Windows 预览还包含 Host 监督器的 C# 源码；构建会在仓库外的临时副本中
+试编译监督器，不注册或启动服务。源码缺失或校验失败时，托盘不提供
+`Install Host`，状态显示 `Runtime unavailable`。
 首次安装前将预览放到以后仍可访问的受保护位置：Host 注册引用该位置。若要迁移或
 移除，先用该预览对应的 CLI 对同一 `--state-dir` 执行 `host service-uninstall`，
 再移除或重新注册；卸载注册不清除工作台内容。

@@ -328,6 +328,31 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     },
   );
 
+  it("withdraws Install Host if the preview becomes incomplete after menu projection", async () => {
+    const bridge = fixture();
+    try {
+      const initial = await bridge.snapshot("Not installed", ["install"]);
+      vi.mocked(runtimeInputs).mockRejectedValue(
+        new Error("RUNTIME_UNAVAILABLE"),
+      );
+      bridge.request("install", 1, initial.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "failed",
+        code: "RUNTIME_UNAVAILABLE",
+      });
+      await bridge.snapshot(
+        "Error · Runtime unavailable",
+        ["logs"],
+        initial.revision,
+      );
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it("times out immediately without releasing control or accepting the late success", async () => {
     const completion =
       deferred<Awaited<ReturnType<typeof installManagedIfAbsent>>>();

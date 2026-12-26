@@ -7,6 +7,12 @@ import { fileURLToPath } from "node:url";
 const defaultResources = fileURLToPath(new URL("../", import.meta.url));
 const entry = "cli/dist/main.js";
 const manager = "node_modules/@ipab/host/dist/l1-os-service-manager.js";
+const windowsSupervisor =
+  "node_modules/@ipab/host/src/windows-host-supervisor.cs";
+const requiredFiles =
+  process.platform === "win32"
+    ? [entry, manager, windowsSupervisor]
+    : [entry, manager];
 const maxManifestSize = 4 * 1024 * 1024;
 const maxEntries = 30_000;
 
@@ -145,7 +151,7 @@ export async function runtimeInputs(resources = defaultResources) {
           ? "/bin/ipab-kernel.exe"
           : "/bin/ipab-kernel",
       ) ||
-      ![entry, manager, manifest.kernel].every((path) =>
+      ![...requiredFiles, manifest.kernel].every((path) =>
         Object.hasOwn(manifest.files as object, path),
       )
     ) {

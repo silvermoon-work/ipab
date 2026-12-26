@@ -5,11 +5,14 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -65,6 +68,13 @@ function copyWorkspace(pkg, destination) {
   mkdirSync(destination, { recursive: true });
   for (const name of ["package.json", "dist"]) {
     cpSync(join(pkg.path, name), join(destination, name), { recursive: true });
+  }
+  if (process.platform === "win32" && pkg.manifest.name === "@ipab/host") {
+    mkdirSync(join(destination, "src"));
+    copyFileSync(
+      join(pkg.path, "src", "windows-host-supervisor.cs"),
+      join(destination, "src", "windows-host-supervisor.cs"),
+    );
   }
 }
 
@@ -195,8 +205,8 @@ export function verifyInstallRuntime(resources) {
   // createRequire resolution. This check cannot pass via a workspace fallback.
   const probe = `
     import { isBuiltin, registerHooks } from "node:module";
-    import { realpathSync } from "node:fs";
-    import { isAbsolute, join, relative, sep } from "node:path";
+    import { realpathSync, statSync } from "node:fs";
+    import { dirname, isAbsolute, join, relative, sep } from "node:path";
     import { fileURLToPath, pathToFileURL } from "node:url";
     const root = realpathSync(process.cwd());
     const manager = join(root, "node_modules", "@ipab", "host", "dist", "l1-os-service-manager.js");
@@ -223,15 +233,37 @@ export function verifyInstallRuntime(resources) {
     if (realpathSync(resolveKernelBinaryPath({ env: {} })) !== kernelBin) {
       throw new Error("Mismatched packaged kernel");
     }
+    if (process.platform === "win32") {
+      const { compileWindowsSupervisor } = await import(
+        pathToFileURL(join(dirname(manager), "l1-os-service-native.js")).href
+      );
+      const output = join(dirname(root), "probe-supervisor.exe");
+      await compileWindowsSupervisor(output);
+      if (statSync(output).size === 0) throw new Error("Empty Windows supervisor");
+    }
     process.argv = [process.execPath, entry, "--help"];
     await import(pathToFileURL(entry).href);
   `;
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^NODE_/i.test(key)),
   );
-  execFileSync(
-    process.execPath,
-    ["--no-global-search-paths", "--input-type=module", "--eval", probe],
-    { cwd: resources, env, windowsHide: true },
-  );
+  const isolated =
+    process.platform === "win32"
+      ? mkdtempSync(join(tmpdir(), "ipab-tray-runtime-"))
+      : undefined;
+  try {
+    const cwd = isolated === undefined ? resources : join(isolated, "preview");
+    if (isolated !== undefined) cpSync(resources, cwd, { recursive: true });
+    execFileSync(
+      process.execPath,
+      ["--no-global-search-paths", "--input-type=module", "--eval", probe],
+      { cwd, env, windowsHide: true },
+    );
+    if (isolated !== undefined) {
+      console.log("Windows Host supervisor compiled from isolated preview");
+    }
+  } finally {
+    if (isolated !== undefined)
+      rmSync(isolated, { recursive: true, force: true });
+  }
 }

@@ -4,7 +4,7 @@ import {
   type Inspection,
 } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
-import { openSystemConsole } from "../src/console.js";
+import { openSystemConsole, probeConsole } from "../src/console.js";
 import { observeWorkbench, type ObservedStatus } from "../src/observe.js";
 
 const expected = {
@@ -182,6 +182,9 @@ type ConsoleClient = Parameters<typeof openSystemConsole>[0];
 function consoleFixture() {
   return {
     hostStatus: vi.fn().mockResolvedValue(status),
+    trustEvaluate: vi
+      .fn<ConsoleClient["trustEvaluate"]>()
+      .mockResolvedValue({ trusted: true, epoch: "1", barrier: "" }),
     content: {
       inspect: vi
         .fn<ConsoleClient["content"]["inspect"]>()
@@ -194,6 +197,30 @@ function consoleFixture() {
 }
 
 describe("existing System Console route", { tags: ["mock"] }, () => {
+  it("probes without opening an activity and rechecks the menu's CID and Trust on click", async () => {
+    const client = consoleFixture();
+    expect(await probeConsole(client, expected, signal)).toBe(app.cid);
+    expect(client.activityOpen).not.toHaveBeenCalled();
+    expect(
+      await openSystemConsole(client, expected, "tray", signal, "old-cid"),
+    ).toEqual({
+      kind: "failed",
+      code: "CONSOLE_CHANGED",
+    });
+    client.trustEvaluate.mockResolvedValue({
+      trusted: false,
+      epoch: "2",
+      barrier: "",
+    });
+    expect(
+      await openSystemConsole(client, expected, "tray", signal, app.cid),
+    ).toEqual({
+      kind: "failed",
+      code: "TRUST_DENIED",
+    });
+    expect(await probeConsole(client, expected, signal)).toBeUndefined();
+    expect(client.activityOpen).not.toHaveBeenCalled();
+  });
   it("uses only the explicit registered App and returns the original URL for private dispatch", async () => {
     const client = consoleFixture();
     const [appCid, targetId] = [app.cid, "/ipab/apps/system-console"];

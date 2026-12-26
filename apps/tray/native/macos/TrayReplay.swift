@@ -4,12 +4,12 @@ import AppKit
 func runTrayReplay() throws {
     _ = NSApplication.shared
     let manager = FileManager.default
-    let root = manager.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+    let root = URL(fileURLWithPath: manager.currentDirectoryPath).resolvingSymlinksInPath()
         .appendingPathComponent("ipab-tray-replay-" + UUID().uuidString)
     try manager.createDirectory(at: root, withIntermediateDirectories: false,
                                 attributes: [.posixPermissions: 0o700])
     defer { try? manager.removeItem(at: root) }
-    let workbench = root.appendingPathComponent("workbench")
+    let workbench = root.appendingPathComponent("工作台 🚀 with spaces")
     let otherWorkbench = root.appendingPathComponent("other")
     let locks = root.appendingPathComponent("locks")
     let diagnostics = root.appendingPathComponent("diagnostics")
@@ -23,170 +23,260 @@ func runTrayReplay() throws {
 
     var now: TimeInterval = 10
     var wall: TimeInterval = 100
-    var acceptsDispatch = false
-    var confirmsStop = false
+    var confirmed = false
+    var onConfirm: (() -> Void)?
     var launches: [URL] = []
     var sent: [[String: Any]] = []
+    var notices: [(String, String?)] = []
+    var quits = 0
+    var duplicates: [String] = []
+    let loginDirectory = root.appendingPathComponent("LaunchAgents")
+    let fixtureURL = URL(fileURLWithPath: "apps/tray/native/menu-replay.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [[String: Any]] else {
+        preconditionFailure("Expected shared snapshot fixture")
+    }
     let tray = Tray(uptime: { now }, wallTime: { wall }, open: { url in
         launches.append(url)
-        return acceptsDispatch
+        return true
     }, write: { data in
         guard let message = try JSONSerialization.jsonObject(with: Data(data.dropLast())) as? [String: Any] else {
             preconditionFailure("Not an object")
         }
+        precondition(message["v"] as? Int == 2)
         sent.append(message)
-    }, loginDirectory: root.appendingPathComponent("LaunchAgents"), claimInstance: { scope in
+    }, confirm: { title, scope in
+        precondition(["Stop Host", "Restart Host"].contains(title) && scope == workbench.path)
+        onConfirm?()
+        return confirmed
+    }, present: { notices.append(($0, $1)) }, quit: { quits += 1 },
+       loginDirectory: loginDirectory, claimInstance: { scope in
         try WorkbenchInstanceLock.claim(scope, session: 42, directory: locks.path)
     })
     tray.configureMenu()
     let menu = tray.menu
-    let console = menu.item(withTitle: "Open System Console")!
-    let logItem = menu.item(withTitle: "Open Host logs")!
-    let diagnosticItem = menu.item(withTitle: "Open Tray diagnostics")!
     let testURL = "http://127.0.0.1:1234/a/fixture#v1." + String(repeating: "A", count: 43)
+    var sequence = 0
 
-    func receive(_ seq: Int, _ kind: String, _ extra: [String: Any]) throws {
+    func receive(_ kind: String, _ extra: [String: Any]) throws {
         var frame = extra
+        sequence += 1
         frame["kind"] = kind
-        frame["seq"] = seq
-        frame["v"] = 1
+        frame["seq"] = sequence
+        frame["v"] = 2
         tray.receiveLine(try JSONSerialization.data(withJSONObject: frame))
     }
 
-    func snapshot(_ seq: Int, running: Int?, allowed: [String], reason: String? = nil) throws {
-        try receive(seq, "snapshot", [
-            "revision": 1, "sampledAt": wall * 1000, "scopeLabel": workbench.path,
-            "scopeDirectory": workbench.path, "diagnosticDirectory": diagnostics.path,
-            "host": "online", "kernel": "healthy",
-            "running": running.map { $0 as Any } ?? NSNull(), "allowed": allowed,
-            "reason": reason.map { $0 as Any } ?? NSNull()
-        ])
+    func sample(_ index: Int, scope: String, includeDiagnostics: Bool = true) -> [String: Any] {
+        var frame = fixture[index]
+        frame["sampledAt"] = Int(wall * 1000)
+        frame["scopeLabel"] = scope
+        if frame["scopeDirectory"] != nil { frame["scopeDirectory"] = scope }
+        if frame["diagnosticDirectory"] != nil {
+            frame["diagnosticDirectory"] = includeDiagnostics ? diagnostics.path : nil
+        }
+        return frame
     }
 
-    precondition(!console.isEnabled)
-    try snapshot(1, running: 0, allowed: ["openConsole", "logs"])
-    precondition(console.isEnabled && menu.items[3].title == "Running services: 0")
-    var duplicates: [String] = []
+    func snapshot(_ index: Int, revision: Int? = nil, includeDiagnostics: Bool = true) throws {
+        var frame = sample(index, scope: workbench.path, includeDiagnostics: includeDiagnostics)
+        frame["revision"] = revision ?? sequence + 1
+        try receive("snapshot", frame)
+    }
+
+    func submenu() -> NSMenu { menu.item(withTitle: "Diagnostics")!.submenu! }
+
+    func click(_ title: String, inDiagnostics: Bool = false) {
+        let parent = inDiagnostics ? submenu() : menu
+        let item = parent.item(withTitle: title)!
+        precondition(item.target === tray && item.action == #selector(Tray.activate(_:)) && item.isEnabled)
+        parent.performActionForItem(at: parent.index(of: item))
+    }
+
+    func request(_ action: String, confirmed: Bool = false, revision: Int? = nil) -> Int {
+        let frame = sent.last!
+        precondition(frame["kind"] as? String == "request" && frame["action"] as? String == action)
+        precondition(frame["confirmed"] as? Bool == confirmed)
+        if let revision { precondition(frame["revision"] as? Int == revision) }
+        return frame["id"] as! Int
+    }
+
+    for (index, frame) in fixture.enumerated() {
+        try snapshot(index)
+        let nodes = frame["menu"] as! [[String: Any]]
+        let children = nodes[nodes.count - 3]["children"] as! [[String: Any]]
+        precondition(menu.items.count == nodes.count && (5...7).contains(nodes.count))
+        precondition(menu.items[0].title == nodes[0]["text"] as? String)
+        precondition(!menu.items[0].isEnabled && menu.items[0].action == nil)
+        precondition(menu.items.suffix(3).map(\.title) == ["Diagnostics", "Start at Login", "Quit"])
+        precondition(menu.items.dropFirst().filter { !$0.isSeparatorItem }.allSatisfy(\.isEnabled))
+        precondition(!menu.autoenablesItems && !submenu().autoenablesItems)
+        precondition(submenu().items.map(\.title) == children.compactMap { $0["label"] as? String })
+        precondition(submenu().items.allSatisfy(\.isEnabled))
+    }
+    try snapshot(0)
+    let undoSequence = sequence
+    tray.receiveLine(try JSONSerialization.data(withJSONObject: sample(6, scope: workbench.path)))
+    precondition(menu.item(withTitle: "Install Host") != nil && sequence == undoSequence)
+
     func peer(_ directory: String, _ session: UInt32) throws -> Tray {
-        let peer = Tray(uptime: { now }, wallTime: { wall }, loginDirectory: root.appendingPathComponent("LaunchAgents"),
+        let peer = Tray(uptime: { now }, wallTime: { wall }, loginDirectory: loginDirectory,
                         claimInstance: { try WorkbenchInstanceLock.claim($0, session: session, directory: locks.path) },
                         onDuplicate: { duplicates.append($0) })
         peer.configureMenu()
-        peer.receiveLine(try JSONSerialization.data(withJSONObject: [
-            "v": 1, "seq": 1, "kind": "snapshot", "revision": 1, "sampledAt": wall * 1000,
-            "scopeLabel": directory, "scopeDirectory": directory, "host": "off", "kernel": "unknown",
-            "allowed": ["state"]
-        ]))
+        peer.receiveLine(try JSONSerialization.data(withJSONObject: sample(4, scope: directory)))
         return peer
     }
     let duplicate = try peer(workbench.path, 42)
-    precondition(duplicates == [workbench.path] && !duplicate.menu.item(withTitle: "Open state directory")!.isEnabled)
+    precondition(duplicates == [workbench.path] && duplicate.menu.item(withTitle: "Start Host") == nil)
     let other = try peer(otherWorkbench.path, 42)
     var otherSession: Tray? = try peer(workbench.path, 43)
-    precondition(other.menu.item(withTitle: "Open state directory")!.isEnabled &&
-                 otherSession!.menu.item(withTitle: "Open state directory")!.isEnabled && duplicates.count == 1)
+    precondition(other.menu.item(withTitle: "Start Host")!.isEnabled &&
+                 otherSession!.menu.item(withTitle: "Start Host")!.isEnabled && duplicates.count == 1)
     otherSession = nil
     let reclaimed = try peer(workbench.path, 43)
-    precondition(reclaimed.menu.item(withTitle: "Open state directory")!.isEnabled && duplicates.count == 1)
+    precondition(reclaimed.menu.item(withTitle: "Start Host")!.isEnabled && duplicates.count == 1)
 
-    try snapshot(2, running: 2, allowed: ["openConsole", "logs"])
-    try snapshot(1, running: nil, allowed: [])
-    precondition(console.isEnabled && menu.items[3].title == "Running services: 2")
-    tray.activate(console)
-    tray.activate(console)
-    precondition(sent.count == 1 && sent.last?["revision"] as? Int == 1 && !console.isEnabled)
-    try receive(3, "launch", ["id": 2, "target": "browser", "value": testURL])
-    precondition(launches.isEmpty)
-    try receive(4, "launch", ["id": 1, "target": "browser", "value": testURL])
-    try receive(5, "launch", ["id": 1, "target": "browser", "value": testURL])
-    precondition(launches.count == 1 && sent.last?["launched"] as? Bool == false)
-    try receive(6, "reply", ["id": 1, "result": "failed", "code": "DISPATCH_FAILED"])
-    precondition(console.isEnabled && menu.items[5].title.contains("default browser"))
+    tray.menuWillOpen(submenu())
+    precondition(sent.isEmpty)
+    tray.menuWillOpen(menu)
+    tray.menuWillOpen(menu)
+    precondition(sent.count == 1 && sent.last?["kind"] as? String == "refresh")
+    try snapshot(0)
+    precondition(sent.count == 2 && sent.last?["kind"] as? String == "refresh")
+    click("Start at Login")
+    precondition(menu.item(withTitle: "Start at Login")!.state == .on)
+    click("Start at Login")
+    precondition(menu.item(withTitle: "Start at Login")!.state == .off)
+    let agent = try LoginAgent(executable: Bundle.main.executablePath!, workbench: workbench.path,
+                               directory: loginDirectory)
+    let conflict = Data("unrelated LaunchAgent".utf8)
+    try conflict.write(to: agent.url)
+    tray.menuWillOpen(menu)
+    precondition(menu.item(withTitle: "Start at Login")!.state == .mixed)
+    click("Start at Login")
+    let conflictAfterClick = try Data(contentsOf: agent.url)
+    precondition(notices.last?.0 == "Could not change login startup" && conflictAfterClick == conflict)
+    try manager.removeItem(at: agent.url)
+    tray.menuWillOpen(menu)
+    precondition(menu.item(withTitle: "Start at Login")!.state == .off)
 
-    tray.activate(console)
-    try receive(7, "launch", ["id": 2, "target": "browser", "value": "http://localhost:1234/a/fixture"])
-    precondition(launches.count == 1 && sent.last?["launched"] as? Bool == false)
-    try receive(8, "reply", ["id": 2, "result": "failed", "code": "DISPATCH_FAILED"])
+    func desktop(_ title: String, action: String, target: String, value: String, allowed: Bool = true) throws {
+        click(title, inDiagnostics: title != "Open Console" && title != "Open Logs")
+        let id = request(action)
+        let count = launches.count
+        try receive("launch", ["id": id + 1000, "target": target, "value": value])
+        precondition(launches.count == count)
+        try receive("launch", ["id": id, "target": target, "value": value])
+        precondition(sent.last?["launched"] as? Bool == allowed && launches.count == count + (allowed ? 1 : 0))
+        if allowed { precondition((target == "browser" ? launches.last?.absoluteString : launches.last?.path) == value) }
+        try receive("launch", ["id": id, "target": target, "value": value])
+        precondition(launches.count == count + (allowed ? 1 : 0))
+        try receive("reply", ["id": id, "result": allowed ? "done" : "failed", "code": "DISPATCH_FAILED"])
+    }
 
-    acceptsDispatch = true
-    tray.activate(logItem)
-    try receive(9, "launch", ["id": 3, "target": "directory", "value": logs.path])
-    precondition(launches.last?.path == logs.path && sent.last?["launched"] as? Bool == true)
-    try receive(10, "reply", ["id": 3, "result": "done"])
-    try snapshot(11, running: 3, allowed: ["diagnostics"], reason: "MANAGED_UNAVAILABLE")
-    precondition(menu.items[4].title.contains("registration") && menu.items[5].title.contains("Handed off"))
+    click("Install Host")
+    let install = request("install", revision: sequence)
+    click("Install Host")
+    precondition(notices.last?.0 == "Busy")
+    try snapshot(1)
+    click("Workbench", inDiagnostics: true)
+    precondition(notices.last?.0 == "Workbench" && notices.last?.1 == workbench.path)
+    click("Copy Path", inDiagnostics: true)
+    precondition(NSPasteboard.general.string(forType: .string) == workbench.path)
+    try desktop("State Directory", action: "state", target: "directory", value: otherWorkbench.path, allowed: false)
+    try desktop("State Directory", action: "state", target: "directory", value: workbench.path)
+    try receive("reply", ["id": install, "result": "failed", "code": "INSTALL_FAILED"])
+    precondition(notices.last?.0 == "Install failed")
 
-    precondition(diagnosticItem.isEnabled)
-    tray.activate(diagnosticItem)
-    precondition(sent.last?["action"] as? String == "diagnostics")
-    try receive(12, "launch", ["id": 4, "target": "directory", "value": diagnostics.path + "/"])
-    precondition(launches.count == 2 && sent.last?["launched"] as? Bool == false)
-    try receive(13, "reply", ["id": 4, "result": "failed", "code": "DISPATCH_FAILED"])
-    tray.activate(diagnosticItem)
-    try receive(14, "launch", ["id": 5, "target": "directory", "value": logs.path])
-    precondition(launches.count == 2 && sent.last?["launched"] as? Bool == false)
-    try receive(15, "reply", ["id": 5, "result": "failed", "code": "DISPATCH_FAILED"])
+    try snapshot(2)
+    try desktop("Open Console", action: "openConsole", target: "browser", value: testURL)
+    try desktop("Open Console", action: "openConsole", target: "browser",
+                value: "http://localhost:1234/a/fixture", allowed: false)
+    var count = sent.count
+    click("Stop Host")
+    click("Restart Host")
+    precondition(sent.count == count)
+    confirmed = true
+    let stop = menu.item(withTitle: "Stop Host")!
+    onConfirm = { try! snapshot(2) }
+    click("Stop Host")
+    onConfirm = nil
+    precondition(sent.count == count && notices.last?.0 == "Status changed")
+    tray.activate(stop)
+    precondition(sent.count == count && notices.last?.0 == "Status changed")
+    for (title, action) in [("Stop Host", "stop"), ("Restart Host", "restart")] {
+        click(title)
+        let id = request(action, confirmed: true, revision: sequence)
+        if action == "restart" {
+            try receive("reply", ["id": id, "result": "failed", "code": "START_UNCONFIRMED"])
+            precondition(notices.last?.0 == "Restart failed")
+        } else {
+            try receive("reply", ["id": id, "result": "done"])
+        }
+    }
+    try snapshot(4)
+    click("Start Host")
+    let start = request("start", revision: sequence)
+    try receive("reply", ["id": start, "result": "failed", "code": "START_UNCONFIRMED"])
+    precondition(notices.last?.0 == "Start failed")
+    try snapshot(5)
+    try desktop("Open Logs", action: "logs", target: "directory", value: logs.path)
+    try desktop("Host Logs", action: "logs", target: "directory", value: logs.path)
+    try snapshot(6)
+    precondition(submenu().item(withTitle: "State Directory") == nil && submenu().item(withTitle: "Host Logs") == nil)
+    try desktop("Tray Diagnostics", action: "diagnostics", target: "directory", value: diagnostics.path + "/", allowed: false)
     try manager.removeItem(at: diagnostics)
     try manager.createSymbolicLink(at: diagnostics, withDestinationURL: logs)
-    tray.activate(diagnosticItem)
-    try receive(16, "launch", ["id": 6, "target": "directory", "value": diagnostics.path])
-    precondition(launches.count == 2 && sent.last?["launched"] as? Bool == false)
-    try receive(17, "reply", ["id": 6, "result": "failed", "code": "DISPATCH_FAILED"])
+    try desktop("Tray Diagnostics", action: "diagnostics", target: "directory", value: diagnostics.path, allowed: false)
     try manager.removeItem(at: diagnostics)
     try manager.createDirectory(at: diagnostics, withIntermediateDirectories: false)
-    tray.activate(diagnosticItem)
-    try receive(18, "launch", ["id": 7, "target": "directory", "value": diagnostics.path])
-    precondition(launches.count == 3 && launches.last?.path == diagnostics.path && sent.last?["launched"] as? Bool == true)
-    try receive(19, "reply", ["id": 7, "result": "done"])
-    try snapshot(20, running: 1, allowed: ["diagnostics"])
-    precondition(menu.items[5].title.contains("Handed off"))
+    try desktop("Tray Diagnostics", action: "diagnostics", target: "directory", value: diagnostics.path)
+    try snapshot(6, includeDiagnostics: false)
+    count = sent.count
+    click("Tray Diagnostics", inDiagnostics: true)
+    precondition(notices.last?.0 == "DIAGNOSTICS_UNAVAILABLE" && sent.count == count)
+    try snapshot(2)
     now += 7
     tray.tick()
-    precondition(!console.isEnabled && menu.items[1].title == "Host: Fault")
-    precondition(menu.items[3].title == "Running services: Unknown")
+    precondition(menu.item(withTitle: "Open Console") == nil && menu.items[0].title.contains("expired"))
     wall += 7
-    try snapshot(21, running: nil, allowed: ["openConsole"])
-    precondition(console.isEnabled && !logItem.isEnabled)
+    try snapshot(2)
     tray.wake()
-    precondition(!console.isEnabled && menu.items[1].title == "Host: Checking")
+    precondition(menu.item(withTitle: "Open Console") == nil && menu.items[0].title == "Host: Error · Checking")
     precondition(sent.last?["kind"] as? String == "refresh")
-    try snapshot(22, running: 1, allowed: ["openConsole"])
-    try receive(23, "reply", ["id": 3, "result": "unexpected"])
-    precondition(!console.isEnabled && menu.items[4].title == "Invalid local client reply")
-    let control = Tray(uptime: { now }, wallTime: { wall }, write: { data in
-        guard let message = try JSONSerialization.jsonObject(with: Data(data.dropLast())) as? [String: Any] else {
-            preconditionFailure("Not an object")
-        }
-        sent.append(message)
-    }, confirm: { action, scope in
-        precondition(action == "Stop Host" && scope == workbench.path)
-        return confirmsStop
-    }, loginDirectory: root.appendingPathComponent("LaunchAgents"), claimInstance: { scope in
-        try WorkbenchInstanceLock.claim(scope, session: 44, directory: locks.path)
-    })
-    control.configureMenu()
-    func controlSnapshot(_ sequence: Int, host: String, allowed: [String]) throws {
-        control.receiveLine(try JSONSerialization.data(withJSONObject: [
-            "v": 1, "seq": sequence, "kind": "snapshot", "revision": sequence, "sampledAt": wall * 1000,
-            "scopeLabel": workbench.path, "scopeDirectory": workbench.path, "host": host, "kernel": "unknown",
-            "running": NSNull(), "allowed": allowed
-        ]))
+    try snapshot(2)
+    click("Open Console")
+    let openConsole = request("openConsole")
+    count = sent.count
+    click("Quit")
+    try receive("launch", ["id": openConsole, "target": "browser", "value": testURL])
+    precondition(quits == 1 && sent.count == count)
+
+    func rejects(_ invalid: [String: Any], session: UInt32) throws {
+        let probe = try peer(workbench.path, session)
+        var frame = invalid
+        frame["seq"] = 6
+        probe.receiveLine(try JSONSerialization.data(withJSONObject: frame))
+        precondition(probe.menu.item(withTitle: "Start Host") == nil &&
+                     probe.menu.items[0].title.hasPrefix("Host: Error · Invalid"))
     }
-    try controlSnapshot(1, host: "online", allowed: ["stop"])
-    let stop = control.menu.item(withTitle: "Stop Host")!
-    let previousCount = sent.count
-    control.activate(stop)
-    precondition(sent.count == previousCount)
-    confirmsStop = true
-    control.activate(stop)
-    precondition(sent.last?["confirmed"] as? Bool == true && sent.last?["action"] as? String == "stop")
-    control.receiveLine(try JSONSerialization.data(withJSONObject: [
-        "v": 1, "seq": 2, "kind": "reply", "id": 1, "result": "done"
-    ]))
-    try controlSnapshot(3, host: "off", allowed: ["start"])
-    precondition(control.menu.items[1].title == "Host: Not running")
-    precondition(control.menu.items[5].title == "Managed Host action completed")
-    print("macOS tray: runtime preflight, session locks, snapshots, actions, handoff boundaries, persistent replies and wake replay passed")
+    var invalid = sample(4, scope: workbench.path)
+    invalid["v"] = 1
+    try rejects(invalid, session: 44)
+    invalid["v"] = 2
+    invalid["unknown"] = true
+    try rejects(invalid, session: 45)
+    invalid.removeValue(forKey: "unknown")
+    var nodes = invalid["menu"] as! [[String: Any]]
+    nodes[1]["action"] = "install"
+    invalid["menu"] = nodes
+    try rejects(invalid, session: 46)
+    nodes[1]["action"] = "start"
+    nodes.insert(nodes[1], at: 2)
+    invalid["menu"] = nodes
+    try rejects(invalid, session: 47)
+    print("macOS tray: v2 menus, action dispatch, clipboard, login registration, runtime preflight and session locks passed")
 }
 
 private func runtimeReplay(_ root: URL) throws {

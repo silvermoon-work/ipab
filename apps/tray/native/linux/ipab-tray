@@ -22,16 +22,35 @@ MENU = "com.canonical.dbusmenu"
 ITEM_PATH = "/StatusNotifierItem"
 MENU_PATH = "/Menu"
 MAX_FRAME = 65536
-LOGIN_ITEM = 12
-EXIT_ITEM = 13
-DIAGNOSTICS_ITEM = 14
-RESULT_ITEM = 15
-ACTIONS = {
-    6: "openConsole", 7: "start", 8: "stop", 9: "restart",
-    10: "state", 11: "logs", DIAGNOSTICS_ITEM: "diagnostics",
+IDS = {name: i for i, name in enumerate((
+    "info", "separator", "install", "start", "openConsole", "restart", "stop", "open-logs",
+    "diagnostics-menu", "login", "quit", "workbench", "copy", "state", "logs", "diagnostics",
+), 1)}
+PRIMARY = {
+    "Unregistered": ["install"], "Stopped": ["start"], "Transitioning": [],
+    "Running": ["openConsole", "restart", "stop"], "Error": ["restart", "open-logs"],
+}
+ICONS = {
+    "Unregistered": "process-stop", "Stopped": "process-stop",
+    "Transitioning": "appointment-soon", "Running": "emblem-default", "Error": "dialog-warning",
+}
+STATUS_TEXT = {
+    "Unregistered": "Host: Not installed",
+    "Stopped": "Host: Stopped",
+    "Transitioning": "Host: (?:Starting|Stopping)…",
+    "Running": "Host: Running · (?:[0-9]+ services?|Services: Unknown)",
+    "Error": "Host: Error · .+",
+}
+CHILDREN = ["workbench", "copy", "state", "logs", "diagnostics"]
+REPLIES = ("done", "denied", "busy", "timeout", "failed")
+FRAME_FIELDS = {
+    "snapshot": ({"revision", "sampledAt", "scopeLabel", "state", "menu"},
+                 {"scopeDirectory", "diagnosticDirectory"}),
+    "launch": ({"id", "target", "value"}, set()),
+    "reply": ({"id", "result"}, {"code"}),
 }
 NODE_VERSION = re.compile(rb"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?\n")
-CONTROL_SECONDS = {"start": 60, "stop": 30, "restart": 90}
+CONTROL_SECONDS = {"install": 90, "start": 60, "stop": 30, "restart": 90}
 BROWSER = re.compile(
     r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/a/(?!\.{1,2}#)"
     r"(?:[a-zA-Z0-9_.!~*'()-]|%[0-9A-F]{2})+#v1\.[a-zA-Z0-9_-]{43}"
@@ -64,6 +83,7 @@ MENU_XML = f"""<node><interface name="{MENU}">
   <arg type="v" direction="in"/><arg type="u" direction="in"/></method>
  <method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
  <signal name="ItemsPropertiesUpdated"><arg type="a(ia{{sv}})"/><arg type="a(ias)"/></signal>
+ <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
 </interface></node>"""
 
 
@@ -85,6 +105,61 @@ def absolute_path(value):
     return (isinstance(value, str) and not any(ord(c) < 32 or ord(c) == 127 for c in value)
             and Path(value).is_absolute() and not value.startswith("//")
             and str(Path(value)) == value and ".." not in Path(value).parts)
+
+
+def counter(value):
+    return type(value) is int and 0 < value <= 2**53 - 1
+
+
+def text(value, limit=160):
+    return (isinstance(value, str) and bool(value) and
+            all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in value) and
+            len(value.encode("utf-16-le")) <= 2 * limit)
+
+
+def fields(obj, required, optional=()):
+    return (type(obj) is dict and required <= obj.keys() and
+            obj.keys() <= required.union(optional))
+
+
+def command_node(node):
+    if (not fields(node, {"type", "id", "label", "action"}) or
+            node["type"] != "command" or not text(node["label"]) or
+            not isinstance(node["id"], str) or node["id"] not in IDS or
+            node["action"] != ("logs" if node["id"] == "open-logs" else node["id"])):
+        raise ValueError()
+    return node["id"]
+
+
+def ordered_subset(actual, expected):
+    return actual == [name for name in expected if name in actual]
+
+
+def validate_menu(menu, state, canonical):
+    if not isinstance(menu, list) or not 5 <= len(menu) <= 7:
+        raise ValueError()
+    info, submenu, login = menu[0], menu[-3], menu[-2]
+    if (not fields(info, {"type", "text"}) or info["type"] != "info" or
+            not text(info["text"]) or not re.fullmatch(STATUS_TEXT[state], info["text"]) or
+            not fields(submenu, {"type", "id", "label", "children"}) or
+            (submenu["type"], submenu["id"], submenu["label"]) !=
+            ("submenu", "diagnostics-menu", "Diagnostics") or
+            login != {"type": "check", "id": "login", "label": "Start at Login"} or
+            command_node(menu[-1]) != "quit" or menu[-1]["label"] != "Quit"):
+        raise ValueError()
+    main = [] if menu[1:-3] == [{"type": "separator"}] else [
+        command_node(node) for node in menu[1:-3]
+    ]
+    children = submenu["children"]
+    if not isinstance(children, list) or not 3 <= len(children) <= 5:
+        raise ValueError()
+    child_ids = [command_node(node) for node in children]
+    if (not ordered_subset(main, PRIMARY[state]) or
+            not ordered_subset(child_ids, CHILDREN) or
+            not {"workbench", "copy", "diagnostics"} <= set(child_ids) or
+            ("open-logs" in main and "logs" not in child_ids) or
+            (not canonical and (main or {"state", "logs"}.intersection(child_ids)))):
+        raise ValueError()
 
 
 def trusted_mode(info, directory, sticky_ancestor=False):
@@ -308,19 +383,25 @@ def valid_target(action, target, value, scope, diagnostic_directory=None):
     if action == "openConsole":
         match = BROWSER.fullmatch(value)
         return target == "browser" and match is not None and int(match[1]) <= 65535
-    if action not in ("state", "logs", "diagnostics") or target != "directory":
+    if action not in ("state", "logs", "diagnostics") or target != "directory" or not absolute_path(value):
         return False
     try:
         if action == "diagnostics":
             if value != diagnostic_directory or not absolute_path(value):
                 return False
             directory = Path(value)
-            return directory.resolve(strict=True) == directory and directory.is_dir()
-        expected = Path(scope).resolve(strict=True)
+            return (directory.resolve(strict=True) == directory and directory.is_dir() and
+                    os.access(directory, os.R_OK | os.X_OK))
+        if not absolute_path(scope):
+            return False
+        expected = Path(scope)
+        if expected.resolve(strict=True) != expected or not expected.is_dir():
+            return False
         if action == "logs":
             expected /= "logs"
         return (Path(value).is_absolute() and Path(value).is_dir() and
-                Path(value) == expected and Path(value).resolve(strict=True) == expected)
+                Path(value) == expected and Path(value).resolve(strict=True) == expected and
+                os.access(expected, os.R_OK | os.X_OK))
     except (ValueError, OSError, RuntimeError):
         return False
 
@@ -339,27 +420,21 @@ class Tray:
         self.client_disconnected = False
         self.scope = None
         self.scope_directory = None
+        self.bound_directory = None
         self.diagnostic_directory = None
         self.autostart = None
         self.confirming = False
         self.login_enabled = None
         self.lock = None
         self.seq = self.received = self.request_id = self.revision = 0
-        self.pending = None
+        self.pending = {}
         self.valid_until = 0
         self.last_tick = None
-        self.allowed = set()
-        self.icon = "dialog-question"
-        self.labels = {
-            1: "Workbench", 2: "Host: Checking", 3: "Kernel: Unknown",
-            4: "Running services: Unknown", 5: "Waiting for local IPC",
-            RESULT_ITEM: "",
-            6: "Open System Console", 7: "Start Host",
-            8: "Stop Host", 9: "Restart Host", 10: "Open state directory",
-            11: "Open Host logs", DIAGNOSTICS_ITEM: "Open tray diagnostics",
-            LOGIN_ITEM: "Start IPAB Tray at login",
-            EXIT_ITEM: "Exit IPAB Tray",
-        }
+        self.refresh_until = 0
+        self.refresh_queued = False
+        self.layout_revision = 1
+        self.observed_layouts = {}
+        self.render_error("Checking", checking=True)
 
     def start(self):
         self.cancellable = self.gio.Cancellable()
@@ -478,12 +553,14 @@ class Tray:
         try:
             while line := self.child.stdout.readline(MAX_FRAME + 2):
                 if len(line) > MAX_FRAME + 1 or not line.endswith(b"\n"):
-                    break
+                    raise ValueError()
                 payload = json.loads(line.decode("utf-8"))
                 consumed = threading.Event()
                 self.glib.idle_add(self.consume, payload, consumed)
                 consumed.wait()
-        except (OSError, ValueError):
+        except ValueError:
+            self.glib.idle_add(self.disconnected, "Invalid local client protocol")
+        except OSError:
             pass
         finally:
             self.glib.idle_add(self.disconnected)
@@ -497,7 +574,7 @@ class Tray:
     def item_property(self, _bus, _sender, _path, _interface, name):
         kind, value = {
             "Id": ("s", "ipab-tray"), "Category": ("s", "ApplicationStatus"),
-            "Title": ("s", "IPAB " + self.labels[2]), "Status": ("s", "Active"),
+            "Title": ("s", "IPAB " + self.title), "Status": ("s", "Active"),
             "IconName": ("s", self.icon), "ItemIsMenu": ("b", True), "Menu": ("o", MENU_PATH),
         }[name]
         return self.glib.Variant(kind, value)
@@ -509,79 +586,185 @@ class Tray:
         return self.glib.Variant(kind, value)
 
     def props(self, item, keys=()):
-        data = {} if item == 0 else {
-            "label": self.glib.Variant("s", self.labels[item]),
-            "enabled": self.glib.Variant("b", item == EXIT_ITEM or
-                (item == LOGIN_ITEM and self.login_enabled is not None) or
-                (self.pending is None and ACTIONS.get(item) in self.allowed)),
-        }
-        if item == 0:
-            data["children-display"] = self.glib.Variant("s", "submenu")
-        if item == LOGIN_ITEM:
-            data["toggle-type"] = self.glib.Variant("s", "checkmark")
-            data["toggle-state"] = self.glib.Variant("i", int(self.login_enabled is True))
+        variant = self.glib.Variant
+        node = self.nodes[item]
+        kind = node["type"]
+        data = {}
+        if kind == "separator":
+            data["type"] = variant("s", "separator")
+        elif item:
+            label = node.get("label", node.get("text"))
+            data["label"] = variant("s", label.replace("_", "__"))
+            data["enabled"] = variant("b", kind != "info")
+        if kind == "submenu":
+            data["children-display"] = variant("s", "submenu")
+        if kind == "check":
+            data["toggle-type"] = variant("s", "checkmark")
+            data["toggle-state"] = variant("i", -1 if self.login_enabled is None else int(self.login_enabled))
         return data if not keys else {key: value for key, value in data.items() if key in keys}
 
-    def menu_call(self, _bus, _sender, _path, _interface, method, parameters, call):
+    def layout(self, item, depth, keys):
+        children = [] if depth == 0 else [
+            self.glib.Variant("(ia{sv}av)", self.layout(child, depth - 1, keys))
+            for child in self.children.get(item, ())
+        ]
+        return item, self.props(item, keys), children
+
+    def menu_call(self, _bus, sender, _path, _interface, method, parameters, call):
         args = parameters.unpack()
         variant = self.glib.Variant
-        known = lambda item: item == 0 or item in self.labels
+        known = self.nodes.__contains__
         if method == "GetLayout" and known(args[0]):
             item, depth, keys = args
-            children = [] if item != 0 or depth == 0 else [
-                variant("(ia{sv}av)", (key, self.props(key, keys), [])) for key in self.labels
-            ]
-            call.return_value(variant("(u(ia{sv}av))", (1, (item, self.props(item, keys), children))))
+            if sender is not None:
+                if sender not in self.observed_layouts and len(self.observed_layouts) >= 32:
+                    self.observed_layouts.pop(next(iter(self.observed_layouts)))
+                revisions = self.observed_layouts.setdefault(sender, {})
+                def mark(node_id, remaining):
+                    revisions[node_id] = self.revision
+                    if remaining != 0:
+                        for child in self.children.get(node_id, ()):
+                            mark(child, remaining - 1)
+                mark(item, depth)
+            call.return_value(variant("(u(ia{sv}av))", (self.layout_revision, self.layout(item, depth, keys))))
         elif method == "GetGroupProperties":
             items, keys = args
             call.return_value(variant("(a(ia{sv}))", (
-                [(i, self.props(i, keys)) for i in items or self.labels if known(i)],)))
+                [(i, self.props(i, keys)) for i in items or self.nodes if known(i)],)))
         elif method == "GetProperty" and known(args[0]) and args[1] in self.props(args[0]):
             call.return_value(variant("(v)", (self.props(args[0])[args[1]],)))
         elif method == "AboutToShow" and known(args[0]):
-            before = self.before()
-            self.refresh_login()
-            self.emit(before)
-            call.return_value(variant("(b)", (False,)))
+            before = self.login_enabled
+            if args[0] == 0:
+                self.refresh_login()
+                self.emit_login(before)
+                self.refresh()
+            call.return_value(variant("(b)", (before != self.login_enabled,)))
         elif method == "Event" and known(args[0]):
             call.return_value(None)
             if args[1] == "clicked":
-                self.activate(args[0])
+                self.click(sender, args[0])
         elif method == "EventGroup":
             call.return_value(variant("(ai)", ([i for i, *_ in args[0] if not known(i)],)))
             for i, event, *_ in args[0]:
                 if event == "clicked" and not self.exiting:
-                    self.activate(i)
+                    self.click(sender, i)
         else:
             call.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "Unknown menu item or property")
 
-    def emit(self, before):
-        updates = [(i, props) for i in self.labels
-                   if (props := self.props(i)) != before[i]]
-        if updates and self.bus and not self.exiting:
-            self.bus.emit_signal(None, MENU_PATH, MENU, "ItemsPropertiesUpdated",
-                                 self.glib.Variant("(a(ia{sv})a(ias))", (updates, [])))
+    def click(self, sender, item):
+        if item in self.nodes:
+            action = self.nodes[item].get("action")
+            if (sender is not None and action and action not in ("quit", "workbench", "copy") and
+                    not (action == "diagnostics" and self.diagnostic_directory is None) and
+                    self.observed_layouts.get(sender, {}).get(item) != self.revision):
+                self.notice("Status changed", "Reopen menu")
+                return
+            self.activate(item)
 
-    def before(self):
-        return {key: self.props(key) for key in self.labels}
+    def emit_login(self, before):
+        if before != self.login_enabled and self.bus and not self.exiting:
+            login = IDS["login"]
+            self.bus.emit_signal(None, MENU_PATH, MENU, "ItemsPropertiesUpdated",
+                                 self.glib.Variant("(a(ia{sv})a(ias))", ([(login, self.props(login))], [])))
+
+    def render(self, menu, icon, revision):
+        previous = (getattr(self, "nodes", None), getattr(self, "children", None), self.revision)
+        old_icon, old_title = getattr(self, "icon", None), getattr(self, "title", None)
+        self.icon, self.title = icon, menu[0]["text"]
+        self.revision = revision
+        self.nodes = {0: {"type": "submenu"}}
+        self.children = {0: []}
+        def add(parent, node):
+            item = IDS[node.get("id", node["type"])]
+            self.nodes[item] = node
+            self.children[parent].append(item)
+            if node["type"] == "submenu":
+                self.children[item] = []
+                for child in node["children"]:
+                    add(item, child)
+        for node in menu:
+            add(0, node)
+        if self.bus and not self.exiting:
+            if previous != (self.nodes, self.children, self.revision):
+                self.layout_revision = self.layout_revision % (2**32 - 1) + 1
+                self.bus.emit_signal(None, MENU_PATH, MENU, "LayoutUpdated",
+                                     self.glib.Variant("(ui)", (self.layout_revision, 0)))
+            if old_icon != self.icon:
+                self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewIcon", None)
+            if old_title != self.title:
+                self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewTitle", None)
+
+    def render_error(self, detail, checking=False):
+        def command(action, label):
+            return dict(type="command", id=action, action=action, label=label)
+        self.render([
+            dict(type="info", text="Host: Error · " + detail), dict(type="separator"),
+            dict(type="submenu", id="diagnostics-menu", label="Diagnostics", children=[
+                command("workbench", "Workbench"), command("copy", "Copy Path"),
+                command("diagnostics", "Tray Diagnostics"),
+            ]),
+            dict(type="check", id="login", label="Start at Login"), command("quit", "Quit"),
+        ], "dialog-question" if checking else ICONS["Error"], self.revision)
+
+    def notice(self, title, detail=None):
+        dialog = self.gtk.MessageDialog(
+            modal=False, message_type=self.gtk.MessageType.INFO,
+            buttons=self.gtk.ButtonsType.OK, text=title)
+        if detail:
+            dialog.format_secondary_text(detail)
+        dialog.connect("response", lambda window, _: window.destroy())
+        dialog.present()
+
+    def copy(self, value):
+        from gi.repository import Gdk
+        clipboard = self.gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(value, -1)
+        clipboard.store()
 
     def activate(self, item):
-        if item == EXIT_ITEM:
+        if self.exiting or item not in self.nodes:
+            return
+        node = self.nodes[item]
+        action = node.get("action")
+        if action == "quit":
             self.exit()
             return
-        if item == LOGIN_ITEM and self.autostart and self.login_enabled is not None:
-            before = self.before()
+        if node["type"] == "check":
+            before = self.login_enabled
             try:
-                self.login_enabled = self.autostart.toggle()
-                self.labels[RESULT_ITEM] = ("Tray login startup enabled" if self.login_enabled else
-                                            "Tray login startup disabled")
+                if self.autostart is None:
+                    raise OSError()
+                self.autostart.toggle()  # The registration is read before writing.
             except OSError:
+                self.notice("Could not change login startup", "Check the tray autostart entry and permissions")
+            finally:
                 self.refresh_login()
-                self.labels[RESULT_ITEM] = "Could not change tray login startup; check the XDG autostart entry"
-            self.emit(before)
+                self.emit_login(before)
             return
-        action = ACTIONS.get(item)
-        if self.exiting or self.confirming or self.pending or action not in self.allowed or time.monotonic() >= self.valid_until:
+        path = self.scope_directory or self.scope
+        if action in ("workbench", "copy"):
+            if not absolute_path(path):
+                self.notice("Workbench path unavailable", "Check the tray configuration")
+            elif action == "workbench":
+                self.notice("Workbench", path)
+            else:
+                try:
+                    self.copy(path)
+                except (RuntimeError, self.glib.Error):
+                    self.notice("Could not copy workbench path")
+            return
+        if action == "diagnostics" and self.diagnostic_directory is None:
+            self.notice("DIAGNOSTICS_UNAVAILABLE", "Check tray storage permissions or reopen IPAB Tray")
+            return
+        if action is None:
+            return
+        if time.monotonic() >= self.valid_until:
+            self.notice("Status changed", "Reopen menu")
+            return
+        slot = "control" if action in CONTROL_SECONDS else "desktop"
+        if slot in self.pending or (slot == "control" and self.confirming):
+            self.notice("Busy")
             return
         revision = self.revision
         confirmed = action in ("stop", "restart")
@@ -589,9 +772,9 @@ class Tray:
             self.confirming = True
             dialog = self.gtk.MessageDialog(
                 modal=True, message_type=self.gtk.MessageType.WARNING,
-                buttons=self.gtk.ButtonsType.OK_CANCEL, text=self.labels[item] + "?")
+                buttons=self.gtk.ButtonsType.OK_CANCEL, text=node["label"] + "?")
             dialog.format_secondary_text(
-                f"Workbench: {self.scope_directory}\n\nThis interrupts sessions and running services.")
+                f"Workbench: {path}\n\nThis interrupts sessions and running services.")
             dialog.set_default_response(self.gtk.ResponseType.CANCEL)
             try:
                 choice = dialog.run()
@@ -600,80 +783,94 @@ class Tray:
                 self.confirming = False
             if choice != self.gtk.ResponseType.OK or self.exiting:
                 return
-            if revision != self.revision or action not in self.allowed or time.monotonic() >= self.valid_until:
-                before = self.before()
-                self.labels[RESULT_ITEM] = "Managed Host changed; review its status and retry"
-                self.emit(before)
+            if revision != self.revision or node != self.nodes.get(item) or time.monotonic() >= self.valid_until:
+                self.notice("Status changed", "Reopen menu")
                 return
-        before = self.before()
         self.request_id += 1
-        self.pending = (self.request_id, action,
-                        time.monotonic() + CONTROL_SECONDS.get(action, 10 if action == "openConsole" else 5), False)
-        self.labels[RESULT_ITEM] = "Working…"
-        self.emit(before)
+        self.pending[slot] = (
+            self.request_id, action,
+            time.monotonic() + CONTROL_SECONDS.get(action, 10 if action == "openConsole" else 5) + 2,
+            False, self.diagnostic_directory, self.scope_directory,
+        )
         self.send(kind="request", id=self.request_id, revision=revision, action=action, confirmed=confirmed)
 
     def send(self, **frame):
+        if self.child is None or self.client_disconnected or self.exiting:
+            return
         self.seq += 1
         try:
-            self.child.stdin.write((json.dumps(dict(frame, v=1, seq=self.seq)) + "\n").encode())
+            self.child.stdin.write((json.dumps(dict(frame, v=2, seq=self.seq)) + "\n").encode())
             self.child.stdin.flush()
         except (OSError, ValueError):
             self.disconnected()
 
+    def refresh(self):
+        if self.child is None or self.client_disconnected or self.exiting:
+            return
+        if self.refresh_until:
+            self.refresh_queued = True
+            return
+        self.refresh_until = time.monotonic() + 5
+        self.send(kind="refresh")
+
+    def finish_refresh(self):
+        self.refresh_until = 0
+        if self.refresh_queued:
+            self.refresh_queued = False
+            self.refresh()
+
     def receive(self, frame):
-        if self.exiting:
+        if self.exiting or self.client_disconnected:
             return False
-        before = self.before()
-        old_icon, old_title = self.icon, self.labels[2]
         try:
-            if type(frame) is not dict or frame["v"] != 1 or type(frame["seq"]) is not int:
+            if type(frame) is not dict or type(frame["v"]) is not int or frame["v"] != 2 or not counter(frame["seq"]):
                 raise ValueError()
             if frame["seq"] <= self.received:
                 return False
             self.received = frame["seq"]
             kind = frame["kind"]
+            required, optional = FRAME_FIELDS[kind]
+            if not fields(frame, required | {"v", "seq", "kind"}, optional):
+                raise ValueError()
             if kind == "snapshot":
                 self.update(frame)
-            elif kind in ("reply", "launch"):
-                if self.pending and self.pending[0] == frame["id"] and time.monotonic() < self.pending[2]:
-                    self.handle_action(kind, frame)
+                self.finish_refresh()
             else:
-                raise ValueError()
+                if not counter(frame["id"]):
+                    raise ValueError()
+                if kind == "reply":
+                    if frame["result"] not in REPLIES or ("code" in frame and not text(frame["code"], 80)):
+                        raise ValueError()
+                elif frame["target"] not in ("browser", "directory") or not text(frame["value"], 8192):
+                    raise ValueError()
+                for slot, pending in self.pending.items():
+                    if pending[0] == frame["id"]:
+                        self.handle_action(slot, pending, kind, frame)
+                        break
         except (TypeError, KeyError, ValueError):
-            self.disconnected()
-            return False
-        self.emit(before)
-        if old_icon != self.icon:
-            self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewIcon", None)
-        if old_title != self.labels[2]:
-            self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewTitle", None)
+            self.disconnected("Invalid local client protocol")
         return False
 
     def update(self, frame):
+        if not counter(frame["sampledAt"]):
+            raise ValueError()
         age = time.time() - frame["sampledAt"] / 1000
-        if not 0 <= age < 7:
-            return
-        state = frame["host"]
-        kernel = frame["kernel"]
-        count = frame["running"]
-        scope, revision, allowed = frame["scopeLabel"], frame["revision"], frame["allowed"]
-        icons = {"online": "emblem-default", "checking": "dialog-question", "off": "process-stop",
-                 "starting": "appointment-soon", "recovering": "appointment-soon",
-                 "stopping": "appointment-soon", "fault": "dialog-warning"}
-        if (state not in icons or kernel not in ("healthy", "unhealthy", "unknown") or
-                count is not None and (type(count) is not int or count < 0) or
-                not isinstance(scope, str) or self.scope not in (None, scope) or
-                type(revision) is not int or revision <= 0 or not isinstance(allowed, list) or
-                any(item not in ACTIONS.values() for item in allowed)):
+        state, menu = frame["state"], frame["menu"]
+        scope, revision = frame["scopeLabel"], frame["revision"]
+        if (state not in ICONS or not text(scope, 4096) or self.scope not in (None, scope) or
+                not counter(revision) or revision < self.revision):
             raise ValueError()
         directory = frame.get("scopeDirectory")
-        if directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()
-                                      or self.scope_directory not in (None, directory)):
+        if ("scopeDirectory" in frame and (not text(directory, 4096) or not absolute_path(directory)
+                or self.bound_directory not in (None, directory))):
             raise ValueError()
         diagnostic_directory = frame.get("diagnosticDirectory")
-        if diagnostic_directory is not None and not absolute_path(diagnostic_directory):
+        if "diagnosticDirectory" in frame and (
+                not text(diagnostic_directory, 4096) or not absolute_path(diagnostic_directory)):
             raise ValueError()
+        validate_menu(menu, state, directory)
+        if not 0 <= age < 7:
+            return
         if directory is not None and self.lock is None:
             session = os.environ.get("XDG_SESSION_ID") or (
                 self.address + " " + (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY", "")))
@@ -685,66 +882,74 @@ class Tray:
             except OSError:
                 self.exit("Cannot acquire a private tray session lock; check XDG_RUNTIME_DIR")
                 return
-        self.scope, self.revision = scope, revision
+        self.scope, self.scope_directory = scope, directory
+        if directory is not None:
+            self.bound_directory = directory
         self.valid_until = time.monotonic() + 7 - age
-        self.allowed = set(allowed)
         self.diagnostic_directory = diagnostic_directory
-        if diagnostic_directory is None:
-            self.allowed.discard("diagnostics")
-        self.icon = icons[state]
-        self.labels[1] = "Workbench: " + scope
-        self.labels[2] = "Host: " + ("Not running" if state == "off" else state.capitalize())
-        self.labels[3] = "Kernel: " + kernel.capitalize()
-        self.labels[4] = "Running services: " + ("Unknown" if count is None else str(count))
-        reason = frame.get("reason")
-        self.labels[5] = ("Check Host registration with ipab host service-status"
-                          if reason == "MANAGED_UNAVAILABLE" else
-                          "Managed Host and local IPC disagree; check ipab host service-status"
-                          if reason == "managed-ipc-conflict" else
-                          "Check state and permissions with ipab host status --json" if reason else "")
         if directory is None:
             self.autostart = None
         elif self.autostart is None:
-            self.scope_directory = directory
             config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
             try:
                 self.autostart = Autostart(self.glib, Path(__file__).resolve(), Path(directory), config)
             except (OSError, ValueError):
-                self.labels[5] = "Invalid tray login startup configuration"
+                pass
+        before = self.login_enabled
         self.refresh_login()
+        self.render(menu, ICONS[state], revision)
+        self.emit_login(before)
 
     def refresh_login(self):
         self.login_enabled = None
-        self.labels[LOGIN_ITEM] = "Start IPAB Tray at login"
         if self.autostart:
             try:
                 self.login_enabled = self.autostart.enabled()
             except OSError:
-                self.labels[LOGIN_ITEM] += " (conflicting or inaccessible entry)"
+                pass
 
-    def handle_action(self, kind, frame):
-        request, action, until, launched = self.pending
+    def handle_action(self, slot, pending, kind, frame):
+        request, action, until, launched, diagnostic_directory, scope = pending
         if kind == "reply":
-            self.pending = None
-            self.labels[RESULT_ITEM] = {
+            del self.pending[slot]
+            if time.monotonic() >= until or frame["result"] == "done":
+                return
+            summary = {
                 "TRUST_DENIED": "Check the System Console trust settings",
                 "CONSOLE_NOT_INSTALLED": "Install a compatible System Console",
-                "LOGS_UNAVAILABLE": "No accessible logs; check System Console or CLI",
-                "DIAGNOSTICS_UNAVAILABLE": "No accessible tray diagnostics; check tray installation and permissions",
+                "STATE_UNAVAILABLE": "State directory unavailable",
+                "LOGS_UNAVAILABLE": "Logs unavailable",
+                "DIAGNOSTICS_UNAVAILABLE": "Tray diagnostics unavailable",
                 "DISPATCH_FAILED": "Check the default browser or file manager",
-                "MANAGED_CONFLICT": "Managed Host changed; review its status and retry",
-                "MANAGED_FAILED": "Managed action not confirmed; check ipab host service-status",
-                "START_UNCONFIRMED": "Start not confirmed; check ipab host service-status",
-                "STOP_UNCONFIRMED": "Stop not confirmed; check ipab host service-status",
-            }.get(frame.get("code"), ("Managed Host action completed" if action in CONTROL_SECONDS
-                                      else "Handed off to the default application")
-                  if frame["result"] == "done" else "Action unavailable; check ipab host status --json")
-        elif not launched and action not in CONTROL_SECONDS:
-            self.pending = (request, action, until, True)
+                "MANAGED_CONFLICT": "Status changed",
+                "STATUS_CHANGED": "Status changed",
+                "ACTION_UNAVAILABLE": "Status changed",
+                "START_UNCONFIRMED": "Restart failed" if action == "restart" else "Start failed",
+                "STOP_UNCONFIRMED": "Stop unconfirmed",
+                "RUNTIME_UNAVAILABLE": "Runtime unavailable",
+                "INSTALL_FAILED": "Install failed",
+                "START_FAILED": "Start failed",
+                "RESTART_FAILED": "Restart failed",
+                "INCOMPLETE_SETUP": "Incomplete setup",
+                "CONFLICT": "Conflict",
+                "ACCESS_DENIED": "Access denied",
+                "CHECK_TIMED_OUT": "Check timed out",
+                "RESTART_LIMIT": "Restart limit",
+                "ACTION_TIMEOUT": "Action timed out",
+            }.get(frame.get("code"), {
+                "busy": "Busy", "timeout": "Action timed out",
+            }.get(frame["result"], {
+                "install": "Install failed", "start": "Start failed",
+                "restart": "Restart failed", "stop": "Stop unconfirmed",
+            }.get(action, "Action unavailable")))
+            self.notice(summary, "Reopen menu" if summary == "Status changed" else "View diagnostics")
+        elif slot == "desktop" and not launched and time.monotonic() < until:
+            self.pending[slot] = (request, action, until, True, diagnostic_directory, scope)
             value, target = frame["value"], frame["target"]
             success = False
-            if valid_target(action, target, value, self.scope_directory or self.scope,
-                            self.diagnostic_directory):
+            binding_current = (diagnostic_directory == self.diagnostic_directory if action == "diagnostics"
+                               else bool(scope and scope == self.scope_directory))
+            if binding_current and valid_target(action, target, value, scope, diagnostic_directory):
                 try:
                     uri = value if target == "browser" else Path(value).as_uri()
                     success = self.gio.AppInfo.launch_default_for_uri(uri, None)
@@ -755,48 +960,46 @@ class Tray:
     def tick(self):
         if self.client_disconnected:
             return False
-        before = self.before()
         now = time.monotonic()
         wall = time.time()
         if self.last_tick and (now - self.last_tick[0] > 2 or
                                abs((wall - self.last_tick[1]) - (now - self.last_tick[0])) > 2):
-            self.valid_until = 0
-            self.reset("Refreshing local IPC", checking=True)
-            self.send(kind="refresh")
+            self.reset("Checking", checking=True)
+            self.refresh()
         self.last_tick = (now, wall)
         if self.valid_until and self.valid_until <= now:
-            self.valid_until = 0
             self.reset("Local status expired")
-        if self.pending and self.pending[2] <= now:
-            self.pending = None
-            self.labels[RESULT_ITEM] = "Action timed out"
-        self.emit(before)
+        if self.refresh_until and now >= self.refresh_until:
+            self.finish_refresh()
+        for slot, (request, action, until, launched, diagnostics, scope) in list(self.pending.items()):
+            if until and now >= until:
+                if slot == "control":
+                    # Keep the write slot until the bridge finishes or disconnects.
+                    self.pending[slot] = (request, action, 0, launched, diagnostics, scope)
+                    self.reset("Action timed out")
+                    self.refresh()
+                else:
+                    del self.pending[slot]
+                self.notice("Action timed out", "View diagnostics")
         return not self.exiting
 
     def reset(self, message, checking=False):
-        self.allowed.clear()
+        self.valid_until = 0
+        self.scope_directory = None
         self.diagnostic_directory = None
         self.autostart = None
+        before = self.login_enabled
         self.refresh_login()
-        self.labels.update({2: "Host: Checking" if checking else "Host: Fault", 3: "Kernel: Unknown",
-                            4: "Running services: Unknown", 5: message})
-        icon = "dialog-question" if checking else "dialog-warning"
-        if self.icon != icon:
-            self.icon = icon
-            self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewIcon", None)
-        self.bus.emit_signal(None, ITEM_PATH, ITEM, "NewTitle", None)
+        self.observed_layouts.clear()
+        self.render_error(message, checking)
+        self.emit_login(before)
 
-    def disconnected(self):
+    def disconnected(self, message="Local client disconnected; reopen IPAB Tray"):
         if not self.exiting and not self.client_disconnected:
             self.client_disconnected = True
-            before = self.before()
-            if self.pending:
-                self.labels[RESULT_ITEM] = "Action not confirmed; reopen IPAB Tray"
-            self.pending = None
-            self.valid_until = 0
+            self.pending.clear()
             self.last_tick = None
-            self.reset("Local client disconnected; reopen IPAB Tray")
-            self.emit(before)
+            self.reset(message)
             try:
                 self.child.stdin.close()
             except OSError:
@@ -807,6 +1010,7 @@ class Tray:
         if self.exiting:
             return
         self.exiting = True
+        self.pending.clear()
         self.degradation = degradation
         if message:
             fail(message)

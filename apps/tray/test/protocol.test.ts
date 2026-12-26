@@ -32,7 +32,7 @@ describe("private tray transport", { tags: ["unit"] }, () => {
 
   it("ignores replayed sequence numbers, validates requests and disallows path injection", () => {
     const frame = {
-      v: 1,
+      v: 2,
       seq: 3,
       kind: "request",
       id: 2,
@@ -56,16 +56,22 @@ describe("private tray transport", { tags: ["unit"] }, () => {
       { ...frame, revision: 0 },
       { ...frame, action: "shell" },
       { ...frame, seq: -1 },
-      { ...frame, v: 2 },
+      { ...frame, v: 1 },
       null,
     ]) {
       expect(() => decodeRequest(value, 0)).toThrow("INVALID_REQUEST");
     }
     expect(
-      decodeRequest({ v: 1, seq: 4, kind: "ack", id: 2, launched: false }, 3),
+      decodeRequest({ v: 2, seq: 4, kind: "ack", id: 2, launched: false }, 3),
     ).toMatchObject({ request: { kind: "ack", id: 2, launched: false } });
-    expect(decodeRequest({ v: 1, seq: 5, kind: "refresh" }, 4)).toMatchObject({
+    expect(decodeRequest({ v: 2, seq: 5, kind: "refresh" }, 4)).toMatchObject({
       request: { kind: "refresh" },
+    });
+    expect(
+      decodeRequest({ ...frame, action: "install" }, 0)?.request,
+    ).toMatchObject({
+      action: "install",
+      confirmed: false,
     });
   });
 

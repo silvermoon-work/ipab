@@ -25,7 +25,11 @@ import {
   L1IpcClient,
   L1IpcError,
 } from "@ipab/host-client";
-import { acquireWorkbenchLock, inspectWorkbenchLock } from "./l1-endpoint.js";
+import {
+  acquireWorkbenchLock,
+  getWorkbenchLockPath,
+  inspectWorkbenchLock,
+} from "./l1-endpoint.js";
 import type { L1Host } from "./l1-host.js";
 import {
   activateWindows,
@@ -95,6 +99,7 @@ export interface ServiceScope {
 export interface ServiceInputs extends ServiceScope {
   readonly entry: string;
   readonly nodeBin?: string;
+  readonly kernelBin?: string;
   readonly trustRoot?: string;
 }
 
@@ -561,16 +566,7 @@ async function registration(
 
 async function verifyRuntime(plan: Plan): Promise<void> {
   await validateState(plan);
-  const executable =
-    process.platform === "win32" ? constants.R_OK : constants.X_OK;
-  await Promise.all([
-    access(plan.manifest.entry, constants.R_OK),
-    ...[plan.manifest.node, plan.manifest.kernel, plan.manifest.nodeBin].map(
-      (p) => access(p, executable),
-    ),
-  ]);
-  if (plan.manifest.trustRoot)
-    await validateTrustRootFile(plan.manifest.trustRoot);
+  await checkRuntimeAccess(plan);
   if (plan.spec.platform === "win32") {
     const binary = await file(path.join(plan.directory, SUPERVISOR_EXE));
     if (!binary || digest(binary) !== plan.manifest.digest) {
@@ -581,6 +577,19 @@ async function verifyRuntime(plan: Plan): Promise<void> {
       );
     }
   }
+}
+
+async function checkRuntimeAccess(plan: Plan): Promise<void> {
+  const executable =
+    process.platform === "win32" ? constants.R_OK : constants.X_OK;
+  await Promise.all([
+    access(plan.manifest.entry, constants.R_OK),
+    ...[plan.manifest.node, plan.manifest.kernel, plan.manifest.nodeBin].map(
+      (p) => access(p, executable),
+    ),
+  ]);
+  if (plan.manifest.trustRoot)
+    await validateTrustRootFile(plan.manifest.trustRoot);
 }
 
 async function nativePresence(plan: Plan): Promise<{
@@ -910,33 +919,39 @@ function managedConflict(): HostError {
   );
 }
 
+type ScopeCheck = () => Promise<void>;
+
+interface ManagedActionResult {
+  readonly report: ServiceReport;
+  readonly version?: ManagedVersion;
+}
+
 export async function applyManaged(
   input: ServiceScope,
   action: "start" | "stop",
   key: string,
   expected: ManagedVersion,
   signal?: AbortSignal,
-): Promise<{ report: ServiceReport; version?: ManagedVersion }> {
+  checkScope?: ScopeCheck,
+): Promise<ManagedActionResult> {
   const plan = await locate(input);
   if (!plan || plan.manifest.key !== key) throw managedConflict();
   const result = await withPlan(plan, async () => {
     await validateState(plan);
     const { report, version, idle } = await inspectManagedPlan(plan);
+    if (report.error?.code === "STOP_TIMEOUT") throw stopTimeout();
     if (!version || !sameVersion(version, expected)) throw managedConflict();
     if (action === "start") {
-      if (
-        !idle ||
-        (report.phase !== "stopped" && report.phase !== "failed") ||
-        report.error?.code === "STOP_TIMEOUT"
-      )
+      if (!idle || (report.phase !== "stopped" && report.phase !== "failed"))
         throw managedConflict();
-      return { start: await startLocked(plan, false, signal) };
+      return { start: await startLocked(plan, false, signal, checkScope) };
     }
     if (!["ready", "starting", "recovering"].includes(report.phase))
       throw managedConflict();
     const intent = await readIntent(plan);
     if (!intent) throw managedConflict();
     const session = await loginSession(plan.spec, plan.directory);
+    await checkScope?.();
     signal?.throwIfAborted();
     await pauseManaged(plan, intent, session, expected);
     const stopped = await inspectManagedPlan(plan);
@@ -944,7 +959,8 @@ export async function applyManaged(
       throw managedConflict();
     return { report: stopped.report, version: stopped.version };
   });
-  if ("start" in result) return { report: await finishStart(result.start) };
+  if ("start" in result)
+    return finishManagedStart(plan, result.start, signal, checkScope);
   return result;
 }
 
@@ -990,16 +1006,26 @@ async function ensureNoForeignHost(plan: Plan): Promise<void> {
   }
 }
 
-async function register(plan: Plan): Promise<void> {
+async function register(
+  plan: Plan,
+  signal?: AbortSignal,
+  checkScope?: ScopeCheck,
+  firstInstall = false,
+): Promise<void> {
   const { spec, directory, artifact, manifest } = plan;
-  if ((await registration(plan)) === "absent") {
+  const existing = await registration(plan);
+  if (firstInstall && existing !== "absent") throw managedConflict();
+  if (existing === "absent") {
     if (spec.platform === "win32") {
+      await checkScope?.();
+      signal?.throwIfAborted();
       if (
         (await windowsShortcut(
           "register",
           spec.shortcutName,
           directory,
           manifest.key,
+          firstInstall,
         )) !== "owned"
       ) {
         throw serviceFailure(
@@ -1009,6 +1035,8 @@ async function register(plan: Plan): Promise<void> {
         );
       }
     } else {
+      await checkScope?.();
+      signal?.throwIfAborted();
       await mkdir(path.dirname(artifact), { recursive: true, mode: 0o700 });
       if ((await realpath(path.dirname(artifact))) !== path.dirname(artifact)) {
         throw serviceFailure(
@@ -1017,13 +1045,19 @@ async function register(plan: Plan): Promise<void> {
           "Refusing an aliased OS manager configuration directory.",
         );
       }
+      await checkScope?.();
+      signal?.throwIfAborted();
       await atomic(artifact, spec.content, true);
     }
   }
   if (spec.platform === "linux") {
     const commands = posixServiceCommands(spec, artifact);
+    await checkScope?.();
+    signal?.throwIfAborted();
     await executePosixCommands(spec, commands.prepare);
     await nativePresence(plan);
+    await checkScope?.();
+    signal?.throwIfAborted();
     await executePosixCommands(spec, commands.register);
     if (!(await nativePresence(plan)).enabled)
       throw serviceFailure(
@@ -1046,13 +1080,13 @@ interface PendingStart {
   readonly startEpoch: string;
 }
 
-async function waitReady({
-  plan,
-  session,
-  startEpoch,
-}: PendingStart): Promise<ServiceReport> {
+async function waitReady(
+  { plan, session, startEpoch }: PendingStart,
+  signal?: AbortSignal,
+): Promise<ServiceReport> {
   const end = performance.now() + START_MS;
   do {
+    signal?.throwIfAborted();
     const report = await inspectPlan(plan, session);
     const intent = await readIntent(plan);
     if (
@@ -1067,7 +1101,8 @@ async function waitReady({
       );
     }
     if (report.ready || report.phase === "failed") return report;
-    await delay(500);
+    if (signal) await delay(500, undefined, { signal });
+    else await delay(500);
   } while (performance.now() < end);
   throw serviceFailure(
     "START_TIMEOUT",
@@ -1080,7 +1115,10 @@ async function startLocked(
   plan: Plan,
   install: boolean,
   signal?: AbortSignal,
+  checkScope?: ScopeCheck,
+  firstInstall = false,
 ): Promise<ServiceReport | PendingStart> {
+  signal?.throwIfAborted();
   await verifyRuntime(plan);
   const session = await loginSession(plan.spec, plan.directory);
   if ((await registration(plan)) === "disabled") {
@@ -1091,6 +1129,7 @@ async function startLocked(
     );
   }
   const intent = await readIntent(plan);
+  if (firstInstall && intent) throw managedConflict();
   if (intent?.desired === "removing") {
     throw serviceFailure(
       "CONFLICT",
@@ -1107,7 +1146,7 @@ async function startLocked(
       return { plan, session, startEpoch: intent.startEpoch };
   }
   await ensureNoForeignHost(plan);
-  if (install) await register(plan);
+  if (install) await register(plan, signal, checkScope, firstInstall);
   else if (!intent || (await registration(plan)) !== "owned") {
     throw serviceFailure(
       "NOT_INSTALLED",
@@ -1123,17 +1162,27 @@ async function startLocked(
     startEpoch,
   };
   if (spec.platform === "win32") {
+    if (firstInstall) await ensureNoForeignHost(plan);
+    await checkScope?.();
     signal?.throwIfAborted();
     await writeIntent(plan, nextIntent);
+    await checkScope?.();
+    signal?.throwIfAborted();
     await activateWindows(plan.directory, manifest.key);
   } else {
     const commands = posixServiceCommands(spec, plan.artifact);
     const native = await nativePresence(plan);
+    if (firstInstall) await ensureNoForeignHost(plan);
+    await checkScope?.();
     signal?.throwIfAborted();
     // systemd retains the start-limit counter even after a clean stop.
     if (spec.platform === "linux" && (intent || native.failed))
       await executePosixCommands(spec, commands.reset);
+    await checkScope?.();
+    signal?.throwIfAborted();
     await writeIntent(plan, nextIntent);
+    await checkScope?.();
+    signal?.throwIfAborted();
     await executePosixCommands(spec, commands.activate(native.loaded));
   }
   return { plan, session, startEpoch };
@@ -1141,13 +1190,41 @@ async function startLocked(
 
 function finishStart(
   result: ServiceReport | PendingStart,
+  signal?: AbortSignal,
 ): Promise<ServiceReport> {
-  return "plan" in result ? waitReady(result) : Promise.resolve(result);
+  return "plan" in result ? waitReady(result, signal) : Promise.resolve(result);
 }
 
-export async function installHostService(
-  input: ServiceInputs,
-): Promise<ServiceReport> {
+async function finishManagedStart(
+  plan: Plan,
+  started: ServiceReport | PendingStart,
+  signal?: AbortSignal,
+  checkScope?: ScopeCheck,
+): Promise<ManagedActionResult> {
+  const report = await finishStart(started, signal);
+  signal?.throwIfAborted();
+  if (report.error?.code === "STOP_TIMEOUT") throw stopTimeout();
+  if (!report.ready) return { report };
+  await checkScope?.();
+  const current = await readPlan(plan.directory, plan.env);
+  if (current?.manifest.generation !== plan.manifest.generation)
+    throw managedConflict();
+  const verified = await inspectManagedPlan(current);
+  await checkScope?.();
+  signal?.throwIfAborted();
+  if (verified.report.error?.code === "STOP_TIMEOUT") throw stopTimeout();
+  if (
+    !verified.report.ready ||
+    !report.workbenchRunId ||
+    verified.version?.workbenchRunId !== report.workbenchRunId ||
+    ("startEpoch" in started &&
+      verified.version.startEpoch !== started.startEpoch)
+  )
+    throw managedConflict();
+  return { report: verified.report, version: verified.version };
+}
+
+async function installScope(input: ServiceInputs) {
   const currentOwner = await owner();
   const requestedDir = path.resolve(input.stateDir);
   if (!(await existingPrivateDirectory(requestedDir))) {
@@ -1159,24 +1236,307 @@ export async function installHostService(
   }
   const stateDir = await realpath(requestedDir);
   const endpoint = deriveL1Endpoint(stateDir);
+  return { currentOwner, requestedDir, stateDir, endpoint };
+}
+
+type InstallScope = Awaited<ReturnType<typeof installScope>>;
+
+async function resolveInstallRuntime(input: ServiceInputs) {
+  const node = await realpath(process.execPath);
+  const entry = await realpath(input.entry);
+  const kernel = await realpath(
+    input.kernelBin ??
+      (await import("@ipab/kernel")).resolveKernelBinaryPath({
+        env: input.env,
+      }),
+  );
+  const nodeBin =
+    input.nodeBin !== undefined
+      ? await realpath(path.resolve(input.nodeBin))
+      : node;
+  const trustRoot =
+    input.trustRoot !== undefined
+      ? await realpath(path.resolve(input.trustRoot))
+      : undefined;
+  if (trustRoot) await validateTrustRootFile(trustRoot);
+  return { node, entry, kernel, nodeBin, trustRoot };
+}
+
+async function preliminaryPlan(
+  input: ServiceInputs,
+  directory: string,
+  { currentOwner, requestedDir, stateDir, endpoint }: InstallScope,
+): Promise<Plan> {
+  const { node, entry, kernel, nodeBin, trustRoot } =
+    await resolveInstallRuntime(input);
+  return buildPlan(
+    directory,
+    {
+      v: 1,
+      generation: randomUUID(),
+      key: endpoint.stateHash,
+      owner: currentOwner,
+      canonicalDir: endpoint.canonicalDir,
+      stateDir,
+      requestedDir,
+      node,
+      entry,
+      kernel,
+      nodeBin,
+      argv: [],
+      digest: "",
+      ...(trustRoot !== undefined ? { trustRoot } : {}),
+    },
+    input.env,
+  );
+}
+
+async function assertRegistrationAbsent(
+  plan: Plan,
+  firstInstall: boolean,
+): Promise<void> {
+  const { spec, manifest, directory, artifact } = plan;
+  const legacy = legacyOsServiceKey(manifest.requestedDir);
+  if (spec.platform === "win32") {
+    const registered = await findLegacyWindowsService(
+      manifest.stateDir,
+      legacy,
+    );
+    if (registered)
+      throw serviceFailure(
+        "CONFLICT",
+        "Detect legacy SCM registration",
+        `Ask the original installer to retire ${registered} before enabling user hosting.`,
+      );
+    if ((await registration(plan)) !== "absent")
+      throw serviceFailure(
+        "CONFLICT",
+        "Check Startup folder",
+        "A same-name unmanaged link already exists.",
+      );
+    if (await file(path.join(directory, SUPERVISOR_EXE)))
+      throw serviceFailure(
+        "CONFLICT",
+        "Compile supervisor",
+        "An unclaimed supervisor artifact exists; inspect and remove it before retrying.",
+      );
+  } else {
+    const oldName =
+      spec.platform === "darwin"
+        ? `work.silvermoon.ipab.host.${legacy}.plist`
+        : `ipab-host-${legacy}.service`;
+    if (await file(path.join(path.dirname(artifact), oldName)))
+      throw serviceFailure(
+        "CONFLICT",
+        "Detect legacy registration",
+        `Retire ${oldName} before enabling user hosting.`,
+      );
+    if (await file(artifact))
+      throw serviceFailure(
+        "CONFLICT",
+        "Check manager directory",
+        "A same-name unmanaged configuration already exists.",
+      );
+    await loginSession(spec, directory);
+    if (spec.platform === "darwin" || firstInstall) {
+      const native = await nativePresence(plan);
+      if (
+        native.loaded ||
+        native.running ||
+        (spec.platform === "linux" && native.enabled)
+      )
+        throw serviceFailure(
+          "CONFLICT",
+          spec.platform === "darwin"
+            ? "Check launchd domain"
+            : "Check user manager",
+          spec.platform === "darwin"
+            ? "A same-name unmanaged LaunchAgent is already loaded."
+            : "A same-name unmanaged service is already registered.",
+        );
+    }
+  }
+}
+
+async function prepareSupervisor(plan: Plan): Promise<string> {
+  if (plan.spec.platform !== "win32") return digest(plan.spec.content);
+  const staging = stagedSupervisor(plan);
+  try {
+    await compileWindowsSupervisor(staging);
+    const bytes = await readFile(staging);
+    const pe = bytes.length >= 64 ? bytes.readUInt32LE(60) : -1;
+    if (
+      pe < 64 ||
+      pe + 94 > bytes.length ||
+      bytes.toString("ascii", pe, pe + 4) !== "PE\0\0" ||
+      bytes.readUInt16LE(pe + 92) !== 2
+    )
+      throw serviceFailure(
+        "UNSUPPORTED",
+        "Validate GUI supervisor",
+        "Compiler output is not a GUI PE executable.",
+      );
+    return digest(bytes);
+  } catch (error) {
+    await removeFile(staging);
+    throw error;
+  }
+}
+
+async function persistPlan(
+  preliminary: Plan,
+  check?: ScopeCheck,
+): Promise<Plan> {
+  await check?.();
+  const hash = await prepareSupervisor(preliminary);
+  const plan: Plan = {
+    ...preliminary,
+    manifest: {
+      ...preliminary.manifest,
+      digest: hash,
+      argv: preliminary.spec.programArguments,
+    },
+  };
+  try {
+    await check?.();
+    await atomic(
+      path.join(plan.directory, "manifest.json"),
+      JSON.stringify(plan.manifest),
+      true,
+    );
+  } catch (error) {
+    if (check && plan.spec.platform === "win32")
+      await removeFile(stagedSupervisor(plan));
+    throw error;
+  }
+  await check?.();
+  await finalizeSupervisor(plan);
+  return plan;
+}
+
+async function directoryIdentity(directory: string): Promise<string> {
+  try {
+    const stat = await lstat(directory, { bigint: true });
+    if (stat.isDirectory())
+      return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  throw managedConflict();
+}
+
+async function guardedInstallScope(input: ServiceInputs, expectedKey: string) {
+  const requestedDir = path.resolve(input.stateDir);
+  const identity = await directoryIdentity(requestedDir);
+  const scope = await installScope(input);
+  if (
+    scope.endpoint.stateHash !== expectedKey ||
+    (await directoryIdentity(requestedDir)) !== identity
+  )
+    throw managedConflict();
+  return { scope, identity };
+}
+
+async function assertFreshPlan(plan: Plan): Promise<void> {
+  if (await existingPrivateDirectory(plan.directory)) {
+    // The directory lock is the only file a fresh install is allowed to reuse.
+    const lockName = path.basename(getWorkbenchLockPath(plan.directory));
+    if ((await readdir(plan.directory)).some((name) => name !== lockName))
+      throw managedConflict();
+  }
+  await ensureNoForeignHost(plan);
+  try {
+    await new L1IpcClient({ stateDir: plan.manifest.stateDir }).hostStatus({
+      signal: AbortSignal.timeout(1000),
+    });
+  } catch (error) {
+    if (!isL1TransportUnavailableError(error)) throw error;
+    await assertRegistrationAbsent(plan, true);
+    return;
+  }
+  throw managedConflict();
+}
+
+export async function preflightManagedInstall(
+  input: ServiceInputs,
+  expectedKey: string,
+): Promise<void> {
+  const { scope, identity } = await guardedInstallScope(input, expectedKey);
+  const base = root(input.env);
+  const resolvedBase = (await existingPrivateDirectory(base))
+    ? await realpath(base)
+    : base;
+  const plan = await preliminaryPlan(
+    input,
+    path.join(resolvedBase, expectedKey),
+    scope,
+  );
+  await checkRuntimeAccess(plan);
+  await assertFreshPlan(plan);
+  if ((await directoryIdentity(scope.requestedDir)) !== identity)
+    throw managedConflict();
+}
+
+export async function installManagedIfAbsent(
+  input: ServiceInputs,
+  expectedKey: string,
+  signal: AbortSignal,
+  checkScope?: ScopeCheck,
+): Promise<ManagedActionResult> {
+  signal.throwIfAborted();
+  const { scope, identity } = await guardedInstallScope(input, expectedKey);
+  const base = await ensureSecureDirectory(root(input.env));
+  const directory = await ensureSecureDirectory(path.join(base, expectedKey));
+  const check = async () => {
+    await checkScope?.();
+    if (
+      (await directoryIdentity(scope.requestedDir)) !== identity ||
+      (await realpath(scope.requestedDir)) !== scope.stateDir
+    )
+      throw managedConflict();
+    signal.throwIfAborted();
+  };
+  const { plan, started } = await withDirectoryLock(directory, async () => {
+    await check();
+    const locked = await installScope(input);
+    if (
+      locked.currentOwner !== scope.currentOwner ||
+      locked.endpoint.stateHash !== expectedKey ||
+      locked.endpoint.canonicalDir !== scope.endpoint.canonicalDir
+    )
+      throw managedConflict();
+    const preliminary = await preliminaryPlan(input, directory, locked);
+    await checkRuntimeAccess(preliminary);
+    await assertFreshPlan(preliminary);
+    const plan = await persistPlan(preliminary, async () => {
+      await ensureNoForeignHost(preliminary);
+      await check();
+    });
+    const started = await startLocked(plan, true, signal, check, true);
+    return { plan, started };
+  }).catch((error: unknown) => {
+    if (
+      (error instanceof L1EndpointError && error.code === "LOCK_HELD") ||
+      (error as NodeJS.ErrnoException | undefined)?.code === "EEXIST"
+    )
+      throw managedConflict();
+    throw error;
+  });
+  return finishManagedStart(plan, started, signal, check);
+}
+
+export async function installHostService(
+  input: ServiceInputs,
+): Promise<ServiceReport> {
+  const scope = await installScope(input);
+  const { currentOwner, endpoint } = scope;
   const base = await ensureSecureDirectory(root(input.env));
   const directory = await ensureSecureDirectory(
     path.join(base, endpoint.stateHash),
   );
   const result = await withDirectoryLock(directory, async () => {
-    const node = await realpath(process.execPath);
-    const entry = await realpath(input.entry);
-    const { resolveKernelBinaryPath } = await import("@ipab/kernel");
-    const kernel = await realpath(resolveKernelBinaryPath({ env: input.env }));
-    const nodeBin =
-      input.nodeBin !== undefined
-        ? await realpath(path.resolve(input.nodeBin))
-        : node;
-    const trustRoot =
-      input.trustRoot !== undefined
-        ? await realpath(path.resolve(input.trustRoot))
-        : undefined;
-    if (trustRoot) await validateTrustRootFile(trustRoot);
+    const preliminary = await preliminaryPlan(input, directory, scope);
+    const { node, entry, kernel, nodeBin, trustRoot } = preliminary.manifest;
     const existing = await readPlan(directory, input.env);
     if (existing) {
       const m = existing.manifest;
@@ -1199,118 +1559,9 @@ export async function installHostService(
         await finalizeSupervisor(existing);
       return startLocked(existing, true);
     }
-    const generation = randomUUID();
-    const preliminary = buildPlan(
-      directory,
-      {
-        v: 1,
-        generation,
-        key: endpoint.stateHash,
-        owner: currentOwner,
-        canonicalDir: endpoint.canonicalDir,
-        stateDir,
-        requestedDir,
-        node,
-        entry,
-        kernel,
-        nodeBin,
-        argv: [],
-        digest: "",
-        ...(trustRoot !== undefined ? { trustRoot } : {}),
-      },
-      input.env,
-    );
     await ensureNoForeignHost(preliminary);
-    const { spec } = preliminary;
-    const legacy = legacyOsServiceKey(requestedDir);
-    let hash: string;
-    if (spec.platform === "win32") {
-      const registered = await findLegacyWindowsService(stateDir, legacy);
-      if (registered)
-        throw serviceFailure(
-          "CONFLICT",
-          "Detect legacy SCM registration",
-          `Ask the original installer to retire ${registered} before enabling user hosting.`,
-        );
-      if ((await registration(preliminary)) !== "absent")
-        throw serviceFailure(
-          "CONFLICT",
-          "Check Startup folder",
-          "A same-name unmanaged link already exists.",
-        );
-      const exe = path.join(directory, SUPERVISOR_EXE);
-      if (await file(exe))
-        throw serviceFailure(
-          "CONFLICT",
-          "Compile supervisor",
-          "An unclaimed supervisor artifact exists; inspect and remove it before retrying.",
-        );
-      const staging = stagedSupervisor(preliminary);
-      try {
-        await compileWindowsSupervisor(staging);
-        const bytes = await readFile(staging);
-        const pe = bytes.length >= 64 ? bytes.readUInt32LE(60) : -1;
-        if (
-          pe < 64 ||
-          pe + 94 > bytes.length ||
-          bytes.toString("ascii", pe, pe + 4) !== "PE\0\0" ||
-          bytes.readUInt16LE(pe + 92) !== 2
-        ) {
-          throw serviceFailure(
-            "UNSUPPORTED",
-            "Validate GUI supervisor",
-            "Compiler output is not a GUI PE executable.",
-          );
-        }
-        hash = digest(bytes);
-      } catch (error) {
-        await removeFile(staging);
-        throw error;
-      }
-    } else {
-      const oldName =
-        spec.platform === "darwin"
-          ? `work.silvermoon.ipab.host.${legacy}.plist`
-          : `ipab-host-${legacy}.service`;
-      if (await file(path.join(path.dirname(preliminary.artifact), oldName))) {
-        throw serviceFailure(
-          "CONFLICT",
-          "Detect legacy registration",
-          `Retire ${oldName} before enabling user hosting.`,
-        );
-      }
-      if (await file(preliminary.artifact))
-        throw serviceFailure(
-          "CONFLICT",
-          "Check manager directory",
-          "A same-name unmanaged configuration already exists.",
-        );
-      await loginSession(spec, directory);
-      if (
-        spec.platform === "darwin" &&
-        (await nativePresence(preliminary)).loaded
-      )
-        throw serviceFailure(
-          "CONFLICT",
-          "Check launchd domain",
-          "A same-name unmanaged LaunchAgent is already loaded.",
-        );
-      hash = digest(spec.content);
-    }
-    const plan: Plan = {
-      ...preliminary,
-      manifest: {
-        ...preliminary.manifest,
-        digest: hash,
-        argv: spec.programArguments,
-      },
-    };
-    await atomic(
-      path.join(directory, "manifest.json"),
-      JSON.stringify(plan.manifest),
-      true,
-    );
-    await finalizeSupervisor(plan);
+    await assertRegistrationAbsent(preliminary, false);
+    const plan = await persistPlan(preliminary);
     return startLocked(plan, true);
   });
   return finishStart(result);

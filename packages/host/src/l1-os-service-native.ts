@@ -150,6 +150,7 @@ export async function windowsShortcut(
   name: string,
   directory: string,
   key: string,
+  exclusive = false,
 ): Promise<"absent" | "owned" | "foreign" | "disabled"> {
   const output = await powershell(
     `
@@ -162,6 +163,7 @@ export async function windowsShortcut(
     $shell=New-Object -ComObject WScript.Shell
     $target=Join-Path $env:IPAB_NATIVE_DIR 'IPAB Host Supervisor.exe'
     $item=Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+    if ($item -and $env:IPAB_NATIVE_EXCLUSIVE -eq '1') { 'foreign'; return }
     if (-not $item) {
       if ($env:IPAB_NATIVE_ACTION -ne 'register') { 'absent'; return }
       $temp=Join-Path $env:IPAB_NATIVE_DIR ([Guid]::NewGuid().ToString('N')+'.lnk')
@@ -198,6 +200,7 @@ export async function windowsShortcut(
       IPAB_NATIVE_NAME: name,
       IPAB_NATIVE_DIR: directory,
       IPAB_NATIVE_KEY: key,
+      IPAB_NATIVE_EXCLUSIVE: exclusive ? "1" : "0",
     },
   );
   if (

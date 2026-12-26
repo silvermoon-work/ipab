@@ -1,0 +1,405 @@
+[
+  {
+    "v": 2,
+    "seq": 1,
+    "kind": "snapshot",
+    "revision": 1,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "scopeDirectory": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Unregistered",
+    "menu": [
+      { "type": "info", "text": "Host: Not installed" },
+      {
+        "type": "command",
+        "id": "install",
+        "label": "Install Host",
+        "action": "install"
+      },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "state",
+            "label": "State Directory",
+            "action": "state"
+          },
+          {
+            "type": "command",
+            "id": "logs",
+            "label": "Host Logs",
+            "action": "logs"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  },
+  {
+    "v": 2,
+    "seq": 2,
+    "kind": "snapshot",
+    "revision": 2,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "scopeDirectory": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Transitioning",
+    "menu": [
+      { "type": "info", "text": "Host: Starting…" },
+      { "type": "separator" },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "state",
+            "label": "State Directory",
+            "action": "state"
+          },
+          {
+            "type": "command",
+            "id": "logs",
+            "label": "Host Logs",
+            "action": "logs"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  },
+  {
+    "v": 2,
+    "seq": 3,
+    "kind": "snapshot",
+    "revision": 3,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "scopeDirectory": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Running",
+    "menu": [
+      { "type": "info", "text": "Host: Running · 3 services" },
+      {
+        "type": "command",
+        "id": "openConsole",
+        "label": "Open Console",
+        "action": "openConsole"
+      },
+      {
+        "type": "command",
+        "id": "restart",
+        "label": "Restart Host",
+        "action": "restart"
+      },
+      {
+        "type": "command",
+        "id": "stop",
+        "label": "Stop Host",
+        "action": "stop"
+      },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "state",
+            "label": "State Directory",
+            "action": "state"
+          },
+          {
+            "type": "command",
+            "id": "logs",
+            "label": "Host Logs",
+            "action": "logs"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  },
+  {
+    "v": 2,
+    "seq": 4,
+    "kind": "snapshot",
+    "revision": 4,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "scopeDirectory": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Transitioning",
+    "menu": [
+      { "type": "info", "text": "Host: Stopping…" },
+      { "type": "separator" },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "state",
+            "label": "State Directory",
+            "action": "state"
+          },
+          {
+            "type": "command",
+            "id": "logs",
+            "label": "Host Logs",
+            "action": "logs"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  },
+  {
+    "v": 2,
+    "seq": 5,
+    "kind": "snapshot",
+    "revision": 5,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "scopeDirectory": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Stopped",
+    "menu": [
+      { "type": "info", "text": "Host: Stopped" },
+      {
+        "type": "command",
+        "id": "start",
+        "label": "Start Host",
+        "action": "start"
+      },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "state",
+            "label": "State Directory",
+            "action": "state"
+          },
+          {
+            "type": "command",
+            "id": "logs",
+            "label": "Host Logs",
+            "action": "logs"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  },
+  {
+    "v": 2,
+    "seq": 6,
+    "kind": "snapshot",
+    "revision": 6,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "scopeDirectory": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Error",
+    "menu": [
+      { "type": "info", "text": "Host: Error · Restart limit" },
+      {
+        "type": "command",
+        "id": "restart",
+        "label": "Restart Host",
+        "action": "restart"
+      },
+      {
+        "type": "command",
+        "id": "open-logs",
+        "label": "Open Logs",
+        "action": "logs"
+      },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "state",
+            "label": "State Directory",
+            "action": "state"
+          },
+          {
+            "type": "command",
+            "id": "logs",
+            "label": "Host Logs",
+            "action": "logs"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  },
+  {
+    "v": 2,
+    "seq": 7,
+    "kind": "snapshot",
+    "revision": 7,
+    "sampledAt": 0,
+    "scopeLabel": "C:\\Workbench",
+    "diagnosticDirectory": "C:\\Diagnostics",
+    "state": "Error",
+    "menu": [
+      { "type": "info", "text": "Host: Error · Scope unavailable" },
+      { "type": "separator" },
+      {
+        "type": "submenu",
+        "id": "diagnostics-menu",
+        "label": "Diagnostics",
+        "children": [
+          {
+            "type": "command",
+            "id": "workbench",
+            "label": "Workbench",
+            "action": "workbench"
+          },
+          {
+            "type": "command",
+            "id": "copy",
+            "label": "Copy Path",
+            "action": "copy"
+          },
+          {
+            "type": "command",
+            "id": "diagnostics",
+            "label": "Tray Diagnostics",
+            "action": "diagnostics"
+          }
+        ]
+      },
+      { "type": "check", "id": "login", "label": "Start at Login" },
+      { "type": "command", "id": "quit", "label": "Quit", "action": "quit" }
+    ]
+  }
+]

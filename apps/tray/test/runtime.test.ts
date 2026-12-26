@@ -1,0 +1,108 @@
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runtimeInputs } from "../src/runtime.js";
+
+const directories: string[] = [];
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(
+    directories
+      .splice(0)
+      .map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
+async function preview() {
+  await mkdir("dist", { recursive: true });
+  const root = await realpath(await mkdtemp(join("dist", "runtime-test-")));
+  directories.push(root);
+  const nodeBin = await realpath(process.execPath);
+  const entry = "cli/dist/main.js";
+  const manager = "node_modules/@ipab/host/dist/l1-os-service-manager.js";
+  const transitive = "node_modules/@ipab/host-client/dist/index.js";
+  const kernel = `node_modules/@ipab/kernel-fixture/bin/ipab-kernel${process.platform === "win32" ? ".exe" : ""}`;
+  const toPath = (relative: string) => join(root, ...relative.split("/"));
+  const files: Record<string, string> = {};
+  for (const relative of [entry, manager, transitive, kernel]) {
+    const file = toPath(relative);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, relative, { mode: 0o700 });
+    files[relative] = createHash("sha256").update(relative).digest("hex");
+  }
+  await writeFile(toPath("node-version.txt"), `${process.version}\n`);
+  await writeFile(toPath("node-path.txt"), `${nodeBin}\n`);
+  await writeFile(
+    toPath("runtime-manifest.json"),
+    JSON.stringify({
+      platform: process.platform,
+      arch: process.arch,
+      kernel,
+      files,
+    }),
+  );
+  return { root, nodeBin, entry, manager, kernel, transitive, toPath };
+}
+
+describe("preview installation runtime", { tags: ["unit"] }, () => {
+  it("binds the CLI, working Node and target kernel regardless of overrides", async () => {
+    const artifact = await preview();
+    vi.stubEnv("IPAB_KERNEL_BIN", artifact.toPath(artifact.manager));
+    await expect(runtimeInputs(artifact.root)).resolves.toEqual({
+      entry: artifact.toPath(artifact.entry),
+      nodeBin: artifact.nodeBin,
+      kernelBin: artifact.toPath(artifact.kernel),
+    });
+    await writeFile(
+      artifact.toPath("node-path.txt"),
+      artifact.toPath(artifact.manager),
+    );
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+  });
+
+  it("detects modified and missing transitive dependencies on subsequent checks", async () => {
+    const artifact = await preview();
+    await runtimeInputs(artifact.root);
+    await writeFile(artifact.toPath(artifact.transitive), "changed");
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+    await writeFile(artifact.toPath(artifact.transitive), artifact.transitive);
+    await runtimeInputs(artifact.root);
+    await rm(artifact.toPath(artifact.transitive));
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+  });
+
+  it("rejects an external link even with unchanged payload bytes", async () => {
+    const artifact = await preview();
+    const host = artifact.toPath("node_modules/@ipab/host");
+    const external = await realpath(
+      await mkdtemp(join("dist", "runtime-outside-")),
+    );
+    directories.push(external);
+    const moved = join(external, "host");
+    await rename(host, moved);
+    await symlink(
+      moved,
+      host,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+  });
+});

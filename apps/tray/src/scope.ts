@@ -76,8 +76,8 @@ export async function bindScope(dir: string) {
     identity: endpoint,
     canonicalDirectory: initial.real,
     check,
-    async diagnostic(action: "state" | "logs") {
-      await check(true);
+    async diagnostic(action: "state" | "logs", verifyAcl = true) {
+      await check(verifyAcl);
       if (action === "state") return initial.real;
       const path = join(initial.real, "logs");
       if (

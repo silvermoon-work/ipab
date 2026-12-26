@@ -46,11 +46,12 @@ jobs:
           VITEST_MAX_WORKERS: "1"
         run: pnpm check-ci
       - run: pnpm --filter @ipab/tray run build-native
-      - name: Windows tray Startup and mutex contracts
+      - name: Windows tray menus, Startup and mutex contracts
         shell: pwsh
         run: |
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $exe = Join-Path $env:RUNNER_TEMP 'DesktopSessionTest.exe'
+          $replayFixture = (Resolve-Path 'apps\tray\native\menu-replay.json').Path
           & $csc /nologo /target:exe /platform:x64 /noconfig /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /main:DesktopSessionTest "/out:$exe" apps\tray\native\windows\Tray.cs apps\tray\native\windows\DesktopSession.cs apps\tray\native\windows\RuntimePreflight.cs apps\tray\native\windows\DesktopSessionTest.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fixture = Join-Path $env:LOCALAPPDATA "ipab-tray-ci-$([guid]::NewGuid())"
@@ -61,7 +62,7 @@ jobs:
             $version = node -p "process.version"
             Push-Location -LiteralPath $fixture
             try {
-              & $exe $runtime $version
+              & $exe $runtime $version $replayFixture
               $result = $LASTEXITCODE
             } finally {
               Pop-Location
@@ -118,7 +119,7 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec turbo run build --filter=@ipab/tray
+      - run: pnpm exec turbo run build --filter=@ipab/tray --filter=@ipab/cli
       - run: pnpm --filter @ipab/tray run build-native
       - run: >-
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
@@ -140,7 +141,7 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec turbo run build --filter=@ipab/tray
+      - run: pnpm exec turbo run build --filter=@ipab/tray --filter=@ipab/cli
       - run: pnpm --filter @ipab/tray run build-native
       - name: Validate the generated Aqua LaunchAgent
         run: |

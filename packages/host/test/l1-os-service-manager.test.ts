@@ -629,11 +629,14 @@ describe(
           },
         });
         const root = await realpath(localTrustRoot());
-        expect(await get("manifest.json")).toMatchObject({
+        const manifest = await get("manifest.json");
+        expect(manifest).toMatchObject({
           kernel: kernelBin,
           trustRoot: root,
-          argv: expect.arrayContaining(["--trust-root", root]),
         });
+        expect(manifest.argv).toEqual(
+          expect.arrayContaining(["--trust-root", root]),
+        );
         expect(system.lock).toHaveBeenCalledTimes(1);
         expect(checkScope).toHaveBeenCalled();
         await expect(

@@ -127,7 +127,7 @@ class TrayTest(unittest.TestCase):
         self.tray.tick()
         self.assertEqual(self.tray.title, "Host: Error · Local status expired")
 
-    def test_layout_depth_properties_and_root_only_refresh(self):
+    def test_layout_depth_properties_and_root_only_poll(self):
         self.sample(0)
         diagnostics = IDS["diagnostics-menu"]
         rev, (_, _, roots) = self.menu("GetLayout", "(iias)", (0, 1, ["label"]))
@@ -141,7 +141,7 @@ class TrayTest(unittest.TestCase):
         self.tray.send.assert_not_called()
         self.menu("AboutToShow", "(i)", (0,))
         self.menu("AboutToShow", "(i)", (0,))
-        self.tray.send.assert_called_once_with(kind="refresh")
+        self.tray.send.assert_called_once_with(kind="poll")
         self.sample(1)
         self.assertEqual(self.tray.send.call_count, 2)
         self.assertGreater(self.menu("GetLayout", "(iias)", (0, 0, []))[0], rev)
@@ -172,6 +172,96 @@ class TrayTest(unittest.TestCase):
         call = Call()
         self.tray.menu_call(None, None, None, None, "Event", parameters, call)
         self.assertEqual(call.result[0], "org.freedesktop.DBus.Error.InvalidArgs")
+
+    def test_full_pipe_does_not_stall_native_menu_and_expiry(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.tray.bridge_input = os.fdopen(writer, "wb")
+        self.addCleanup(self.tray.close_bridge_input)
+        os.set_blocking(writer, False)
+        os.set_blocking(reader, False)
+        sampled_at = int(time.time() * 1000) - 1000
+        self.sample(0, seq=1, sampledAt=sampled_at)
+        self.tray.activate(IDS["install"])
+        control = json.loads(os.read(reader, 512))
+        self.assertEqual(control["action"], "install")
+        frame = self.sample(2, seq=2, sampledAt=sampled_at)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(writer, b"\0")
+        loop = GLib.MainLoop()
+        marks = []
+        self.tray.last_tick = (time.monotonic() - 3, time.time() - 3)
+        start = time.monotonic()
+
+        def tick():
+            self.tray.tick()  # The wake refresh attempts a real write to the full pipe.
+            return False
+
+        def menu():
+            for _ in range(2):
+                call = Call()
+                self.tray.menu_call(None, None, None, None, "AboutToShow", GLib.Variant("(i)", (0,)), call)
+                marks.append((call.result.unpack(), time.monotonic() - start))
+            loop.quit()
+            return False
+
+        GLib.idle_add(tick)
+        GLib.idle_add(menu)
+        loop.run()
+        self.assertEqual([result for result, _ in marks], [(False,), (False,)])
+        self.assertLessEqual(max(elapsed for _, elapsed in marks), 1)
+        self.assertEqual(self.tray.title, "Host: Error · Checking")
+        self.tray.receive(dict(frame, seq=3))
+        self.assertEqual(self.tray.title, "Host: Error · Checking")
+        self.tray.valid_until = time.monotonic() - 0.01
+        self.tray.tick()
+        self.assertEqual(self.tray.title, "Host: Error · Local status expired")
+        self.assertNotIn(IDS["openConsole"], self.tray.nodes)
+        with self.assertRaises(BlockingIOError):
+            os.write(writer, b"\0")
+        with self.assertRaises(BlockingIOError):
+            while os.read(reader, 4096):
+                pass
+        fresh = snapshot(2, self.scope, self.diagnostics, seq=4)
+        fresh["menu"][0]["text"] = "Host: Running · 8 services"
+        self.tray.receive(fresh)
+        self.tray.receive(dict(frame, seq=5))
+        self.assertEqual(self.tray.title, "Host: Running · 8 services")
+        self.tray.activate(IDS["openConsole"])
+        poll, sent = map(json.loads, os.read(reader, 512).splitlines())
+        self.assertEqual(poll["kind"], "poll")
+        self.assertEqual((sent["v"], sent["action"], sent["validBefore"]),
+                         (2, "openConsole", fresh["sampledAt"] + 7000))
+        self.tray.receive(dict(v=2, seq=6, kind="reply", id=sent["id"], result="done"))
+        exited = Mock()
+        self.tray.gtk = SimpleNamespace(main_quit=exited)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(writer, b"\0")
+        start = time.monotonic()
+        self.tray.activate(IDS["openConsole"])
+        self.assertNotIn("desktop", self.tray.pending)
+        self.assertEqual(self.tray.pending["control"][0], control["id"])
+        self.tray.notice.assert_called_with("Local client busy; action not sent")
+        self.tray.lock = None
+        self.tray.activate(IDS["quit"])
+        exited.assert_called_once()
+        self.assertLessEqual(time.monotonic() - start, 1)
+        print(f"Linux full pipe: native menu callbacks after {max(ms for _, ms in marks)*1000:.1f} ms; expiry, recovery and exit replayed")
+
+    def test_wake_rejects_pending_desktop_launch_even_after_a_fresh_snapshot(self):
+        self.sample(2)
+        self.tray.send = Mock()
+        self.tray.activate(IDS["state"])
+        self.tray.last_tick = (time.monotonic() - 3, time.time() - 3)
+        self.tray.tick()
+        self.tray.send.assert_called_with(kind="refresh")
+        self.sample(2, seq=self.tray.received + 1)
+        with patch.object(self.tray.gio, "AppInfo") as app_info:
+            self.receive("launch", id=1, target="directory", value=str(self.scope))
+            app_info.launch_default_for_uri.assert_not_called()
+        self.tray.send.assert_called_with(kind="ack", id=1, launched=False)
 
     def test_uses_new_bus_registration_without_invoking_the_deprecated_binding(self):
         legacy = Mock(side_effect=DeprecationWarning("Gio.DBusConnection.register_object is deprecated"))

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -8,10 +9,11 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal sealed class Tray : ApplicationContext
 {
-    private const int MaxFrame = 65536, SnapshotAge = 7000;
+    private const int MaxFrame = 65536, SnapshotAge = 7000, WakeGap = 2000;
     private const string ProtocolError = "Local protocol error; reopen IPAB Tray";
     private const string StatusChanged = "Status changed; reopen menu";
     private const string MissingDiagnostics = "DIAGNOSTICS_UNAVAILABLE: Check the private directory permissions and reopen IPAB Tray.";
@@ -25,22 +27,26 @@ internal sealed class Tray : ApplicationContext
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly Process bridge;
     private readonly TextWriter input;
+    private readonly BlockingCollection<string> outbound;
+    private Thread writerThread;
     private readonly string startupDirectory;
     private readonly Action<string> notify, workbench, copyPath;
     private readonly Action<string> launch;
     private readonly Func<string, string, bool> confirm;
-    private readonly Func<long> monotonicNow;
+    private readonly Func<long> monotonicNow, wallNow;
     private long inSeq, outSeq, revision, requestId, ageLimit, lastTick, refreshLimit, latestSample;
+    private long sampleFloor, wakeGeneration, lastWall, lastMonotonic;
+    private int systemWake;
     private string scope, canonicalScope, scopeDirectory, diagnosticDirectory;
     private DesktopSession desktop;
     private MenuModel rendered;
     private ToolStripMenuItem login;
     private Pending control, desktopAction;
-    private bool disconnected, stopping, confirming, refreshAgain;
+    private bool disconnected, stopping, confirming, refreshAgain, awaitingWake;
 
     private sealed class Pending
     {
-        internal long Id, Deadline, Revision;
+        internal long Id, Deadline, Revision, Generation;
         internal string Action, Directory;
         internal bool Launched, Expired;
     }
@@ -80,14 +86,21 @@ internal sealed class Tray : ApplicationContext
 
     internal Tray(TextWriter writer, string startupDirectory, Action<string> notify,
         Action<string> workbench, Action<string> launch, Func<string, string, bool> confirm,
-        Func<long> monotonicNow = null, Action<string> copyPath = null)
-        : this(startupDirectory, notify, workbench, launch, confirm, monotonicNow, copyPath)
+        Func<long> monotonicNow = null, Action<string> copyPath = null, Func<long> wallNow = null, bool background = false)
+        : this(startupDirectory, notify, workbench, launch, confirm, monotonicNow, copyPath, wallNow)
     {
         input = writer;
+        if (background)
+        {
+            outbound = new BlockingCollection<string>(2);
+            StartWriter();
+            StartTimer();
+        }
     }
 
     private Tray(string startupDirectory, Action<string> notify, Action<string> workbench,
-        Action<string> launch, Func<string, string, bool> confirm, Func<long> monotonicNow, Action<string> copyPath)
+        Action<string> launch, Func<string, string, bool> confirm, Func<long> monotonicNow,
+        Action<string> copyPath, Func<long> wallNow)
     {
         this.startupDirectory = startupDirectory;
         this.notify = notify ?? (message => tray.ShowBalloonTip(3000, "IPAB Tray", message, ToolTipIcon.Warning));
@@ -97,9 +110,12 @@ internal sealed class Tray : ApplicationContext
             UseShellExecute = true, ErrorDialog = false })) { } });
         this.confirm = confirm;
         this.monotonicNow = monotonicNow ?? (() => clock.ElapsedMilliseconds);
+        this.wallNow = wallNow ?? (() => (long)(DateTime.UtcNow - Epoch).TotalMilliseconds);
+        lastWall = this.wallNow();
+        lastTick = lastMonotonic = this.monotonicNow();
         menu.Opening += delegate
         {
-            if (ageLimit != 0 && !Fresh) InvalidateMenu("Status expired");
+            CheckWake();
             Login(false);
             Refresh();
         };
@@ -108,18 +124,35 @@ internal sealed class Tray : ApplicationContext
     }
 
     private Tray(ProcessStartInfo start)
-        : this(Environment.GetFolderPath(Environment.SpecialFolder.Startup), null, null, null, null, null, null)
+        : this(Environment.GetFolderPath(Environment.SpecialFolder.Startup), null, null, null, null, null, null, null)
     {
-        var handle = dispatch.Handle;
         bridge = Process.Start(start);
-        input = new StreamWriter(bridge.StandardInput.BaseStream, Utf8) { AutoFlush = true, NewLine = "\n" };
+        input = new StreamWriter(bridge.StandardInput.BaseStream, Utf8) { NewLine = "\n" };
+        var output = bridge.StandardOutput.BaseStream;
+        outbound = new BlockingCollection<string>(2);
         bridge.ErrorDataReceived += delegate { };
         bridge.BeginErrorReadLine();
-        var reader = new Thread(ReadBridge) { IsBackground = true };
-        reader.Start();
+        StartWriter();
+        new Thread(delegate() { ReadBridge(output); }) { IsBackground = true }.Start();
+        StartTimer();
+        SystemEvents.PowerModeChanged += PowerModeChanged;
+        SystemEvents.TimeChanged += TimeChanged;
+        tray.Visible = true;
+    }
+
+    private void StartWriter()
+    {
+        var handle = dispatch.Handle;
+        writerThread = new Thread(WriteBridge) { IsBackground = true };
+        writerThread.Start();
+    }
+
+    internal bool WaitForBridgeWriter(int milliseconds) { return writerThread.Join(milliseconds); }
+
+    private void StartTimer()
+    {
         timer.Tick += delegate { Tick(); };
         timer.Start();
-        tray.Visible = true;
     }
 
     internal ContextMenuStrip Menu { get { return menu; } }
@@ -134,12 +167,12 @@ internal sealed class Tray : ApplicationContext
         }) + "\"";
     }
 
-    private void ReadBridge()
+    private void ReadBridge(Stream output)
     {
         var error = "Local client disconnected; reopen IPAB Tray";
         try
         {
-            using (var stream = new BufferedStream(bridge.StandardOutput.BaseStream))
+            using (var stream = new BufferedStream(output))
                 foreach (var frame in ReadFrames(stream))
                     dispatch.Invoke(new Action(delegate { Receive(frame); }));
         }
@@ -150,9 +183,35 @@ internal sealed class Tray : ApplicationContext
         catch (System.Reflection.TargetInvocationException) { error = ProtocolError; }
         finally
         {
-            try { dispatch.BeginInvoke(new Action(delegate { Disconnected(error); })); }
-            catch (InvalidOperationException) { }
+            PostDisconnect(error);
         }
+    }
+
+    private void WriteBridge()
+    {
+        try
+        {
+            foreach (var line in outbound.GetConsumingEnumerable())
+            {
+                if (outbound.IsAddingCompleted) break;
+                input.WriteLine(line);
+                input.Flush();
+            }
+        }
+        catch (IOException) { PostDisconnect(); }
+        catch (ObjectDisposedException) { PostDisconnect(); }
+        finally
+        {
+            try { input.Dispose(); }
+            catch (IOException) { PostDisconnect(); }
+            catch (ObjectDisposedException) { PostDisconnect(); }
+        }
+    }
+
+    private void PostDisconnect(string reason = "Local client disconnected; reopen IPAB Tray")
+    {
+        try { dispatch.BeginInvoke(new Action(delegate { Disconnected(reason); })); }
+        catch (InvalidOperationException) { }
     }
 
     internal static IEnumerable<Dictionary<string, object>> ReadFrames(Stream stream)
@@ -221,6 +280,8 @@ internal sealed class Tray : ApplicationContext
     internal void Receive(Dictionary<string, object> frame)
     {
         if (stopping || disconnected) return;
+        CheckWake();
+        if (disconnected) return;
         try
         {
             Require(frame != null && Number(frame, "v") == 2);
@@ -247,7 +308,7 @@ internal sealed class Tray : ApplicationContext
             if (frame.ContainsKey(key)) keys.Add(key);
         Keys(frame, keys.ToArray());
         var sample = Number(frame, "sampledAt");
-        var receivedAge = (long)(DateTime.UtcNow - Epoch).TotalMilliseconds - sample;
+        var receivedAge = wallNow() - sample;
         var nextRevision = Number(frame, "revision");
         var label = Text(frame, "scopeLabel", 32767);
         var directory = OptionalPath(frame, "scopeDirectory");
@@ -258,13 +319,9 @@ internal sealed class Tray : ApplicationContext
             (protectedScope == null || (!SamePath(diagnostic, protectedScope) &&
                 !SamePath(diagnostic, Path.Combine(protectedScope, "logs"))))));
         var model = ReadMenu(frame, directory != null);
+        if (receivedAge < 0 || receivedAge >= SnapshotAge || sample < latestSample ||
+            (awaitingWake && (sample <= sampleFloor || nextRevision <= revision))) return;
         Require(nextRevision >= revision);
-        if (receivedAge < 0 || receivedAge >= SnapshotAge || sample < latestSample)
-        {
-            InvalidateMenu("Status expired");
-            Refresh();
-            return;
-        }
         if (directory != null && desktop == null)
         {
             try { desktop = new DesktopSession(Application.ExecutablePath, directory, startupDirectory); }
@@ -288,6 +345,7 @@ internal sealed class Tray : ApplicationContext
         diagnosticDirectory = diagnostic;
         revision = nextRevision;
         latestSample = sample;
+        awaitingWake = false;
         ageLimit = monotonicNow() + SnapshotAge - receivedAge;
         if (changed) Render(model);
         CompleteRefresh();
@@ -475,7 +533,7 @@ internal sealed class Tray : ApplicationContext
     {
         try
         {
-            if (!Fresh) return false;
+            if (!Fresh || pending.Generation != wakeGeneration) return false;
             if (pending.Action == "openConsole")
             {
                 var match = Regex.Match(value, @"\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})/a/(?!\.{1,2}#)(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-F]{2})+#v1\.[A-Za-z0-9_-]{43}\z");
@@ -561,6 +619,7 @@ internal sealed class Tray : ApplicationContext
         return new ToolStripMenuItem(displayed.Labels[id].Replace("&", "&&"), null, delegate
         {
             if (stopping) return;
+            if (id != "quit") CheckWake();
             if (displayed != rendered)
             {
                 notify(StatusChanged);
@@ -617,20 +676,25 @@ internal sealed class Tray : ApplicationContext
             try { ok = confirm == null ? Confirm(observed.Labels[name], canonicalScope) : confirm(name, canonicalScope); }
             finally { confirming = false; }
             if (!ok || stopping) return;
+            CheckWake();
             if (!Fresh || revision != observedRevision || observed != rendered)
             {
                 notify(StatusChanged);
                 return;
             }
         }
+        var remaining = ageLimit - monotonicNow();
+        if (remaining <= 0) { Wake(); notify(StatusChanged); return; }
+        var validBefore = Math.Min(latestSample + SnapshotAge, wallNow() + remaining);
         var pending = new Pending {
             Id = ++requestId, Action = name, Revision = observedRevision,
+            Generation = wakeGeneration,
             Deadline = monotonicNow() + (seconds != 0 ? seconds * 1000 + 2000 : name == "openConsole" ? 12000 : 7000),
             Directory = name == "diagnostics" ? diagnosticDirectory : scopeDirectory
         };
         if (seconds == 0) desktopAction = pending;
         else control = pending;
-        Send(new { kind = "request", id = pending.Id, revision = observedRevision, action = name, confirmed });
+        Send(new { kind = "request", id = pending.Id, revision = observedRevision, action = name, confirmed, validBefore });
     }
 
     private static int ControlSeconds(string name)
@@ -641,6 +705,7 @@ internal sealed class Tray : ApplicationContext
     private void Login(bool toggle)
     {
         if (stopping) return;
+        if (toggle) CheckWake();
         if (desktop == null || scopeDirectory == null || !Fresh)
         {
             login.CheckState = CheckState.Indeterminate;
@@ -672,23 +737,35 @@ internal sealed class Tray : ApplicationContext
         failed = true;
     }
 
-    private void Send(object message)
+    private bool Send(object message, bool poll = false)
     {
-        if (disconnected || stopping) return;
+        if (stopping || disconnected || (poll && outbound != null && outbound.Count != 0)) return false;
         var frame = json.Deserialize<Dictionary<string, object>>(json.Serialize(message));
         frame["v"] = 2;
-        frame["seq"] = ++outSeq;
-        try { input.WriteLine(json.Serialize(frame)); }
-        catch (IOException) { Disconnected("Local client disconnected; reopen IPAB Tray"); }
-        catch (ObjectDisposedException) { Disconnected("Local client disconnected; reopen IPAB Tray"); }
+        frame["seq"] = outSeq + 1;
+        if (outbound != null)
+        {
+            if (!outbound.TryAdd(json.Serialize(frame)))
+            {
+                if (!poll) Disconnected("Local client disconnected; reopen IPAB Tray");
+                return false;
+            }
+        }
+        else
+        {
+            try { input.WriteLine(json.Serialize(frame)); }
+            catch (IOException) { Disconnected("Local client disconnected; reopen IPAB Tray"); return false; }
+            catch (ObjectDisposedException) { Disconnected("Local client disconnected; reopen IPAB Tray"); return false; }
+        }
+        outSeq++;
+        return true;
     }
 
     private void Refresh()
     {
-        if (disconnected || stopping) return;
+        if (disconnected || stopping || awaitingWake) return;
         if (refreshLimit != 0) { refreshAgain = true; return; }
-        refreshLimit = monotonicNow() + SnapshotAge;
-        Send(new { kind = "refresh" });
+        if (Send(new { kind = "poll" }, poll: true)) refreshLimit = monotonicNow() + SnapshotAge;
     }
 
     private void CompleteRefresh()
@@ -712,12 +789,9 @@ internal sealed class Tray : ApplicationContext
 
     internal void Tick()
     {
+        if (stopping || disconnected) return;
+        CheckWake();
         var now = monotonicNow();
-        if ((lastTick != 0 && now - lastTick > 2000) || (ageLimit != 0 && now >= ageLimit))
-        {
-            InvalidateMenu("Status expired");
-            Refresh();
-        }
         lastTick = now;
         if (refreshLimit != 0 && now >= refreshLimit) CompleteRefresh();
         if (control != null && !control.Expired && now >= control.Deadline) Expired(control);
@@ -726,6 +800,50 @@ internal sealed class Tray : ApplicationContext
             Expired(desktopAction);
             desktopAction = null;
         }
+    }
+
+    private void PowerModeChanged(object sender, PowerModeChangedEventArgs args)
+    {
+        if (args.Mode == PowerModes.Resume) QueueWake();
+    }
+
+    private void TimeChanged(object sender, EventArgs args) { QueueWake(); }
+
+    private void QueueWake()
+    {
+        Interlocked.Exchange(ref systemWake, 1);
+        try { dispatch.BeginInvoke(new Action(CheckWake)); }
+        catch (InvalidOperationException) { }
+    }
+
+    private void CheckWake()
+    {
+        if (stopping || disconnected) return;
+        var now = monotonicNow();
+        var wall = wallNow();
+        var elapsed = now - lastMonotonic;
+        var wallElapsed = wall - lastWall;
+        if (Interlocked.Exchange(ref systemWake, 0) != 0 || now - lastTick > WakeGap ||
+            elapsed < 0 || wallElapsed < 0 || Math.Abs(wallElapsed - elapsed) > WakeGap ||
+            (ageLimit != 0 && now >= ageLimit)) Wake();
+        lastWall = wall;
+        lastMonotonic = now;
+    }
+
+    internal void Wake()
+    {
+        if (stopping || disconnected) return;
+        wakeGeneration++;
+        awaitingWake = true;
+        sampleFloor = wallNow();
+        // A fresh bridge generation advances its revision even when the menu is unchanged.
+        latestSample = 0;
+        lastTick = lastMonotonic = monotonicNow();
+        lastWall = sampleFloor;
+        refreshLimit = 0;
+        refreshAgain = false;
+        InvalidateMenu("Status expired");
+        Send(new { kind = "refresh" });
     }
 
     private void Expired(Pending pending)
@@ -744,8 +862,26 @@ internal sealed class Tray : ApplicationContext
         if (control != null || desktopAction != null) notify("Action not confirmed; local client disconnected");
         control = desktopAction = null;
         InvalidateMenu(reason);
-        try { input.Dispose(); }
-        catch (IOException) { }
+        if (outbound != null)
+        {
+            outbound.CompleteAdding();
+            if (bridge != null) StopBridge();
+        }
+    }
+
+    private void StopBridge()
+    {
+        try { bridge.Kill(); }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { Trace.TraceWarning("Could not terminate the local client."); }
+    }
+
+    private void CloseBridge()
+    {
+        // Let the writer close stdin first; a stalled child may need to be stopped to unblock it.
+        if (!WaitForBridgeWriter(1000)) StopBridge();
+        writerThread.Join();
+        bridge.Dispose();
     }
 
     protected override void ExitThreadCore()
@@ -758,9 +894,22 @@ internal sealed class Tray : ApplicationContext
         tray.Visible = false;
         tray.Dispose();
         menu.Dispose();
-        try { input.Dispose(); }
-        catch (IOException) { }
-        if (bridge != null) bridge.Dispose();
+        if (outbound != null)
+        {
+            outbound.CompleteAdding();
+            if (bridge != null)
+            {
+                SystemEvents.PowerModeChanged -= PowerModeChanged;
+                SystemEvents.TimeChanged -= TimeChanged;
+                ThreadPool.QueueUserWorkItem(delegate { CloseBridge(); });
+            }
+        }
+        else
+        {
+            try { input.Dispose(); }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
         dispatch.Dispose();
         base.ExitThreadCore();
     }

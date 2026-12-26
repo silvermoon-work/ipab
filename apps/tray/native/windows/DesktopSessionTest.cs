@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -9,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 internal static class DesktopSessionTest
 {
@@ -46,10 +48,14 @@ internal static class DesktopSessionTest
         try
         {
             Session(root);
-            Replay(root, args.Length == 1 || args.Length == 3 ? args[args.Length - 1] : @"apps\tray\native\menu-replay.json",
-                args.Length != 1);
+            var fixture = args.Length == 1 || args.Length == 3 ? args[args.Length - 1] : @"apps\tray\native\menu-replay.json";
+            Replay(root, fixture, args.Length != 1);
+            SlowHostReplay(fixture);
+            Backpressure(fixture, false);
+            Backpressure(fixture, true);
+            ClosedInputOnExit();
             if (args.Length != 1) Preflight(root, args);
-            Console.WriteLine("Windows desktop session and protocol replay passed" +
+            Console.WriteLine("Windows desktop session, protocol replay and backpressure passed" +
                 (args.Length == 1 ? "" : "; runtime preflight passed"));
         }
         finally { Directory.Delete(root, true); }
@@ -175,7 +181,7 @@ internal static class DesktopSessionTest
         private readonly Dictionary<string, object>[] snapshots;
         private readonly Tray tray;
         private int sequence, revision;
-        private long now = 1;
+        private long now = 1, wallOffset = WallMilliseconds();
         private bool useClipboard;
         private Func<string, string, bool> confirm = (action, path) => false;
 
@@ -192,7 +198,7 @@ internal static class DesktopSessionTest
                     Assert(Thread.CurrentThread.GetApartmentState() == ApartmentState.STA, "Copy dispatch stays on STA");
                     if (useClipboard) Tray.CopyPath(path);
                     copied.Add(path);
-                });
+                }, wallNow: () => wallOffset + now);
         }
 
         private Dictionary<string, object> Frame(string kind)
@@ -205,7 +211,7 @@ internal static class DesktopSessionTest
             var snapshot = (Dictionary<string, object>)json.DeserializeObject(json.Serialize(source));
             snapshot["seq"] = ++sequence;
             snapshot["revision"] = ++revision;
-            snapshot["sampledAt"] = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+            snapshot["sampledAt"] = wallOffset + ++now;
             snapshot["scopeLabel"] = scope.ToUpperInvariant();
             if (snapshot.ContainsKey("scopeDirectory")) snapshot["scopeDirectory"] = scope;
             if (snapshot.ContainsKey("diagnosticDirectory")) snapshot["diagnosticDirectory"] = diagnostics;
@@ -236,7 +242,9 @@ internal static class DesktopSessionTest
         {
             var messages = Sent();
             Assert(messages.Length == before + 1 && Equals(messages[before]["kind"], kind) &&
-                Equals(messages[before]["v"], 2) && Equals(messages[before]["seq"], before + 1), "Expected one " + kind + " frame");
+                Equals(messages[before]["v"], 2) && Equals(messages[before]["seq"], before + 1),
+                "Expected one " + kind + " frame; received: " +
+                String.Join(", ", messages.Skip(before).Select(message => (string)message["kind"])));
             return messages[before];
         }
 
@@ -247,6 +255,9 @@ internal static class DesktopSessionTest
             var request = CheckSent(before, "request");
             Assert(Equals(request["action"], action) && Equals(request["revision"], revision) &&
                 Equals(request["confirmed"], confirmed), "Click binds " + item + " to the displayed revision and action");
+            var validBefore = Convert.ToInt64(request["validBefore"]);
+            Assert(validBefore > wallOffset + now && validBefore <= wallOffset + now + 7000,
+                "Request authority expires within the displayed sample's remaining lifetime");
             return (int)request["id"];
         }
 
@@ -427,13 +438,13 @@ internal static class DesktopSessionTest
             before = Sent().Length;
             OpenMenu();
             OpenMenu();
-            CheckSent(before, "refresh");
+            CheckSent(before, "poll");
             var unchanged = Sample(Source("Running"));
             unchanged["revision"] = --revision;
             var stillDisplayed = Item("openConsole");
             before = Sent().Length;
             tray.Receive(unchanged);
-            CheckSent(before, "refresh");
+            CheckSent(before, "poll");
             Assert(ReferenceEquals(stillDisplayed, Item("openConsole")), "Repeated refreshes retain unchanged native rows");
             tray.Receive(unchanged);
             Assert(ReferenceEquals(stillDisplayed, Item("openConsole")), "Duplicate sequence does not replace a valid menu");
@@ -458,6 +469,7 @@ internal static class DesktopSessionTest
             File.Delete(entry);
             Click("login");
 
+            WakeReplay();
             var restart = Request("restart", "restart", true);
             now += 93000;
             tray.Tick();
@@ -480,6 +492,47 @@ internal static class DesktopSessionTest
             RejectFrames();
         }
 
+        private void WakeReplay()
+        {
+            Show("Running");
+            var oldRevision = revision;
+            var restart = Request("restart", "restart", true);
+            var logsId = Request("logs", "logs");
+            var old = Sample(Source("Stopped"));
+            now += 2500;
+            var before = Sent().Length;
+            tray.Tick();
+            CheckSent(before, "refresh");
+            tray.Receive(old);
+            Assert(tray.Menu.Items.Find("start", true).Length == 0 && Item("login").CheckState == CheckState.Indeterminate,
+                "A delayed pre-wake snapshot cannot restore compact commands or login authority");
+            var sameGeneration = Sample(Source("Running"));
+            sameGeneration["revision"] = oldRevision;
+            tray.Receive(sameGeneration);
+            Assert(tray.Menu.Items.Find("openConsole", true).Length == 0,
+                "A recent sample from the invalidated generation cannot restore commands");
+            Show("Running");
+            Launch(logsId, "directory", logs, false);
+            Reply(logsId);
+            before = Sent().Length;
+            Click("stop");
+            Assert(Sent().Length == before && notices.Last().StartsWith("Busy"),
+                "A wake and desktop reply must not release the accepted control slot");
+            logsId = Request("logs", "logs");
+            Launch(logsId, "directory", logs);
+            Reply(logsId);
+            Reply(restart);
+
+            confirm = (action, path) => { wallOffset -= 5000; return true; };
+            before = Sent().Length;
+            Click("stop");
+            CheckSent(before, "refresh");
+            Assert(notices.Last() == "Status changed; reopen menu",
+                "A backward clock change during confirmation must prevent the write");
+            Show("Running");
+            confirm = (action, path) => path == scope;
+        }
+
         private void RejectFrames()
         {
             Action<Dictionary<string, object>>[] corruptions = {
@@ -500,7 +553,8 @@ internal static class DesktopSessionTest
             foreach (var corrupt in corruptions)
             {
                 var output = new StringWriter();
-                using (var isolated = new Tray(output, startup, notice => { }, null, null, null))
+                using (var isolated = new Tray(output, startup, notice => { }, null, null, null,
+                    () => now, wallNow: () => wallOffset + now))
                 {
                     try
                     {
@@ -518,6 +572,208 @@ internal static class DesktopSessionTest
         }
 
         public void Dispose() { tray.ExitThread(); tray.Dispose(); }
+    }
+
+    private sealed class StalledWriter : StreamWriter
+    {
+        internal readonly ManualResetEventSlim Entered = new ManualResetEventSlim();
+        internal readonly ManualResetEventSlim Finished = new ManualResetEventSlim();
+
+        internal StalledWriter(Stream output) : base(output) { AutoFlush = true; }
+
+        public override void WriteLine(string line)
+        {
+            Entered.Set();
+            base.WriteLine(line);
+            Finished.Set();
+        }
+    }
+
+    private static long WallMilliseconds()
+    {
+        return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+    }
+
+    private static Dictionary<string, object> StatusSample(string fixture, int revision, string state, string text)
+    {
+        var source = (object[])new JavaScriptSerializer().DeserializeObject(File.ReadAllText(fixture));
+        var sample = source.Cast<Dictionary<string, object>>().Last(item => !item.ContainsKey("scopeDirectory"));
+        sample.Remove("diagnosticDirectory");
+        sample["seq"] = sample["revision"] = revision;
+        sample["sampledAt"] = WallMilliseconds();
+        sample["state"] = state;
+        ((Dictionary<string, object>)((object[])sample["menu"])[0])["text"] = text;
+        return sample;
+    }
+
+    private static Tray TestTray(TextWriter writer, bool background = false)
+    {
+        return new Tray(writer, null, notice => { }, null, null, null, background: background);
+    }
+
+    private static void SlowHostReplay(string fixture)
+    {
+        using (var tray = TestTray(new StringWriter()))
+        using (var tick = new System.Windows.Forms.Timer { Interval = 25 })
+        using (var timedOut = new ManualResetEventSlim())
+        {
+            var clock = Stopwatch.StartNew();
+            var host = new Thread(delegate() {
+                Thread.Sleep(2500);
+                timedOut.Set();
+            }) { IsBackground = true };
+            tray.Receive(StatusSample(fixture, 1, "Running", "Host: Running \u00b7 4 services"));
+            long response = 0;
+            Exception failure = null;
+            tick.Tick += delegate {
+                try
+                {
+                    tray.Tick();
+                    if (response == 0)
+                    {
+                        tray.Menu.Show(30, 30);
+                        tray.Menu.Close(ToolStripDropDownCloseReason.Keyboard);
+                        tray.Menu.Show(30, 30);
+                        response = clock.ElapsedMilliseconds;
+                        Assert(tray.Menu.Visible && !timedOut.IsSet && response <= 1000,
+                            "Native menu responds while awaiting the Host replay");
+                    }
+                    if (!timedOut.IsSet) return;
+                    var fault = "Host: Error \u00b7 Check timed out";
+                    tray.Receive(StatusSample(fixture, 2, "Error", fault));
+                    Assert(tray.Menu.Visible && tray.Menu.Items[0].Text == fault && tray.Menu.Items[1] is ToolStripSeparator,
+                        "Deadline result updates the live compact menu without a stale service count or command");
+                    var healthy = "Host: Running \u00b7 8 services";
+                    tray.Receive(StatusSample(fixture, 3, "Running", healthy));
+                    Assert(tray.Menu.Visible && tray.Menu.Items[0].Text == healthy,
+                        "A fresh Host result recovers the live menu");
+                    tray.ExitThread();
+                }
+                catch (Exception error) { failure = error; tray.ExitThread(); }
+            };
+            host.Start();
+            tick.Start();
+            Application.Run(tray);
+            host.Join();
+            if (failure != null) throw failure;
+            Assert(response != 0, "Complete slow Host menu replay");
+            Console.WriteLine("Windows slow Host replay: menu open/close/reopen in {0} ms before the 2500 ms timeout",
+                response);
+        }
+    }
+
+    private static void Backpressure(string fixture, bool exitWhileBlocked)
+    {
+        using (var pipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 4096))
+        using (var client = new AnonymousPipeClientStream(PipeDirection.In,
+            new SafePipeHandle(pipe.ClientSafePipeHandle.DangerousGetHandle(), false)))
+        using (var restore = new ManualResetEventSlim())
+        {
+            var fill = new byte[4096];
+            pipe.Write(fill, 0, fill.Length);
+            var writer = new StalledWriter(pipe);
+            var clock = Stopwatch.StartNew();
+            var reader = new Thread(delegate() {
+                restore.Wait(12000);
+                client.Read(fill, 0, fill.Length);
+            }) { IsBackground = true };
+            using (var tray = TestTray(writer, background: true))
+            using (var tick = new System.Windows.Forms.Timer { Interval = 25 })
+            {
+                reader.Start();
+                try
+                {
+                    tray.Receive(StatusSample(fixture, 1, "Running", "Host: Running \u00b7 4 services"));
+                    var stale = StatusSample(fixture, 2, "Running", "Host: Running \u00b7 7 services");
+                    long started = 0, firstResponse = 0, expired = 0, restored = 0;
+                    Exception failure = null;
+                    tick.Tick += delegate {
+                        try
+                        {
+                            if (started == 0)
+                            {
+                                started = clock.ElapsedMilliseconds;
+                                tray.Wake();
+                                return;
+                            }
+                            if (firstResponse == 0 && writer.Entered.IsSet)
+                            {
+                                Assert(!writer.Finished.IsSet, "Windows test requires the pipe write to be blocked");
+                                var input = clock.ElapsedMilliseconds;
+                                tray.Menu.Show(30, 30);
+                                Assert(tray.Menu.Visible, "Native menu opens");
+                                tray.Menu.Close(ToolStripDropDownCloseReason.Keyboard);
+                                Assert(!tray.Menu.Visible, "Native menu closes on its keyboard path");
+                                tray.Menu.Show(30, 30);
+                                Assert(tray.Menu.Visible && !writer.Finished.IsSet, "Native menu reopens during backpressure");
+                                firstResponse = clock.ElapsedMilliseconds;
+                                Assert(firstResponse - input <= 1000 && firstResponse - started <= 1000,
+                                    "Menu input exceeded 1 second with refresh blocked");
+                                if (exitWhileBlocked)
+                                {
+                                    tray.Menu.Items[tray.Menu.Items.Count - 1].PerformClick();
+                                    return;
+                                }
+                            }
+                            if (expired == 0 && firstResponse != 0)
+                            {
+                                tray.Receive(stale);
+                                expired = clock.ElapsedMilliseconds;
+                                Assert(tray.Menu.Visible && tray.Menu.Items[0].Text == "Host: Error \u00b7 Status expired" &&
+                                    !writer.Finished.IsSet && expired - started <= 1000,
+                                    "Wake removes stale values while the menu remains open and the pipe blocked");
+                                restore.Set();
+                            }
+                            if (expired != 0 && writer.Finished.IsSet)
+                            {
+                                var healthy = "Host: Running \u00b7 8 services";
+                                tray.Receive(StatusSample(fixture, 3, "Running", healthy));
+                                restored = clock.ElapsedMilliseconds;
+                                Assert(tray.Menu.Visible && tray.Menu.Items[0].Text == healthy,
+                                    "Recovery updates the open native menu");
+                                tray.Menu.Items[tray.Menu.Items.Count - 1].PerformClick();
+                            }
+                            else if (clock.ElapsedMilliseconds > 10500)
+                                throw new InvalidOperationException("No native menu expiry/recovery");
+                        }
+                        catch (Exception error) { failure = error; tray.ExitThread(); }
+                    };
+                    tick.Start();
+                    Application.Run(tray);
+                    if (failure != null) throw failure;
+                    if (exitWhileBlocked)
+                    {
+                        Assert(firstResponse != 0 && !writer.Finished.IsSet && clock.ElapsedMilliseconds - started <= 1000,
+                            "Menu exit must not wait for the blocked pipe");
+                        Console.WriteLine("Windows stalled input: menu exit in {0} ms with write still blocked",
+                            clock.ElapsedMilliseconds - started);
+                        return;
+                    }
+                    Assert(firstResponse != 0 && expired != 0 && restored != 0, "Complete native menu timeline");
+                    Console.WriteLine("Windows stalled input: menu open/close/reopen {0} ms after wake; expiry {1} ms, recovery {2} ms",
+                        firstResponse - started, expired, restored);
+                }
+                finally
+                {
+                    tray.ExitThread();
+                    restore.Set();
+                    reader.Join();
+                    Assert(tray.WaitForBridgeWriter(5000), "Bridge writer finishes before the pipe fixture is disposed");
+                }
+            }
+        }
+    }
+
+    private static void ClosedInputOnExit()
+    {
+        using (var pipe = new AnonymousPipeServerStream(PipeDirection.Out))
+        using (var tray = TestTray(new StreamWriter(pipe), background: true))
+        {
+            pipe.Dispose();
+            tray.ExitThread();
+            Assert(tray.WaitForBridgeWriter(5000), "Bridge writer exits even if the pipe is already closed");
+        }
+        Console.WriteLine("Windows bridge shutdown: closed input did not escape writer disposal");
     }
 
     private static void Preflight(string root, string[] args)

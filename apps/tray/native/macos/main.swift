@@ -111,6 +111,7 @@ private struct Pending {
     var deadline: TimeInterval
     let diagnosticDirectory: String?
     let scopeDirectory: String?
+    let generation: Int
     var launched = false
 }
 
@@ -371,7 +372,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var items: [String: NSMenuItem] = [:]
     private var nodes: [MenuNode] = []
     private var actions: [String: String] = [:]
-    private let pipeIn = Pipe()
+    private let pipeIn: Pipe
     private let pipeOut = Pipe()
     private let bridge = Process()
     private var timer: Timer?
@@ -387,8 +388,12 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var instanceLock: WorkbenchInstanceLock?
     private var loginAgent: LoginAgent?
     private var validUntil: TimeInterval = 0
-    private var refreshUntil: TimeInterval = 0
-    private var refreshQueued = false
+    private var validBefore = 0
+    private var sampleFloor: Int = 0
+    private var wakeGeneration = 0
+    private var lastTick: (uptime: TimeInterval, wall: TimeInterval)?
+    private var pollUntil: TimeInterval = 0
+    private var pollQueued = false
     private var disconnected = false
     private var confirming = false
     private let uptime: () -> TimeInterval
@@ -406,6 +411,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
          wallTime: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
          open: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
          write: ((Data) throws -> Void)? = nil,
+         pipeIn: Pipe = Pipe(),
          confirm: ((String, String) -> Bool)? = nil,
          present: ((String, String?) -> Void)? = nil,
          quit: (() -> Void)? = nil,
@@ -417,6 +423,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.wallTime = wallTime
         self.open = open
         self.write = write
+        self.pipeIn = pipeIn
         self.confirm = confirm
         self.present = present
         self.quit = quit
@@ -451,6 +458,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             RunLoop.main.add(tick, forMode: mode)
         }
         timer = tick
+        validUntil = uptime() + 7
+        lastTick = (uptime(), wallTime())
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
     }
@@ -478,6 +487,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bridge.standardInput = pipeIn
         bridge.standardOutput = pipeOut
         bridge.standardError = FileHandle.nullDevice
+        let input = pipeIn.fileHandleForWriting.fileDescriptor
+        guard fcntl(input, F_SETFL, O_NONBLOCK) != -1 else { throw BridgeError.frame }
         try bridge.run()
         let output = pipeOut.fileHandleForReading
         let ui = RunLoop.main
@@ -550,7 +561,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default:
             break
         }
-        guard !disconnected, uptime() < validUntil else {
+        guard !disconnected, currentSample() else {
             notice("Status changed", "Reopen menu")
             return
         }
@@ -567,7 +578,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let accepted = confirm?(item.title, scope) ?? confirmControl(item.title, scope)
             confirming = false
             guard accepted else { return }
-            guard !disconnected, observedRevision == revision, items[id] === item, uptime() < validUntil else {
+            guard !disconnected, observedRevision == revision, items[id] === item, currentSample() else {
                 notice("Status changed", "Reopen menu")
                 return
             }
@@ -575,8 +586,14 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         request += 1
         pending[slot] = Pending(id: request, action: action,
             deadline: uptime() + (controlSeconds(action) ?? (action == "openConsole" ? 10 : 5)) + 2,
-            diagnosticDirectory: diagnosticDirectory, scopeDirectory: canonicalScope)
-        send(["kind": "request", "id": request, "revision": observedRevision, "action": action, "confirmed": confirmed])
+            diagnosticDirectory: diagnosticDirectory, scopeDirectory: canonicalScope, generation: wakeGeneration)
+        send(["kind": "request", "id": request, "revision": observedRevision,
+              "action": action, "confirmed": confirmed, "validBefore": validBefore])
+    }
+
+    private func currentSample() -> Bool {
+        let wall = wallTime() * 1000
+        return uptime() < validUntil && Double(sampleFloor) <= wall && wall < Double(validBefore)
     }
 
     private func confirmControl(_ title: String, _ scope: String) -> Bool {
@@ -619,7 +636,22 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let write {
                 try write(data)
             } else {
-                try pipeIn.fileHandleForWriting.write(contentsOf: data)
+                // Short frames fit in PIPE_BUF: the nonblocking write is all or nothing.
+                guard data.count <= 512 else { throw BridgeError.frame }
+                let fd = pipeIn.fileHandleForWriting.fileDescriptor
+                let count = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+                if count == -1 && errno == EAGAIN {
+                    let kind = message["kind"] as? String
+                    if kind == "request" || kind == "ack", let id = message["id"] as? Int {
+                        if let slot = RequestSlot.allCases.first(where: { pending[$0]?.id == id }) {
+                            pending[slot] = nil
+                        }
+                        notice(kind == "request" ? "Local client busy; action not sent" :
+                               "Handoff not confirmed; local client busy")
+                    }
+                    return
+                }
+                guard count == data.count else { throw BridgeError.frame }
             }
         } catch {
             disconnect("Local client disconnected; reopen IPAB Tray")
@@ -663,7 +695,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !disconnected else { return }
         received = frame.seq
         if let snapshot {
-            guard (1...9_007_199_254_740_991).contains(snapshot.revision), snapshot.revision >= revision,
+            guard (1...9_007_199_254_740_991).contains(snapshot.revision),
                   (1...9_007_199_254_740_991).contains(snapshot.sampledAt),
                   text(snapshot.scopeLabel, atMost: 4096), scope.map({ samePath($0, snapshot.scopeLabel) }) != false,
                   snapshot.diagnosticDirectory.map({ text($0, atMost: 4096) && canonicalPath($0) }) != false,
@@ -672,9 +704,14 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 disconnect("Invalid local client snapshot")
                 return
             }
-            defer { finishRefresh() }
             let age = wallTime() - Double(snapshot.sampledAt) / 1000
-            guard age >= 0, age < 7 else { return }
+            guard snapshot.sampledAt >= sampleFloor, age >= 0, age < 7 else { return }
+            guard snapshot.revision >= revision else {
+                disconnect("Invalid local client snapshot")
+                return
+            }
+            sampleFloor = snapshot.sampledAt
+            validBefore = snapshot.sampledAt + 7000
             validUntil = uptime() + 7 - age
             scope = snapshot.scopeLabel
             if let directory = snapshot.scopeDirectory {
@@ -708,6 +745,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           "Transitioning": "clock", "Error": "exclamationmark.triangle"][snapshot.state]!
             render(snapshot.menu, symbol: symbol, revision: snapshot.revision)
             refreshLogin()
+            finishPoll()
             return
         }
         guard let id = frame.id, (1...9_007_199_254_740_991).contains(id) else {
@@ -766,7 +804,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if slot == .desktop, !selection.launched, uptime() < selection.deadline {
             selection.launched = true
             pending[slot] = selection
-            let url = launchURL(selection, target: frame.target, value: frame.value)
+            let url = selection.generation == wakeGeneration && currentSample() && actions.values.contains(selection.action)
+                ? launchURL(selection, target: frame.target, value: frame.value) : nil
             let launched = url.map { open($0) } ?? false
             send(["kind": "ack", "id": selection.id, "launched": launched])
         }
@@ -802,7 +841,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         refreshLogin()
-        refresh()
+        poll()
     }
 
     private func toggleLogin() {
@@ -859,6 +898,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func reset(_ detail: String, checking: Bool = false) {
         validUntil = 0
+        validBefore = 0
         canonicalScope = nil
         diagnosticDirectory = nil
         loginAgent = nil
@@ -890,30 +930,35 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func refresh() {
+    private func poll() {
         guard !disconnected else { return }
-        if refreshUntil != 0 {
-            refreshQueued = true
+        if pollUntil != 0 {
+            pollQueued = true
             return
         }
-        refreshUntil = uptime() + 5
-        send(["kind": "refresh"])
+        pollUntil = uptime() + 5
+        send(["kind": "poll"])
     }
 
-    private func finishRefresh() {
-        refreshUntil = 0
-        if refreshQueued {
-            refreshQueued = false
-            refresh()
+    private func finishPoll() {
+        pollUntil = 0
+        if pollQueued {
+            pollQueued = false
+            poll()
         }
     }
 
     func tick() {
         let now = uptime()
+        let wall = wallTime()
+        if let previous = lastTick, abs((wall - previous.wall) - (now - previous.uptime)) > 2 {
+            invalidateSample(uptime: now, wall: wall)
+        }
+        lastTick = (now, wall)
         if validUntil != 0 && now >= validUntil {
             reset("Local status expired")
         }
-        if refreshUntil != 0 && now >= refreshUntil { finishRefresh() }
+        if pollUntil != 0 && now >= pollUntil { finishPoll() }
         for slot in RequestSlot.allCases {
             guard var selection = pending[slot], selection.deadline != 0, now >= selection.deadline else { continue }
             if slot == .control {
@@ -921,7 +966,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 selection.deadline = 0
                 pending[slot] = selection
                 reset("Action timed out")
-                refresh()
+                poll()
             } else {
                 pending[slot] = nil
             }
@@ -930,10 +975,22 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func wake() {
-        if !disconnected {
-            reset("Checking", checking: true)
-            refresh()
-        }
+        guard !disconnected else { return }
+        let now = uptime()
+        let wall = wallTime()
+        invalidateSample(uptime: now, wall: wall)
+        lastTick = (now, wall)
+    }
+
+    private func invalidateSample(uptime: TimeInterval, wall: TimeInterval) {
+        wakeGeneration += 1
+        sampleFloor = Int((wall * 1000).rounded(.down))
+        let expiry = validUntil == 0 ? uptime : validUntil
+        reset("Checking", checking: true)
+        validUntil = expiry
+        pollUntil = 0
+        pollQueued = false
+        send(["kind": "refresh"])
     }
 
     private func disconnect(_ message: String) {

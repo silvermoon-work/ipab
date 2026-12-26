@@ -39,6 +39,7 @@ describe("private tray transport", { tags: ["unit"] }, () => {
       revision: 1,
       action: "state",
       confirmed: false,
+      validBefore: 1234,
     };
     expect(decodeRequest(frame, 2)).toEqual({
       seq: 3,
@@ -48,6 +49,7 @@ describe("private tray transport", { tags: ["unit"] }, () => {
         revision: 1,
         action: "state",
         confirmed: false,
+        validBefore: 1234,
       },
     });
     expect(decodeRequest(frame, 3)).toBeNull();
@@ -66,6 +68,9 @@ describe("private tray transport", { tags: ["unit"] }, () => {
     ).toMatchObject({ request: { kind: "ack", id: 2, launched: false } });
     expect(decodeRequest({ v: 2, seq: 5, kind: "refresh" }, 4)).toMatchObject({
       request: { kind: "refresh" },
+    });
+    expect(decodeRequest({ v: 2, seq: 6, kind: "poll" }, 5)).toMatchObject({
+      request: { kind: "poll" },
     });
     expect(
       decodeRequest({ ...frame, action: "install" }, 0)?.request,

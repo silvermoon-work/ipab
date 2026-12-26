@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 @MainActor
 func runTrayReplay() throws {
@@ -36,6 +37,7 @@ func runTrayReplay() throws {
     guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [[String: Any]] else {
         preconditionFailure("Expected shared snapshot fixture")
     }
+    try backpressureReplay(fixture[2], workbench: workbench, locks: locks)
     let tray = Tray(uptime: { now }, wallTime: { wall }, open: { url in
         launches.append(url)
         return true
@@ -97,6 +99,7 @@ func runTrayReplay() throws {
         let frame = sent.last!
         precondition(frame["kind"] as? String == "request" && frame["action"] as? String == action)
         precondition(frame["confirmed"] as? Bool == confirmed)
+        precondition(frame["validBefore"] as? Int == Int(wall * 1000) + 7000)
         if let revision { precondition(frame["revision"] as? Int == revision) }
         return frame["id"] as! Int
     }
@@ -141,9 +144,9 @@ func runTrayReplay() throws {
     precondition(sent.isEmpty)
     tray.menuWillOpen(menu)
     tray.menuWillOpen(menu)
-    precondition(sent.count == 1 && sent.last?["kind"] as? String == "refresh")
+    precondition(sent.count == 1 && sent.last?["kind"] as? String == "poll")
     try snapshot(0)
-    precondition(sent.count == 2 && sent.last?["kind"] as? String == "refresh")
+    precondition(sent.count == 2 && sent.last?["kind"] as? String == "poll")
     click("Start at Login")
     precondition(menu.item(withTitle: "Start at Login")!.state == .on)
     click("Start at Login")
@@ -247,6 +250,14 @@ func runTrayReplay() throws {
     precondition(sent.last?["kind"] as? String == "refresh")
     try snapshot(2)
     click("Open Console")
+    let preWake = request("openConsole")
+    tray.wake()
+    try snapshot(2)
+    let launchCount = launches.count
+    try receive("launch", ["id": preWake, "target": "browser", "value": testURL])
+    precondition(launches.count == launchCount && sent.last?["launched"] as? Bool == false)
+    try receive("reply", ["id": preWake, "result": "done"])
+    click("Open Console")
     let openConsole = request("openConsole")
     count = sent.count
     click("Quit")
@@ -277,6 +288,67 @@ func runTrayReplay() throws {
     invalid["menu"] = nodes
     try rejects(invalid, session: 47)
     print("macOS tray: v2 menus, action dispatch, clipboard, login registration, runtime preflight and session locks passed")
+}
+
+@MainActor
+private func backpressureReplay(_ fixture: [String: Any], workbench: URL, locks: URL) throws {
+    let pipe = Pipe()
+    let fd = pipe.fileHandleForWriting.fileDescriptor
+    precondition(fcntl(fd, F_SETFL, O_NONBLOCK) == 0)
+    let byte = [UInt8](repeating: 0, count: 1)
+    while byte.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == 1 {}
+    precondition(errno == EAGAIN)
+
+    var now: TimeInterval = 10
+    var wall: TimeInterval = 100
+    var notices: [String] = []
+    let tray = Tray(uptime: { now }, wallTime: { wall }, pipeIn: pipe,
+                    present: { title, _ in notices.append(title) },
+                    claimInstance: { try WorkbenchInstanceLock.claim($0, session: 41, directory: locks.path) })
+    tray.configureMenu()
+    func sample(_ sequence: Int, _ time: TimeInterval, _ count: Int) throws {
+        var frame = fixture
+        var menu = fixture["menu"] as! [[String: Any]]
+        menu[0]["text"] = "Host: Running · \(count) services"
+        frame["menu"] = menu
+        frame["seq"] = sequence
+        frame["sampledAt"] = Int(time * 1000)
+        frame["scopeLabel"] = workbench.path
+        frame["scopeDirectory"] = workbench.path
+        frame.removeValue(forKey: "diagnosticDirectory")
+        tray.receiveLine(try JSONSerialization.data(withJSONObject: frame))
+    }
+    try sample(1, wall, 4)
+    wall += 1
+    now += 1
+    let start = ProcessInfo.processInfo.systemUptime
+    tray.wake()
+    tray.menuWillOpen(tray.menu)
+    precondition(tray.menu.items[0].title == "Host: Error · Checking")
+    try sample(2, wall - 1, 99)
+    precondition(tray.menu.items[0].title == "Host: Error · Checking")
+    precondition(ProcessInfo.processInfo.systemUptime - start <= 1)
+
+    wall += 6
+    now += 6
+    tray.tick()
+    precondition(tray.menu.items[0].title == "Host: Error · Local status expired")
+    precondition(tray.menu.item(withTitle: "Open Console") == nil)
+    precondition(byte.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) } == -1 && errno == EAGAIN)
+    _ = try pipe.fileHandleForReading.read(upToCount: 1)
+    try sample(3, wall, 8)
+    try sample(4, wall - 1, 99)
+    precondition(tray.menu.items[0].title == "Host: Running · 8 services")
+    while byte.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == 1 {}
+    precondition(errno == EAGAIN)
+    let console = tray.menu.item(withTitle: "Open Console")!
+    tray.activate(console)
+    tray.activate(console)
+    precondition(notices == Array(repeating: "Local client busy; action not sent", count: 2))
+    let quit = ProcessInfo.processInfo.systemUptime
+    tray.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    precondition(ProcessInfo.processInfo.systemUptime - quit <= 1)
+    print("macOS full pipe: native menu callback <= 1 s; expiry at 7 s; fresh snapshot replaces old values")
 }
 
 private func runtimeReplay(_ root: URL) throws {

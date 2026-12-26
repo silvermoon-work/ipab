@@ -135,7 +135,14 @@ function fixture() {
   });
   let seq = 0;
   const send = (frame: Record<string, unknown>) =>
-    input.write(JSON.stringify({ v: 2, seq: ++seq, ...frame }) + "\n");
+    input.write(
+      JSON.stringify({
+        v: 2,
+        seq: ++seq,
+        ...(frame.kind === "request" ? { validBefore: Date.now() + 7000 } : {}),
+        ...frame,
+      }) + "\n",
+    );
   const finished = serveTray(dir, input, output);
   return {
     frames,
@@ -241,6 +248,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.resetAllMocks();
 });
@@ -437,7 +445,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     try {
       const first = await bridge.snapshot("Stopped", ["start"]);
       inspect.mockResolvedValue(failed);
-      bridge.send({ kind: "refresh" });
+      bridge.send({ kind: "poll" });
       const failure = await bridge.snapshot("Error · Restart limit", [
         "restart",
         "logs",
@@ -573,7 +581,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
         code: "LOGS_UNAVAILABLE",
       });
       check.mockRejectedValue(new Error("private ACL details"));
-      bridge.send({ kind: "refresh" });
+      bridge.send({ kind: "poll" });
       const invalid = await bridge.snapshot("Error · Scope unavailable", []);
       expect(
         invalid.menu?.at(-3)?.children?.map((node) => node.action),
@@ -598,6 +606,251 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
         "private ACL details",
       );
     } finally {
+      await bridge.close();
+    }
+  });
+
+  it("times out a stalled sample, drops the late value and recovers on cadence", async () => {
+    vi.useFakeTimers();
+    running();
+    inspect.mockResolvedValue(ready());
+    const stalled = deferred<Awaited<ReturnType<typeof observe>>>();
+    const online = {
+      kind: "sample",
+      runId: next.workbenchRunId,
+      running: 8,
+      health: { host: "online", kernel: "healthy" },
+    } as const;
+    const bridge = fixture();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      const advanceTo = (offset: number) =>
+        vi.advanceTimersByTimeAsync(
+          Number(initial.sampledAt) + offset - Date.now(),
+        );
+      observe.mockReturnValueOnce(stalled.promise).mockResolvedValue(online);
+      await advanceTo(3000);
+      const signal = observe.mock.calls[1]?.[2];
+      await advanceTo(5499);
+      expect(signal?.aborted).toBe(false);
+      await advanceTo(5500);
+      expect(signal?.aborted).toBe(true);
+      const timedOut = await bridge.snapshot("Error · Check timed out", []);
+      expect(timedOut.sampledAt).toBe(Number(initial.sampledAt) + 3000);
+      await advanceTo(11000);
+      expect(observe).toHaveBeenCalledTimes(2);
+      stalled.resolve({ ...online, running: 99 });
+      await advanceTo(12000);
+      const recovered = await bridge.snapshot("Running · 8 services", [
+        "restart",
+        "stop",
+      ]);
+      expect(
+        bridge.frames.some(({ menu }) => menu?.[0]?.text?.includes("99")),
+      ).toBe(false);
+      bridge.send({
+        kind: "request",
+        action: "stop",
+        confirmed: true,
+        id: 1,
+        revision: recovered.revision,
+        validBefore: Date.now() - 1,
+      });
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      stalled.resolve(online);
+      await bridge.close();
+    }
+  });
+
+  it.each([
+    "directory check",
+    "online reply",
+    "resample reply",
+    "install preflight",
+  ] as const)(
+    "fences an overdue %s before the timer callback can run",
+    async (phase) => {
+      vi.useFakeTimers();
+      if (phase !== "install preflight") inspect.mockResolvedValue(ready());
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      const overdue = () => {
+        clock.mockReturnValue(2500);
+      };
+      check.mockImplementationOnce(() => {
+        if (phase === "directory check") overdue();
+        return Promise.resolve();
+      });
+      observe.mockImplementationOnce(() => {
+        if (phase === "online reply" || phase === "resample reply") overdue();
+        return Promise.resolve(
+          phase === "resample reply"
+            ? { kind: "resample", reason: "generation-changed" }
+            : phase === "install preflight"
+              ? ipcAbsent
+              : {
+                  kind: "sample",
+                  runId: next.workbenchRunId,
+                  running: 99,
+                  health: { host: "online", kernel: "healthy" },
+                },
+        );
+      });
+      vi.mocked(preflightManagedInstall).mockImplementationOnce(() => {
+        overdue();
+        return Promise.resolve();
+      });
+      const bridge = fixture();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.frames).toHaveLength(2);
+        await bridge.snapshot("Error · Check timed out", []);
+        expect(check).toHaveBeenCalledTimes(1);
+        expect(observe).toHaveBeenCalledTimes(
+          phase === "directory check" ? 0 : 1,
+        );
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(bridge.frames).toHaveLength(2);
+      } finally {
+        await bridge.close();
+      }
+    },
+  );
+
+  it("rejects pre-wake samples and directory selections and recovers after wall-clock rollback", async () => {
+    vi.useFakeTimers();
+    running();
+    inspect.mockResolvedValue(ready());
+    const stalled = deferred<Awaited<ReturnType<typeof observe>>>();
+    const openDirectory = deferred<string>();
+    const online = {
+      kind: "sample",
+      runId: next.workbenchRunId,
+      running: 8,
+      health: { host: "online", kernel: "healthy" },
+    } as const;
+    const bridge = fixture();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      observe.mockReturnValueOnce(stalled.promise).mockResolvedValue(online);
+      await vi.advanceTimersByTimeAsync(
+        Number(initial.sampledAt) + 3000 - Date.now(),
+      );
+      expect(observe).toHaveBeenCalledTimes(2);
+      diagnostic.mockReturnValueOnce(openDirectory.promise);
+      bridge.request("state", 1, initial.revision);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(diagnostic).toHaveBeenLastCalledWith("state");
+      const framesBeforeWake = bridge.frames.length;
+      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(1);
+      const wakeTime = Date.now();
+      vi.setSystemTime(wakeTime - 60_000);
+      stalled.resolve({ ...online, running: 99 });
+      openDirectory.resolve(dir);
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      expect(
+        bridge.frames
+          .slice(framesBeforeWake)
+          .filter(({ kind }) => kind === "snapshot"),
+      ).toHaveLength(0);
+      expect(bridge.frames).not.toContainEqual(
+        expect.objectContaining({ kind: "launch", id: 1 }),
+      );
+      await vi.advanceTimersByTimeAsync(3000);
+      const recovered = await bridge.snapshot(
+        "Running · 8 services",
+        ["restart", "stop"],
+        initial.revision,
+      );
+      expect(recovered.sampledAt).toBeLessThan(wakeTime);
+      expect(observe).toHaveBeenCalledTimes(3);
+      bridge.request("state", 2, initial.revision);
+      await bridge.wait({ kind: "reply", id: 2, result: "denied" });
+      bridge.request("state", 3, recovered.revision);
+      await bridge.wait({ kind: "launch", id: 3, value: dir });
+      bridge.ack(3);
+      await bridge.wait({ kind: "reply", id: 3, result: "done" });
+    } finally {
+      stalled.resolve(online);
+      openDirectory.resolve(dir);
+      await bridge.close();
+    }
+  });
+
+  it("rejects an Install Host selection whose write authorization straddles a wake", async () => {
+    vi.useFakeTimers();
+    const authorized = deferred<void>();
+    const bridge = fixture();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const installed = await bridge.snapshot("Not installed", ["install"]);
+      check.mockReturnValueOnce(authorized.promise);
+      bridge.request("install", 1, installed.revision);
+      await bridge.snapshot("Starting…", [], installed.revision);
+      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(0);
+      authorized.resolve();
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      const fresh = await bridge.snapshot(
+        "Not installed",
+        ["install"],
+        installed.revision,
+      );
+      expect(fresh.revision).toBeGreaterThan(installed.revision);
+      bridge.request("install", 2, installed.revision);
+      await bridge.wait({ kind: "reply", id: 2, result: "denied" });
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      authorized.resolve();
+      await bridge.close();
+    }
+  });
+
+  it("discards a pre-wake Console probe without renewing its sample time", async () => {
+    vi.useFakeTimers();
+    running();
+    inspect.mockResolvedValue(ready());
+    const probe = deferred<string | undefined>();
+    vi.mocked(probeConsole)
+      .mockReturnValueOnce(probe.promise)
+      .mockResolvedValue("new-console");
+    const bridge = fixture();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(1);
+      probe.resolve("pre-wake-console");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        bridge.frames.some(({ menu }) =>
+          menu?.some(({ action }) => action === "openConsole"),
+        ),
+      ).toBe(false);
+      const nextRound = Number(initial.sampledAt) + 3000;
+      await vi.advanceTimersByTimeAsync(nextRound - Date.now());
+      const fresh = await bridge.snapshot("Running · 0 services", [
+        "openConsole",
+        "restart",
+        "stop",
+      ]);
+      expect(fresh.sampledAt).toBe(nextRound);
+      expect(fresh.revision).toBeGreaterThan(initial.revision);
+    } finally {
+      probe.resolve(undefined);
       await bridge.close();
     }
   });

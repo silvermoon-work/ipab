@@ -122,6 +122,9 @@ export async function serveTray(
   let trailing = false;
   let epoch = 0;
   let sampleId = 0;
+  let wakeGeneration = 0;
+  let sampledGeneration = 0;
+  let sampledAt = Date.now();
   let consoleCid: string | undefined;
   let probing = false;
   let needsProbe = false;
@@ -129,6 +132,7 @@ export async function serveTray(
   let available: Action[] = [];
 
   function publish() {
+    if (sampledGeneration !== wakeGeneration) return;
     const state = machine.state;
     const runId = state.kind === "Running" ? state.runId : undefined;
     const { menu, available: actions } = projectMenu(state, {
@@ -137,6 +141,7 @@ export async function serveTray(
     });
     available = actions;
     const signature = JSON.stringify([
+      sampledGeneration,
       menu,
       state,
       consoleCid,
@@ -161,7 +166,7 @@ export async function serveTray(
     send({
       kind: "snapshot",
       revision,
-      sampledAt: Date.now(),
+      sampledAt,
       scopeLabel: dir,
       scopeDirectory: scopeLost ? undefined : scope?.canonicalDirectory,
       diagnosticDirectory: diagnostics?.directory,
@@ -241,19 +246,66 @@ export async function serveTray(
   }
 
   async function refresh() {
-    if (!scope || !client || scopeLost || signal.aborted) return;
+    if (signal.aborted) return;
+    if (!scope || !client || scopeLost) {
+      sampledGeneration = wakeGeneration;
+      sampledAt = Date.now();
+      publish();
+      return;
+    }
     if (checking) {
       trailing = true;
       return;
     }
     checking = true;
     const started = epoch;
+    const roundGeneration = wakeGeneration;
+    const roundStarted = Date.now();
+    const expiresAt = performance.now() + 2500;
+    const deadline = new AbortController();
+    const round = AbortSignal.any([
+      signal,
+      scopeLifetime.signal,
+      deadline.signal,
+    ]);
+    const isCurrent = () =>
+      started === epoch &&
+      roundGeneration === wakeGeneration &&
+      !signal.aborted;
+    function timeOut() {
+      if (round.aborted) return;
+      deadline.abort();
+      if (!isCurrent()) return;
+      sampledGeneration = roundGeneration;
+      sampledAt = roundStarted;
+      sampleId++;
+      consoleCid = undefined;
+      paths = { state: false, logs: false };
+      management = undefined;
+      machine = reduceHost(machine, {
+        kind: "sample",
+        sample: {
+          observation: { kind: "fault", reason: "timed-out" },
+          management: { kind: "error", reason: "Check timed out" },
+        },
+        now: performance.now(),
+        ...(control ? { active: control } : {}),
+      });
+      publish();
+    }
+    function canSample() {
+      // A promise continuation can run before an overdue timer callback.
+      if (performance.now() >= expiresAt) timeOut();
+      return isCurrent() && !round.aborted;
+    }
+    const roundTimer = setTimeout(timeOut, 2500).unref();
     try {
       await scope.check(true);
+      if (!canSample()) return;
       const read = () =>
         Promise.all([
-          observeWorkbench(client, scope.identity, signal),
-          readManagement(signal),
+          observeWorkbench(client, scope.identity, round),
+          readManagement(round),
           scope.diagnostic("state", false).then(
             () => true,
             () => false,
@@ -264,17 +316,20 @@ export async function serveTray(
           ),
         ]);
       let [observation, managed, canState, canLogs] = await read();
+      if (!canSample()) return;
       if (observation.kind === "resample")
         [observation, managed, canState, canLogs] = await read();
+      if (!canSample()) return;
       if (
         observation.kind === "fault" &&
         observation.reason === "scope-mismatch"
       ) {
+        sampledGeneration = roundGeneration;
+        sampledAt = roundStarted;
         loseScope();
         return;
       }
       const install =
-        started === epoch &&
         !control &&
         observation.kind === "fault" &&
         observation.reason === "endpoint-unavailable" &&
@@ -284,13 +339,11 @@ export async function serveTray(
         managed.value.report.phase === "not-installed"
           ? await installReadiness()
           : undefined;
+      if (!canSample()) return;
       await scope.check(false);
-      if (
-        started !== epoch ||
-        lifetime.signal.aborted ||
-        scopeLifetime.signal.aborted
-      )
-        return;
+      if (!canSample()) return;
+      sampledGeneration = roundGeneration;
+      sampledAt = roundStarted;
       management = managed;
       paths = { state: canState, logs: canLogs };
       sampleId++;
@@ -315,8 +368,14 @@ export async function serveTray(
       probe();
       if (machine.absent === 1) trailing = true;
     } catch {
-      if (!lifetime.signal.aborted) loseScope();
+      if (canSample()) {
+        sampledGeneration = roundGeneration;
+        sampledAt = roundStarted;
+        loseScope();
+      }
     } finally {
+      clearTimeout(roundTimer);
+      // Non-abortable directory or preflight checks must settle before resampling.
       checking = false;
       if (trailing) {
         trailing = false;
@@ -343,8 +402,23 @@ export async function serveTray(
       reply("busy", "ACTION_IN_PROGRESS");
       return;
     }
+    const actionGeneration = wakeGeneration;
+    const actionSampledAt = sampledAt;
+    function selectionIsFresh() {
+      const now = Date.now();
+      return (
+        actionGeneration === wakeGeneration &&
+        now < request.validBefore &&
+        now >= actionSampledAt &&
+        now < actionSampledAt + 7000
+      );
+    }
+    const selectionIsCurrent = () =>
+      sampledGeneration === wakeGeneration &&
+      request.revision === revision &&
+      selectionIsFresh();
     if (
-      revision !== request.revision ||
+      !selectionIsCurrent() ||
       !available.includes(selected) ||
       ((operation === "restart" || operation === "stop") && !request.confirmed)
     ) {
@@ -403,12 +477,19 @@ export async function serveTray(
         const check = async (verifyAcl: boolean) => {
           if (scopeLost) throw new Error("SCOPE_CHANGED");
           await scope.check(verifyAcl).catch((error: unknown) => {
-            loseScope();
+            if (actionGeneration === wakeGeneration) loseScope();
             throw error;
           });
           expires.throwIfAborted();
+          if (performance.now() >= slot.deadline) {
+            timeout();
+            throw new Error("ACTION_TIMEOUT");
+          }
+          if (actionGeneration !== wakeGeneration)
+            throw new Error("MANAGED_CONFLICT");
         };
         await check(true);
+        if (!selectionIsFresh()) throw new Error("MANAGED_CONFLICT");
         if (operation === "install" && accepted.kind === "Unregistered") {
           const runtime = await runtimeInputs().catch(() => undefined);
           if (!runtime) {
@@ -425,6 +506,7 @@ export async function serveTray(
             )
               throw new Error("MANAGED_CONFLICT");
             await check(true);
+            if (!selectionIsFresh()) throw new Error("MANAGED_CONFLICT");
             const installed = await installManagedIfAbsent(
               { ...serviceInput, ...runtime },
               scope.identity.stateHash,
@@ -473,11 +555,13 @@ export async function serveTray(
         result = { result: "failed", code };
       } finally {
         deadline.removeEventListener("abort", timeout);
+        if (performance.now() >= slot.deadline) timeout();
         control = undefined;
         epoch++;
       }
       if (!slot.expired && !signal.aborted) {
-        if (scopeLifetime.signal.aborted) reply("denied", "ACTION_UNAVAILABLE");
+        if (scopeLifetime.signal.aborted || actionGeneration !== wakeGeneration)
+          reply("denied", "ACTION_UNAVAILABLE");
         else reply(result.result, result.code);
       }
       void refresh();
@@ -509,7 +593,7 @@ export async function serveTray(
       ) {
         await scope.check(true);
         expires.throwIfAborted();
-        if (request.revision !== revision) {
+        if (!selectionIsCurrent()) {
           reply("denied", "ACTION_UNAVAILABLE");
           return;
         }
@@ -532,9 +616,9 @@ export async function serveTray(
       }
       expires.throwIfAborted();
       if (
-        selected !== "diagnostics" &&
-        (scopeLost ||
-          (selected === "openConsole" && revision !== request.revision))
+        actionGeneration !== wakeGeneration ||
+        (selected !== "diagnostics" && scopeLost) ||
+        (selected === "openConsole" && !selectionIsCurrent())
       ) {
         reply("denied", "ACTION_UNAVAILABLE");
         return;
@@ -570,7 +654,6 @@ export async function serveTray(
         );
     } finally {
       desktop = undefined;
-      void refresh();
     }
   }
 
@@ -586,8 +669,14 @@ export async function serveTray(
       lastSeq = decoded.seq;
       const { request } = decoded;
       if (request.kind === "request") void action(request);
-      else if (request.kind === "refresh") void refresh();
-      else if (desktop?.id === request.id)
+      else if (request.kind === "poll") void refresh();
+      else if (request.kind === "refresh") {
+        wakeGeneration++;
+        sampleId++;
+        consoleCid = undefined;
+        paths = { state: false, logs: false };
+        machine = { ...machine, absent: 0 };
+      } else if (desktop?.id === request.id)
         desktop.acknowledge?.(request.launched);
     }
   } finally {

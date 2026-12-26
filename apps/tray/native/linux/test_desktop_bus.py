@@ -53,13 +53,14 @@ for line in sys.stdin:
     assert request["v"] == 2
     if request["kind"] == "request":
         assert request["action"] == "state" and request["revision"] == 3
+        assert type(request["validBefore"]) is int and request["validBefore"] > time.time() * 1000
         send("launch", id=request["id"], target="directory", value="/not-the-workbench")
     elif request["kind"] == "ack":
         assert request["launched"] is False
         send("reply", id=request["id"], result="failed", code="DISPATCH_FAILED")
         snapshot(6)
-    elif request["kind"] == "refresh":
-        Path("refresh-seen").touch()
+    elif request["kind"] == "poll":
+        Path("poll-seen").touch()
         snapshot(2)
 """
 
@@ -216,9 +217,9 @@ class DesktopBusTest(unittest.TestCase):
         self.assertEqual(label(IDS["info"]), "Host: Running · 3 services")
         submenu = IDS["diagnostics-menu"]
         menu("AboutToShow", VARIANT("(i)", (submenu,)))
-        self.assertFalse((self.root / "refresh-seen").exists())
+        self.assertFalse((self.root / "poll-seen").exists())
         menu("AboutToShow", VARIANT("(i)", (0,)))
-        self.wait_for((self.root / "refresh-seen").exists)
+        self.wait_for((self.root / "poll-seen").exists)
         login = IDS["login"]
         self.assertEqual(menu("GetProperty", VARIANT("(is)", (login, "toggle-state"))), (0,))
         click(login)

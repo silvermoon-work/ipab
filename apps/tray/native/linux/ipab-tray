@@ -416,6 +416,7 @@ class Tray:
         self.started = False
         self.bus = None
         self.child = None
+        self.bridge_input = None
         self.exiting = False
         self.client_disconnected = False
         self.scope = None
@@ -429,9 +430,12 @@ class Tray:
         self.seq = self.received = self.request_id = self.revision = 0
         self.pending = {}
         self.valid_until = 0
+        self.valid_before = 0
+        self.sample_floor = 0
+        self.wake_generation = 0
         self.last_tick = None
-        self.refresh_until = 0
-        self.refresh_queued = False
+        self.poll_until = 0
+        self.poll_queued = False
         self.layout_revision = 1
         self.observed_layouts = {}
         self.render_error("Checking", checking=True)
@@ -525,10 +529,13 @@ class Tray:
                 [*command, *self.args],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=environment, cwd=root)
+            self.bridge_input = self.child.stdin
+            os.set_blocking(self.bridge_input.fileno(), False)
         except (self.glib.Error, OSError, ValueError):
             self.exit("Could not register the tray or start the local client")
             return
         self.started = True
+        self.valid_until = time.monotonic() + 7
         threading.Thread(target=self.read_bridge, daemon=True).start()
         self.glib.timeout_add(500, self.tick)
         self.glib.timeout_add(2000, self.poll_registration)
@@ -638,7 +645,7 @@ class Tray:
             if args[0] == 0:
                 self.refresh_login()
                 self.emit_login(before)
-                self.refresh()
+                self.poll()
             call.return_value(variant("(b)", (before != self.login_enabled,)))
         elif method == "Event" and known(args[0]):
             call.return_value(None)
@@ -759,7 +766,7 @@ class Tray:
             return
         if action is None:
             return
-        if time.monotonic() >= self.valid_until:
+        if not self.current_sample():
             self.notice("Status changed", "Reopen menu")
             return
         slot = "control" if action in CONTROL_SECONDS else "desktop"
@@ -767,6 +774,7 @@ class Tray:
             self.notice("Busy")
             return
         revision = self.revision
+        generation = self.wake_generation
         confirmed = action in ("stop", "restart")
         if confirmed:
             self.confirming = True
@@ -783,41 +791,57 @@ class Tray:
                 self.confirming = False
             if choice != self.gtk.ResponseType.OK or self.exiting:
                 return
-            if revision != self.revision or node != self.nodes.get(item) or time.monotonic() >= self.valid_until:
+            if (generation != self.wake_generation or revision != self.revision or
+                    node != self.nodes.get(item) or not self.current_sample()):
                 self.notice("Status changed", "Reopen menu")
                 return
         self.request_id += 1
         self.pending[slot] = (
             self.request_id, action,
             time.monotonic() + CONTROL_SECONDS.get(action, 10 if action == "openConsole" else 5) + 2,
-            False, self.diagnostic_directory, self.scope_directory,
+            False, self.diagnostic_directory, self.scope_directory, generation,
         )
         self.send(kind="request", id=self.request_id, revision=revision, action=action, confirmed=confirmed)
 
+    def current_sample(self):
+        wall = time.time() * 1000
+        return time.monotonic() < self.valid_until and self.sample_floor <= wall < self.valid_before
+
     def send(self, **frame):
-        if self.child is None or self.client_disconnected or self.exiting:
+        if self.bridge_input is None or self.client_disconnected or self.exiting:
             return
+        if frame["kind"] == "request":
+            frame["validBefore"] = self.valid_before
         self.seq += 1
+        data = (json.dumps(dict(frame, v=2, seq=self.seq), separators=(",", ":")) + "\n").encode()
         try:
-            self.child.stdin.write((json.dumps(dict(frame, v=2, seq=self.seq)) + "\n").encode())
-            self.child.stdin.flush()
+            # Short frames fit in PIPE_BUF: the nonblocking write is all or nothing.
+            if len(data) > 512 or os.write(self.bridge_input.fileno(), data) != len(data):
+                self.disconnected()
+        except BlockingIOError:
+            if frame["kind"] in ("request", "ack"):
+                slot = next((slot for slot, pending in self.pending.items() if pending[0] == frame["id"]), None)
+                if slot is not None:
+                    del self.pending[slot]
+                self.notice("Local client busy; action not sent" if frame["kind"] == "request"
+                            else "Handoff not confirmed; local client busy")
         except (OSError, ValueError):
             self.disconnected()
 
-    def refresh(self):
+    def poll(self):
         if self.child is None or self.client_disconnected or self.exiting:
             return
-        if self.refresh_until:
-            self.refresh_queued = True
+        if self.poll_until:
+            self.poll_queued = True
             return
-        self.refresh_until = time.monotonic() + 5
-        self.send(kind="refresh")
+        self.poll_until = time.monotonic() + 5
+        self.send(kind="poll")
 
-    def finish_refresh(self):
-        self.refresh_until = 0
-        if self.refresh_queued:
-            self.refresh_queued = False
-            self.refresh()
+    def finish_poll(self):
+        self.poll_until = 0
+        if self.poll_queued:
+            self.poll_queued = False
+            self.poll()
 
     def receive(self, frame):
         if self.exiting or self.client_disconnected:
@@ -834,7 +858,6 @@ class Tray:
                 raise ValueError()
             if kind == "snapshot":
                 self.update(frame)
-                self.finish_refresh()
             else:
                 if not counter(frame["id"]):
                     raise ValueError()
@@ -854,11 +877,10 @@ class Tray:
     def update(self, frame):
         if not counter(frame["sampledAt"]):
             raise ValueError()
-        age = time.time() - frame["sampledAt"] / 1000
         state, menu = frame["state"], frame["menu"]
         scope, revision = frame["scopeLabel"], frame["revision"]
         if (state not in ICONS or not text(scope, 4096) or self.scope not in (None, scope) or
-                not counter(revision) or revision < self.revision):
+                not counter(revision)):
             raise ValueError()
         directory = frame.get("scopeDirectory")
         if ("scopeDirectory" in frame and (not text(directory, 4096) or not absolute_path(directory)
@@ -869,8 +891,11 @@ class Tray:
                 not text(diagnostic_directory, 4096) or not absolute_path(diagnostic_directory)):
             raise ValueError()
         validate_menu(menu, state, directory)
-        if not 0 <= age < 7:
+        age = time.time() - frame["sampledAt"] / 1000
+        if frame["sampledAt"] < self.sample_floor or not 0 <= age < 7:
             return
+        if revision < self.revision:
+            raise ValueError()
         if directory is not None and self.lock is None:
             session = os.environ.get("XDG_SESSION_ID") or (
                 self.address + " " + (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY", "")))
@@ -885,6 +910,8 @@ class Tray:
         self.scope, self.scope_directory = scope, directory
         if directory is not None:
             self.bound_directory = directory
+        self.sample_floor = frame["sampledAt"]
+        self.valid_before = frame["sampledAt"] + 7000
         self.valid_until = time.monotonic() + 7 - age
         self.diagnostic_directory = diagnostic_directory
         if directory is None:
@@ -899,6 +926,7 @@ class Tray:
         self.refresh_login()
         self.render(menu, ICONS[state], revision)
         self.emit_login(before)
+        self.finish_poll()
 
     def refresh_login(self):
         self.login_enabled = None
@@ -909,7 +937,7 @@ class Tray:
                 pass
 
     def handle_action(self, slot, pending, kind, frame):
-        request, action, until, launched, diagnostic_directory, scope = pending
+        request, action, until, launched, diagnostic_directory, scope, generation = pending
         if kind == "reply":
             del self.pending[slot]
             if time.monotonic() >= until or frame["result"] == "done":
@@ -944,12 +972,14 @@ class Tray:
             }.get(action, "Action unavailable")))
             self.notice(summary, "Reopen menu" if summary == "Status changed" else "View diagnostics")
         elif slot == "desktop" and not launched and time.monotonic() < until:
-            self.pending[slot] = (request, action, until, True, diagnostic_directory, scope)
+            self.pending[slot] = (request, action, until, True, diagnostic_directory, scope, generation)
             value, target = frame["value"], frame["target"]
             success = False
             binding_current = (diagnostic_directory == self.diagnostic_directory if action == "diagnostics"
                                else bool(scope and scope == self.scope_directory))
-            if binding_current and valid_target(action, target, value, scope, diagnostic_directory):
+            if (generation == self.wake_generation and self.current_sample() and
+                    binding_current and any(node.get("action") == action for node in self.nodes.values()) and
+                    valid_target(action, target, value, scope, diagnostic_directory)):
                 try:
                     uri = value if target == "browser" else Path(value).as_uri()
                     success = self.gio.AppInfo.launch_default_for_uri(uri, None)
@@ -964,20 +994,25 @@ class Tray:
         wall = time.time()
         if self.last_tick and (now - self.last_tick[0] > 2 or
                                abs((wall - self.last_tick[1]) - (now - self.last_tick[0])) > 2):
+            self.wake_generation += 1
+            self.sample_floor = int(wall * 1000)
+            expiry = self.valid_until or now
             self.reset("Checking", checking=True)
-            self.refresh()
+            self.valid_until = expiry
+            self.poll_until, self.poll_queued = 0, False
+            self.send(kind="refresh")
         self.last_tick = (now, wall)
         if self.valid_until and self.valid_until <= now:
             self.reset("Local status expired")
-        if self.refresh_until and now >= self.refresh_until:
-            self.finish_refresh()
-        for slot, (request, action, until, launched, diagnostics, scope) in list(self.pending.items()):
+        if self.poll_until and now >= self.poll_until:
+            self.finish_poll()
+        for slot, (request, action, until, launched, diagnostics, scope, generation) in list(self.pending.items()):
             if until and now >= until:
                 if slot == "control":
                     # Keep the write slot until the bridge finishes or disconnects.
-                    self.pending[slot] = (request, action, 0, launched, diagnostics, scope)
+                    self.pending[slot] = (request, action, 0, launched, diagnostics, scope, generation)
                     self.reset("Action timed out")
-                    self.refresh()
+                    self.poll()
                 else:
                     del self.pending[slot]
                 self.notice("Action timed out", "View diagnostics")
@@ -985,6 +1020,7 @@ class Tray:
 
     def reset(self, message, checking=False):
         self.valid_until = 0
+        self.valid_before = 0
         self.scope_directory = None
         self.diagnostic_directory = None
         self.autostart = None
@@ -1000,11 +1036,16 @@ class Tray:
             self.pending.clear()
             self.last_tick = None
             self.reset(message)
+            self.close_bridge_input()
+        return False
+
+    def close_bridge_input(self):
+        if self.bridge_input is not None:
             try:
-                self.child.stdin.close()
+                self.bridge_input.close()
             except OSError:
                 fail("Could not close the local client pipe")
-        return False
+            self.bridge_input = None
 
     def exit(self, message=None, degradation=None):
         if self.exiting:
@@ -1014,11 +1055,7 @@ class Tray:
         self.degradation = degradation
         if message:
             fail(message)
-        if self.child:
-            try:
-                self.child.stdin.close()
-            except OSError:
-                fail("Could not close the local client pipe")
+        self.close_bridge_input()
         if self.lock is not None:
             os.close(self.lock)
             self.lock = None

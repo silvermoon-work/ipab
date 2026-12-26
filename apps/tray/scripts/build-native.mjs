@@ -31,10 +31,11 @@ for (const file of readdirSync(join(pkg, "dist"), { withFileTypes: true })) {
 }
 await copyInstallRuntime(pkg, resources);
 writeFileSync(join(resources, "package.json"), '{"type":"module"}\n');
-writeFileSync(
-  join(resources, "node-path.txt"),
-  `${realpathSync(process.execPath)}\n`,
-);
+const canonicalNode =
+  process.platform === "win32"
+    ? realpathSync.native(process.execPath)
+    : realpathSync(process.execPath);
+writeFileSync(join(resources, "node-path.txt"), `${canonicalNode}\n`);
 writeFileSync(join(resources, "node-version.txt"), `${process.version}\n`);
 verifyInstallRuntime(resources);
 

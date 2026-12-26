@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream, statSync } from "node:fs";
 import { access, lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const defaultResources = fileURLToPath(new URL("../", import.meta.url));
@@ -38,6 +38,30 @@ async function inspect(path: string, directory: boolean) {
     unavailable(`Unsafe runtime path: ${path}`);
   }
   return stat;
+}
+
+async function runtimeRoot(path: string) {
+  const absolute = resolve(path);
+  await inspect(absolute, true);
+  const canonical = await realpath(absolute);
+  if (canonical === absolute) return canonical;
+  const { root } = parse(absolute);
+  if (
+    process.platform !== "win32" ||
+    root.toLowerCase() !== parse(canonical).root.toLowerCase()
+  ) {
+    unavailable("Unsafe runtime resources");
+  }
+  // Windows expands 8.3 names, but a junction in any ancestor can also
+  // change the real path. Inspect the original spelling before using it.
+  for (
+    let parent = dirname(absolute);
+    parent !== dirname(parent);
+    parent = dirname(parent)
+  ) {
+    await inspect(parent, true);
+  }
+  return canonical;
 }
 
 async function readSetting(path: string, limit: number) {
@@ -128,10 +152,7 @@ async function checkFiles(resources: string, files: Record<string, unknown>) {
 
 export async function runtimeInputs(resources = defaultResources) {
   try {
-    resources = resolve(resources);
-    await inspect(resources, true);
-    if ((await realpath(resources)) !== resources)
-      unavailable("Unsafe runtime resources");
+    resources = await runtimeRoot(resources);
     const manifest: unknown = JSON.parse(
       await readSetting(
         join(resources, "runtime-manifest.json"),

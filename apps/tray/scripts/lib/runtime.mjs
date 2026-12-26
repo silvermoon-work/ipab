@@ -208,13 +208,14 @@ export function verifyInstallRuntime(resources) {
     import { realpathSync, statSync } from "node:fs";
     import { dirname, isAbsolute, join, relative, sep } from "node:path";
     import { fileURLToPath, pathToFileURL } from "node:url";
-    const root = realpathSync(process.cwd());
+    const canonical = process.platform === "win32" ? realpathSync.native : realpathSync;
+    const root = canonical(process.cwd());
     const manager = join(root, "node_modules", "@ipab", "host", "dist", "l1-os-service-manager.js");
     registerHooks({
       resolve(specifier, context, next) {
         const result = next(specifier, context);
         if (isBuiltin(result.url)) return result;
-        const resolved = realpathSync(fileURLToPath(result.url));
+        const resolved = canonical(fileURLToPath(result.url));
         const path = relative(root, resolved);
         if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep)) {
           throw new Error("External tray resolution: " + result.url);
@@ -230,7 +231,7 @@ export function verifyInstallRuntime(resources) {
     await import("./dist/bridge.js");
     await import("@ipab/host/managed-service");
     const { resolveKernelBinaryPath } = await import("@ipab/kernel");
-    if (realpathSync(resolveKernelBinaryPath({ env: {} })) !== kernelBin) {
+    if (canonical(resolveKernelBinaryPath({ env: {} })) !== kernelBin) {
       throw new Error("Mismatched packaged kernel");
     }
     if (process.platform === "win32") {

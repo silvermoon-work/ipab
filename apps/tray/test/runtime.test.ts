@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   mkdir,
@@ -8,7 +9,8 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runtimeInputs } from "../src/runtime.js";
 
@@ -17,16 +19,16 @@ const supervisor = "node_modules/@ipab/host/src/windows-host-supervisor.cs";
 
 afterEach(async () => {
   vi.unstubAllEnvs();
-  await Promise.all(
-    directories
-      .splice(0)
-      .map((dir) => rm(dir, { recursive: true, force: true })),
-  );
+  for (const dir of directories.splice(0).reverse())
+    await rm(dir, { recursive: true, force: true });
 });
 
-async function preview(includeSupervisor = process.platform === "win32") {
+async function preview(
+  includeSupervisor = process.platform === "win32",
+  parent = "dist",
+) {
   await mkdir("dist", { recursive: true });
-  const root = await realpath(await mkdtemp(join("dist", "runtime-test-")));
+  const root = await realpath(await mkdtemp(join(parent, "runtime-test-")));
   directories.push(root);
   const nodeBin = await realpath(process.execPath);
   const entry = "cli/dist/main.js";
@@ -89,6 +91,55 @@ describe("preview installation runtime", { tags: ["unit"] }, () => {
       "RUNTIME_UNAVAILABLE",
     );
   });
+
+  it.skipIf(process.platform !== "win32")(
+    "returns canonical runtime paths through a Windows directory alias",
+    async () => {
+      const parent = await realpath(
+        await mkdtemp(join(tmpdir(), "ipab-tray-runtime-parent-")),
+      );
+      directories.push(parent);
+      const short = execFileSync(
+        process.env.ComSpec ?? "cmd.exe",
+        ["/d", "/u", "/c", "for %I in (.) do @echo %~sI"],
+        { cwd: parent, encoding: "utf16le", windowsHide: true },
+      ).trim();
+      // Volumes without 8.3 names still exercise a noncanonical spelling.
+      const alias =
+        short.toLowerCase() === parent.toLowerCase()
+          ? join(dirname(parent), basename(parent).toUpperCase())
+          : short;
+      const artifact = await preview(true, parent);
+      const aliasRoot = join(alias, basename(artifact.root));
+      expect(aliasRoot).not.toBe(artifact.root);
+      expect(await realpath(aliasRoot)).toBe(artifact.root);
+      await expect(runtimeInputs(aliasRoot)).resolves.toEqual({
+        entry: artifact.toPath(artifact.entry),
+        nodeBin: artifact.nodeBin,
+        kernelBin: artifact.toPath(artifact.kernel),
+      });
+    },
+  );
+
+  it.each([false, true])(
+    "rejects a redirected runtime root (via ancestor: %s)",
+    async (viaAncestor) => {
+      const artifact = await preview();
+      const external = await realpath(
+        await mkdtemp(join("dist", "runtime-link-")),
+      );
+      directories.push(external);
+      const link = join(external, "redirect");
+      await symlink(
+        viaAncestor ? dirname(artifact.root) : artifact.root,
+        link,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await expect(
+        runtimeInputs(viaAncestor ? join(link, basename(artifact.root)) : link),
+      ).rejects.toThrow("RUNTIME_UNAVAILABLE");
+    },
+  );
 
   it.skipIf(process.platform !== "win32")(
     "rejects a Windows preview missing the supervisor, even if the inventory omits it",

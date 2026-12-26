@@ -358,7 +358,10 @@ describe("existing System Console route", { tags: ["mock"] }, () => {
       ]);
     } finally {
       await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
       });
     }
   });

@@ -18,6 +18,7 @@ import {
   initialMachine,
   projectMenu,
   reduceHost,
+  shouldVerifyRestartSample,
   type Sample,
 } from "./menu.js";
 import { observeWorkbench } from "./observe.js";
@@ -33,6 +34,7 @@ import { bindScope, selectStateDir } from "./scope.js";
 type Frame = Record<string, unknown> & { kind: string };
 type Pending = { id: number; acknowledge?: (launched: boolean) => void };
 type Control = Pending & {
+  operation: ControlAction | "install";
   direction: "starting" | "stopping";
   deadline: number;
   expired: boolean;
@@ -324,7 +326,14 @@ export async function serveTray(
         ]);
       let [observation, managed, canState, canLogs] = await read();
       if (!canSample()) return;
-      if (observation.kind === "resample")
+      // IPC and the manager can sample opposite sides of a restart. Confirm
+      // inferred conflicts once, within the same round and freshness budget.
+      if (
+        observation.kind === "resample" ||
+        (control?.operation === "restart" &&
+          !control.expired &&
+          shouldVerifyRestartSample(observation, managed))
+      )
         [observation, managed, canState, canLogs] = await read();
       if (!canSample()) return;
       if (
@@ -451,6 +460,7 @@ export async function serveTray(
       const recovery = "recovery" in accepted ? accepted.recovery : undefined;
       const slot: Control = {
         id,
+        operation,
         expired: false,
         deadline: performance.now() + limit,
         direction:
@@ -542,6 +552,7 @@ export async function serveTray(
             recovery.mode,
             () => {
               slot.direction = "starting";
+              epoch++;
               transition();
             },
           );

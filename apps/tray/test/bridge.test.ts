@@ -458,6 +458,95 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     }
   });
 
+  it.each([
+    { skew: "IPC sampled before start" },
+    { skew: "manager sampled before start" },
+    { skew: "a different live run", error: "Conflict" },
+    { skew: "a different IPC scope", error: "Scope unavailable" },
+  ])("verifies restart samples with $skew", async ({ skew, error }) => {
+    const completion = deferred<Awaited<ReturnType<typeof applyManaged>>>();
+    running(old.workbenchRunId);
+    inspect.mockResolvedValue(ready(old));
+    apply
+      .mockResolvedValueOnce(stopped)
+      .mockReturnValueOnce(completion.promise);
+    const bridge = fixture();
+    try {
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      bridge.request("restart", 1, initial.revision, true);
+      const stopping = await bridge.snapshot("Stopping…", [], initial.revision);
+      const starting = await bridge.snapshot(
+        "Starting…",
+        [],
+        stopping.revision,
+      );
+
+      inspect.mockResolvedValue(ready());
+      running(
+        skew === "a different live run" ? "unowned" : next.workbenchRunId,
+      );
+      if (skew === "IPC sampled before start")
+        observe.mockResolvedValueOnce(ipcAbsent);
+      if (skew === "manager sampled before start")
+        inspect.mockResolvedValueOnce(stopped);
+      if (skew === "a different IPC scope")
+        observe.mockResolvedValueOnce({
+          kind: "fault",
+          reason: "scope-mismatch",
+        });
+      const from = bridge.frames.length;
+      bridge.send({ kind: "poll" });
+      if (!error) {
+        await vi.waitFor(() =>
+          expect(bridge.frames.slice(from)).toContainEqual(
+            expect.objectContaining({
+              kind: "snapshot",
+              state: "Transitioning",
+            }),
+          ),
+        );
+        completion.resolve({ report: ready().report, version: next });
+        await bridge.wait({ kind: "reply", id: 1, result: "done" });
+        await bridge.snapshot(
+          "Running · 0 services",
+          ["restart", "stop"],
+          starting.revision,
+        );
+        const titles = bridge.frames
+          .filter(
+            (frame) =>
+              frame.kind === "snapshot" && frame.revision >= initial.revision,
+          )
+          .map((frame) => frame.menu?.[0]?.text)
+          .filter((title, index, all) => title !== all[index - 1]);
+        expect(titles).toEqual([
+          "Host: Running · 0 services",
+          "Host: Stopping…",
+          "Host: Starting…",
+          "Host: Running · 0 services",
+        ]);
+      } else {
+        await bridge.snapshot(
+          `Error · ${error}`,
+          skew === "a different IPC scope" ? [] : ["logs"],
+          starting.revision,
+        );
+        completion.resolve(stopped);
+        await bridge.wait({
+          kind: "reply",
+          id: 1,
+          result: skew === "a different IPC scope" ? "denied" : "failed",
+        });
+      }
+    } finally {
+      completion.resolve(stopped);
+      await bridge.close();
+    }
+  });
+
   it("recovers an idle failed Host with start only and rejects an obsolete menu revision", async () => {
     inspect.mockResolvedValue(stopped);
     const bridge = fixture();

@@ -28,6 +28,7 @@ export async function* readFrames(input: AsyncIterable<Buffer>) {
 }
 
 export type Action =
+  | "install"
   | "openConsole"
   | "state"
   | "logs"
@@ -38,6 +39,7 @@ export type Action =
 
 export type Request =
   | { kind: "refresh" }
+  | { kind: "poll" }
   | { kind: "ack"; id: number; launched: boolean }
   | {
       kind: "request";
@@ -71,10 +73,10 @@ export function decodeRequest(value: unknown, lastSeq: number) {
     validBefore,
   } = fields;
   const size = Object.keys(fields).length;
-  if (v !== 1 || !isCounter(seq)) throw new Error("INVALID_REQUEST");
+  if (v !== 2 || !isCounter(seq)) throw new Error("INVALID_REQUEST");
   if (seq <= lastSeq) return null;
   let request: Request;
-  if (kind === "refresh" && size === 3) {
+  if ((kind === "refresh" || kind === "poll") && size === 3) {
     request = { kind };
   } else if (
     kind === "ack" &&
@@ -90,7 +92,8 @@ export function decodeRequest(value: unknown, lastSeq: number) {
     isCounter(revision) &&
     isCounter(validBefore) &&
     typeof confirmed === "boolean" &&
-    (action === "openConsole" ||
+    (action === "install" ||
+      action === "openConsole" ||
       action === "state" ||
       action === "logs" ||
       action === "diagnostics" ||

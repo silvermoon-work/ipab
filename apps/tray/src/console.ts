@@ -30,6 +30,51 @@ type ConsoleFailure =
 export type ConsoleResult =
   { kind: "browser"; url: string } | { kind: "failed"; code: ConsoleFailure };
 
+type ConsoleReader = StatusReader &
+  Pick<L1IpcClient, "trustEvaluate"> & {
+    readonly content: Pick<L1IpcClient["content"], "inspect">;
+  };
+type ConsoleIdentity = WorkbenchIdentity & { readonly workbenchRunId: string };
+const target = { root: null, path: consolePath };
+
+async function online(
+  client: StatusReader,
+  expected: ConsoleIdentity,
+  options: L1IpcCallOptions,
+) {
+  options.signal?.throwIfAborted();
+  const status = await client.hostStatus(options);
+  options.signal?.throwIfAborted();
+  return (
+    isSameWorkbench(status, expected) &&
+    status.workbenchRunId === expected.workbenchRunId &&
+    hostHealth(status).host === "online"
+  );
+}
+
+export async function probeConsole(
+  client: ConsoleReader,
+  expected: ConsoleIdentity,
+  signal: AbortSignal,
+) {
+  const options = {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
+  };
+  try {
+    if (!(await online(client, expected, options))) return undefined;
+    const app = await client.content.inspect({ target }, options);
+    if (app.node.kind !== "bundle" || typeof app.cid !== "string" || !app.cid)
+      return undefined;
+    const trust = await client.trustEvaluate({ appCid: app.cid }, options);
+    return trust.trusted === true && (await online(client, expected, options))
+      ? app.cid
+      : undefined;
+  } catch {
+    // An unconfirmed capability is not a menu operation.
+    return undefined;
+  }
+}
+
 function failure(code: ConsoleFailure): ConsoleResult {
   return { kind: "failed", code };
 }
@@ -53,31 +98,21 @@ function isActivityUrl(value: unknown, activityId: unknown): boolean {
 
 /** Open the registered Console using the existing activity/Trust path, without dispatching a browser. */
 export async function openSystemConsole(
-  client: StatusReader & {
-    readonly content: Pick<L1IpcClient["content"], "inspect">;
+  client: ConsoleReader & {
     activityOpen(
       request: Omit<OpenActivityInput, "signal">,
       options?: L1IpcCallOptions,
     ): Promise<Pick<OpenActivityResult, "activityId" | "webUrl">>;
   },
-  expected: WorkbenchIdentity & { readonly workbenchRunId: string },
+  expected: ConsoleIdentity,
   participantId: string,
   signal: AbortSignal,
+  expectedCid?: string,
 ): Promise<ConsoleResult> {
   const options = {
     signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]),
   };
-  const target = { root: null, path: consolePath };
-  async function checkHost() {
-    options.signal.throwIfAborted();
-    const status = await client.hostStatus(options);
-    options.signal.throwIfAborted();
-    return (
-      isSameWorkbench(status, expected) &&
-      expected.workbenchRunId === status.workbenchRunId &&
-      hostHealth(status).host === "online"
-    );
-  }
+  const checkHost = () => online(client, expected, options);
   let inspecting = false;
   try {
     if (!(await checkHost())) return failure("HOST_CHANGED");
@@ -87,6 +122,10 @@ export async function openSystemConsole(
     if (app.node.kind !== "bundle" || typeof app.cid !== "string" || !app.cid) {
       return failure("CONSOLE_INVALID");
     }
+    if (expectedCid !== undefined && app.cid !== expectedCid)
+      return failure("CONSOLE_CHANGED");
+    const trust = await client.trustEvaluate({ appCid: app.cid }, options);
+    if (trust.trusted !== true) return failure("TRUST_DENIED");
     const registered = await client.content.inspect({ target }, options);
     if (registered.node.kind !== "bundle" || registered.cid !== app.cid) {
       return failure("CONSOLE_CHANGED");

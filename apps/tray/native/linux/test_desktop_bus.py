@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 
-from test_tray import Gio, GLib, install_fixture, tray_module as tray
+from test_tray import FRAMES, IDS, Gio, GLib, install_fixture, tray_module as tray
 
 
 VARIANT = GLib.Variant
@@ -26,27 +26,42 @@ from pathlib import Path
 import sys
 import time
 
-def send(seq, kind, **fields):
-    print(json.dumps(dict(v=1, seq=seq, kind=kind, **fields)), flush=True)
+sequence = 0
+
+def send(kind, **fields):
+    global sequence
+    sequence += 1
+    print(json.dumps(dict(v=2, seq=sequence, kind=kind, **fields)), flush=True)
 
 if sys.argv[1] == "--record-diagnostic":
     Path("recorded-diagnostic").write_text(json.dumps(sys.argv[2:]))
     sys.exit(0)
 
-def snapshot(seq, **fields):
-    send(seq, "snapshot", revision=2, sampledAt=int(time.time()*1000), scopeLabel=sys.argv[2],
-         scopeDirectory=sys.argv[2], host="online", kernel="healthy", running=2, allowed=["state"], **fields)
+def snapshot(index):
+    frame = dict(frames[index])
+    for key in ("v", "seq", "kind"):
+        del frame[key]
+    frame.update(sampledAt=int(time.time() * 1000), scopeLabel=sys.argv[2])
+    if "scopeDirectory" in frame:
+        frame["scopeDirectory"] = sys.argv[2]
+    frame.pop("diagnosticDirectory", None)
+    send("snapshot", **frame)
 
-snapshot(1)
+snapshot(2)
 for line in sys.stdin:
     request = json.loads(line)
+    assert request["v"] == 2
     if request["kind"] == "request":
-        assert request["action"] == "state" and request["revision"] == 2
-        send(2, "launch", id=request["id"], target="directory", value="/not-the-workbench")
+        assert request["action"] == "state" and request["revision"] == 3
+        assert type(request["validBefore"]) is int and request["validBefore"] > time.time() * 1000
+        send("launch", id=request["id"], target="directory", value="/not-the-workbench")
     elif request["kind"] == "ack":
         assert request["launched"] is False
-        send(3, "reply", id=request["id"], result="failed", code="DISPATCH_FAILED")
-        snapshot(4, reason="MANAGED_UNAVAILABLE")
+        send("reply", id=request["id"], result="failed", code="DISPATCH_FAILED")
+        snapshot(6)
+    elif request["kind"] == "poll":
+        Path("poll-seen").touch()
+        snapshot(2)
 """
 
 
@@ -57,9 +72,12 @@ class DesktopBusTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
+        self.scope = self.root / "工作台 🚀 with spaces"
+        self.scope.mkdir()
         self.executable, _ = install_fixture(self.root)
         shutil.copyfile(tray.__file__, self.executable)
-        (self.root / "dist" / "bridge.js").write_text(BRIDGE)
+        prefix = "import json\nframes = json.loads(" + repr(json.dumps(FRAMES)) + ")\n"
+        (self.root / "dist" / "bridge.js").write_text(prefix + BRIDGE)
         self.child = None
         self.bus = Gio.DBusConnection.new_for_address_sync(
             os.environ["DBUS_SESSION_BUS_ADDRESS"],
@@ -81,10 +99,11 @@ class DesktopBusTest(unittest.TestCase):
 
     def run_tray(self, **overrides):
         start = time.monotonic()
-        env = dict(os.environ) | {"NO_AT_BRIDGE": "1", "XDG_CONFIG_HOME": str(self.root / "config"),
+        env = dict(os.environ) | {"NO_AT_BRIDGE": "1", "GDK_BACKEND": "x11",
+                                  "XDG_CONFIG_HOME": str(self.root / "config"),
                                   "XDG_RUNTIME_DIR": str(self.runtime)} | overrides
         self.child = subprocess.Popen(
-            ["/usr/bin/python3", self.executable, "--state-dir", str(self.root)],
+            ["/usr/bin/python3", self.executable, "--state-dir", str(self.scope)],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return start
 
@@ -125,7 +144,7 @@ class DesktopBusTest(unittest.TestCase):
 
     def test_graphical_session_required(self):
         self.assert_degraded(self.run_tray(DISPLAY="", WAYLAND_DISPLAY=""), "No graphical session")
-        self.assert_recorded("LINUX_NO_GRAPHICS", "--state-dir", str(self.root))
+        self.assert_recorded("LINUX_NO_GRAPHICS", "--state-dir", str(self.scope))
 
     def test_unsafe_artifact_cannot_record_degradation_or_start_client(self):
         self.root.joinpath("node-version.txt").chmod(0o666)
@@ -138,12 +157,12 @@ class DesktopBusTest(unittest.TestCase):
 
     def test_existing_bus_required(self):
         self.assert_degraded(self.run_tray(DBUS_SESSION_BUS_ADDRESS=""), "No existing local Unix")
-        self.assert_recorded("LINUX_NO_SESSION_BUS", "--state-dir", str(self.root))
+        self.assert_recorded("LINUX_NO_SESSION_BUS", "--state-dir", str(self.scope))
 
     def test_invalid_bus_address_is_rejected_before_graphics_initialization(self):
         self.assert_degraded(self.run_tray(DBUS_SESSION_BUS_ADDRESS="autolaunch:", DISPLAY="invalid"),
                              "No existing local Unix")
-        self.assert_recorded("LINUX_NO_SESSION_BUS", "--state-dir", str(self.root))
+        self.assert_recorded("LINUX_NO_SESSION_BUS", "--state-dir", str(self.scope))
 
     def test_missing_python_graphics_dependency(self):
         start = time.monotonic()
@@ -168,7 +187,7 @@ class DesktopBusTest(unittest.TestCase):
         self.stall = True
         self.register_watcher()
         self.assert_degraded(self.run_tray(), "register")
-        self.assert_recorded("LINUX_NO_TRAY", "--state-dir", str(self.root))
+        self.assert_recorded("LINUX_NO_TRAY", "--state-dir", str(self.scope))
 
     def wait_for(self, check):
         deadline = time.monotonic() + 3
@@ -184,7 +203,7 @@ class DesktopBusTest(unittest.TestCase):
         self.bus.signal_subscribe(None, None, None, None, None, Gio.DBusSignalFlags.NONE,
                                   lambda *event: signals.append(event[4]))
         self.run_tray()
-        self.wait_for(lambda: self.item and "NewIcon" in signals and "ItemsPropertiesUpdated" in signals)
+        self.wait_for(lambda: self.item and "NewIcon" in signals and "LayoutUpdated" in signals)
 
         def menu(method, parameters):
             return self.call(self.item, tray.MENU_PATH, tray.MENU, method, parameters)
@@ -195,21 +214,43 @@ class DesktopBusTest(unittest.TestCase):
         def click(item):
             return menu("Event", VARIANT("(isvu)", (item, "clicked", VARIANT("s", ""), 0)))
 
-        self.assertEqual(label(4), "Running services: 2")
-        self.assertEqual(menu("GetProperty", VARIANT("(is)", (12, "toggle-state"))), (0,))
-        click(12)
-        self.assertEqual(menu("GetProperty", VARIANT("(is)", (12, "toggle-state"))), (1,))
-        click(12)
-        self.assertEqual(menu("GetProperty", VARIANT("(is)", (12, "toggle-state"))), (0,))
-        click(10)
-        self.wait_for(lambda: label(5) == "Check Host registration with ipab host service-status")
-        self.assertEqual(label(tray.RESULT_ITEM), "Check the default browser or file manager")
+        self.assertEqual(label(IDS["info"]), "Host: Running · 3 services")
+        submenu = IDS["diagnostics-menu"]
+        menu("AboutToShow", VARIANT("(i)", (submenu,)))
+        self.assertFalse((self.root / "poll-seen").exists())
+        menu("AboutToShow", VARIANT("(i)", (0,)))
+        self.wait_for((self.root / "poll-seen").exists)
+        login = IDS["login"]
+        self.assertEqual(menu("GetProperty", VARIANT("(is)", (login, "toggle-state"))), (0,))
+        click(login)
+        self.assertEqual(menu("GetProperty", VARIANT("(is)", (login, "toggle-state"))), (1,))
+        click(login)
+        self.assertEqual(menu("GetProperty", VARIANT("(is)", (login, "toggle-state"))), (0,))
+        _, (_, _, nodes) = menu("GetLayout", VARIANT("(iias)", (0, -1, [])))
+        children = next(children for item, _, children in nodes if item == submenu)
+        self.assertEqual([item for item, _, _ in children],
+                         [IDS[name] for name in ("workbench", "copy", "state", "logs", "diagnostics")])
+
+        read_clipboard = (
+            'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0"); '
+            'from gi.repository import Gdk, Gtk; '
+            'print(Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or "")'
+        )
+        click(IDS["copy"])
+        self.wait_for(lambda: subprocess.check_output(
+            ["/usr/bin/python3", "-B", "-c", read_clipboard], encoding="utf-8", timeout=2,
+            env=dict(os.environ) | {"NO_AT_BRIDGE": "1", "GDK_BACKEND": "x11"},
+        ).rstrip("\n") == str(self.scope))
+        click(IDS["state"])
+        self.wait_for(lambda: label(IDS["info"]) == "Host: Error · Scope unavailable")
+        with self.assertRaises(GLib.Error):
+            click(IDS["state"])
         start = time.monotonic()
         self.host = False
         self.bus.emit_signal(None, tray.WATCHER_PATH, tray.WATCHER,
                              "StatusNotifierHostUnregistered", None)
         self.assert_degraded(start, "StatusNotifier host unregistered")
-        self.assert_recorded("LINUX_TRAY_LOST", "--state-dir", str(self.root))
+        self.assert_recorded("LINUX_TRAY_LOST", "--state-dir", str(self.scope))
 
 
 if __name__ == "__main__":

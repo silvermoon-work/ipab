@@ -1,18 +1,20 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
-  cpSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  copyInstallRuntime,
+  fileHashes,
+  verifyInstallRuntime,
+} from "./lib/runtime.mjs";
 
 const pkg = fileURLToPath(new URL("../", import.meta.url));
 const out = mkdtempSync(join(pkg, "dist", `native-${process.platform}-`));
@@ -27,39 +29,15 @@ for (const file of readdirSync(join(pkg, "dist"), { withFileTypes: true })) {
     copyFileSync(join(pkg, "dist", file.name), join(client, file.name));
   }
 }
-const host = realpathSync(join(pkg, "node_modules", "@ipab", "host-client"));
-const dependency = join(resources, "node_modules", "@ipab", "host-client");
-mkdirSync(dependency, { recursive: true });
-copyFileSync(join(host, "package.json"), join(dependency, "package.json"));
-cpSync(join(host, "dist"), join(dependency, "dist"), { recursive: true });
-const management = realpathSync(join(pkg, "node_modules", "@ipab", "host"));
-const managedDependency = join(resources, "node_modules", "@ipab", "host");
-mkdirSync(join(managedDependency, "dist"), { recursive: true });
-writeFileSync(
-  join(managedDependency, "package.json"),
-  JSON.stringify({
-    type: "module",
-    exports: { "./managed-service": "./dist/l1-os-service-manager.js" },
-  }) + "\n",
-);
-for (const name of [
-  "l1-endpoint",
-  "l1-os-service",
-  "l1-os-service-manager",
-  "l1-os-service-native",
-  "trust-root",
-]) {
-  copyFileSync(
-    join(management, "dist", `${name}.js`),
-    join(managedDependency, "dist", `${name}.js`),
-  );
-}
+await copyInstallRuntime(pkg, resources);
 writeFileSync(join(resources, "package.json"), '{"type":"module"}\n');
-writeFileSync(
-  join(resources, "node-path.txt"),
-  `${realpathSync(process.execPath)}\n`,
-);
+const canonicalNode =
+  process.platform === "win32"
+    ? realpathSync.native(process.execPath)
+    : realpathSync(process.execPath);
+writeFileSync(join(resources, "node-path.txt"), `${canonicalNode}\n`);
 writeFileSync(join(resources, "node-version.txt"), `${process.version}\n`);
+verifyInstallRuntime(resources);
 
 if (process.platform === "win32") {
   if (process.arch !== "x64" || !process.env.WINDIR) {
@@ -137,16 +115,7 @@ const git = execFileSync("git", ["rev-parse", "HEAD"], {
 const dirty =
   execFileSync("git", ["status", "--porcelain"], { cwd: pkg, encoding: "utf8" })
     .length > 0;
-const files = Object.fromEntries(
-  readdirSync(out, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => join(entry.parentPath, entry.name))
-    .sort()
-    .map((file) => [
-      relative(out, file),
-      createHash("sha256").update(readFileSync(file)).digest("hex"),
-    ]),
-);
+const files = fileHashes(out);
 writeFileSync(
   join(out, "build-manifest.json"),
   JSON.stringify(

@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,22 @@ loader = importlib.machinery.SourceFileLoader("ipab_tray", str(Path(__file__).wi
 spec = importlib.util.spec_from_loader(loader.name, loader)
 tray_module = importlib.util.module_from_spec(spec)
 loader.exec_module(tray_module)
+IDS = tray_module.IDS
+FRAMES = json.loads(Path(__file__).with_name("ipab-tray").parents[1]
+                    .joinpath("menu-replay.json").read_text(encoding="utf-8"))
+
+
+def snapshot(index, scope, diagnostics=None, **overrides):
+    frame = deepcopy(FRAMES[index])
+    frame.update(sampledAt=int(time.time() * 1000), scopeLabel=str(scope))
+    if "scopeDirectory" in frame:
+        frame["scopeDirectory"] = str(scope)
+    if "diagnosticDirectory" in frame:
+        if diagnostics is None:
+            del frame["diagnosticDirectory"]
+        else:
+            frame["diagnosticDirectory"] = str(diagnostics)
+    return dict(frame, **overrides)
 
 
 def install_fixture(root):
@@ -57,26 +74,98 @@ class Call:
 
 class TrayTest(unittest.TestCase):
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.scope = self.root / "工作台 🚀 with spaces"
+        self.scope.mkdir()
+        self.logs = self.scope / "logs"
+        self.logs.mkdir()
+        self.diagnostics = self.root / "diagnostics"
+        self.diagnostics.mkdir()
         self.tray = tray_module.Tray(Gio, GLib, None, "", [], 0)
         self.tray.bus = Bus()
         self.tray.child = Mock()
+        self.tray.lock = -1   # Session locking is tested separately.
+        self.tray.notice = Mock()
+        environment = patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root / "config"))
+        environment.start()
+        self.addCleanup(environment.stop)
 
-    def test_snapshot_changes_the_live_dbus_menu_without_counting_unknown_as_zero(self):
-        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
-                     host="online", kernel="healthy", running=0, scopeLabel="/state",
-                     allowed=["openConsole", "state"])
+    def sample(self, index, **overrides):
+        frame = snapshot(index, self.scope, self.diagnostics, **overrides)
         self.tray.receive(frame)
-        self.assertIn("ItemsPropertiesUpdated", [signal[2] for signal in self.tray.bus.signals])
+        return frame
+
+    def receive(self, kind, **values):
+        self.tray.receive(dict(v=2, seq=self.tray.received + 1, kind=kind, **values))
+
+    def menu(self, method, fmt, args, sender=None):
+        call = Call()
+        self.tray.menu_call(None, sender, None, None, method, GLib.Variant(fmt, args), call)
+        return call.result.unpack() if isinstance(call.result, GLib.Variant) else call.result
+
+    def test_shared_snapshots_rebuild_the_menu_and_expired_actions_are_removed(self):
+        for i, shared in enumerate(FRAMES):
+            self.sample(i)
+            _, (_, _, nodes) = self.menu("GetLayout", "(iias)", (0, -1, []))
+            nodes = [(item, props, children) for item, props, children in nodes]
+            self.assertEqual(len(nodes), len(shared["menu"]))
+            self.assertEqual([props["label"] for _, props, _ in nodes[-3:]],
+                             ["Diagnostics", "Start at Login", "Quit"])
+            self.assertTrue(all(props.get("enabled", True) for _, props, _ in nodes[1:]))
+            self.assertEqual(nodes[0][1]["label"], shared["menu"][0]["text"])
+            children = nodes[-3][2]
+            self.assertEqual([item for item, _, _ in children],
+                             [IDS[node["id"]] for node in shared["menu"][-3]["children"]])
+            self.assertTrue(all(props["enabled"] for _, props, _ in children))
+        self.assertIn("LayoutUpdated", [signal[2] for signal in self.tray.bus.signals])
         self.assertIn("NewIcon", [signal[2] for signal in self.tray.bus.signals])
-        self.assertEqual(self.tray.props(4)["label"].unpack(), "Running services: 0")
-        self.assertTrue(self.tray.props(6)["enabled"].unpack())
-        self.tray.receive(dict(frame, seq=2, running=None))
-        self.tray.receive(dict(frame, seq=1, running=100))
-        self.assertEqual(self.tray.props(4)["label"].unpack(), "Running services: Unknown")
+        self.tray.receive(snapshot(0, self.scope))
+        self.assertNotIn(IDS["install"], self.tray.nodes)
         self.tray.valid_until = time.monotonic() - 0.1
         self.tray.tick()
-        self.assertFalse(self.tray.props(6)["enabled"].unpack())
-        self.assertEqual(self.tray.props(2)["label"].unpack(), "Host: Fault")
+        self.assertEqual(self.tray.title, "Host: Error · Local status expired")
+
+    def test_layout_depth_properties_and_root_only_poll(self):
+        self.sample(0)
+        diagnostics = IDS["diagnostics-menu"]
+        rev, (_, _, roots) = self.menu("GetLayout", "(iias)", (0, 1, ["label"]))
+        self.assertEqual(next(children for i, _, children in roots if i == diagnostics), [])
+        self.assertEqual(self.menu("GetProperty", "(is)", (diagnostics, "children-display")), ("submenu",))
+        _, (_, _, children) = self.menu("GetLayout", "(iias)", (diagnostics, 1, ["label"]))
+        self.assertEqual([props["label"] for _, props, _ in children],
+                         ["Workbench", "Copy Path", "State Directory", "Host Logs", "Tray Diagnostics"])
+        self.tray.send = Mock()
+        self.menu("AboutToShow", "(i)", (diagnostics,))
+        self.tray.send.assert_not_called()
+        self.menu("AboutToShow", "(i)", (0,))
+        self.menu("AboutToShow", "(i)", (0,))
+        self.tray.send.assert_called_once_with(kind="poll")
+        self.sample(1)
+        self.assertEqual(self.tray.send.call_count, 2)
+        self.assertGreater(self.menu("GetLayout", "(iias)", (0, 0, []))[0], rev)
+
+    def test_strict_invalid_frames_clear_the_last_control_tree(self):
+        changes = [
+            lambda frame: frame.update(v=1),
+            lambda frame: frame.update(state="online"),
+            lambda frame: frame.update(extra=True),
+            lambda frame: frame.pop("scopeLabel"),
+            lambda frame: frame["menu"].insert(2, frame["menu"][1]),
+            lambda frame: frame["menu"][1].update(action="stop"),
+            lambda frame: frame["menu"][-3]["children"].append(frame["menu"][-3]),
+        ]
+        for change in changes:
+            with self.subTest(change=change):
+                self.tray.client_disconnected = False
+                seq = self.tray.received + 1
+                self.sample(0, seq=seq)
+                invalid = snapshot(0, self.scope, seq=seq + 1)
+                change(invalid)
+                self.tray.receive(invalid)
+                self.assertTrue(self.tray.client_disconnected)
+                self.assertNotIn(IDS["install"], self.tray.nodes)
 
     def test_exported_menu_rejects_an_unknown_event_id(self):
         parameters = GLib.Variant("(isvu)", (99, "clicked", GLib.Variant("s", ""), 0))
@@ -85,14 +174,18 @@ class TrayTest(unittest.TestCase):
         self.assertEqual(call.result[0], "org.freedesktop.DBus.Error.InvalidArgs")
 
     def test_full_pipe_does_not_stall_native_menu_and_expiry(self):
-        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
-                     host="online", kernel="healthy", running=4, scopeLabel="/state", allowed=[])
-        self.tray.receive(frame)
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
         self.tray.bridge_input = os.fdopen(writer, "wb")
         self.addCleanup(self.tray.close_bridge_input)
         os.set_blocking(writer, False)
+        os.set_blocking(reader, False)
+        sampled_at = int(time.time() * 1000) - 1000
+        self.sample(0, seq=1, sampledAt=sampled_at)
+        self.tray.activate(IDS["install"])
+        control = json.loads(os.read(reader, 512))
+        self.assertEqual(control["action"], "install")
+        frame = self.sample(2, seq=2, sampledAt=sampled_at)
         with self.assertRaises(BlockingIOError):
             while True:
                 os.write(writer, b"\0")
@@ -118,26 +211,57 @@ class TrayTest(unittest.TestCase):
         loop.run()
         self.assertEqual([result for result, _ in marks], [(False,), (False,)])
         self.assertLessEqual(max(elapsed for _, elapsed in marks), 1)
+        self.assertEqual(self.tray.title, "Host: Error · Checking")
+        self.tray.receive(dict(frame, seq=3))
+        self.assertEqual(self.tray.title, "Host: Error · Checking")
         self.tray.valid_until = time.monotonic() - 0.01
         self.tray.tick()
-        self.assertEqual(self.tray.labels[2], "Host: Fault")
-        self.assertEqual(self.tray.labels[4], "Running services: Unknown")
+        self.assertEqual(self.tray.title, "Host: Error · Local status expired")
+        self.assertNotIn(IDS["openConsole"], self.tray.nodes)
         with self.assertRaises(BlockingIOError):
             os.write(writer, b"\0")
-        os.read(reader, 4096)
-        self.tray.receive(dict(frame, seq=2, sampledAt=time.time() * 1000, running=8))
-        self.tray.receive(dict(frame, seq=3, running=99))
-        self.assertEqual(self.tray.labels[4], "Running services: 8")
+        with self.assertRaises(BlockingIOError):
+            while os.read(reader, 4096):
+                pass
+        fresh = snapshot(2, self.scope, self.diagnostics, seq=4)
+        fresh["menu"][0]["text"] = "Host: Running · 8 services"
+        self.tray.receive(fresh)
+        self.tray.receive(dict(frame, seq=5))
+        self.assertEqual(self.tray.title, "Host: Running · 8 services")
+        self.tray.activate(IDS["openConsole"])
+        poll, sent = map(json.loads, os.read(reader, 512).splitlines())
+        self.assertEqual(poll["kind"], "poll")
+        self.assertEqual((sent["v"], sent["action"], sent["validBefore"]),
+                         (2, "openConsole", fresh["sampledAt"] + 7000))
+        self.tray.receive(dict(v=2, seq=6, kind="reply", id=sent["id"], result="done"))
         exited = Mock()
         self.tray.gtk = SimpleNamespace(main_quit=exited)
         with self.assertRaises(BlockingIOError):
             while True:
                 os.write(writer, b"\0")
         start = time.monotonic()
-        self.tray.activate(tray_module.EXIT_ITEM)
+        self.tray.activate(IDS["openConsole"])
+        self.assertNotIn("desktop", self.tray.pending)
+        self.assertEqual(self.tray.pending["control"][0], control["id"])
+        self.tray.notice.assert_called_with("Local client busy; action not sent")
+        self.tray.lock = None
+        self.tray.activate(IDS["quit"])
         exited.assert_called_once()
         self.assertLessEqual(time.monotonic() - start, 1)
         print(f"Linux full pipe: native menu callbacks after {max(ms for _, ms in marks)*1000:.1f} ms; expiry, recovery and exit replayed")
+
+    def test_wake_rejects_pending_desktop_launch_even_after_a_fresh_snapshot(self):
+        self.sample(2)
+        self.tray.send = Mock()
+        self.tray.activate(IDS["state"])
+        self.tray.last_tick = (time.monotonic() - 3, time.time() - 3)
+        self.tray.tick()
+        self.tray.send.assert_called_with(kind="refresh")
+        self.sample(2, seq=self.tray.received + 1)
+        with patch.object(self.tray.gio, "AppInfo") as app_info:
+            self.receive("launch", id=1, target="directory", value=str(self.scope))
+            app_info.launch_default_for_uri.assert_not_called()
+        self.tray.send.assert_called_with(kind="ack", id=1, launched=False)
 
     def test_uses_new_bus_registration_without_invoking_the_deprecated_binding(self):
         legacy = Mock(side_effect=DeprecationWarning("Gio.DBusConnection.register_object is deprecated"))
@@ -150,10 +274,7 @@ class TrayTest(unittest.TestCase):
         legacy.assert_not_called()
 
     def test_managed_confirmation_does_not_rebind_after_the_selection_changes(self):
-        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
-                     host="online", kernel="healthy", running=0, scopeLabel="/state",
-                     allowed=["stop", "restart"])
-        self.tray.receive(frame)
+        frame = self.sample(2)
         dialog = Mock()
         self.tray.gtk = SimpleNamespace(
             MessageDialog=lambda **kwargs: dialog, MessageType=SimpleNamespace(WARNING=1),
@@ -161,71 +282,156 @@ class TrayTest(unittest.TestCase):
         )
         self.tray.send = Mock()
         dialog.run.return_value = 1
-        self.tray.activate(8)
+        self.tray.activate(IDS["stop"])
         self.tray.send.assert_not_called()
         dialog.set_default_response.assert_called_with(1)
 
         def change_selection():
-            self.tray.receive(dict(frame, seq=2, revision=2))
+            self.tray.receive(dict(frame, seq=4, revision=4))
             return 0
 
         dialog.run.side_effect = change_selection
-        self.tray.activate(9)
+        self.tray.activate(IDS["restart"])
         self.tray.send.assert_not_called()
         dialog.run.side_effect = None
         dialog.run.return_value = 0
-        self.tray.activate(9)
-        self.tray.send.assert_called_once_with(kind="request", id=1, revision=2,
+        self.tray.activate(IDS["restart"])
+        self.tray.send.assert_called_once_with(kind="request", id=1, revision=4,
                                                action="restart", confirmed=True)
 
-    def test_reply_and_following_snapshot_preserve_the_action_result_independently(self):
-        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
-                     host="online", kernel="healthy", running=0, scopeLabel="/state",
-                     allowed=["start"])
-        self.tray.receive(frame)
+    def test_stale_displayed_revision_cannot_dispatch_dbus_click(self):
+        sender = ":1.19"
+        self.sample(2)
+        self.menu("GetLayout", "(iias)", (0, -1, []), sender)
+        self.sample(2, seq=4, revision=4)
         self.tray.send = Mock()
-        self.tray.activate(7)
-        reply = dict(v=1, seq=2, kind="reply", id=1, result="failed", code="MANAGED_CONFLICT")
-        self.tray.receive(reply)
-        self.tray.receive(dict(frame, seq=3, reason="MANAGED_UNAVAILABLE"))
-        self.tray.receive(dict(reply, seq=4))
-        self.tray.receive(dict(frame, seq=5, reason="MANAGED_UNAVAILABLE"))
-        self.assertEqual(self.tray.labels[5], "Check Host registration with ipab host service-status")
-        self.assertEqual(self.tray.labels[tray_module.RESULT_ITEM],
-                         "Managed Host changed; review its status and retry")
-        self.assertIsNone(self.tray.pending)
-        self.tray.send.assert_called_once()
+        click = (IDS["openConsole"], "clicked", GLib.Variant("s", ""), 0)
+        self.menu("Event", "(isvu)", click, sender)
+        self.tray.send.assert_not_called()
+        self.menu("GetLayout", "(iias)", (0, -1, []), sender)
+        self.menu("Event", "(isvu)", click, sender)
+        self.tray.send.assert_called_once_with(kind="request", id=1, revision=4,
+                                               action="openConsole", confirmed=False)
 
-    def test_diagnostics_never_use_state_path_and_require_exact_real_snapshot_path(self):
-        frame = dict(v=1, seq=1, kind="snapshot", revision=1, sampledAt=time.time() * 1000,
-                     host="off", kernel="unknown", running=None, scopeLabel="/state",
-                     allowed=["diagnostics"])
-        item = tray_module.DIAGNOSTICS_ITEM
-        self.tray.receive(frame)
-        self.assertFalse(self.tray.props(item)["enabled"].unpack())
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            diagnostics = root / "logs"
-            diagnostics.mkdir()
-            link = root / "link"
-            link.symlink_to(diagnostics)
-            self.tray.receive(dict(frame, seq=2, diagnosticDirectory=str(diagnostics)))
-            self.tray.send = Mock()
-            self.tray.gio = SimpleNamespace(AppInfo=Mock())
-            self.tray.activate(item)
-            self.tray.receive(dict(v=1, seq=3, kind="launch", id=1, target="directory",
-                                   value=str(diagnostics) + "/"))
-            self.tray.send.assert_called_with(kind="ack", id=1, launched=False)
-            self.tray.gio.AppInfo.launch_default_for_uri.assert_not_called()
-            self.assertFalse(tray_module.valid_target("diagnostics", "directory", str(link),
-                                                      "/state", str(link)))
-            self.tray.receive(dict(v=1, seq=4, kind="reply", id=1, result="failed"))
-            self.tray.activate(item)
-            self.tray.receive(dict(v=1, seq=5, kind="launch", id=2, target="directory",
-                                   value=str(diagnostics)))
-            self.tray.gio.AppInfo.launch_default_for_uri.assert_called_once_with(diagnostics.as_uri(), None)
-            self.tray.receive(dict(frame, seq=6, diagnosticDirectory="relative"))
-            self.assertTrue(self.tray.client_disconnected)
+    def test_login_rereads_external_changes_and_never_overwrites_a_conflict(self):
+        self.sample(0)
+        login = IDS["login"]
+
+        def state():
+            return self.tray.props(login)["toggle-state"].unpack()
+
+        entry = self.tray.autostart
+        self.assertEqual(state(), 0)
+        entry.toggle()
+        self.menu("AboutToShow", "(i)", (0,))
+        self.assertEqual(state(), 1)
+        self.tray.activate(login)
+        self.assertEqual(state(), 0)
+        self.assertFalse(entry.path.exists())
+        conflict = b"unrelated launch configuration"
+        entry.path.write_bytes(conflict)
+        self.tray.activate(login)
+        self.assertEqual(state(), -1)
+        self.assertEqual(entry.path.read_bytes(), conflict)
+        self.tray.notice.assert_called_once_with("Could not change login startup",
+                                                 "Check the tray autostart entry and permissions")
+
+    def test_full_action_replay_separates_desktop_from_control(self):
+        self.tray.send = Mock()
+        launch = Mock(return_value=True)
+        self.tray.gio = SimpleNamespace(AppInfo=SimpleNamespace(launch_default_for_uri=launch))
+        item = lambda name: self.tray.activate(IDS[name])
+
+        def request(action):
+            frame = self.tray.send.call_args.kwargs
+            self.assertEqual(frame["action"], action)
+            self.assertEqual(frame["revision"], self.tray.revision)
+            return frame["id"]
+
+        def desktop(name, action, target, value, expected_uri):
+            item(name)
+            id = request(action)
+            self.receive("launch", id=id + 1000, target=target, value=value)
+            self.receive("launch", id=id, target=target, value=value)
+            self.tray.send.assert_called_with(kind="ack", id=id, launched=True)
+            launch.assert_called_with(expected_uri, None)
+            before = launch.call_count
+            self.receive("launch", id=id, target=target, value=value)
+            self.assertEqual(launch.call_count, before)
+            self.receive("reply", id=id, result="done")
+
+        self.sample(0)
+        item("install")
+        install = request("install")
+        item("install")
+        self.tray.notice.assert_called_with("Busy")
+        self.sample(1, seq=2)
+        item("workbench")
+        self.tray.notice.assert_called_with("Workbench", str(self.scope))
+        self.tray.copy = Mock()
+        item("copy")
+        self.tray.copy.assert_called_once_with(str(self.scope))
+        desktop("state", "state", "directory", str(self.scope), self.scope.as_uri())
+        self.assertEqual(self.tray.pending["control"][0], install)
+        self.receive("reply", id=install, result="failed", code="INSTALL_FAILED")
+        self.tray.notice.assert_called_with("Install failed", "View diagnostics")
+
+        self.sample(2, seq=self.tray.received + 1)
+        url = "http://127.0.0.1:8080/a/activity#v1." + "a" * 43
+        desktop("openConsole", "openConsole", "browser", url, url)
+        dialog = Mock()
+        dialog.run.return_value = 0
+        self.tray.gtk = SimpleNamespace(
+            MessageDialog=lambda **kwargs: dialog, MessageType=SimpleNamespace(WARNING=1),
+            ButtonsType=SimpleNamespace(OK_CANCEL=1), ResponseType=SimpleNamespace(OK=0, CANCEL=1),
+        )
+        for action in ("stop", "restart"):
+            item(action)
+            self.assertTrue(self.tray.send.call_args.kwargs["confirmed"])
+            id = request(action)
+            if action == "restart":
+                self.receive("reply", id=id, result="failed", code="START_UNCONFIRMED")
+                self.tray.notice.assert_called_with("Restart failed", "View diagnostics")
+            else:
+                self.receive("reply", id=id, result="done")
+        self.sample(4, seq=self.tray.received + 1)
+        item("start")
+        self.receive("reply", id=request("start"), result="failed", code="START_UNCONFIRMED")
+        self.tray.notice.assert_called_with("Start failed", "View diagnostics")
+        self.sample(5, seq=self.tray.received + 1)
+        for name in ("open-logs", "logs"):
+            desktop(name, "logs", "directory", str(self.logs), self.logs.as_uri())
+        self.sample(6, seq=self.tray.received + 1)
+        self.assertNotIn(IDS["state"], self.tray.nodes)
+        self.assertNotIn(IDS["logs"], self.tray.nodes)
+        desktop("diagnostics", "diagnostics", "directory", str(self.diagnostics), self.diagnostics.as_uri())
+        self.tray.receive(snapshot(6, self.scope, seq=self.tray.received + 1))
+        self.tray.send.reset_mock()
+        item("diagnostics")
+        self.tray.notice.assert_called_with("DIAGNOSTICS_UNAVAILABLE",
+                                            "Check tray storage permissions or reopen IPAB Tray")
+        self.tray.lock = None
+        self.tray.gtk.main_quit = Mock()
+        item("quit")
+        self.tray.gtk.main_quit.assert_called_once_with()
+        self.tray.send.assert_not_called()
+
+    def test_replaced_diagnostic_binding_and_mismatched_directory_are_rejected(self):
+        self.sample(0)
+        self.tray.send = Mock()
+        launch = Mock()
+        self.tray.gio = SimpleNamespace(AppInfo=SimpleNamespace(launch_default_for_uri=launch))
+        self.tray.activate(IDS["diagnostics"])
+        self.receive("launch", id=1, target="directory", value=str(self.diagnostics) + "/")
+        self.tray.send.assert_called_with(kind="ack", id=1, launched=False)
+        self.receive("reply", id=1, result="failed")
+        self.tray.activate(IDS["diagnostics"])
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        self.tray.receive(snapshot(1, self.scope, replacement, seq=self.tray.received + 1))
+        self.receive("launch", id=2, target="directory", value=str(replacement))
+        self.tray.send.assert_called_with(kind="ack", id=2, launched=False)
+        launch.assert_not_called()
 
     def test_browser_and_directory_handoffs_are_narrow(self):
         url = "http://127.0.0.1:8080/a/activity#v1." + "a" * 43

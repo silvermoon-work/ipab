@@ -63,7 +63,10 @@ describe("managed tray control", { tags: ["mock"] }, () => {
   });
 
   it("accepts start only once the named new generation is healthy on the bound IPC endpoint", async () => {
-    mutate.mockResolvedValue({ report });
+    mutate.mockResolvedValue({
+      report,
+      version: { ...version, workbenchRunId: "new" },
+    });
     await expect(invoke("start")).resolves.toEqual({ result: "done" });
     expect(check).toHaveBeenCalledExactlyOnceWith(false);
     for (const stale of [
@@ -94,6 +97,7 @@ describe("managed tray control", { tags: ["mock"] }, () => {
         })
         .mockResolvedValueOnce({
           report: { ...report, workbenchRunId: runId },
+          version: { ...afterStop, workbenchRunId: runId },
         });
       status.mockResolvedValueOnce({ ...healthy, workbenchRunId: runId });
       const signal = new AbortController().signal;
@@ -116,6 +120,7 @@ describe("managed tray control", { tags: ["mock"] }, () => {
         report.key,
         beforeStop,
         signal,
+        expect.any(Function),
       );
       expect(mutate).toHaveBeenNthCalledWith(
         2,
@@ -124,12 +129,14 @@ describe("managed tray control", { tags: ["mock"] }, () => {
         report.key,
         afterStop,
         signal,
+        expect.any(Function),
       );
     },
   );
   it("does not initiate a second mutation without the stop continuation or after cancellation", async () => {
     const stopped = { ...report, phase: "stopped", ready: false } as const;
-    mutate.mockResolvedValueOnce({ report: stopped });
+    const afterStop = { ...version, revision: "paused" };
+    mutate.mockResolvedValueOnce({ report: stopped, version: afterStop });
     await expect(invoke("stop")).resolves.toEqual({ result: "done" });
     mutate.mockResolvedValueOnce({ report: stopped });
     await expect(invoke("restart")).resolves.toEqual({
@@ -137,7 +144,7 @@ describe("managed tray control", { tags: ["mock"] }, () => {
       code: "STOP_UNCONFIRMED",
     });
     const controller = new AbortController();
-    mutate.mockResolvedValueOnce({ report: stopped, version });
+    mutate.mockResolvedValueOnce({ report: stopped, version: afterStop });
     check.mockImplementationOnce(() => {
       controller.abort();
       return Promise.resolve();
@@ -154,7 +161,7 @@ describe("managed tray control", { tags: ["mock"] }, () => {
   });
 
   it.each([
-    ["STOP_TIMEOUT", "timeout", "ACTION_TIMEOUT"],
+    ["STOP_TIMEOUT", "failed", "STOP_UNCONFIRMED"],
     ["MANAGED_CONFLICT", "denied", "MANAGED_CONFLICT"],
     ["MANAGER_ERROR", "failed", "MANAGED_FAILED"],
   ])(
@@ -181,10 +188,16 @@ describe("managed tray control", { tags: ["mock"] }, () => {
       new Error("private native stderr"),
     );
     const read = managementReader(input);
-    await expect(read(new AbortController().signal)).resolves.toBeUndefined();
+    await expect(read(new AbortController().signal)).resolves.toEqual({
+      kind: "error",
+      reason: "Status unavailable",
+    });
     const item = { report, idle: false, version };
     vi.mocked(inspectManaged).mockResolvedValueOnce(item);
-    await expect(read(new AbortController().signal)).resolves.toEqual(item);
+    await expect(read(new AbortController().signal)).resolves.toEqual({
+      kind: "ok",
+      value: item,
+    });
   });
 
   it("does not reuse a timed-out inspection in a later sample", async () => {
@@ -199,7 +212,10 @@ describe("managed tray control", { tags: ["mock"] }, () => {
     const waiting = read(controller.signal);
     controller.abort();
     await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
-    await expect(read(new AbortController().signal)).resolves.toBeUndefined();
+    await expect(read(new AbortController().signal)).resolves.toEqual({
+      kind: "error",
+      reason: "Check timed out",
+    });
     expect(inspectManaged).toHaveBeenCalledTimes(1);
     complete({ report, idle: false, version });
     await previous;
@@ -210,6 +226,9 @@ describe("managed tray control", { tags: ["mock"] }, () => {
       version: { ...version, revision: "newer" },
     };
     vi.mocked(inspectManaged).mockResolvedValueOnce(newer);
-    await expect(read(new AbortController().signal)).resolves.toEqual(newer);
+    await expect(read(new AbortController().signal)).resolves.toEqual({
+      kind: "ok",
+      value: newer,
+    });
   });
 });

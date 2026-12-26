@@ -3,27 +3,95 @@ import CryptoKit
 import Darwin
 import Security
 
-private let actions: [(String, String)] = [
-    ("openConsole", "Open System Console"),
-    ("start", "Start Host"),
-    ("stop", "Stop Host"),
-    ("restart", "Restart Host"),
-    ("state", "Open state directory"),
-    ("logs", "Open Host logs"),
-    ("diagnostics", "Open Tray diagnostics")
+private struct MenuNode: Decodable, Equatable {
+    let type: String
+    var id: String? = nil
+    var label: String? = nil
+    var action: String? = nil
+    var text: String? = nil
+    var children: [MenuNode]? = nil
+}
+
+private let primaryIDs = [
+    "Unregistered": ["install"], "Stopped": ["start"], "Transitioning": [],
+    "Running": ["openConsole", "restart", "stop"], "Error": ["restart", "open-logs"]
 ]
+private let diagnosticsIDs = ["workbench", "copy", "state", "logs", "diagnostics"]
+private let statusText = [
+    "Unregistered": "Host: Not installed",
+    "Stopped": "Host: Stopped",
+    "Transitioning": "Host: (?:Starting|Stopping)…",
+    "Running": "Host: Running · (?:[0-9]+ services?|Services: Unknown)",
+    "Error": "Host: Error · .+"
+]
+
+private func text(_ value: String, atMost limit: Int = 160) -> Bool {
+    !value.isEmpty && value.utf16.count <= limit &&
+        value.unicodeScalars.allSatisfy { $0.value >= 32 && !(127...159).contains($0.value) }
+}
+
+private func fields(_ object: [String: Any], _ required: Set<String>, _ optional: Set<String> = []) -> Bool {
+    let keys = Set(object.keys)
+    return required.isSubset(of: keys) && keys.isSubset(of: required.union(optional)) &&
+        object.values.allSatisfy { !($0 is NSNull) }
+}
+
+private func wireNode(_ object: [String: Any]) -> Bool {
+    switch object["type"] as? String {
+    case "info": return fields(object, ["type", "text"])
+    case "separator": return fields(object, ["type"])
+    case "check": return fields(object, ["type", "id", "label"])
+    case "command": return fields(object, ["type", "id", "label", "action"])
+    case "submenu":
+        guard fields(object, ["type", "id", "label", "children"]),
+              let children = object["children"] as? [[String: Any]], (3...5).contains(children.count) else {
+            return false
+        }
+        return children.allSatisfy { $0["type"] as? String == "command" && wireNode($0) }
+    default: return false
+    }
+}
 
 private struct Snapshot: Decodable {
     let revision: Int
-    let sampledAt: Double
+    let sampledAt: Int
     let scopeLabel: String
     let scopeDirectory: String?
     let diagnosticDirectory: String?
-    let host: String
-    let kernel: String
-    let running: Int?
-    let allowed: [String]
-    let reason: String?
+    let state: String
+    let menu: [MenuNode]
+
+    func validMenu() -> Bool {
+        func commands(_ nodes: [MenuNode]) -> [String]? {
+            var ids = [String]()
+            for node in nodes {
+                guard node.type == "command", let id = node.id, let label = node.label, text(label),
+                      node.action == (id == "open-logs" ? "logs" : id) else { return nil }
+                ids.append(id)
+            }
+            return ids
+        }
+        guard let order = primaryIDs[state], let pattern = statusText[state], (5...7).contains(menu.count),
+              menu[0].type == "info", let title = menu[0].text, text(title),
+              title.range(of: "\\A" + pattern + "\\z", options: .regularExpression) != nil,
+              menu[menu.count - 2] == MenuNode(type: "check", id: "login", label: "Start at Login"),
+              menu.last == MenuNode(type: "command", id: "quit", label: "Quit", action: "quit") else {
+            return false
+        }
+        let submenu = menu[menu.count - 3]
+        guard submenu.type == "submenu", submenu.id == "diagnostics-menu", submenu.label == "Diagnostics",
+              let children = submenu.children, let ids = commands(children),
+              ids == diagnosticsIDs.filter(ids.contains), ["workbench", "copy", "diagnostics"].allSatisfy(ids.contains) else {
+            return false
+        }
+        let primary = Array(menu[1..<(menu.count - 3)])
+        if primary == [MenuNode(type: "separator")] {
+            return scopeDirectory != nil || (!ids.contains("state") && !ids.contains("logs"))
+        }
+        guard let main = commands(primary), main == order.filter(main.contains),
+              !main.contains("open-logs") || ids.contains("logs") else { return false }
+        return scopeDirectory != nil
+    }
 }
 
 private struct Frame: Decodable {
@@ -40,9 +108,15 @@ private struct Frame: Decodable {
 private struct Pending {
     let id: Int
     let action: String
-    let deadline: TimeInterval
+    var deadline: TimeInterval
     let diagnosticDirectory: String?
+    let scopeDirectory: String?
+    let generation: Int
     var launched = false
+}
+
+private enum RequestSlot: CaseIterable {
+    case control, desktop
 }
 
 private enum BridgeError: Error {
@@ -72,6 +146,11 @@ enum TrayStartupError: Error, Equatable {
 
 private func absolutePath(_ path: String) -> Bool {
     path.hasPrefix("/") && !path.utf8.contains(where: { $0 < 32 || $0 == 127 })
+}
+
+private func canonicalPath(_ path: String) -> Bool {
+    absolutePath(path) && (path == "/" || path.split(separator: "/", omittingEmptySubsequences: false)
+        .dropFirst().allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." })
 }
 
 private func samePath(_ lhs: String, _ rhs: String) -> Bool {
@@ -290,26 +369,31 @@ struct TrayRuntime {
 final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     let menu = NSMenu()
-    private let labels = (1...6).map { _ in NSMenuItem() }
     private var items: [String: NSMenuItem] = [:]
+    private var nodes: [MenuNode] = []
+    private var actions: [String: String] = [:]
     private let pipeIn: Pipe
     private let pipeOut = Pipe()
     private let bridge = Process()
-    private let login = NSMenuItem(title: "Start IPAB Tray at login", action: nil, keyEquivalent: "")
     private var timer: Timer?
     private var received = 0
     private var seq = 0
     private var request = 0
     private var revision = 0
-    private var pending: Pending?
+    private var pending: [RequestSlot: Pending] = [:]
     private var scope: String?
     private var canonicalScope: String?
+    private var boundScope: String?
     private var diagnosticDirectory: String?
     private var instanceLock: WorkbenchInstanceLock?
     private var loginAgent: LoginAgent?
-    private var allowed: Set<String> = []
     private var validUntil: TimeInterval = 0
-    private var sampleFloor: TimeInterval = 0
+    private var validBefore = 0
+    private var sampleFloor: Int = 0
+    private var wakeGeneration = 0
+    private var lastTick: (uptime: TimeInterval, wall: TimeInterval)?
+    private var pollUntil: TimeInterval = 0
+    private var pollQueued = false
     private var disconnected = false
     private var confirming = false
     private let uptime: () -> TimeInterval
@@ -317,6 +401,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let open: @MainActor (URL) -> Bool
     private let write: ((Data) throws -> Void)?
     private let confirm: ((String, String) -> Bool)?
+    private let present: ((String, String?) -> Void)?
+    private let quit: (() -> Void)?
     private let loginDirectory: URL
     private let claimInstance: (String) throws -> WorkbenchInstanceLock?
     private let onDuplicate: ((String) -> Void)?
@@ -327,6 +413,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
          write: ((Data) throws -> Void)? = nil,
          pipeIn: Pipe = Pipe(),
          confirm: ((String, String) -> Bool)? = nil,
+         present: ((String, String?) -> Void)? = nil,
+         quit: (() -> Void)? = nil,
          loginDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true),
          claimInstance: @escaping (String) throws -> WorkbenchInstanceLock? = WorkbenchInstanceLock.claim,
@@ -337,6 +425,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.write = write
         self.pipeIn = pipeIn
         self.confirm = confirm
+        self.present = present
+        self.quit = quit
         self.loginDirectory = loginDirectory
         self.claimInstance = claimInstance
         self.onDuplicate = onDuplicate
@@ -346,30 +436,8 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func configureMenu() {
         menu.autoenablesItems = false
         menu.delegate = self
-        for label in labels {
-            label.isEnabled = false
-            menu.addItem(label)
-        }
-        labels[0].title = "Workbench"
-        labels[5].isHidden = true
-        menu.addItem(.separator())
-        for (name, title) in actions {
-            let item = NSMenuItem(title: title, action: #selector(activate(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = name
-            items[name] = item
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        login.target = self
-        login.action = #selector(toggleLogin)
-        login.isEnabled = false
-        menu.addItem(login)
-        let quit = NSMenuItem(title: "Exit IPAB Tray", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        quit.target = NSApp
-        menu.addItem(quit)
         statusItem?.menu = menu
-        status("checking", "unknown", nil, "Waiting for local IPC")
+        reset("Checking", checking: true)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -391,6 +459,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         timer = tick
         validUntil = uptime() + 7
+        lastTick = (uptime(), wallTime())
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
     }
@@ -398,6 +467,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         timer?.invalidate()
+        pending.removeAll()
         if !disconnected {
             do { try pipeIn.fileHandleForWriting.close() }
             catch { NSLog("IPAB Tray: could not close local client input") }
@@ -457,8 +527,49 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func activate(_ item: NSMenuItem) {
-        guard let action = item.representedObject as? String, !confirming, pending == nil, allowed.contains(action),
-              uptime() < validUntil else { return }
+        guard let id = item.representedObject as? String, items[id] === item else {
+            notice("Status changed", "Reopen menu")
+            return
+        }
+        if id == "login" {
+            toggleLogin()
+            return
+        }
+        guard let action = actions[id] else { return }
+        switch action {
+        case "quit":
+            pending.removeAll()
+            if let quit { quit() } else { NSApp.terminate(nil) }
+            return
+        case "workbench", "copy":
+            guard let path = canonicalScope ?? scope, absolutePath(path) else {
+                notice("Workbench path unavailable", "Check the tray configuration")
+                return
+            }
+            if action == "workbench" {
+                notice("Workbench", path)
+            } else {
+                NSPasteboard.general.clearContents()
+                if !NSPasteboard.general.setString(path, forType: .string) {
+                    notice("Could not copy workbench path")
+                }
+            }
+            return
+        case "diagnostics" where diagnosticDirectory == nil:
+            notice("DIAGNOSTICS_UNAVAILABLE", "Check tray storage permissions or reopen IPAB Tray")
+            return
+        default:
+            break
+        }
+        guard !disconnected, currentSample() else {
+            notice("Status changed", "Reopen menu")
+            return
+        }
+        let slot: RequestSlot = controlSeconds(action) == nil ? .desktop : .control
+        guard pending[slot] == nil, slot != .control || !confirming else {
+            notice("Busy")
+            return
+        }
         let observedRevision = revision
         let confirmed = action == "stop" || action == "restart"
         if confirmed {
@@ -467,20 +578,22 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let accepted = confirm?(item.title, scope) ?? confirmControl(item.title, scope)
             confirming = false
             guard accepted else { return }
-            guard !disconnected, observedRevision == revision, allowed.contains(action), uptime() < validUntil else {
-                actionStatus("Managed Host changed; review its status and retry")
+            guard !disconnected, observedRevision == revision, items[id] === item, currentSample() else {
+                notice("Status changed", "Reopen menu")
                 return
             }
         }
         request += 1
-        pending = Pending(id: request, action: action,
-                          deadline: uptime() + (controlSeconds(action) ?? (action == "openConsole" ? 10 : 5)),
-                          diagnosticDirectory: action == "diagnostics" ? diagnosticDirectory : nil)
-        actionStatus("Working…")
-        enableActions()
-        let validBefore = Int((wallTime() + max(0, validUntil - uptime())) * 1000)
+        pending[slot] = Pending(id: request, action: action,
+            deadline: uptime() + (controlSeconds(action) ?? (action == "openConsole" ? 10 : 5)) + 2,
+            diagnosticDirectory: diagnosticDirectory, scopeDirectory: canonicalScope, generation: wakeGeneration)
         send(["kind": "request", "id": request, "revision": observedRevision,
               "action": action, "confirmed": confirmed, "validBefore": validBefore])
+    }
+
+    private func currentSample() -> Bool {
+        let wall = wallTime() * 1000
+        return uptime() < validUntil && Double(sampleFloor) <= wall && wall < Double(validBefore)
     }
 
     private func confirmControl(_ title: String, _ scope: String) -> Bool {
@@ -508,14 +621,14 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func controlSeconds(_ action: String) -> TimeInterval? {
-        ["start": 60, "stop": 30, "restart": 90][action]
+        ["install": 90, "start": 60, "stop": 30, "restart": 90][action]
     }
 
     private func send(_ message: [String: Any]) {
         guard !disconnected else { return }
         seq += 1
         var frame = message
-        frame["v"] = 1
+        frame["v"] = 2
         frame["seq"] = seq
         do {
             var data = try JSONSerialization.data(withJSONObject: frame)
@@ -529,11 +642,12 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let count = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
                 if count == -1 && errno == EAGAIN {
                     let kind = message["kind"] as? String
-                    if kind != "refresh" {
-                        pending = nil
-                        actionStatus(kind == "request" ? "Local client busy; action not sent" :
-                                        "Handoff not confirmed; local client busy")
-                        enableActions()
+                    if kind == "request" || kind == "ack", let id = message["id"] as? Int {
+                        if let slot = RequestSlot.allCases.first(where: { pending[$0]?.id == id }) {
+                            pending[slot] = nil
+                        }
+                        notice(kind == "request" ? "Local client busy; action not sent" :
+                               "Handoff not confirmed; local client busy")
                     }
                     return
                 }
@@ -546,10 +660,31 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func receiveLine(_ line: Data) {
         do {
-            guard line.count <= 65536 else { throw BridgeError.frame }
+            guard line.count <= 65536, let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                throw BridgeError.frame
+            }
             let decoder = JSONDecoder()
             let frame = try decoder.decode(Frame.self, from: line)
-            let snapshot = frame.kind == "snapshot" ? try decoder.decode(Snapshot.self, from: line) : nil
+            guard frame.v == 2, (1...9_007_199_254_740_991).contains(frame.seq) else { throw BridgeError.frame }
+            guard frame.seq > received else { return }
+            let common: Set<String> = ["v", "seq", "kind"]
+            let snapshot: Snapshot?
+            switch frame.kind {
+            case "snapshot":
+                guard fields(object, common.union(["revision", "sampledAt", "scopeLabel", "state", "menu"]),
+                             ["scopeDirectory", "diagnosticDirectory"]),
+                      let tree = object["menu"] as? [[String: Any]], (5...7).contains(tree.count),
+                      tree.allSatisfy(wireNode) else { throw BridgeError.frame }
+                snapshot = try decoder.decode(Snapshot.self, from: line)
+            case "reply":
+                guard fields(object, common.union(["id", "result"]), ["code"]) else { throw BridgeError.frame }
+                snapshot = nil
+            case "launch":
+                guard fields(object, common.union(["id", "target", "value"])) else { throw BridgeError.frame }
+                snapshot = nil
+            default:
+                throw BridgeError.frame
+            }
             receive(frame, snapshot)
         } catch {
             disconnect("Invalid local client protocol")
@@ -558,32 +693,29 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func receive(_ frame: Frame, _ snapshot: Snapshot?) {
         guard !disconnected else { return }
-        guard frame.v == 1, frame.seq > 0 else {
-            disconnect("Invalid local client protocol")
-            return
-        }
-        guard frame.seq > received else { return }
         received = frame.seq
         if let snapshot {
-            guard snapshot.revision > 0, (scope == nil || scope == snapshot.scopeLabel),
-                  ["online", "checking", "fault", "off", "starting", "recovering", "stopping"].contains(snapshot.host),
-                  ["healthy", "unhealthy", "unknown"].contains(snapshot.kernel),
-                  (snapshot.running ?? 0) >= 0,
-                  snapshot.allowed.allSatisfy({ items[$0] != nil }),
-                  snapshot.diagnosticDirectory.map(absolutePath) != false else {
+            guard (1...9_007_199_254_740_991).contains(snapshot.revision),
+                  (1...9_007_199_254_740_991).contains(snapshot.sampledAt),
+                  text(snapshot.scopeLabel, atMost: 4096), scope.map({ samePath($0, snapshot.scopeLabel) }) != false,
+                  snapshot.diagnosticDirectory.map({ text($0, atMost: 4096) && canonicalPath($0) }) != false,
+                  snapshot.scopeDirectory.map({ text($0, atMost: 4096) && canonicalPath($0) }) != false,
+                  snapshot.validMenu() else {
                 disconnect("Invalid local client snapshot")
                 return
             }
-            let sampledAt = snapshot.sampledAt / 1000
-            let now = wallTime()
-            if sampleFloor > now { sampleFloor = 0 }
-            let age = now - sampledAt
-            guard sampledAt >= sampleFloor, age >= 0, age < 7 else { return }
-            sampleFloor = sampledAt
+            let age = wallTime() - Double(snapshot.sampledAt) / 1000
+            guard snapshot.sampledAt >= sampleFloor, age >= 0, age < 7 else { return }
+            guard snapshot.revision >= revision else {
+                disconnect("Invalid local client snapshot")
+                return
+            }
+            sampleFloor = snapshot.sampledAt
+            validBefore = snapshot.sampledAt + 7000
             validUntil = uptime() + 7 - age
             scope = snapshot.scopeLabel
             if let directory = snapshot.scopeDirectory {
-                guard absolutePath(directory), canonicalScope.map({ samePath($0, directory) }) != false else {
+                guard boundScope.map({ samePath($0, directory) }) != false else {
                     disconnect("Workbench identity changed; reopen IPAB Tray")
                     return
                 }
@@ -600,45 +732,36 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return
                     }
                 }
-                canonicalScope = directory
+                boundScope = directory
                 if loginAgent == nil, let executable = Bundle.main.executablePath {
-                    do {
-                        loginAgent = try LoginAgent(executable: executable, workbench: directory,
-                            directory: loginDirectory)
-                    } catch {
-                        labels[4].title = "Invalid LaunchAgent configuration"
-                    }
+                    loginAgent = try? LoginAgent(executable: executable, workbench: directory, directory: loginDirectory)
                 }
             } else {
                 loginAgent = nil
             }
+            canonicalScope = snapshot.scopeDirectory
             diagnosticDirectory = snapshot.diagnosticDirectory
-            revision = snapshot.revision
-            labels[0].title = "Workbench: " + snapshot.scopeLabel
-            allowed = Set(snapshot.allowed)
-            if instanceLock == nil { allowed.removeAll() }
-            if diagnosticDirectory == nil { allowed.remove("diagnostics") }
-            status(snapshot.host, snapshot.kernel, snapshot.running,
-                   snapshot.reason == "MANAGED_UNAVAILABLE" ?
-                   "Check Host registration with ipab host service-status" :
-                   snapshot.reason == "managed-ipc-conflict" ?
-                   "Managed Host and local IPC disagree; check ipab host service-status" : snapshot.reason == nil ? "" :
-                   "Check state and permissions with ipab host status --json")
+            let symbol = ["Unregistered": "stop.circle", "Stopped": "stop.circle", "Running": "checkmark.circle",
+                          "Transitioning": "clock", "Error": "exclamationmark.triangle"][snapshot.state]!
+            render(snapshot.menu, symbol: symbol, revision: snapshot.revision)
             refreshLogin()
+            finishPoll()
             return
         }
-        guard let id = frame.id, id > 0 else {
+        guard let id = frame.id, (1...9_007_199_254_740_991).contains(id) else {
             disconnect("Invalid local client protocol")
             return
         }
         switch frame.kind {
         case "reply":
-            guard let result = frame.result, ["done", "denied", "busy", "timeout", "failed"].contains(result) else {
+            guard let result = frame.result, ["done", "denied", "busy", "timeout", "failed"].contains(result),
+                  frame.code.map({ text($0, atMost: 80) }) != false else {
                 disconnect("Invalid local client reply")
                 return
             }
         case "launch":
-            guard let target = frame.target, ["browser", "directory"].contains(target), frame.value != nil else {
+            guard let target = frame.target, ["browser", "directory"].contains(target),
+                  let value = frame.value, text(value, atMost: 8192) else {
                 disconnect("Invalid local client launch")
                 return
             }
@@ -646,37 +769,54 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             disconnect("Invalid local client protocol")
             return
         }
-        guard var pending, pending.id == id, uptime() < pending.deadline else { return }
+        guard let slot = RequestSlot.allCases.first(where: { pending[$0]?.id == id }),
+              var selection = pending[slot] else { return }
         if frame.kind == "reply" {
-            self.pending = nil
+            pending[slot] = nil
+            guard uptime() < selection.deadline, frame.result != "done" else { return }
             let message: String
             switch frame.code {
             case "TRUST_DENIED": message = "Check System Console trust for this workbench"
             case "CONSOLE_NOT_INSTALLED": message = "Install a compatible System Console"
-            case "LOGS_UNAVAILABLE": message = "No accessible logs; check System Console or CLI"
-            case "DIAGNOSTICS_UNAVAILABLE": message = "No accessible tray diagnostics; check tray storage permissions"
+            case "STATE_UNAVAILABLE": message = "State directory unavailable"
+            case "LOGS_UNAVAILABLE": message = "Logs unavailable"
+            case "DIAGNOSTICS_UNAVAILABLE": message = "Tray diagnostics unavailable"
             case "DISPATCH_FAILED": message = "Check the default browser or file manager"
-            case "MANAGED_CONFLICT": message = "Managed Host changed; review its status and retry"
-            case "MANAGED_FAILED", "START_UNCONFIRMED", "STOP_UNCONFIRMED":
-                message = "Managed action not confirmed; check ipab host service-status"
-            default: message = frame.result == "done" ?
-                (controlSeconds(pending.action) == nil ? "Handed off to the default application" : "Managed Host action completed") :
-                "Action unavailable; check ipab host status --json"
+            case "STATUS_CHANGED", "MANAGED_CONFLICT", "ACTION_UNAVAILABLE": message = "Status changed"
+            case "START_UNCONFIRMED": message = selection.action == "restart" ? "Restart failed" : "Start failed"
+            case "START_FAILED": message = "Start failed"
+            case "STOP_UNCONFIRMED": message = "Stop unconfirmed"
+            case "RUNTIME_UNAVAILABLE": message = "Runtime unavailable"
+            case "INSTALL_FAILED": message = "Install failed"
+            case "RESTART_FAILED": message = "Restart failed"
+            case "INCOMPLETE_SETUP": message = "Incomplete setup"
+            case "CONFLICT": message = "Conflict"
+            case "ACCESS_DENIED": message = "Access denied"
+            case "CHECK_TIMED_OUT": message = "Check timed out"
+            case "RESTART_LIMIT": message = "Restart limit"
+            case "ACTION_TIMEOUT": message = "Action timed out"
+            default:
+                message = frame.result == "busy" ? "Busy" : frame.result == "timeout" ? "Action timed out" :
+                    ["install": "Install failed", "start": "Start failed", "restart": "Restart failed",
+                     "stop": "Stop unconfirmed"][selection.action] ?? "Action unavailable"
             }
-            actionStatus(message)
-            enableActions()
-        } else if !pending.launched && controlSeconds(pending.action) == nil {
-            pending.launched = true
-            self.pending = pending
-            let url = uptime() < validUntil && allowed.contains(pending.action)
-                ? launchURL(pending, target: frame.target, value: frame.value) : nil
+            notice(message, message == "Status changed" ? "Reopen menu" : "View diagnostics")
+        } else if slot == .desktop, !selection.launched, uptime() < selection.deadline {
+            selection.launched = true
+            pending[slot] = selection
+            let url = selection.generation == wakeGeneration && currentSample() && actions.values.contains(selection.action)
+                ? launchURL(selection, target: frame.target, value: frame.value) : nil
             let launched = url.map { open($0) } ?? false
-            send(["kind": "ack", "id": pending.id, "launched": launched])
+            send(["kind": "ack", "id": selection.id, "launched": launched])
         }
     }
 
     private func launchURL(_ pending: Pending, target: String?, value: String?) -> URL? {
         guard let value else { return nil }
+        if pending.action != "diagnostics" {
+            guard let requested = pending.scopeDirectory, let scope = canonicalScope, samePath(requested, scope)
+            else { return nil }
+        }
         if pending.action == "openConsole" {
             let pattern = #"\Ahttp://127\.0\.0\.1:[1-9][0-9]{0,4}/a/(?!\.{1,2}#)(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-F]{2})+#v1\.[A-Za-z0-9_-]{43}\z"#
             guard target == "browser", value.range(of: pattern, options: .regularExpression) != nil,
@@ -690,95 +830,175 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   samePath(requested, current) else { return nil }
             expected = requested
         } else {
-            guard let scope = canonicalScope, realDirectory(scope) else { return nil }
+            guard ["logs", "state"].contains(pending.action), let scope = canonicalScope,
+                  realDirectory(scope) else { return nil }
             expected = pending.action == "logs" ? scope + "/logs" : scope
         }
         guard samePath(value, expected), realDirectory(expected) else { return nil }
         return URL(fileURLWithPath: expected, isDirectory: true)
     }
 
-    private func enableActions() {
-        for (action, item) in items {
-            item.isEnabled = pending == nil && allowed.contains(action)
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        refreshLogin()
+        poll()
+    }
+
+    private func toggleLogin() {
+        defer { refreshLogin() }
+        do {
+            guard let loginAgent else { throw CocoaError(.fileWriteNoPermission) }
+            _ = try loginAgent.toggle()
+        } catch {
+            notice("Could not change login startup", "Check LaunchAgents and permissions")
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
+    private func refreshLogin() {
+        let enabled = try? loginAgent?.enabled()
+        items["login"]?.state = enabled.map { $0 ? .on : .off } ?? .mixed
+    }
+
+    private func render(_ nodes: [MenuNode], symbol: String, revision: Int) {
+        let title = nodes[0].text!
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        statusItem?.button?.toolTip = "IPAB " + title
+        guard self.nodes != nodes || self.revision != revision else { return }
+        self.nodes = nodes
+        self.revision = revision
+        menu.removeAllItems()
+        items.removeAll()
+        actions.removeAll()
+        func add(_ node: MenuNode, to parent: NSMenu) {
+            if node.type == "separator" {
+                parent.addItem(.separator())
+                return
+            }
+            let item = NSMenuItem(title: node.label ?? node.text!, action: nil, keyEquivalent: "")
+            item.isEnabled = node.type != "info"
+            if let id = node.id {
+                items[id] = item
+                if node.type == "check" || node.type == "command" {
+                    item.target = self
+                    item.action = #selector(activate(_:))
+                    item.representedObject = id
+                    actions[id] = node.action
+                }
+            }
+            parent.addItem(item)
+            if let children = node.children {
+                let submenu = NSMenu(title: item.title)
+                submenu.autoenablesItems = false
+                for child in children { add(child, to: submenu) }
+                parent.setSubmenu(submenu, for: item)
+            }
+        }
+        for node in nodes { add(node, to: menu) }
+    }
+
+    private func reset(_ detail: String, checking: Bool = false) {
+        validUntil = 0
+        validBefore = 0
+        canonicalScope = nil
+        diagnosticDirectory = nil
+        loginAgent = nil
+        func command(_ action: String, _ label: String) -> MenuNode {
+            MenuNode(type: "command", id: action, label: label, action: action)
+        }
+        render([
+            MenuNode(type: "info", text: "Host: Error · " + detail), MenuNode(type: "separator"),
+            MenuNode(type: "submenu", id: "diagnostics-menu", label: "Diagnostics", children: [
+                command("workbench", "Workbench"), command("copy", "Copy Path"),
+                command("diagnostics", "Tray Diagnostics")
+            ]),
+            MenuNode(type: "check", id: "login", label: "Start at Login"), command("quit", "Quit")
+        ], symbol: checking ? "questionmark.circle" : "exclamationmark.triangle", revision: revision)
         refreshLogin()
     }
 
-    @objc private func toggleLogin() {
-        refreshLogin(toggle: true)
-    }
-
-    private func refreshLogin(toggle: Bool = false) {
-        login.title = "Start IPAB Tray at login"
-        login.state = .off
-        login.isEnabled = false
-        guard !disconnected, uptime() < validUntil, let loginAgent else { return }
-        do {
-            let enabled = toggle ? try loginAgent.toggle() : try loginAgent.enabled()
-            login.state = enabled ? .on : .off
-            login.isEnabled = true
-        } catch {
-            login.title += " (check LaunchAgents folder)"
+    private func notice(_ title: String, _ detail: String? = nil) {
+        if let present {
+            present(title, detail)
+            return
+        }
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = detail ?? ""
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
         }
     }
 
-    private func status(_ host: String, _ kernel: String, _ running: Int?, _ detail: String) {
-        labels[1].title = "Host: " + (host == "off" ? "Not running" : host.capitalized)
-        labels[2].title = "Kernel: " + kernel.capitalized
-        labels[3].title = "Running services: " + (running.map { String($0) } ?? "Unknown")
-        labels[4].title = detail
-        let symbol = ["online": "checkmark.circle", "fault": "exclamationmark.triangle",
-                      "off": "stop.circle", "checking": "questionmark.circle", "stopping": "clock",
-                      "starting": "clock", "recovering": "clock"][host] ?? "questionmark.circle"
-        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: labels[1].title)
-        statusItem?.button?.toolTip = "IPAB " + labels[1].title
-        enableActions()
+    private func poll() {
+        guard !disconnected else { return }
+        if pollUntil != 0 {
+            pollQueued = true
+            return
+        }
+        pollUntil = uptime() + 5
+        send(["kind": "poll"])
     }
 
-    private func actionStatus(_ detail: String) {
-        labels[5].title = detail
-        labels[5].isHidden = false
+    private func finishPoll() {
+        pollUntil = 0
+        if pollQueued {
+            pollQueued = false
+            poll()
+        }
     }
 
     func tick() {
         let now = uptime()
-        if validUntil != 0 && now >= validUntil {
-            validUntil = 0
-            allowed.removeAll()
-            status("fault", "unknown", nil, "Local status expired")
-            refreshLogin()
+        let wall = wallTime()
+        if let previous = lastTick, abs((wall - previous.wall) - (now - previous.uptime)) > 2 {
+            invalidateSample(uptime: now, wall: wall)
         }
-        if let pending, now >= pending.deadline {
-            self.pending = nil
-            actionStatus("Action timed out")
-            enableActions()
+        lastTick = (now, wall)
+        if validUntil != 0 && now >= validUntil {
+            reset("Local status expired")
+        }
+        if pollUntil != 0 && now >= pollUntil { finishPoll() }
+        for slot in RequestSlot.allCases {
+            guard var selection = pending[slot], selection.deadline != 0, now >= selection.deadline else { continue }
+            if slot == .control {
+                // Keep the write slot until the bridge finishes or disconnects.
+                selection.deadline = 0
+                pending[slot] = selection
+                reset("Action timed out")
+                poll()
+            } else {
+                pending[slot] = nil
+            }
+            notice("Action timed out", "View diagnostics")
         }
     }
 
     @objc func wake() {
-        sampleFloor = (wallTime() * 1000).rounded(.down) / 1000
-        if validUntil == 0 { validUntil = uptime() }
-        allowed.removeAll()
-        if !disconnected {
-            status("checking", "unknown", nil, "Refreshing local IPC")
-            loginAgent = nil
-            refreshLogin()
-            send(["kind": "refresh"])
-        }
+        guard !disconnected else { return }
+        let now = uptime()
+        let wall = wallTime()
+        invalidateSample(uptime: now, wall: wall)
+        lastTick = (now, wall)
+    }
+
+    private func invalidateSample(uptime: TimeInterval, wall: TimeInterval) {
+        wakeGeneration += 1
+        sampleFloor = Int((wall * 1000).rounded(.down))
+        let expiry = validUntil == 0 ? uptime : validUntil
+        reset("Checking", checking: true)
+        validUntil = expiry
+        pollUntil = 0
+        pollQueued = false
+        send(["kind": "refresh"])
     }
 
     private func disconnect(_ message: String) {
         guard !disconnected else { return }
         disconnected = true
         timer?.invalidate()
-        allowed.removeAll()
-        if pending != nil { actionStatus("Action interrupted by local client disconnect") }
-        pending = nil
-        status("fault", "unknown", nil, message)
-        refreshLogin()
+        pending.removeAll()
+        reset(message)
         do { try pipeIn.fileHandleForWriting.close() }
         catch { NSLog("IPAB Tray: could not close local client input") }
     }

@@ -1,9 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type * as Fs from "node:fs/promises";
 import {
   mkdir,
   link,
-  mkdtemp,
   readFile,
   realpath,
   rename,
@@ -12,7 +12,6 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import type * as Os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -31,6 +30,8 @@ import {
   inspectHostService,
   inspectManaged,
   installHostService,
+  installManagedIfAbsent,
+  preflightManagedInstall,
   runManagedHost,
   startHostService,
   stopHostService,
@@ -84,7 +85,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const nativePlatform = process.platform;
   return {
     ...fs,
-    async lstat(file: string) {
+    async lstat(file: string, options?: { bigint: true }) {
+      if (options) return fs.lstat(file, options);
       if (
         process.platform === "win32" &&
         running &&
@@ -139,6 +141,7 @@ vi.mock("@ipab/host-client", async (importOriginal) => ({
 
 vi.mock("../src/l1-endpoint.js", () => ({
   acquireWorkbenchLock: system.lock,
+  getWorkbenchLockPath: (dir: string) => path.join(dir, "l1-host.lock"),
   inspectWorkbenchLock: system.inspectLock,
 }));
 
@@ -197,6 +200,7 @@ let shellReadback: string | undefined;
 let shellOverride:
   { action: "inspect" | "register" | "remove"; output: string } | undefined;
 let malformedPe: boolean;
+let publishLock: boolean;
 
 const file = (name: string) => path.join(directory, name);
 const put = (name: string, value: unknown) =>
@@ -218,6 +222,17 @@ async function ready() {
     workbenchRunId: exampleRunId,
   });
   running = true;
+  if (publishLock)
+    system.inspectLock.mockResolvedValue({
+      status: "live",
+      metadata: { pid: 42, workbenchRunId: exampleRunId },
+    });
+}
+
+function absentEndpoint() {
+  system.status.mockRejectedValueOnce(
+    Object.assign(new Error("No listener"), { code: "ECONNREFUSED" }),
+  );
 }
 
 function configure(target: "linux" | "darwin" | "win32") {
@@ -276,9 +291,9 @@ describe(
     beforeEach(async () => {
       argv = process.argv;
       cwd = process.cwd();
-      home = await realpath(
-        await mkdtemp(path.join(tmpdir(), "ipab-login-contract-")),
-      );
+      const fixture = `.ipab-login-contract-${randomUUID()}`;
+      await mkdir(fixture, { mode: 0o700 });
+      home = await realpath(fixture);
       system.home = home;
       const stateDir = path.join(home, "workbench");
       await mkdir(stateDir, { mode: 0o700 });
@@ -303,6 +318,7 @@ describe(
       managerOutput = shellAction = shellReadback = undefined;
       shellOverride = undefined;
       malformedPe = false;
+      publishLock = false;
       startup = "absent";
       legacy = "";
       version = 252;
@@ -565,6 +581,193 @@ describe(
       },
     );
 
+    it.each(["linux", "darwin", "win32"] as const)(
+      "preflights without writes and installs/activates only once on %s",
+      async (target) => {
+        configure(target);
+        publishLock = true;
+        const kernelBin = system.kernel;
+        system.kernel = path.join(home, "wrong-kernel");
+        const scoped = { ...input, kernelBin };
+        absentEndpoint();
+        await preflightManagedInstall(scoped, key);
+        expect(system.lock).not.toHaveBeenCalled();
+        expect(commands()).toEqual([]);
+        expect(system.spawn).not.toHaveBeenCalled();
+        expect(startup).toBe("absent");
+        await expect(readFile(file("manifest.json"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+
+        absentEndpoint();
+        const checkScope = vi.fn(async () => {
+          await Promise.resolve();
+        });
+        const installed = await installManagedIfAbsent(
+          scoped,
+          key,
+          new AbortController().signal,
+          checkScope,
+        );
+        expect(installed).toMatchObject({
+          report: { ready: true, workbenchRunId: exampleRunId },
+          version: {
+            generation: (await get("manifest.json")).generation,
+            startEpoch: (await get("intent.json")).startEpoch,
+            workbenchRunId: exampleRunId,
+          },
+        });
+        expect(await get("manifest.json")).toMatchObject({ kernel: kernelBin });
+        expect(system.lock).toHaveBeenCalledTimes(1);
+        expect(checkScope).toHaveBeenCalled();
+        await expect(
+          installManagedIfAbsent(scoped, key, new AbortController().signal),
+        ).rejects.toMatchObject({ code: "MANAGED_CONFLICT" });
+        if (target === "win32") {
+          expect(
+            system.exec.mock.calls.filter(
+              ([, , { env }]) => env?.IPAB_NATIVE_ACTION === "register",
+            ),
+          ).toHaveLength(1);
+          expect(system.spawn).toHaveBeenCalledTimes(1);
+        } else if (target === "linux") {
+          expect(commands()).toEqual([
+            ["daemon-reload"],
+            ["enable", `ipab-host-${key}.service`],
+            ["start", `ipab-host-${key}.service`],
+          ]);
+        } else {
+          expect(commands()).toEqual([["bootstrap", "gui/501", artifact]]);
+        }
+      },
+    );
+
+    it.each(["plan", "same-name", "legacy", "other Host", "scope"] as const)(
+      "rejects a competing %s introduced while acquiring the install lock",
+      async (change) => {
+        absentEndpoint();
+        await preflightManagedInstall(input, key);
+        absentEndpoint();
+        const acquire = system.lock.getMockImplementation()!;
+        system.lock.mockImplementationOnce(async () => {
+          if (change === "plan")
+            await put("manifest.json", { competitor: true });
+          if (change === "same-name" || change === "legacy") {
+            await mkdir(path.dirname(artifact), { recursive: true });
+            await writeFile(
+              change === "same-name"
+                ? artifact
+                : path.join(
+                    path.dirname(artifact),
+                    `ipab-host-${legacyOsServiceKey(input.stateDir)}.service`,
+                  ),
+              "do not replace",
+            );
+          }
+          if (change === "other Host")
+            system.inspectLock.mockResolvedValue({ status: "live" });
+          if (change === "scope") {
+            await rename(input.stateDir, path.join(home, "original-workbench"));
+            await mkdir(input.stateDir, { mode: 0o700 });
+          }
+          return acquire() as { release: () => void };
+        });
+        await expect(
+          installManagedIfAbsent(input, key, new AbortController().signal),
+        ).rejects.toMatchObject({
+          code:
+            change === "same-name" || change === "legacy"
+              ? "CONFLICT"
+              : change === "other Host"
+                ? "CONFLICT"
+                : "MANAGED_CONFLICT",
+        });
+        expect(commands()).toEqual([]);
+        if (change === "plan")
+          expect(await get("manifest.json")).toEqual({ competitor: true });
+        else
+          await expect(readFile(file("manifest.json"))).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+      },
+    );
+
+    it("rejects a reachable Host even without a live lock", async () => {
+      await expect(preflightManagedInstall(input, key)).rejects.toMatchObject({
+        code: "MANAGED_CONFLICT",
+      });
+      expect(system.lock).not.toHaveBeenCalled();
+      expect(commands()).toEqual([]);
+    });
+
+    it("rejects a second install while the first holds the management lock", async () => {
+      absentEndpoint();
+      publishLock = true;
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const acquire = system.lock.getMockImplementation()!;
+      system.lock.mockImplementation(() => {
+        if (held) throw new L1EndpointError("LOCK_HELD", "Already held");
+        return acquire() as { release: () => void };
+      });
+      const checkScope = vi
+        .fn<() => Promise<void>>()
+        .mockImplementationOnce(() => {
+          enter();
+          return resumed;
+        })
+        .mockResolvedValue(undefined);
+      const first = installManagedIfAbsent(
+        input,
+        key,
+        new AbortController().signal,
+        checkScope,
+      );
+      await entered;
+      try {
+        await expect(
+          installManagedIfAbsent(input, key, new AbortController().signal),
+        ).rejects.toMatchObject({ code: "MANAGED_CONFLICT" });
+      } finally {
+        resume();
+        await expect(first).resolves.toMatchObject({
+          report: { ready: true },
+        });
+      }
+      expect(linuxStartAttempts).toBe(1);
+    });
+
+    it.each(["manifest.json", "intent.json"])(
+      "stops before the next write when cancelled after %s",
+      async (milestone) => {
+        absentEndpoint();
+        const abort = new AbortController();
+        const checkScope = async () => {
+          expect(held).toBe(true);
+          const written = await readFile(file(milestone)).then(
+            () => true,
+            () => false,
+          );
+          if (written) abort.abort();
+        };
+        await expect(
+          installManagedIfAbsent(input, key, abort.signal, checkScope),
+        ).rejects.toMatchObject({ name: "AbortError" });
+        expect(commands()).toEqual(
+          milestone === "manifest.json"
+            ? []
+            : [["daemon-reload"], ["enable", `ipab-host-${key}.service`]],
+        );
+        expect(held).toBe(false);
+      },
+    );
+
     it("checks managed intent and run under the lock and returns a stop continuation", async () => {
       await installHostService(input);
       system.inspectLock.mockResolvedValue({
@@ -607,9 +810,16 @@ describe(
       expect(await inspectManaged(input)).toMatchObject({
         version: stopped.version,
       });
+      publishLock = true;
       await expect(
         applyManaged(input, "start", key, stopped.version),
-      ).resolves.toMatchObject({ report: { ready: true } });
+      ).resolves.toMatchObject({
+        report: { ready: true, workbenchRunId: exampleRunId },
+        version: {
+          generation: version.generation,
+          workbenchRunId: exampleRunId,
+        },
+      });
     });
 
     it("rejects a replacement Host and a stale continuation after another stop", async () => {
@@ -832,6 +1042,13 @@ describe(
           error: { code: "STOP_TIMEOUT" },
         });
         await expect(startHostService(input)).rejects.toMatchObject({
+          code: "STOP_TIMEOUT",
+        });
+        const { version: current } = await inspectManaged(input);
+        if (!current) throw new Error("Expected timed-out management version");
+        await expect(
+          applyManaged(input, "start", key, current),
+        ).rejects.toMatchObject({
           code: "STOP_TIMEOUT",
         });
         running = false;

@@ -1,801 +1,715 @@
 import { PassThrough, Writable } from "node:stream";
-import { applyManaged, inspectManaged } from "@ipab/host/managed-service";
+import {
+  applyManaged,
+  inspectManaged,
+  installManagedIfAbsent,
+  preflightManagedInstall,
+} from "@ipab/host/managed-service";
+import { L1IpcClient } from "@ipab/host-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serveTray } from "../src/bridge.js";
-import { openSystemConsole } from "../src/console.js";
+import { openSystemConsole, probeConsole } from "../src/console.js";
 import { openDiagnostics } from "../src/diagnostics.js";
-import { observeWorkbench } from "../src/observe.js";
+import * as observationModule from "../src/observe.js";
+import type { Action } from "../src/protocol.js";
+import { runtimeInputs } from "../src/runtime.js";
 import { bindScope } from "../src/scope.js";
 
 vi.mock("../src/scope.js");
-vi.mock("../src/observe.js");
+vi.mock("../src/observe.js", async (actual) => ({
+  ...(await actual<typeof observationModule>()),
+  observeWorkbench: vi.fn(),
+}));
 vi.mock("../src/console.js");
 vi.mock("../src/diagnostics.js");
+vi.mock("../src/runtime.js");
 vi.mock("@ipab/host/managed-service", () => ({
   applyManaged: vi.fn(),
   inspectManaged: vi.fn(),
+  preflightManagedInstall: vi.fn(),
+  installManagedIfAbsent: vi.fn(),
 }));
 
-const dir = "/isolated/state";
+const dir = "/isolated/current workbench";
+const logs = dir + "/logs";
+const diag = "/isolated/private diagnostics";
 const identity = {
   stateDir: dir,
   canonicalDir: dir,
   stateHash: "state-hash",
-  endpoint: "never-dialled",
+  endpoint: "current-workbench",
 };
 const check = vi.fn<Awaited<ReturnType<typeof bindScope>>["check"]>();
 const diagnostic = vi.fn<Awaited<ReturnType<typeof bindScope>>["diagnostic"]>();
-const scope = { identity, canonicalDirectory: dir, check, diagnostic };
-const observe = vi.mocked(observeWorkbench);
+const observe = vi.mocked(observationModule.observeWorkbench);
 const open = vi.mocked(openSystemConsole);
+const inspect = vi.mocked(inspectManaged);
+const install = vi.mocked(installManagedIfAbsent);
+const apply = vi.mocked(applyManaged);
+const storage = {
+  directory: diag,
+  reveal: vi.fn<() => Promise<string>>(),
+  write: vi.fn(),
+};
+type Management = Awaited<ReturnType<typeof inspectManaged>>;
+const report = {
+  manager: "windows-startup",
+  key: "state-hash",
+  registration: "enabled",
+} as const;
+const old = {
+  generation: "installed",
+  revision: "observed",
+  startEpoch: "epoch",
+  workbenchRunId: "first",
+};
+const paused = {
+  generation: old.generation,
+  revision: "paused",
+  startEpoch: old.startEpoch,
+};
+const next = {
+  ...old,
+  revision: "resumed",
+  startEpoch: "next epoch",
+  workbenchRunId: "private-new-run",
+};
+const absent: Management = {
+  report: {
+    ...report,
+    phase: "not-installed",
+    registration: "absent",
+    ready: false,
+  },
+  idle: true,
+  version: undefined,
+};
+const stopped = {
+  report: { ...report, phase: "stopped", ready: false },
+  idle: true,
+  version: paused,
+} as const;
+const failed = {
+  ...stopped,
+  report: { ...stopped.report, phase: "failed" },
+} as const;
+const ready = (version = next): Management => ({
+  report: {
+    ...report,
+    phase: "ready",
+    ready: true,
+    workbenchRunId: version.workbenchRunId,
+  },
+  idle: false,
+  version,
+});
+function running(runId = next.workbenchRunId) {
+  observe.mockResolvedValue({
+    kind: "sample",
+    runId,
+    running: 0,
+    health: { host: "online", kernel: "healthy" },
+  });
+}
+const ipcAbsent = { kind: "fault", reason: "endpoint-unavailable" } as const;
+function deferred<T>() {
+  let finish!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    finish = resolve;
+  });
+  return { promise, resolve: finish };
+}
 
+type Frame = Record<string, unknown> & {
+  revision: number;
+  menu?: { text?: string; action?: string; children?: { action: string }[] }[];
+};
 function fixture() {
   const input = new PassThrough();
-  const frames: Record<string, unknown>[] = [];
+  const frames: Frame[] = [];
   const output = new Writable({
     write(chunk: Buffer, _encoding, done) {
-      frames.push(
-        JSON.parse(chunk.toString("utf8")) as Record<string, unknown>,
-      );
+      frames.push(JSON.parse(chunk.toString("utf8")) as Frame);
       done();
     },
   });
   let seq = 0;
-  const send = (frame: Record<string, unknown>) => {
+  const send = (frame: Record<string, unknown>) =>
     input.write(
       JSON.stringify({
-        v: 1,
+        v: 2,
         seq: ++seq,
         ...(frame.kind === "request" ? { validBefore: Date.now() + 7000 } : {}),
         ...frame,
       }) + "\n",
     );
-  };
   const finished = serveTray(dir, input, output);
   return {
-    send,
     frames,
+    send,
     finished,
-    input,
     output,
+    input,
     wait: (matcher: Record<string, unknown>) =>
-      vi.waitFor(() => {
-        expect(frames).toContainEqual(expect.objectContaining(matcher));
-      }),
+      vi.waitFor(
+        () => {
+          expect(frames).toContainEqual(expect.objectContaining(matcher));
+        },
+        { interval: 5 },
+      ),
+    snapshot: (status: string, primary: string[], after = 0) =>
+      vi.waitFor(
+        () => {
+          const item = frames
+            .filter(
+              (frame) =>
+                frame.kind === "snapshot" &&
+                frame.revision > after &&
+                frame.menu?.[0]?.text === `Host: ${status}` &&
+                frame.menu
+                  .slice(1, -3)
+                  .flatMap((node) => (node.action ? [node.action] : []))
+                  .join() === primary.join(),
+            )
+            .at(-1);
+          if (!item) throw new Error(`Missing tray snapshot: ${status}`);
+          return item;
+        },
+        { interval: 5 },
+      ),
+    request: (
+      action: Action,
+      id: number,
+      revision: number,
+      confirmed = false,
+    ) => send({ kind: "request", action, id, revision, confirmed }),
+    ack: (id: number, launched = true) => send({ kind: "ack", id, launched }),
+    async close() {
+      input.end();
+      await finished;
+    },
   };
 }
 
+beforeEach(() => {
+  check.mockResolvedValue(undefined);
+  vi.mocked(bindScope).mockResolvedValue({
+    identity,
+    canonicalDirectory: dir,
+    check,
+    diagnostic,
+  });
+  vi.mocked(openDiagnostics).mockResolvedValue(storage);
+  storage.write.mockResolvedValue(undefined);
+  storage.reveal.mockResolvedValue(diag);
+  diagnostic.mockImplementation((action) =>
+    Promise.resolve(action === "state" ? dir : logs),
+  );
+  observe.mockResolvedValue(ipcAbsent);
+  vi.mocked(probeConsole).mockResolvedValue(undefined);
+  inspect.mockResolvedValue(absent);
+  vi.mocked(preflightManagedInstall).mockResolvedValue(undefined);
+  vi.mocked(runtimeInputs).mockResolvedValue({
+    entry: "/preview/runtime/dist/main.js",
+    nodeBin: "/protected/node",
+    kernelBin: "/preview/ipab-kernel",
+  });
+  vi.spyOn(L1IpcClient.prototype, "hostStatus").mockImplementation(() =>
+    Promise.resolve({
+      ...identity,
+      workbenchRunId: next.workbenchRunId,
+      deviceId: "fixture",
+      kernel: {
+        abiVersion: "1.0.0",
+        headCid: "head",
+        cursor: "1",
+        implementation: { name: "fixture", version: "1.0.0" },
+        deviceId: "fixture",
+      },
+      watchdog: {
+        state: "healthy",
+        shutdownFence: false,
+        stateDir: dir,
+        endpoint: null,
+        pid: null,
+        info: null,
+        restartCount: 0,
+      },
+      gateway: {
+        enabled: false,
+        state: "disabled",
+        reason: null,
+        listening: false,
+      },
+      shutdownFence: false,
+      trustUnavailable: false,
+    }),
+  );
+});
+
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.resetAllMocks();
 });
 
-beforeEach(() => {
-  vi.mocked(inspectManaged).mockResolvedValue({
-    report: {
-      manager: "windows-startup",
-      registration: "absent",
-      phase: "not-installed",
-      ready: false,
-    },
-    idle: true,
-    version: undefined,
-  });
-});
-
 describe("private tray bridge", { tags: ["mock"] }, () => {
-  it.each([
-    ["stopped", true, "off", ["state", "logs", "start"]],
-    ["stopped", false, "fault", ["state", "logs"]],
-    ["starting", true, "starting", ["state", "logs", "stop"]],
-    ["recovering", false, "recovering", ["state", "logs"]],
-    ["stopping", false, "stopping", ["state", "logs"]],
-    ["failed", true, "fault", ["state", "logs", "start"]],
-  ] as const)(
-    "shows managed phase %s without mistaking an unavailable IPC for readiness",
-    async (phase, idle, host, allowed) => {
-      vi.mocked(bindScope).mockResolvedValue(scope);
-      observe.mockResolvedValue({
-        kind: "fault",
-        reason: "endpoint-unavailable",
-      });
-      vi.mocked(inspectManaged).mockResolvedValue({
-        report: {
-          manager: "windows-startup",
-          key: "key",
-          registration: "enabled",
-          phase,
-          ready: false,
-        },
-        idle,
-        version: {
-          generation: "installed",
-          revision: "observed",
-          startEpoch: "epoch",
-        },
-      });
-      const bridge = fixture();
-      try {
-        await bridge.wait({
-          kind: "snapshot",
-          managed: "enabled",
-          host,
-          allowed,
-        });
-      } finally {
-        bridge.input.end();
-        await bridge.finished;
-      }
-    },
-  );
-
-  it.each([
-    ["starting", "first", "starting", undefined],
-    ["recovering", "first", "recovering", undefined],
-    ["stopping", "first", "stopping", undefined],
-    ["ready", "older", "fault", "managed-ipc-conflict"],
-    ["ready", "first", "online", undefined],
-  ] as const)(
-    "merges a healthy IPC sample with management phase %s for generation %s",
-    async (phase, workbenchRunId, host, reason) => {
-      vi.mocked(bindScope).mockResolvedValue(scope);
-      observe.mockResolvedValue({
-        kind: "sample",
-        health: { host: "online", kernel: "healthy" },
-        runId: "first",
-        running: 3,
-      });
-      vi.mocked(inspectManaged).mockResolvedValue({
-        report: {
-          manager: "windows-startup",
-          key: "managed-key",
-          registration: "enabled",
-          ready: phase === "ready",
-          phase,
-          workbenchRunId,
-        },
-        idle: false,
-        version: {
-          generation: "installed",
-          revision: "observed",
-          startEpoch: "epoch",
-          workbenchRunId,
-        },
-      });
-      const bridge = fixture();
-      try {
-        await bridge.wait({
-          kind: "snapshot",
-          revision: 2,
-          host,
-          ...(reason ? { reason } : {}),
-          running: host === "online" ? 3 : null,
-          allowed:
-            host === "online"
-              ? ["state", "logs", "openConsole", "stop", "restart"]
-              : host === "starting" || host === "recovering"
-                ? ["state", "logs", "stop"]
-                : ["state", "logs"],
-        });
-        if (host !== "online") {
-          bridge.send({
-            kind: "request",
-            revision: 2,
-            id: 1,
-            action: "openConsole",
-            confirmed: false,
-          });
-          await bridge.wait({ kind: "reply", id: 1, result: "denied" });
-          expect(open).not.toHaveBeenCalled();
-        }
-      } finally {
-        bridge.input.end();
-        await bridge.finished;
-      }
-    },
-  );
-
-  it("dispatches the same private tray diagnostics online and offline without Host control", async () => {
-    vi.useFakeTimers();
-    const directory = "/isolated/tray/diagnostics";
-    const write = vi.fn().mockResolvedValue(undefined);
-    const reveal = vi.fn().mockResolvedValue(directory);
-    vi.mocked(openDiagnostics).mockResolvedValue({
-      directory,
-      write,
-      reveal,
-    });
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "sample",
-      health: { host: "online", kernel: "healthy" },
-      runId: "private-run-id",
-      running: 0,
-    });
+  it("installs once, preserves desktop diagnostics during start, and confirms the new instance", async () => {
+    const completion =
+      deferred<Awaited<ReturnType<typeof installManagedIfAbsent>>>();
+    install.mockReturnValue(completion.promise);
     const bridge = fixture();
     try {
+      const initial = await bridge.snapshot("Not installed", ["install"]);
+      expect(observe.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(preflightManagedInstall).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stateDir: dir,
+          entry: "/preview/runtime/dist/main.js",
+        }),
+        identity.stateHash,
+      );
+      bridge.request("install", 1, initial.revision);
+      const transition = await bridge.snapshot(
+        "Starting…",
+        [],
+        initial.revision,
+      );
+      bridge.request("install", 2, initial.revision);
+      bridge.request("diagnostics", 3, transition.revision);
+      await bridge.wait({ kind: "reply", id: 2, result: "busy" });
       await bridge.wait({
-        kind: "snapshot",
-        host: "online",
-        diagnosticDirectory: directory,
+        kind: "launch",
+        id: 3,
+        target: "directory",
+        value: diag,
       });
-      for (const [id, revision] of [
-        [1, 2],
-        [2, 3],
-      ] as const) {
-        bridge.send({
-          kind: "request",
-          id,
-          revision,
-          action: "diagnostics",
-          confirmed: false,
-        });
-        await bridge.wait({
-          kind: "launch",
-          id,
-          target: "directory",
-          value: directory,
-        });
-        if (id === 1)
-          observe.mockResolvedValue({
-            kind: "fault",
-            reason: "endpoint-unavailable",
-          });
-        bridge.send({ kind: "ack", id, launched: true });
-        await bridge.wait({ kind: "reply", id, result: "done" });
-        if (id === 1) {
-          await vi.advanceTimersByTimeAsync(3000);
-          await bridge.wait({
-            kind: "snapshot",
-            host: "fault",
-            diagnosticDirectory: directory,
-          });
-        }
-      }
-      expect(reveal).toHaveBeenCalledTimes(2);
-      expect(applyManaged).not.toHaveBeenCalled();
-      expect(open).not.toHaveBeenCalled();
-      expect(write).toHaveBeenCalledWith({
-        event: "status",
-        host: "online",
-        generation: 1,
+      bridge.ack(88, false);
+      bridge.ack(3);
+      await bridge.wait({ kind: "reply", id: 3, result: "done" });
+      expect(
+        bridge.frames.some((frame) => frame.kind === "reply" && frame.id === 1),
+      ).toBe(false);
+      await vi.waitFor(() => {
+        expect(install).toHaveBeenCalledTimes(1);
       });
-      expect(write).toHaveBeenCalledWith({
-        event: "action",
-        action: "diagnostics",
-        result: "done",
-      });
-      expect(JSON.stringify(write.mock.calls)).not.toContain("private-run-id");
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-  });
-  it("only shows an unmanaged workbench as off after two idle samples", async () => {
-    vi.useFakeTimers();
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "fault",
-      reason: "endpoint-unavailable",
-    });
-    const bridge = fixture();
-    try {
-      await bridge.wait({ kind: "snapshot", managed: "absent", host: "fault" });
-      await vi.advanceTimersByTimeAsync(3000);
-      await bridge.wait({
-        kind: "snapshot",
-        managed: "absent",
-        host: "off",
-        allowed: ["state", "logs"],
-      });
-      expect(applyManaged).not.toHaveBeenCalled();
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-  });
-
-  it("keeps Host status and controls available when diagnostics initialization fails", async () => {
-    const stderr = vi
-      .spyOn(process.stderr, "write")
-      .mockImplementation(() => true);
-    vi.mocked(openDiagnostics).mockRejectedValue(
-      new Error("private storage exception"),
-    );
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "sample",
-      health: { host: "stopping", kernel: "unknown", reason: "shutdown" },
-      runId: "first",
-      running: null,
-    });
-    const bridge = fixture();
-    try {
-      await bridge.wait({
-        kind: "snapshot",
-        host: "stopping",
-        reason: "shutdown",
-        allowed: ["state", "logs"],
-      });
-      expect(stderr).toHaveBeenCalledExactlyOnceWith(
-        "IPAB Tray: private diagnostic storage unavailable.\n",
+      running();
+      inspect.mockResolvedValue(ready());
+      completion.resolve({ report: ready().report, version: next });
+      await bridge.wait({ kind: "reply", id: 1, result: "done" });
+      await bridge.snapshot("Running · 0 services", ["restart", "stop"]);
+      expect(apply).not.toHaveBeenCalled();
+      expect(JSON.stringify(storage.write.mock.calls)).not.toContain(
+        next.workbenchRunId,
       );
     } finally {
-      bridge.input.end();
-      await bridge.finished;
-      stderr.mockRestore();
+      await bridge.close();
     }
   });
 
-  it("does not dispatch an unavailable diagnostics directory and does not leak storage errors", async () => {
-    const stderr = vi
-      .spyOn(process.stderr, "write")
-      .mockImplementation(() => true);
-    const write = vi
-      .fn()
-      .mockRejectedValue(new Error("private diagnostic record"));
-    vi.mocked(openDiagnostics).mockResolvedValue({
-      directory: "/isolated/tray/diagnostics",
-      write,
-      reveal: vi.fn().mockRejectedValue(new Error("private replacement path")),
-    });
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "fault",
-      reason: "endpoint-unavailable",
-    });
+  it.each([false, true])(
+    "reconciles the actual registration after installation failure (registered=%s)",
+    async (registered) => {
+      install.mockImplementation(() => {
+        if (registered) inspect.mockResolvedValue(stopped);
+        return Promise.reject(new Error("private command / preview path"));
+      });
+      const bridge = fixture();
+      try {
+        const first = await bridge.snapshot("Not installed", ["install"]);
+        bridge.request("install", 1, first.revision);
+        await bridge.wait({
+          kind: "reply",
+          id: 1,
+          result: "failed",
+          code: "INSTALL_FAILED",
+        });
+        await bridge.snapshot(
+          registered ? "Stopped" : "Not installed",
+          [registered ? "start" : "install"],
+          first.revision,
+        );
+        expect(JSON.stringify(bridge.frames)).not.toContain("private command");
+      } finally {
+        await bridge.close();
+      }
+    },
+  );
+
+  it("withdraws Install Host if the preview becomes incomplete after menu projection", async () => {
     const bridge = fixture();
     try {
-      await bridge.wait({
-        kind: "snapshot",
-        revision: 2,
-        host: "fault",
-        allowed: ["state", "logs", "diagnostics"],
-      });
-      bridge.send({
-        kind: "request",
-        id: 1,
-        revision: 2,
-        action: "diagnostics",
-        confirmed: false,
-      });
+      const initial = await bridge.snapshot("Not installed", ["install"]);
+      vi.mocked(runtimeInputs).mockRejectedValue(
+        new Error("RUNTIME_UNAVAILABLE"),
+      );
+      bridge.request("install", 1, initial.revision);
       await bridge.wait({
         kind: "reply",
         id: 1,
         result: "failed",
-        code: "DIAGNOSTICS_UNAVAILABLE",
+        code: "RUNTIME_UNAVAILABLE",
       });
-      expect(stderr).toHaveBeenCalledExactlyOnceWith(
-        "IPAB Tray: private diagnostic storage unavailable.\n",
+      await bridge.snapshot(
+        "Error · Runtime unavailable",
+        ["logs"],
+        initial.revision,
       );
+      expect(install).not.toHaveBeenCalled();
     } finally {
-      bridge.input.end();
-      await bridge.finished;
-      stderr.mockRestore();
+      await bridge.close();
     }
   });
 
-  it("returns a timeout without dispatch when diagnostics validation outlives its request", async () => {
-    const fx = new AbortController();
-    const timeout = vi.spyOn(AbortSignal, "timeout");
-    const dir = "/isolated/tray/diagnostics";
-    vi.mocked(openDiagnostics).mockResolvedValue({
-      directory: dir,
-      write: vi.fn().mockResolvedValue(undefined),
-      reveal: () => {
-        fx.abort();
-        return Promise.resolve(dir);
-      },
-    });
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "fault",
-      reason: "endpoint-unavailable",
-    });
+  it("times out immediately without releasing control or accepting the late success", async () => {
+    const completion =
+      deferred<Awaited<ReturnType<typeof installManagedIfAbsent>>>();
+    const deadline = new AbortController();
+    install.mockReturnValue(completion.promise);
     const bridge = fixture();
     try {
-      await bridge.wait({ kind: "snapshot", revision: 2, host: "fault" });
-      timeout.mockReturnValueOnce(fx.signal);
-      bridge.send({
-        kind: "request",
-        id: 1,
-        revision: 2,
-        action: "diagnostics",
-        confirmed: false,
+      const first = await bridge.snapshot("Not installed", ["install"]);
+      vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+      bridge.request("install", 1, first.revision);
+      await vi.waitFor(() => {
+        expect(install).toHaveBeenCalledTimes(1);
       });
-      await bridge.wait({
-        kind: "reply",
-        id: 1,
-        result: "timeout",
-        code: "ACTION_TIMEOUT",
-      });
+      deadline.abort();
+      const error = await bridge.snapshot("Error · Action timed out", ["logs"]);
+      await bridge.wait({ kind: "reply", id: 1, result: "timeout" });
+      bridge.request("install", 2, error.revision);
+      await bridge.wait({ kind: "reply", id: 2, result: "busy" });
+      running();
+      inspect.mockResolvedValue(ready());
+      completion.resolve({ report: ready().report, version: next });
+      await bridge.snapshot("Running · 0 services", ["restart", "stop"]);
+      expect(
+        bridge.frames.filter(
+          (frame) => frame.kind === "reply" && frame.id === 1,
+        ),
+      ).toHaveLength(1);
+      expect(install).toHaveBeenCalledTimes(1);
     } finally {
-      bridge.input.end();
-      await bridge.finished;
-      timeout.mockRestore();
+      await bridge.close();
     }
   });
 
-  it("only acts on an acknowledgement for the outstanding request", async () => {
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    diagnostic.mockResolvedValue(dir);
-    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
-    const bridge = fixture();
-    try {
-      await bridge.wait({ kind: "snapshot", revision: 2, host: "fault" });
-      const request = {
-        kind: "request",
-        id: 1,
-        revision: 2,
-        action: "state",
-        confirmed: false,
-      };
-      bridge.send(request);
-      await bridge.wait({ kind: "launch", id: 1, target: "directory" });
-      bridge.send(request);
-      bridge.send({ kind: "ack", id: 7, launched: false });
-      bridge.send({ kind: "ack", id: 1, launched: true });
-      await bridge.wait({ kind: "reply", id: 1, result: "done" });
-      expect(diagnostic).toHaveBeenCalledExactlyOnceWith("state");
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-  });
-
-  it.each([
-    ["ready", "first", "other", "sample"],
-    ["ready", "first", "first", "absent"],
-    ["failed", "first", "first", "sample"],
-  ] as const)(
-    "reports conflict for a %s record with report=%s, version=%s and IPC=%s",
-    async (phase, reportId, versionId, sample) => {
-      vi.mocked(bindScope).mockResolvedValue(scope);
-      observe.mockResolvedValue(
-        sample === "sample"
-          ? {
-              kind: "sample",
-              health: { host: "online", kernel: "healthy" },
-              runId: "first",
-              running: 3,
-            }
-          : { kind: "fault", reason: "endpoint-unavailable" },
-      );
-      vi.mocked(inspectManaged).mockResolvedValue({
-        report: {
-          manager: "windows-startup",
-          registration: "enabled",
-          phase,
-          ready: phase === "ready",
-          workbenchRunId: reportId,
-        },
-        idle: false,
-        version: {
-          generation: "installed",
-          revision: "observed",
-          startEpoch: "epoch",
-          workbenchRunId: versionId,
-        },
-      });
-      const bridge = fixture();
-      try {
-        await bridge.wait({
-          kind: "snapshot",
-          host: "fault",
-          reason: "managed-ipc-conflict",
-          allowed: ["state", "logs"],
-          kernel: "unknown",
-          running: null,
-        });
-      } finally {
-        bridge.input.end();
-        await bridge.finished;
-      }
-    },
-  );
-
-  it("requires confirmation and uses only the stop continuation for restart", async () => {
-    const version = {
-      generation: "installed",
-      revision: "observed",
-      startEpoch: "epoch",
-      workbenchRunId: "first",
-    };
-    const continuation = {
-      generation: version.generation,
-      revision: "paused",
-      startEpoch: version.startEpoch,
-    };
-    const report = {
-      manager: "windows-startup",
-      key: "managed-key",
-      registration: "enabled",
-    } as const;
-    vi.mocked(inspectManaged).mockResolvedValue({
-      report: {
-        ...report,
-        phase: "ready",
-        ready: true,
-        workbenchRunId: "first",
-      },
-      idle: false,
-      version,
-    });
-    vi.mocked(applyManaged)
-      .mockResolvedValueOnce({
-        report: { ...report, phase: "stopped", ready: false },
-        version: continuation,
-      })
-      .mockResolvedValueOnce({
-        report: { ...report, phase: "failed", ready: false },
-      });
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "sample",
-      health: { host: "online", kernel: "healthy" },
-      runId: "first",
-      running: 1,
+  it("requires restart confirmation, then starts with the verified stop continuation", async () => {
+    running(old.workbenchRunId);
+    inspect.mockResolvedValue(ready(old));
+    apply.mockResolvedValueOnce(stopped).mockImplementationOnce(() => {
+      inspect.mockResolvedValue(ready());
+      running();
+      return Promise.resolve({ report: ready().report, version: next });
     });
     const bridge = fixture();
     try {
-      await bridge.wait({
-        kind: "snapshot",
-        revision: 2,
-        allowed: ["state", "logs", "openConsole", "stop", "restart"],
-      });
-      bridge.send({
-        kind: "request",
-        id: 1,
-        action: "restart",
-        revision: 2,
-        confirmed: false,
-      });
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      bridge.request("restart", 1, initial.revision);
       await bridge.wait({ kind: "reply", id: 1, result: "denied" });
-      expect(applyManaged).not.toHaveBeenCalled();
-      bridge.send({
-        kind: "request",
-        id: 2,
-        action: "restart",
-        revision: 2,
-        confirmed: true,
-      });
+      expect(apply).not.toHaveBeenCalled();
+      bridge.request("restart", 2, initial.revision, true);
+      const stopping = await bridge.snapshot("Stopping…", [], initial.revision);
+      const starting = await bridge.snapshot(
+        "Starting…",
+        [],
+        stopping.revision,
+      );
+      await bridge.wait({ kind: "reply", id: 2, result: "done" });
+      await bridge.snapshot(
+        "Running · 0 services",
+        ["restart", "stop"],
+        starting.revision,
+      );
+      expect(
+        apply.mock.calls.map(([, action, key, version]) => [
+          action,
+          key,
+          version,
+        ]),
+      ).toEqual([
+        ["stop", report.key, old],
+        ["start", report.key, paused],
+      ]);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("recovers an idle failed Host with start only and rejects an obsolete menu revision", async () => {
+    inspect.mockResolvedValue(stopped);
+    const bridge = fixture();
+    try {
+      const first = await bridge.snapshot("Stopped", ["start"]);
+      inspect.mockResolvedValue(failed);
+      bridge.send({ kind: "poll" });
+      const failure = await bridge.snapshot("Error · Restart limit", [
+        "restart",
+        "logs",
+      ]);
+      bridge.request("start", 1, first.revision);
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      apply.mockResolvedValue(failed);
+      bridge.request("restart", 2, failure.revision, true);
       await bridge.wait({
         kind: "reply",
         id: 2,
         result: "failed",
         code: "START_UNCONFIRMED",
       });
-      expect(applyManaged).toHaveBeenCalledTimes(2);
-      expect(applyManaged).toHaveBeenNthCalledWith(
-        1,
-        expect.objectContaining({ stateDir: dir }),
-        "stop",
-        report.key,
-        version,
-        expect.any(AbortSignal),
-      );
-      expect(applyManaged).toHaveBeenNthCalledWith(
-        2,
-        expect.objectContaining({ stateDir: dir }),
-        "start",
-        report.key,
-        continuation,
-        expect.any(AbortSignal),
-      );
+      expect(apply.mock.calls.map(([, action]) => action)).toEqual(["start"]);
     } finally {
-      bridge.input.end();
-      await bridge.finished;
+      await bridge.close();
     }
   });
-  it("binds permissions to a stable revision, rejects managed operations and acknowledges one launch", async () => {
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    diagnostic.mockResolvedValue(dir);
-    observe.mockResolvedValue({
-      kind: "sample",
-      health: { host: "online", kernel: "healthy" },
-      runId: "first",
-      running: 0,
+
+  it("starts an existing registration and stops only after confirmation", async () => {
+    inspect.mockResolvedValue(stopped);
+    apply.mockImplementation((_input, action) => {
+      if (action === "start") {
+        running();
+        inspect.mockResolvedValue(ready());
+        return Promise.resolve({ report: ready().report, version: next });
+      }
+      observe.mockResolvedValue(ipcAbsent);
+      const stoppedAgain = {
+        ...stopped,
+        version: { ...paused, revision: "paused again" },
+      };
+      inspect.mockResolvedValue(stoppedAgain);
+      return Promise.resolve(stoppedAgain);
     });
     const bridge = fixture();
     try {
-      await bridge.wait({
-        kind: "snapshot",
-        host: "online",
-        revision: 2,
-        running: 0,
-        scopeDirectory: dir,
-      });
-      bridge.send({
-        kind: "request",
-        id: 1,
-        action: "stop",
-        revision: 2,
-        confirmed: true,
-      });
-      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
-      bridge.send({
-        kind: "request",
-        id: 2,
-        action: "state",
-        revision: 1,
-        confirmed: false,
-      });
+      const first = await bridge.snapshot("Stopped", ["start"]);
+      bridge.request("start", 1, first.revision);
+      const starting = await bridge.snapshot("Starting…", [], first.revision);
+      await bridge.wait({ kind: "reply", id: 1, result: "done" });
+      const started = await bridge.snapshot(
+        "Running · 0 services",
+        ["restart", "stop"],
+        starting.revision,
+      );
+      bridge.request("stop", 2, started.revision);
       await bridge.wait({ kind: "reply", id: 2, result: "denied" });
-      bridge.send({
-        kind: "request",
-        id: 3,
-        action: "state",
-        revision: 2,
-        confirmed: false,
+      expect(apply).toHaveBeenCalledTimes(1);
+      bridge.request("stop", 3, started.revision, true);
+      const stopping = await bridge.snapshot("Stopping…", [], started.revision);
+      await bridge.wait({ kind: "reply", id: 3, result: "done" });
+      await bridge.snapshot("Stopped", ["start"], stopping.revision);
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it.each([false, true])(
+    "opens the same workbench's probed Console (managed=%s)",
+    async (managed) => {
+      running();
+      observe.mockResolvedValueOnce({
+        kind: "resample",
+        reason: "generation-changed",
       });
+      inspect.mockResolvedValue(managed ? ready() : { ...absent, idle: false });
+      vi.mocked(probeConsole).mockResolvedValue("approved-console");
+      open
+        .mockResolvedValueOnce({ kind: "failed", code: "TRUST_DENIED" })
+        .mockResolvedValue({
+          kind: "browser",
+          url: "validated-local-console-fixture",
+        });
+      const bridge = fixture();
+      try {
+        const menu = await bridge.snapshot(
+          "Running · 0 services",
+          managed ? ["openConsole", "restart", "stop"] : ["openConsole"],
+        );
+        expect(observe).toHaveBeenCalledTimes(2);
+        expect(open).not.toHaveBeenCalled();
+        bridge.request("openConsole", 1, menu.revision);
+        await bridge.wait({
+          kind: "reply",
+          id: 1,
+          result: "failed",
+          code: "TRUST_DENIED",
+        });
+        bridge.request("openConsole", 2, menu.revision);
+        await bridge.wait({
+          kind: "launch",
+          id: 2,
+          target: "browser",
+          value: "validated-local-console-fixture",
+        });
+        bridge.ack(2);
+        await bridge.wait({ kind: "reply", id: 2, result: "done" });
+        expect(open).toHaveBeenLastCalledWith(
+          expect.any(L1IpcClient),
+          {
+            ...identity,
+            workbenchRunId: next.workbenchRunId,
+          },
+          expect.any(String),
+          expect.any(AbortSignal),
+          "approved-console",
+        );
+        expect(JSON.stringify(storage.write.mock.calls)).not.toContain(
+          "validated-local-console-fixture",
+        );
+      } finally {
+        await bridge.close();
+      }
+    },
+  );
+
+  it("rechecks directories on click and preserves offline diagnostics after scope loss", async () => {
+    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
+    const bridge = fixture();
+    try {
+      const initial = await bridge.snapshot("Error · Status unavailable", [
+        "logs",
+      ]);
+      diagnostic.mockRejectedValueOnce(new Error("private replacement path"));
+      bridge.request("logs", 1, initial.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "failed",
+        code: "LOGS_UNAVAILABLE",
+      });
+      check.mockRejectedValue(new Error("private ACL details"));
+      bridge.send({ kind: "poll" });
+      const invalid = await bridge.snapshot("Error · Scope unavailable", []);
+      expect(
+        invalid.menu?.at(-3)?.children?.map((node) => node.action),
+      ).toEqual(["workbench", "copy", "diagnostics"]);
+      bridge.request("state", 2, initial.revision);
+      bridge.request("diagnostics", 3, invalid.revision);
+      await bridge.wait({ kind: "reply", id: 2, result: "denied" });
       await bridge.wait({
         kind: "launch",
         id: 3,
         target: "directory",
-        value: dir,
+        value: diag,
       });
-      bridge.send({
-        kind: "request",
-        id: 4,
-        action: "openConsole",
-        revision: 2,
-        confirmed: false,
-      });
-      await bridge.wait({ kind: "reply", id: 4, result: "busy" });
-      bridge.send({ kind: "ack", id: 3, launched: false });
+      bridge.ack(3, false);
       await bridge.wait({
         kind: "reply",
         id: 3,
         result: "failed",
         code: "DISPATCH_FAILED",
       });
-      expect(open).not.toHaveBeenCalled();
-      expect(diagnostic).toHaveBeenCalledExactlyOnceWith("state");
+      expect(JSON.stringify(bridge.frames)).not.toContain(
+        "private ACL details",
+      );
     } finally {
-      bridge.input.end();
-      await bridge.finished;
+      await bridge.close();
     }
   });
 
-  it("clears the menu when the workbench changes without attempting an open", async () => {
+  it("times out a stalled sample, drops the late value and recovers on cadence", async () => {
     vi.useFakeTimers();
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({
-      kind: "sample",
-      health: { host: "online", kernel: "healthy" },
-      runId: "first",
-      running: 4,
-    });
-
-    const bridge = fixture();
-    try {
-      await bridge.wait({ kind: "snapshot", host: "online" });
-      check.mockRejectedValueOnce(new Error("details never forwarded"));
-      await vi.advanceTimersByTimeAsync(3000);
-      await bridge.wait({
-        kind: "snapshot",
-        host: "fault",
-        reason: "scope-mismatch",
-        allowed: [],
-        running: null,
-      });
-      bridge.send({
-        kind: "request",
-        id: 1,
-        action: "openConsole",
-        revision: 3,
-        confirmed: false,
-      });
-      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
-      expect(open).not.toHaveBeenCalled();
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-  });
-
-  it("times out an in-flight Host query, drops its late value and recovers on the fixed cadence", async () => {
-    vi.useFakeTimers();
-    vi.mocked(bindScope).mockResolvedValue(scope);
+    running();
+    inspect.mockResolvedValue(ready());
+    const stalled = deferred<Awaited<ReturnType<typeof observe>>>();
     const online = {
       kind: "sample",
+      runId: next.workbenchRunId,
+      running: 8,
       health: { host: "online", kernel: "healthy" },
-      runId: "first",
-      running: 4,
     } as const;
-    type Sample = Awaited<ReturnType<typeof observeWorkbench>>;
-    let finish!: (sample: Sample) => void;
-    const stalled = new Promise<Sample>((resolve) => {
-      finish = resolve;
-    });
-    observe
-      .mockResolvedValueOnce(online)
-      .mockReturnValueOnce(stalled)
-      .mockResolvedValue({ ...online, running: 8 });
     const bridge = fixture();
     try {
-      await bridge.wait({ kind: "snapshot", host: "online", running: 4 });
-      const start = bridge.frames.find(
-        (frame) => frame.running === 4,
-      )?.sampledAt;
-      if (typeof start !== "number") throw new Error("Missing sample start");
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
       const advanceTo = (offset: number) =>
-        vi.advanceTimersByTimeAsync(start + offset - Date.now());
-      bridge.send({ kind: "refresh" });
+        vi.advanceTimersByTimeAsync(
+          Number(initial.sampledAt) + offset - Date.now(),
+        );
+      observe.mockReturnValueOnce(stalled.promise).mockResolvedValue(online);
       await advanceTo(3000);
-      expect(observe).toHaveBeenCalledTimes(2);
       const signal = observe.mock.calls[1]?.[2];
       await advanceTo(5499);
       expect(signal?.aborted).toBe(false);
       await advanceTo(5500);
       expect(signal?.aborted).toBe(true);
-      await bridge.wait({
-        kind: "snapshot",
-        host: "fault",
-        reason: "timed-out",
-        running: null,
-      });
+      const timedOut = await bridge.snapshot("Error · Check timed out", []);
+      expect(timedOut.sampledAt).toBe(Number(initial.sampledAt) + 3000);
       await advanceTo(11000);
       expect(observe).toHaveBeenCalledTimes(2);
-      finish({ ...online, running: 99 });
-      await advanceTo(11999);
-      expect(bridge.frames).not.toContainEqual(
-        expect.objectContaining({ running: 99 }),
-      );
+      stalled.resolve({ ...online, running: 99 });
       await advanceTo(12000);
-      await bridge.wait({ kind: "snapshot", host: "online", running: 8 });
+      const recovered = await bridge.snapshot("Running · 8 services", [
+        "restart",
+        "stop",
+      ]);
+      expect(
+        bridge.frames.some(({ menu }) => menu?.[0]?.text?.includes("99")),
+      ).toBe(false);
       bridge.send({
         kind: "request",
+        action: "stop",
+        confirmed: true,
         id: 1,
-        revision: 4,
-        action: "openConsole",
-        confirmed: false,
+        revision: recovered.revision,
         validBefore: Date.now() - 1,
       });
       await bridge.wait({ kind: "reply", id: 1, result: "denied" });
-      expect(open).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
     } finally {
-      finish(online);
-      bridge.input.end();
-      await bridge.finished;
+      stalled.resolve(online);
+      await bridge.close();
     }
   });
 
-  it.each(["directory check", "online reply", "resample reply"] as const)(
-    "rejects an overdue %s before the timer callback can run",
+  it.each([
+    "directory check",
+    "online reply",
+    "resample reply",
+    "install preflight",
+  ] as const)(
+    "fences an overdue %s before the timer callback can run",
     async (phase) => {
       vi.useFakeTimers();
+      if (phase !== "install preflight") inspect.mockResolvedValue(ready());
       const clock = vi.spyOn(performance, "now").mockReturnValue(0);
-      vi.mocked(bindScope).mockResolvedValue(scope);
-      const online = {
-        kind: "sample",
-        health: { host: "online", kernel: "healthy" },
-        runId: "first",
-        running: 99,
-      } as const;
+      const overdue = () => {
+        clock.mockReturnValue(2500);
+      };
       check.mockImplementationOnce(() => {
-        if (phase === "directory check") clock.mockReturnValue(2500);
+        if (phase === "directory check") overdue();
         return Promise.resolve();
       });
       observe.mockImplementationOnce(() => {
-        clock.mockReturnValue(2500);
+        if (phase === "online reply" || phase === "resample reply") overdue();
         return Promise.resolve(
           phase === "resample reply"
             ? { kind: "resample", reason: "generation-changed" }
-            : online,
+            : phase === "install preflight"
+              ? ipcAbsent
+              : {
+                  kind: "sample",
+                  runId: next.workbenchRunId,
+                  running: 99,
+                  health: { host: "online", kernel: "healthy" },
+                },
         );
+      });
+      vi.mocked(preflightManagedInstall).mockImplementationOnce(() => {
+        overdue();
+        return Promise.resolve();
       });
       const bridge = fixture();
       try {
         await vi.advanceTimersByTimeAsync(0);
-        expect(bridge.frames.slice(1)).toEqual([
-          expect.objectContaining({
-            kind: "snapshot",
-            host: "fault",
-            reason: "timed-out",
-            running: null,
-          }),
-        ]);
+        expect(bridge.frames).toHaveLength(2);
+        await bridge.snapshot("Error · Check timed out", []);
         expect(check).toHaveBeenCalledTimes(1);
         expect(observe).toHaveBeenCalledTimes(
           phase === "directory check" ? 0 : 1,
@@ -803,236 +717,195 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
         await vi.advanceTimersByTimeAsync(2500);
         expect(bridge.frames).toHaveLength(2);
       } finally {
-        bridge.input.end();
-        await bridge.finished;
-        clock.mockRestore();
+        await bridge.close();
       }
     },
   );
 
-  it("discards a pre-wake round and selection but recovers on cadence after a wall-clock rollback", async () => {
+  it("rejects pre-wake samples and directory selections and recovers after wall-clock rollback", async () => {
     vi.useFakeTimers();
-    vi.mocked(bindScope).mockResolvedValue(scope);
+    running();
+    inspect.mockResolvedValue(ready());
+    const stalled = deferred<Awaited<ReturnType<typeof observe>>>();
+    const openDirectory = deferred<string>();
     const online = {
       kind: "sample",
+      runId: next.workbenchRunId,
+      running: 8,
       health: { host: "online", kernel: "healthy" },
-      runId: "first",
-      running: 4,
     } as const;
-    type Sample = Awaited<ReturnType<typeof observeWorkbench>>;
-    let finishSample!: (sample: Sample) => void;
-    const stalled = new Promise<Sample>((resolve) => {
-      finishSample = resolve;
-    });
-    let finishAction!: (path: string) => void;
-    diagnostic.mockReturnValueOnce(
-      new Promise((resolve) => {
-        finishAction = resolve;
-      }),
-    );
-    observe
-      .mockResolvedValueOnce(online)
-      .mockReturnValueOnce(stalled)
-      .mockResolvedValue({ ...online, running: 8 });
     const bridge = fixture();
-    const select = (id: number, revision: number) => {
-      bridge.send({
-        kind: "request",
-        id,
-        revision,
-        action: "state",
-        confirmed: false,
-      });
-    };
     try {
-      await bridge.wait({ kind: "snapshot", running: 4, revision: 2 });
-      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      observe.mockReturnValueOnce(stalled.promise).mockResolvedValue(online);
+      await vi.advanceTimersByTimeAsync(
+        Number(initial.sampledAt) + 3000 - Date.now(),
+      );
       expect(observe).toHaveBeenCalledTimes(2);
-      select(1, 2);
-      await vi.waitFor(() => {
-        expect(diagnostic).toHaveBeenCalledTimes(1);
-      });
-
+      diagnostic.mockReturnValueOnce(openDirectory.promise);
+      bridge.request("state", 1, initial.revision);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(diagnostic).toHaveBeenLastCalledWith("state");
+      const framesBeforeWake = bridge.frames.length;
       bridge.send({ kind: "refresh" });
       await vi.advanceTimersByTimeAsync(1);
-      const wakeWallTime = Date.now();
-      vi.setSystemTime(wakeWallTime - 60_000);
-      finishSample({ ...online, running: 99 });
-      finishAction(dir);
+      const wakeTime = Date.now();
+      vi.setSystemTime(wakeTime - 60_000);
+      stalled.resolve({ ...online, running: 99 });
+      openDirectory.resolve(dir);
       await bridge.wait({ kind: "reply", id: 1, result: "denied" });
       expect(
-        bridge.frames.filter((frame) => frame.kind === "snapshot"),
-      ).toHaveLength(2);
+        bridge.frames
+          .slice(framesBeforeWake)
+          .filter(({ kind }) => kind === "snapshot"),
+      ).toHaveLength(0);
       expect(bridge.frames).not.toContainEqual(
         expect.objectContaining({ kind: "launch", id: 1 }),
       );
-
       await vi.advanceTimersByTimeAsync(3000);
-      const recovered = bridge.frames.find((frame) => frame.running === 8);
-      expect(recovered).toMatchObject({ host: "online", revision: 3 });
-      const sampledAt = recovered?.sampledAt;
-      if (typeof sampledAt !== "number")
-        throw new Error("Missing sample start");
-      expect(sampledAt).toBeLessThan(wakeWallTime);
+      const recovered = await bridge.snapshot(
+        "Running · 8 services",
+        ["restart", "stop"],
+        initial.revision,
+      );
+      expect(recovered.sampledAt).toBeLessThan(wakeTime);
       expect(observe).toHaveBeenCalledTimes(3);
-      select(2, 2);
+      bridge.request("state", 2, initial.revision);
       await bridge.wait({ kind: "reply", id: 2, result: "denied" });
-      diagnostic.mockResolvedValueOnce(dir);
-      select(3, 3);
-      await bridge.wait({ kind: "launch", id: 3 });
-      bridge.send({ kind: "ack", id: 3, launched: true });
+      bridge.request("state", 3, recovered.revision);
+      await bridge.wait({ kind: "launch", id: 3, value: dir });
+      bridge.ack(3);
       await bridge.wait({ kind: "reply", id: 3, result: "done" });
     } finally {
-      finishSample(online);
-      finishAction(dir);
-      bridge.input.end();
-      await bridge.finished;
+      stalled.resolve(online);
+      openDirectory.resolve(dir);
+      await bridge.close();
     }
   });
 
-  it("fails closed and sanitizes an unavailable workbench", async () => {
-    vi.mocked(bindScope).mockRejectedValue(new Error("internal ACL details"));
+  it("rejects an Install Host selection whose write authorization straddles a wake", async () => {
+    vi.useFakeTimers();
+    const authorized = deferred<void>();
     const bridge = fixture();
     try {
-      await bridge.wait({
-        kind: "snapshot",
-        host: "fault",
-        reason: "STATE_UNAVAILABLE",
-        allowed: [],
-      });
-      expect(observe).not.toHaveBeenCalled();
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-  });
-
-  it("uses the resampled generation for opening and reports the native handoff", async () => {
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe
-      .mockResolvedValueOnce({ kind: "resample", reason: "generation-changed" })
-      .mockResolvedValue({
-        kind: "sample",
-        health: { host: "online", kernel: "healthy" },
-        runId: "replacement",
-        running: 1,
-      });
-    open
-      .mockResolvedValueOnce({ kind: "failed", code: "TRUST_DENIED" })
-      .mockResolvedValueOnce({
-        kind: "browser",
-        url: "validated-by-console-fixture",
-      });
-    const bridge = fixture();
-    try {
-      await bridge.wait({
-        kind: "snapshot",
-        host: "checking",
-        reason: "generation-changed",
-      });
-      await bridge.wait({
-        kind: "snapshot",
-        host: "online",
-        revision: 3,
-        running: 1,
-      });
-      bridge.send({
-        kind: "request",
-        id: 1,
-        action: "openConsole",
-        revision: 3,
-        confirmed: false,
-      });
-      await bridge.wait({
-        kind: "reply",
-        id: 1,
-        result: "failed",
-        code: "TRUST_DENIED",
-      });
-      bridge.send({
-        kind: "request",
-        id: 2,
-        action: "openConsole",
-        revision: 3,
-        confirmed: false,
-      });
-      await bridge.wait({ kind: "launch", id: 2, target: "browser" });
-      bridge.send({ kind: "ack", id: 2, launched: true });
-      await bridge.wait({ kind: "reply", id: 2, result: "done" });
-      expect(open.mock.calls.map((call) => call[1].workbenchRunId)).toEqual([
-        "replacement",
-        "replacement",
-      ]);
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-  });
-
-  it("reports missing diagnostic paths without dispatch and does not retry on EOF", async () => {
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
-    diagnostic
-      .mockRejectedValueOnce(new Error("details never forwarded"))
-      .mockResolvedValueOnce(dir);
-    const bridge = fixture();
-    try {
-      await bridge.wait({ kind: "snapshot", host: "fault", revision: 2 });
-      bridge.send({
-        kind: "request",
-        id: 1,
-        action: "logs",
-        revision: 2,
-        confirmed: false,
-      });
-      await bridge.wait({
-        kind: "reply",
-        id: 1,
-        result: "failed",
-        code: "LOGS_UNAVAILABLE",
-      });
-      bridge.send({
-        kind: "request",
-        id: 2,
-        action: "state",
-        revision: 2,
-        confirmed: false,
-      });
-      await bridge.wait({ kind: "launch", id: 2, target: "directory" });
-    } finally {
-      bridge.input.end();
-      await bridge.finished;
-    }
-    expect(diagnostic).toHaveBeenCalledTimes(2);
-  });
-
-  it("disables all operations when a resampled Host answers for another workbench", async () => {
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe
-      .mockResolvedValueOnce({ kind: "resample", reason: "generation-changed" })
-      .mockResolvedValueOnce({ kind: "fault", reason: "scope-mismatch" });
-    const bridge = fixture();
-    try {
-      await bridge.wait({
-        kind: "snapshot",
-        host: "fault",
-        reason: "scope-mismatch",
-        allowed: [],
-      });
+      await vi.advanceTimersByTimeAsync(0);
+      const installed = await bridge.snapshot("Not installed", ["install"]);
+      check.mockReturnValueOnce(authorized.promise);
+      bridge.request("install", 1, installed.revision);
+      await bridge.snapshot("Starting…", [], installed.revision);
       bridge.send({ kind: "refresh" });
-      expect(observe).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(0);
+      authorized.resolve();
+      await bridge.wait({ kind: "reply", id: 1, result: "denied" });
+      const fresh = await bridge.snapshot(
+        "Not installed",
+        ["install"],
+        installed.revision,
+      );
+      expect(fresh.revision).toBeGreaterThan(installed.revision);
+      bridge.request("install", 2, installed.revision);
+      await bridge.wait({ kind: "reply", id: 2, result: "denied" });
+      expect(install).not.toHaveBeenCalled();
     } finally {
-      bridge.input.end();
-      await bridge.finished;
+      authorized.resolve();
+      await bridge.close();
+    }
+  });
+
+  it("discards a pre-wake Console probe without renewing its sample time", async () => {
+    vi.useFakeTimers();
+    running();
+    inspect.mockResolvedValue(ready());
+    const probe = deferred<string | undefined>();
+    vi.mocked(probeConsole)
+      .mockReturnValueOnce(probe.promise)
+      .mockResolvedValue("new-console");
+    const bridge = fixture();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      bridge.send({ kind: "refresh" });
+      await vi.advanceTimersByTimeAsync(1);
+      probe.resolve("pre-wake-console");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        bridge.frames.some(({ menu }) =>
+          menu?.some(({ action }) => action === "openConsole"),
+        ),
+      ).toBe(false);
+      const nextRound = Number(initial.sampledAt) + 3000;
+      await vi.advanceTimersByTimeAsync(nextRound - Date.now());
+      const fresh = await bridge.snapshot("Running · 0 services", [
+        "openConsole",
+        "restart",
+        "stop",
+      ]);
+      expect(fresh.sampledAt).toBe(nextRound);
+      expect(fresh.revision).toBeGreaterThan(initial.revision);
+    } finally {
+      probe.resolve(undefined);
+      await bridge.close();
+    }
+  });
+
+  it("fails closed on invalid initial scope, without leaking details or probing Host", async () => {
+    vi.mocked(bindScope).mockRejectedValue(new Error("private ACL details"));
+    const bridge = fixture();
+    try {
+      const frame = await bridge.snapshot("Error · Scope unavailable", []);
+      expect(frame.diagnosticDirectory).toBeUndefined();
+      expect(observe).not.toHaveBeenCalled();
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("keeps the local diagnostic entry when private storage is inaccessible", async () => {
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    vi.mocked(openDiagnostics).mockRejectedValue(
+      new Error("private storage exception"),
+    );
+    vi.mocked(runtimeInputs).mockRejectedValue(
+      new Error("private runtime path"),
+    );
+    const bridge = fixture();
+    try {
+      const menu = await bridge.snapshot("Error · Runtime unavailable", [
+        "logs",
+      ]);
+      expect(menu.diagnosticDirectory).toBeUndefined();
+      expect(menu.menu?.at(-3)?.children?.map((node) => node.action)).toContain(
+        "diagnostics",
+      );
+      bridge.request("diagnostics", 1, menu.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        code: "DIAGNOSTICS_UNAVAILABLE",
+      });
+      expect(stderr).toHaveBeenCalledExactlyOnceWith(
+        "IPAB Tray: private diagnostic storage unavailable.\n",
+      );
+      expect(vi.mocked(preflightManagedInstall)).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
     }
   });
 
   it("cancels the private input when the native reader disconnects", async () => {
-    vi.mocked(bindScope).mockResolvedValue(scope);
-    observe.mockResolvedValue({ kind: "fault", reason: "ipc-failed" });
     const bridge = fixture();
     try {
-      await bridge.wait({ kind: "snapshot", host: "fault" });
+      await bridge.snapshot("Not installed", ["install"]);
       bridge.output.destroy(new Error("broken private pipe"));
       await expect(bridge.finished).rejects.toMatchObject({
         code: "ERR_STREAM_PREMATURE_CLOSE",

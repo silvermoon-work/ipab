@@ -13,6 +13,8 @@ Host 查询慢或本机桥接管道暂时拥塞时，仍可打开、关闭、重
 和菜单选择不会在唤醒后重新生效；系统时钟回拨不会阻止后续采样。
 若显示 `Local client disconnected; reopen IPAB Tray`，请退出并重新打开托盘；
 若仍异常，可用 `ipab host status --json` 检查同一工作台。
+Windows 上，退出托盘不会等待桥接写入或管道清理；即使桥接管道已经关闭，
+也不影响正常退出。
 
 在仓库使用指定 Node 和 pnpm：
 

@@ -49,6 +49,7 @@ internal static class DesktopSessionTest
             SlowHostReplay();
             Backpressure(false);
             Backpressure(true);
+            ClosedInputOnExit();
             Preflight(root, args);
             Console.WriteLine("Windows desktop session, protocol replay and runtime preflight passed");
         }
@@ -257,21 +258,21 @@ internal static class DesktopSessionTest
         using (var pipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None, 4096))
         using (var client = new AnonymousPipeClientStream(PipeDirection.In,
             new SafePipeHandle(pipe.ClientSafePipeHandle.DangerousGetHandle(), false)))
+        using (var restore = new ManualResetEventSlim())
         {
             var fill = new byte[4096];
             pipe.Write(fill, 0, fill.Length);
             var writer = new StalledWriter(pipe);
             var clock = Stopwatch.StartNew();
-            var restore = new ManualResetEventSlim();
             var reader = new Thread(delegate() {
                 restore.Wait(12000);
                 client.Read(fill, 0, fill.Length);
             }) { IsBackground = true };
-            reader.Start();
-            try
+            using (var tray = new Tray(writer, background: true))
+            using (var tick = new System.Windows.Forms.Timer { Interval = 25 })
             {
-                using (var tray = new Tray(writer, background: true))
-                using (var tick = new System.Windows.Forms.Timer { Interval = 25 })
+                reader.Start();
+                try
                 {
                     var online = Snapshot(1, "online", null, null);
                     online["running"] = 4;
@@ -342,13 +343,27 @@ internal static class DesktopSessionTest
                     Console.WriteLine("Windows stalled input: menu open/close/reopen {0} ms after wake; expiry {1} ms, recovery {2} ms",
                         firstResponse - started, expired, restored);
                 }
-            }
-            finally
-            {
-                restore.Set();
-                reader.Join();
+                finally
+                {
+                    tray.ExitThread();
+                    restore.Set();
+                    reader.Join();
+                    Assert(tray.WaitForBridgeWriter(5000), "Bridge writer finishes before the pipe fixture is disposed");
+                }
             }
         }
+    }
+
+    private static void ClosedInputOnExit()
+    {
+        using (var pipe = new AnonymousPipeServerStream(PipeDirection.Out))
+        using (var tray = new Tray(new StreamWriter(pipe), background: true))
+        {
+            pipe.Dispose();
+            tray.ExitThread();
+            Assert(tray.WaitForBridgeWriter(5000), "Bridge writer exits even if the pipe is already closed");
+        }
+        Console.WriteLine("Windows bridge shutdown: closed input did not escape writer disposal");
     }
 
     private static void Preflight(string root, string[] args)

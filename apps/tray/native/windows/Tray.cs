@@ -30,6 +30,7 @@ internal sealed class Tray : ApplicationContext
     private readonly Process bridge;
     private readonly TextWriter input;
     private readonly BlockingCollection<string> outbound;
+    private Thread writerThread;
     private long inSeq, outSeq, revision, requestId, pending, ageLimit, pendingLimit, lastTick, sampleFloor;
     private string scope, canonicalScope, diagnosticDirectory, pendingAction, pendingDiagnosticDirectory;
     private DesktopSession desktop;
@@ -116,11 +117,12 @@ internal sealed class Tray : ApplicationContext
     {
         bridge = Process.Start(start);
         input = new StreamWriter(bridge.StandardInput.BaseStream, Utf8) { NewLine = "\n" };
+        var output = bridge.StandardOutput.BaseStream;
         outbound = new BlockingCollection<string>(2);
         bridge.ErrorDataReceived += delegate { };
         bridge.BeginErrorReadLine();
         StartWriter();
-        new Thread(ReadBridge) { IsBackground = true }.Start();
+        new Thread(delegate() { ReadBridge(output); }) { IsBackground = true }.Start();
         StartTimer();
         tray.Visible = true;
     }
@@ -128,8 +130,11 @@ internal sealed class Tray : ApplicationContext
     private void StartWriter()
     {
         var handle = dispatch.Handle;
-        new Thread(WriteBridge) { IsBackground = true }.Start();
+        writerThread = new Thread(WriteBridge) { IsBackground = true };
+        writerThread.Start();
     }
+
+    internal bool WaitForBridgeWriter(int milliseconds) { return writerThread.Join(milliseconds); }
 
     private void StartTimer()
     {
@@ -146,12 +151,12 @@ internal sealed class Tray : ApplicationContext
         }) + "\"";
     }
 
-    private void ReadBridge()
+    private void ReadBridge(Stream output)
     {
         var decoder = new JavaScriptSerializer { MaxJsonLength = 65536, RecursionLimit = 12 };
         try
         {
-            using (var stream = new BufferedStream(bridge.StandardOutput.BaseStream))
+            using (var stream = new BufferedStream(output))
             {
                 var bytes = new byte[65536];
                 var length = 0;
@@ -194,10 +199,12 @@ internal sealed class Tray : ApplicationContext
             }
         }
         catch (IOException) { PostDisconnect(); }
+        catch (ObjectDisposedException) { PostDisconnect(); }
         finally
         {
             try { input.Dispose(); }
             catch (IOException) { PostDisconnect(); }
+            catch (ObjectDisposedException) { PostDisconnect(); }
         }
     }
 
@@ -568,15 +575,28 @@ internal sealed class Tray : ApplicationContext
         if (outbound != null)
         {
             outbound.CompleteAdding();
-            // A disconnected child might still be holding a full input pipe.
-            try { if (bridge != null) bridge.Kill(); }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { Trace.TraceWarning("Could not terminate the disconnected local client."); }
+            if (bridge != null) StopBridge();
         }
+    }
+
+    private void StopBridge()
+    {
+        try { bridge.Kill(); }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { Trace.TraceWarning("Could not terminate the local client."); }
+    }
+
+    private void CloseBridge()
+    {
+        // Let the writer close stdin first; a stalled child may need to be stopped to unblock it.
+        if (!WaitForBridgeWriter(1000)) StopBridge();
+        writerThread.Join();
+        bridge.Dispose();
     }
 
     protected override void ExitThreadCore()
     {
+        if (stopping) return;
         stopping = true;
         timer.Dispose();
         if (desktop != null) desktop.Dispose();
@@ -586,7 +606,7 @@ internal sealed class Tray : ApplicationContext
         if (outbound != null)
         {
             outbound.CompleteAdding();
-            if (bridge != null) ThreadPool.QueueUserWorkItem(delegate { bridge.Dispose(); });
+            if (bridge != null) ThreadPool.QueueUserWorkItem(delegate { CloseBridge(); });
         }
         else input.Dispose();
         dispatch.Dispose();

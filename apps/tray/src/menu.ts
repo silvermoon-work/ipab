@@ -1,5 +1,5 @@
 import type { ManagedVersion } from "@ipab/host/managed-service";
-import type { ManagementResult } from "./control.js";
+import type { Management, ManagementResult } from "./control.js";
 import type { Observation } from "./observe.js";
 import type { Action } from "./protocol.js";
 
@@ -65,6 +65,43 @@ export const initialMachine: Machine = {
   absent: 0,
 };
 
+function managedRunEvidence(
+  observation: Observation,
+  { report, version, idle }: Management,
+) {
+  const { phase, registration } = report;
+  const run = observation.kind === "sample" ? observation.runId : undefined;
+  const sameRun =
+    run !== undefined &&
+    report.workbenchRunId === run &&
+    version?.workbenchRunId === run &&
+    registration === "enabled" &&
+    !idle;
+  const conflict =
+    (phase === "ready" &&
+      ((observation.kind === "fault" &&
+        observation.reason === "endpoint-unavailable") ||
+        (run !== undefined && !sameRun))) ||
+    (run !== undefined &&
+      ((!!version?.workbenchRunId && version.workbenchRunId !== run) ||
+        (!!report.workbenchRunId && report.workbenchRunId !== run) ||
+        (registration === "enabled" &&
+          (phase === "failed" || phase === "stopped"))));
+  return { sameRun, conflict };
+}
+
+export function shouldVerifyRestartSample(
+  observation: Observation,
+  management: ManagementResult,
+): boolean {
+  return (
+    management.kind === "ok" &&
+    management.value.report.registration === "enabled" &&
+    !management.value.report.error &&
+    managedRunEvidence(observation, management.value).conflict
+  );
+}
+
 export function reduceHost(previous: Machine, event: Event): Machine {
   const error = (reason: Reason, recovery?: Recovery): Machine => ({
     absent: 0,
@@ -108,24 +145,13 @@ export function reduceHost(previous: Machine, event: Event): Machine {
     observation.kind === "fault" &&
     observation.reason === "endpoint-unavailable";
   const offline = absent && idle;
-  const sameRun =
-    !!item &&
-    report.workbenchRunId === item.runId &&
-    version?.workbenchRunId === item.runId &&
-    registration === "enabled" &&
-    !idle;
+  const { sameRun, conflict } = managedRunEvidence(
+    observation,
+    management.value,
+  );
   if (phase === "removing" || report.error?.code === "STOP_TIMEOUT")
     return error(phase === "removing" ? "Conflict" : "Stop unconfirmed");
-  if (phase === "ready" && (absent || (item && !sameRun)))
-    return error("Conflict");
-  if (
-    item &&
-    ((version?.workbenchRunId && version.workbenchRunId !== item.runId) ||
-      (report.workbenchRunId && report.workbenchRunId !== item.runId) ||
-      (registration === "enabled" &&
-        (phase === "failed" || phase === "stopped")))
-  )
-    return error("Conflict");
+  if (conflict) return error("Conflict");
   if (registration === "partial" || registration === "disabled")
     return error("Incomplete setup");
   if (event.active) return active(event.active);

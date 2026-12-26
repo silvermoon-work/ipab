@@ -500,14 +500,14 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       const from = bridge.frames.length;
       bridge.send({ kind: "poll" });
       if (!error) {
-        await vi.waitFor(() =>
+        await vi.waitFor(() => {
           expect(bridge.frames.slice(from)).toContainEqual(
             expect.objectContaining({
               kind: "snapshot",
               state: "Transitioning",
             }),
-          ),
-        );
+          );
+        });
         completion.resolve({ report: ready().report, version: next });
         await bridge.wait({ kind: "reply", id: 1, result: "done" });
         await bridge.snapshot(

@@ -59,6 +59,15 @@ Windows 预览还包含 Host 监督器的 C# 源码；构建会在仓库外的�
 完整预览；未知结果不会显示为未安装。停止和重启需确认；停止只暂停本次登录，
 重启若停机后无法确认重新启动，不会自动重试。
 
+`Install Host` 使用当前工作台 `local-trust/root.jwk.json` 的公开 Trust 根，
+校验后将其写入受管启动计划，后续启动和登录继续使用同一根。它不会生成密钥、
+加入信任域或为应用授信。如果显示 `Check Trust setup`，请对此工作台执行
+`ipab --state-dir <路径> trust init`（尚未初始化时），或检查并恢复原有公开根密钥后
+重新打开菜单。使用外部 Trust 域时，请通过 CLI 的
+`host service-install --trust-root <公开根路径>` 明确指定，托盘不会猜测外部根。
+若已用旧版托盘注册了缺少 Trust 根的 Host，先卸载该工作台的旧注册再安装；
+卸载不会删除工作台内容或 Trust 文件。
+
 `Start at Login` 只管理托盘的登录启动，默认关闭；启用后在当前用户的 Windows
 Startup、
 macOS LaunchAgents 或 Linux XDG autostart 目录注册预览的绝对路径与工作台，

@@ -21,7 +21,7 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { L1IpcClient } from "@ipab/host-client";
+import { ensureSecureDirectory, L1IpcClient } from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import {
   appInspect,
@@ -127,7 +127,6 @@ describe(
         const stateDir = path.join(root, "state");
         const host = new L1Host({
           stateDir,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
         });
         const args = [cliMain, "--state-dir", stateDir];
@@ -622,7 +621,6 @@ describe(
         const newHost = () =>
           new L1Host({
             stateDir,
-            verifyDirectory: false,
             maintenanceIntervalMs: 0,
           });
         const mcp = new Client({ name: "fs-get-e2e", version: "1.0.0" });
@@ -748,6 +746,10 @@ describe(
 
         let handle: KernelHandle | null = null;
         try {
+          // This test bypasses L1Host, so provision the same private directories
+          // explicitly. Elevated Windows tokens can default ownership to Administrators.
+          await ensureSecureDirectory(stateDir);
+          await ensureSecureDirectory(path.join(stateDir, "runtime"));
           handle = await ensureKernel({ stateDir, mode: "managed" });
           const { client } = handle;
 

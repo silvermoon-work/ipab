@@ -204,6 +204,9 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
      `typecheck`、全仓 `lint` 与成员
      `test-ci`（`--tags-filter "(unit or mock) and !release-e2e"`），
      不执行耗时 E2E 或生成部分覆盖率。
+   - `pnpm check-static` 先检查根 TypeScript 配置，再在同一个 Turbo 任务图中
+     运行 `lint-package` 和 `typecheck`，避免两个进程并发重建共享的 Gateway
+     产物。
    - 完整覆盖率（四项 90% 门槛，含未测试源码）、全部 `release-e2e` 与 3 包隔离
      安装 smoke 由 `pnpm check-release` 及远端 `release-validation.yaml`
      强制执行。

@@ -178,4 +178,63 @@ describe("preview installation runtime", { tags: ["unit"] }, () => {
       "RUNTIME_UNAVAILABLE",
     );
   });
+
+  it("rejects invalid manifests, extra files, wrong node versions, and oversized settings", async () => {
+    const artifact = await preview();
+    await writeFile(artifact.toPath("cli/dist/unexpected.js"), "extra");
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+    await rm(artifact.toPath("cli/dist/unexpected.js"));
+
+    await writeFile(artifact.toPath("node-version.txt"), "v0.0.0\n");
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+    await writeFile(artifact.toPath("node-version.txt"), "x".repeat(256));
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+    await writeFile(
+      artifact.toPath("node-version.txt"),
+      `${process.version}\n`,
+    );
+
+    await writeFile(
+      artifact.toPath("runtime-manifest.json"),
+      JSON.stringify({ platform: "other", arch: process.arch, files: {} }),
+    );
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+    await writeFile(
+      artifact.toPath("runtime-manifest.json"),
+      JSON.stringify({
+        platform: process.platform,
+        arch: process.arch,
+        kernel: "bad/kernel",
+        files: {},
+      }),
+    );
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+    await writeFile(
+      artifact.toPath("runtime-manifest.json"),
+      JSON.stringify({
+        platform: process.platform,
+        arch: process.arch,
+        kernel: artifact.kernel,
+        files: {
+          [artifact.entry]: "not-hex",
+          [artifact.manager]: "not-hex",
+          [artifact.kernel]: "not-hex",
+          ...(process.platform === "win32" ? { [supervisor]: "not-hex" } : {}),
+        },
+      }),
+    );
+    await expect(runtimeInputs(artifact.root)).rejects.toThrow(
+      "RUNTIME_UNAVAILABLE",
+    );
+  });
 });

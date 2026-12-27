@@ -186,4 +186,26 @@ describe("private tray logs", { tags: ["unit"] }, () => {
       "INVALID_TRAY_LOG_LOCATION",
     );
   });
+
+  it("rejects oversized logs and non-file lock or log entries", async () => {
+    await withDiagnostics(async (_root, logs) => {
+      const current = join(logs.directory, "tray.log");
+      await writeFile(current, "Z".repeat(diagnosticLimit + 1));
+      await expect(logs.write({ event: "startup" })).rejects.toThrow(
+        "UNSAFE_TRAY_LOG",
+      );
+      await unlink(current);
+      await mkdir(current, { mode: 0o700 });
+      await expect(logs.write({ event: "startup" })).rejects.toThrow(
+        "UNSAFE_TRAY_LOG",
+      );
+      await rm(current, { recursive: true, force: true });
+      const lock = join(dirname(logs.directory), "writer.sqlite");
+      await rm(lock, { recursive: true, force: true });
+      await mkdir(lock, { mode: 0o700 });
+      await expect(logs.write({ event: "startup" })).rejects.toThrow(
+        "UNSAFE_TRAY_LOG_LOCK",
+      );
+    });
+  });
 });

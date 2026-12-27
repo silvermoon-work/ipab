@@ -109,6 +109,7 @@ describe(
             const result = await exec(
               process.execPath,
               [
+                "--disable-warning=ExperimentalWarning",
                 "--import",
                 probe,
                 entry,

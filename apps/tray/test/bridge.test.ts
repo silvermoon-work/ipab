@@ -1052,4 +1052,156 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       bridge.input.end();
     }
   });
+
+  it("maps desktop launch errors for state, diagnostics, and openConsole actions", async () => {
+    running();
+    inspect.mockResolvedValue(ready());
+    vi.mocked(probeConsole).mockResolvedValue("approved-console");
+    const bridge = fixture();
+    try {
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "openConsole",
+        "restart",
+        "stop",
+      ]);
+      open.mockRejectedValueOnce(new Error("boom"));
+      bridge.request("openConsole", 1, initial.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 1,
+        result: "failed",
+        code: "OPEN_FAILED",
+      });
+      diagnostic.mockRejectedValueOnce(new Error("state boom"));
+      bridge.request("state", 2, initial.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 2,
+        result: "failed",
+        code: "STATE_UNAVAILABLE",
+      });
+      storage.reveal.mockRejectedValueOnce(new Error("diag boom"));
+      bridge.request("diagnostics", 3, initial.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 3,
+        result: "failed",
+        code: "DIAGNOSTICS_UNAVAILABLE",
+      });
+
+      // Duplicate/older id is ignored; concurrent desktop action returns busy.
+      bridge.request("diagnostics", 3, initial.revision);
+      bridge.request("diagnostics", 4, initial.revision);
+      await bridge.wait({
+        kind: "launch",
+        id: 4,
+        target: "directory",
+        value: diag,
+      });
+      bridge.request("diagnostics", 5, initial.revision);
+      await bridge.wait({
+        kind: "reply",
+        id: 5,
+        result: "busy",
+        code: "ACTION_IN_PROGRESS",
+      });
+      bridge.ack(4, true);
+      await bridge.wait({ kind: "reply", id: 4, result: "done" });
+
+      // Replayed sequence number is ignored without crashing the bridge.
+      bridge.input.write('{"v":2,"seq":1,"kind":"poll"}\n');
+
+      // Management failure classification on stop: generic failure and Access denied.
+      apply.mockRejectedValueOnce(new Error("generic failure"));
+      bridge.request("stop", 6, initial.revision, true);
+      await bridge.wait({
+        kind: "reply",
+        id: 6,
+        result: "failed",
+        code: "MANAGED_FAILED",
+      });
+      const r7 = await bridge.snapshot(
+        "Running · 0 services",
+        ["openConsole", "restart", "stop"],
+        initial.revision,
+      );
+      check.mockRejectedValueOnce(
+        Object.assign(new Error("denied"), { code: "EACCES" }),
+      );
+      bridge.request("stop", 7, r7.revision, true);
+      await bridge.wait({
+        kind: "reply",
+        id: 7,
+        result: "denied",
+        code: "ACTION_UNAVAILABLE",
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("loses scope on scope-mismatch and queues trailing polls during in-flight refreshes", async () => {
+    const firstObserve = deferred<Awaited<ReturnType<typeof observe>>>();
+    observe
+      .mockReturnValueOnce(firstObserve.promise)
+      .mockResolvedValue({ kind: "fault", reason: "scope-mismatch" });
+    const bridge = fixture();
+    try {
+      await vi.waitFor(() => {
+        expect(observe).toHaveBeenCalledTimes(1);
+      });
+      bridge.send({ kind: "poll" });
+      firstObserve.resolve({
+        kind: "sample",
+        runId: next.workbenchRunId,
+        running: 0,
+        health: { host: "online", kernel: "healthy" },
+      });
+      await bridge.snapshot("Error · Scope unavailable", []);
+      bridge.send({ kind: "poll" });
+      await vi.waitFor(() => {
+        expect(bridge.frames.length).toBeGreaterThanOrEqual(3);
+      });
+    } finally {
+      firstObserve.resolve(ipcAbsent);
+      await bridge.close();
+    }
+  });
+
+  it("coalesces overlapping Console probes and maps non-trust preflight failures", async () => {
+    vi.mocked(preflightManagedInstall).mockRejectedValueOnce(
+      Object.assign(new Error("permission"), { code: "EACCES" }),
+    );
+    const bridge1 = fixture();
+    try {
+      await bridge1.snapshot("Error · Access denied", ["logs"]);
+    } finally {
+      await bridge1.close();
+    }
+
+    running();
+    inspect.mockResolvedValue(ready());
+    const pendingProbe = deferred<string | undefined>();
+    vi.mocked(probeConsole)
+      .mockReturnValueOnce(pendingProbe.promise)
+      .mockResolvedValue("second-console");
+    const bridge2 = fixture();
+    try {
+      await bridge2.snapshot("Running · 0 services", ["restart", "stop"]);
+      bridge2.send({ kind: "poll" });
+      await vi.waitFor(() => {
+        expect(observe).toHaveBeenCalledTimes(2);
+      });
+      pendingProbe.resolve("first-console");
+      await bridge2.snapshot("Running · 0 services", [
+        "openConsole",
+        "restart",
+        "stop",
+      ]);
+      expect(probeConsole).toHaveBeenCalledTimes(2);
+    } finally {
+      pendingProbe.resolve(undefined);
+      await bridge2.close();
+    }
+  });
 });

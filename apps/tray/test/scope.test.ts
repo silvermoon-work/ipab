@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as hostClient from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
-import { bindScope } from "../src/scope.js";
+import { bindScope, selectStateDir } from "../src/scope.js";
 
 vi.mock("@ipab/host-client", async (importOriginal) => {
   const original = await importOriginal<typeof hostClient>();
@@ -45,5 +45,18 @@ describe("workbench filesystem binding", { tags: ["mock"] }, () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("validates CLI and environment stateDir arguments", () => {
+    const abs = tmpdir();
+    expect(selectStateDir(["--state-dir", abs], {})).toBeTruthy();
+    expect(selectStateDir([], { IPAB_STATE_DIR: abs })).toBeTruthy();
+    expect(() => selectStateDir(["--bad"], {})).toThrow("INVALID_ARGUMENTS");
+    expect(() => selectStateDir(["--state-dir", "relative"], {})).toThrow(
+      "INVALID_STATE_PATH",
+    );
+    expect(() => selectStateDir(["--state-dir", `${abs}\n`], {})).toThrow(
+      "INVALID_STATE_PATH",
+    );
   });
 });

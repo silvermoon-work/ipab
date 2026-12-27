@@ -274,4 +274,134 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
       expect(available).toEqual(["diagnostics"]);
     },
   );
+
+  it("maps removing phase, STOP_TIMEOUT error, and unknown registration", () => {
+    const base = {
+      manager: "windows-startup" as const,
+      registration: "enabled" as const,
+      phase: "removing" as const,
+      ready: false,
+    };
+    const removing = reduceHost(initialMachine, {
+      kind: "sample",
+      now: 1000,
+      sample: {
+        observation: offline,
+        management: { kind: "ok", value: { report: base, idle: true } },
+      },
+    });
+    expect(removing.state).toEqual({ kind: "Error", reason: "Conflict" });
+
+    const stopTimeout = reduceHost(initialMachine, {
+      kind: "sample",
+      now: 1000,
+      sample: {
+        observation: offline,
+        management: {
+          kind: "ok",
+          value: {
+            report: {
+              ...base,
+              phase: "stopped",
+              error: { code: "STOP_TIMEOUT", message: "timed out" },
+            },
+            idle: true,
+          },
+        },
+      },
+    });
+    expect(stopTimeout.state).toEqual({
+      kind: "Error",
+      reason: "Stop unconfirmed",
+    });
+
+    const unknownReg = reduceHost(initialMachine, {
+      kind: "sample",
+      now: 1000,
+      sample: {
+        observation: offline,
+        management: {
+          kind: "ok",
+          value: {
+            report: { ...base, registration: "unknown", phase: "stopped" },
+            idle: true,
+          },
+        },
+      },
+    });
+    expect(unknownReg.state).toEqual({
+      kind: "Error",
+      reason: "Status unavailable",
+    });
+
+    const partial = reduceHost(initialMachine, {
+      kind: "sample",
+      now: 1000,
+      sample: {
+        observation: offline,
+        management: {
+          kind: "ok",
+          value: {
+            report: { ...base, registration: "partial", phase: "stopped" },
+            idle: true,
+          },
+        },
+      },
+    });
+    expect(partial.state).toEqual({
+      kind: "Error",
+      reason: "Incomplete setup",
+    });
+
+    const unhealthy = reduceHost(initialMachine, {
+      kind: "sample",
+      now: 1000,
+      sample: {
+        observation: {
+          kind: "sample",
+          runId: "run",
+          running: 0,
+          health: { host: "degraded", kernel: "degraded" },
+        },
+        management: {
+          kind: "ok",
+          value: {
+            report: {
+              ...base,
+              phase: "ready",
+              ready: true,
+              key,
+              workbenchRunId: "run",
+            },
+            idle: false,
+            version: { ...version, workbenchRunId: "run" },
+          },
+        },
+      },
+    });
+    expect(unhealthy.state).toMatchObject({
+      kind: "Error",
+      reason: "Host unhealthy",
+    });
+
+    const restartLimit = reduceHost(initialMachine, {
+      kind: "sample",
+      now: 1000,
+      sample: {
+        observation: offline,
+        management: {
+          kind: "ok",
+          value: {
+            report: { ...base, phase: "failed", key },
+            idle: true,
+            version,
+          },
+        },
+      },
+    });
+    expect(restartLimit.state).toMatchObject({
+      kind: "Error",
+      reason: "Restart limit",
+    });
+  });
 });

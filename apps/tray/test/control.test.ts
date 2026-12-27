@@ -162,6 +162,7 @@ describe("managed tray control", { tags: ["mock"] }, () => {
 
   it.each([
     ["STOP_TIMEOUT", "failed", "STOP_UNCONFIRMED"],
+    ["START_TIMEOUT", "timeout", "ACTION_TIMEOUT"],
     ["MANAGED_CONFLICT", "denied", "MANAGED_CONFLICT"],
     ["MANAGER_ERROR", "failed", "MANAGED_FAILED"],
   ])(

@@ -367,7 +367,7 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
           kind: "sample",
           runId: "run",
           running: 0,
-          health: { host: "fault", kernel: "unhealthy" },
+          health: { host: "fault", kernel: "unhealthy", reason: "kernel" },
         },
         management: {
           kind: "ok",

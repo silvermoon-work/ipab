@@ -7,9 +7,9 @@
 架构，让人与 AI Agent 围绕同一份可验证的内容树、常驻服务、交互式会话与版本化
 Handoff Note 协同工作。
 
-> **当前 0.3.0 演进线说明**：本分支已完成向 L0
-> `ipab-kernel`（`@ipab/kernel@0.3.0` /
-> `@ipab/kernel-client@0.3.0`）与 L1 本地宿主壳的迁移，彻底剥离
+> **当前 0.3.0 演进线说明**：本分支已完成向 L0 `ipab-kernel`（当前使用
+> `@ipab/kernel@0.3.1-rc.1` /
+> `@ipab/kernel-client@0.3.1-rc.1`）与 L1 本地宿主壳的迁移，彻底剥离
 > `skill`（`skills@1.9.1`）、
 > `template`（`liquidjs`）、`app-authoring`/`prebuild`（`esbuild`），并已将
 > 旧自托管 Hub 与 TypeScript Store（`@ipab/hub`、`@ipab/hub-protocol`、
@@ -116,6 +116,12 @@ ipab bundle diff ./before ./after.car --json
 默认显示文本补丁和二进制摘要；机器输出与退出码见
 [Bundle 对比参考](docs/reference.md#bundle-diff--离线版本对比)。
 
+`#`、`%` 可以直接用于文件名和内容树路径，例如
+`ipab fs stat '/demo/C#/%20literal.txt'`。只有 `ipfs://` 子路径和 HTTP
+内容查询需要转义；`C%23/%2520literal.txt` 与 `C%23/%20literal.txt`
+分别指向字面 `%20` 文件和空格开头的文件。
+参见[字面路径、URI 与升级说明](docs/reference.md#content-path-encoding)。
+
 将以下配置加入支持 MCP 的宿主（如 VS Code Copilot、Claude
 Code、Cursor），接入前请先确保 `ipab host run` 已在对应 `--state-dir` 运行：
 
@@ -192,8 +198,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 | **L1 宿主与访问层核心包（长期留仓）** | `@ipab/host`、`@ipab/host-client`、`@ipab/cli` | 本机 L1 宿主运行期（唯一托管 L0 `ipab-kernel`）、零运行期依赖 L1 本地 IPC 客户端与 Host API 契约、客户端 CLI 与内置 stdio MCP 控制桥 |
 
 > 注：`@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
-> 已迁出核心仓并由本仓通过 npm
-> catalog（`@0.3.0-rc.0`）外部消费；`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`
+> 已迁出核心仓并由本仓通过 npm catalog 外部消费（Bundle/Builder 为
+> `0.3.0-rc.1`）；`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`
 > 已退出核心仓交付；已发布的 npm 历史版本不会自动撤包，下游仓依赖升级与存量部署迁移独立推进。非 npm 待抽离资产（`templates/*`、`examples/*`、`experiments/mcp-apps-probe`）已统一归置至
 > [`extract/`](extract/README.md)（非 workspace 成员、不随主仓 npm 发布）。
 

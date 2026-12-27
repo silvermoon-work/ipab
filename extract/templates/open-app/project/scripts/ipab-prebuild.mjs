@@ -174,7 +174,7 @@ const html = `<!doctype html>
         <button id="apply-btn" type="button" class="primary" disabled>
           Apply changes
         </button>
-        <button id="save-btn" type="button" disabled>Save Checkpoint</button>
+        <button id="save-btn" type="button" disabled>Derive Bundle</button>
         <button id="close-btn" type="button" disabled>Close</button>
       </div>
       <div

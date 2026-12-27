@@ -24,6 +24,14 @@ ipab --state-dir /path/to/state doctor --json
 
 ## 内容树与 Bundle（`fs` / `bundle`）
 
+CLI 与 MCP 的树路径、绑定路径、本地输入／输出路径和 Host JSON 的
+`target.path` 均保留字面 `#`、`%`；例如
+`ipab fs stat '/demo/C#/%20literal.txt'`。
+`ipfs://` 子路径按段转义；`C%23/%2520literal.txt` 指向字面 `%20`，而
+`C%23/%20literal.txt` 指向空格开头的文件。HTTP File/CAR 的 `path` 参数将
+整个绝对路径编码一次，`root=head` 或 CID 不可省略。
+参见[编码对照与升级说明](https://github.com/silvermoon-work/ipab/blob/main/docs/reference.md#content-path-encoding)。
+
 ### 读写与导出内容树
 
 ```sh

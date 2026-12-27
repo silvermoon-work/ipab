@@ -11,7 +11,7 @@ parameters:
     default: ""
   openSdkDependency:
     type: string
-    default: "0.1.0-rc.6"
+    default: "0.2.0-rc.1"
   cliDependency:
     type: string
     default: "0.2.0-rc.0"

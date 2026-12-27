@@ -1504,7 +1504,8 @@ describe(
         }
 
         // kernel-content.ts: additional CAR & path branches (///, root dir fsGet default name, nested subdir CAR, missing dir root block, dag-cbor child, dag-pb without Data/Name, CIDv0 block)
-        expect(normKP("///", { allowRoot: true })).toBe("/");
+        expect(normKP("/", { allowRoot: true })).toBe("/");
+        expect(() => normKP("///", { allowRoot: true })).toThrow();
         expect(() => normKP("///", { allowRoot: false })).toThrow();
 
         // fsGet directory at root "/" without output (uses inspection.cid as defaultDirName -> L1223)

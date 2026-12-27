@@ -1577,12 +1577,12 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       await expect(conn.client.uploadCar(Buffer.from("hi"))).rejects.toThrow();
       await expect(
         conn.client.downloadFile({
-          target: { root: "bafyroot", path: "a.txt" },
+          target: { root: "bafyroot", path: "/a.txt" },
         }),
       ).rejects.toThrow();
       await expect(
         conn.client.downloadCar({
-          target: { root: "bafyroot", path: "a.txt" },
+          target: { root: "bafyroot", path: "/a.txt" },
         }),
       ).rejects.toThrow();
       await expect(
@@ -1592,7 +1592,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       // 206 Partial Content with Content-Range header
       failStreams = false;
       const dl = await conn.client.downloadFile({
-        target: { root: "bafyroot", path: "a.txt" },
+        target: { root: "bafyroot", path: "/a.txt" },
         range: "bytes=0-2",
       });
       const chunks: Uint8Array[] = [];
@@ -1626,12 +1626,12 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       ).rejects.toThrow(RemoteError);
       await expect(
         deadConn.client.downloadFile({
-          target: { root: "bafyroot", path: "a.txt" },
+          target: { root: "bafyroot", path: "/a.txt" },
         }),
       ).rejects.toThrow(RemoteError);
       await expect(
         deadConn.client.downloadCar({
-          target: { root: "bafyroot", path: "a.txt" },
+          target: { root: "bafyroot", path: "/a.txt" },
         }),
       ).rejects.toThrow(RemoteError);
       await expect(
@@ -3000,7 +3000,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
       const r = abortTransport.createRequest(
         {
           method: "GET",
-          path: "/v1/content/file?path=/hello.txt",
+          path: "/v1/content/file?root=head&path=%2Fhello.txt",
           headers: {},
         },
         (res) => {
@@ -3015,11 +3015,11 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
     // Abort getFile, getCar, and events mid-flight (hits 348, 379, 401)
     for (const reqSpec of [
       {
-        path: "/v1/content/file?path=/hello.txt",
+        path: "/v1/content/file?root=head&path=%2Fhello.txt",
         headers: { range: "bytes=0-0" } as Record<string, string>,
       },
       {
-        path: "/v1/content/car?path=/hello.txt",
+        path: "/v1/content/car?root=head&path=%2Fhello.txt",
         headers: {} as Record<string, string>,
       },
       { path: "/v1/events", headers: {} as Record<string, string> },

@@ -1,10 +1,10 @@
 import {
   defineEditor,
-  readOpenFile,
   type BundleCodec,
   type EditorOperator,
-  type EditorQuery,
+  type ViewerQuery,
 } from "@ipab/open-sdk/editor";
+import { readViewerFile } from "@ipab/open-sdk/viewer";
 import { z } from "zod";
 import documentType from "../../schemas/document.json" with { type: "json" };
 import {
@@ -21,7 +21,7 @@ const emptyInputSchema = z.object({}).strict();
 const documentCodec: BundleCodec<DocumentModel> = {
   type: documentType,
   async load(bundle, { signal }) {
-    const bytes = await readOpenFile(
+    const bytes = await readViewerFile(
       await bundle.readFile(bundle.manifest.entry, signal ? { signal } : {}),
       MAX_DOCUMENT_BYTES,
       signal,
@@ -43,7 +43,7 @@ const documentCodec: BundleCodec<DocumentModel> = {
   },
 };
 
-const readDocumentQuery: EditorQuery<DocumentModel, Record<string, never>> = {
+const readDocumentQuery: ViewerQuery<DocumentModel, Record<string, never>> = {
   description: "Read the current document title and content.",
   input: emptyInputSchema,
   viewUri: OPEN_APP_VIEW_URI,
@@ -61,7 +61,11 @@ const updateDocumentOperator: EditorOperator<DocumentModel, DocumentModel> = {
   }),
 };
 
-export const documentEditor = defineEditor<DocumentModel>({
+export const documentEditor = defineEditor<
+  DocumentModel,
+  { read_document: Record<string, never> },
+  { update_document: DocumentModel }
+>({
   name: "open-app",
   version: "0.1.0",
   model: documentSchema,

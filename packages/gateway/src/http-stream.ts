@@ -27,6 +27,7 @@ export interface ParsedOriginTarget {
  */
 export function parseRawOriginTarget(
   rawUrl: string | undefined,
+  method?: string,
 ): ParsedOriginTarget {
   if (!rawUrl || !rawUrl.startsWith("/")) {
     throw new GatewayHttpError(
@@ -46,17 +47,24 @@ export function parseRawOriginTarget(
     const code = ch.charCodeAt(0);
     return code <= 0x1f || code === 0x7f;
   });
-  if (rawUrl.includes("#") || hasControlChar) {
+  const qIdx = rawUrl.indexOf("?");
+  const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+  const rawSearch = qIdx === -1 ? "" : rawUrl.slice(qIdx);
+  const isContentDownload =
+    method === "GET" &&
+    (rawPath === "/v1/content/file" || rawPath === "/v1/content/car");
+  // The shared content query parser rejects literal fragments as INVALID_INPUT.
+  if (
+    rawPath.includes("#") ||
+    (!isContentDownload && rawSearch.includes("#")) ||
+    hasControlChar
+  ) {
     throw new GatewayHttpError(
       "INVALID_TARGET",
       "Request target contains forbidden characters.",
       400,
     );
   }
-
-  const qIdx = rawUrl.indexOf("?");
-  const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
-  const rawSearch = qIdx === -1 ? "" : rawUrl.slice(qIdx);
 
   if (
     rawPath.includes("\\") ||

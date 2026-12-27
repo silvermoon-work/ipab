@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { link, lstat, mkdir, readdir, rename, unlink } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { Readable } from "node:stream";
 import {
@@ -33,6 +33,8 @@ import {
 } from "./app-discovery.js";
 import {
   HostError,
+  contentPathError,
+  hasInvalidPathCharacters,
   isHostFailureError,
   syntax,
   type Availability,
@@ -84,9 +86,6 @@ export function formatRouteKey(key: RouteKey): string {
 const PROBE_BATCH_LIMIT = 4096;
 const LIST_PAGE_LIMIT = 1024;
 const RAW_CODEC = 0x55;
-const MAX_PATH_BYTES = 4096;
-const MAX_PATH_SEGMENTS = 256;
-const MAX_SEGMENT_BYTES = 255;
 
 export interface KernelContentOptions {
   readonly signal?: AbortSignal;
@@ -313,49 +312,34 @@ export function normalizeKernelPath(
   raw: string,
   options: { allowRoot?: boolean } = {},
 ): string {
-  const allowRoot = options.allowRoot ?? true;
-  const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "/") {
-    if (!allowRoot) {
-      syntax("Path must not be the root '/'.");
-    }
-    return "/";
-  }
-  if (trimmed.includes("\\") || trimmed.includes("\0")) {
-    syntax(`Invalid kernel path "${raw}".`);
-  }
-  const stripped = trimmed.replace(/^\/+/, "").replace(/\/+$/, "");
-  if (stripped === "") {
-    if (!allowRoot) {
-      syntax("Path must not be the root '/'.");
-    }
-    return "/";
-  }
-  const segments = stripped.split("/");
-  if (segments.length > MAX_PATH_SEGMENTS) {
-    syntax(
-      `Path exceeds maximum depth of ${String(MAX_PATH_SEGMENTS)} segments.`,
-    );
-  }
-  for (const seg of segments) {
-    if (seg.length === 0 || seg === "." || seg === "..") {
-      syntax(`Invalid path segment "${seg}" in "${raw}".`);
-    }
-    for (let i = 0; i < seg.length; i++) {
-      const code = seg.charCodeAt(i);
-      if (code < 0x20 || code === 0x7f) {
-        syntax(`Path segment contains control characters in "${raw}".`);
+  const path = raw.startsWith("/") ? raw : `/${raw.replace(/\/$/, "")}`;
+  return validateKernelPath(path, options.allowRoot ?? true);
+}
+
+function validateKernelPath(path: string, allowRoot: boolean): string {
+  if (!allowRoot && path === "/") syntax("Path must not be the root '/'.");
+  const error = contentPathError(path);
+  if (error) syntax(error);
+  return path;
+}
+
+function decodeIpfsSubpath(rawPath: string): string {
+  if (rawPath === "/") return "/";
+  return rawPath
+    .split("/")
+    .map((segment) => {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return syntax("Invalid percent-encoding in ipfs:// subpath.");
       }
-    }
-    if (Buffer.byteLength(seg, "utf8") > MAX_SEGMENT_BYTES) {
-      syntax(`Path segment exceeds ${String(MAX_SEGMENT_BYTES)} UTF-8 bytes.`);
-    }
-  }
-  const normalized = `/${segments.join("/")}`;
-  if (Buffer.byteLength(normalized, "utf8") > MAX_PATH_BYTES) {
-    syntax(`Path exceeds ${String(MAX_PATH_BYTES)} UTF-8 bytes.`);
-  }
-  return normalized;
+      if (decoded.includes("/"))
+        syntax("Encoded slash in ipfs:// path segment.");
+      return decoded;
+    })
+    .join("/");
 }
 
 export function parseKernelTarget(
@@ -364,35 +348,40 @@ export function parseKernelTarget(
 ): Target {
   const allowRoot = options.allowRoot ?? true;
   const allowEmpty = options.allowEmpty ?? true;
-  if (raw === undefined || raw.trim() === "") {
+  if (raw === undefined || raw === "") {
     if (!allowEmpty) {
       syntax("Target path or CID is required.");
     }
     return { root: null, path: normalizeKernelPath("/", { allowRoot }) };
   }
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("ipfs://")) {
-    const rest = trimmed.slice("ipfs://".length);
+  if (raw.startsWith("ipfs://")) {
+    if (hasInvalidPathCharacters(raw) || /[ #?]/u.test(raw)) {
+      syntax("Invalid unescaped character in ipfs:// target.");
+    }
+    const rest = raw.slice("ipfs://".length);
     const slash = rest.indexOf("/");
     const cidPart = slash === -1 ? rest : rest.slice(0, slash);
     const pathPart = slash === -1 ? "/" : rest.slice(slash);
     const root = exactCid(cidPart, true);
-    return { root, path: normalizeKernelPath(pathPart, { allowRoot }) };
+    return {
+      root,
+      path: validateKernelPath(decodeIpfsSubpath(pathPart), allowRoot),
+    };
   }
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+  if (/^\s*[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
     syntax(
       `Unsupported URI scheme in "${raw}". Use a tree path (/path) or ipfs://<cid>[/<subpath>].`,
     );
   }
-  if (!trimmed.includes("/")) {
+  if (!raw.includes("/")) {
     try {
-      const parsedCid = CID.parse(trimmed);
+      const parsedCid = CID.parse(raw);
       return { root: parsedCid.toV1().toString(), path: "/" };
     } catch {
       // Not a bare CID; treat as a root-relative tree path segment.
     }
   }
-  return { root: null, path: normalizeKernelPath(trimmed, { allowRoot }) };
+  return { root: null, path: normalizeKernelPath(raw, { allowRoot }) };
 }
 
 function encodeCarBytes(
@@ -607,11 +596,26 @@ async function buildPlainDirectoryBlocks(
 
   const walk = async (absDir: string, relPrefix: string): Promise<void> => {
     options.signal?.throwIfAborted();
-    const entries = await readdir(absDir, { withFileTypes: true });
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
-      const absChild = join(absDir, entry.name);
-      const relChild = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const entries = (await readdir(absDir, { withFileTypes: true })).map(
+      ({ name }) => ({ disk: name, logical: name.normalize("NFC") }),
+    );
+    entries.sort((a, b) =>
+      a.logical < b.logical ? -1 : a.logical > b.logical ? 1 : 0,
+    );
+    for (const [index, entry] of entries.entries()) {
+      if (entry.logical === entries[index + 1]?.logical) {
+        throw new HostError(
+          `Directory contains NFC-colliding names: ${entry.logical}`,
+          2,
+          "PATH_INVALID",
+        );
+      }
+      const absChild = join(absDir, entry.disk);
+      const relChild = relPrefix
+        ? `${relPrefix}/${entry.logical}`
+        : entry.logical;
+      const pathError = contentPathError(`/${relChild}`);
+      if (pathError) throw new HostError(pathError, 2, "PATH_INVALID");
       const stat = await lstat(absChild);
       if (stat.isSymbolicLink()) {
         throw new HostError(
@@ -624,7 +628,9 @@ async function buildPlainDirectoryBlocks(
       } else if (stat.isFile()) {
         candidates.push({
           path: relChild,
-          content: createReadStream(absChild),
+          content: (async function* () {
+            yield* createReadStream(absChild);
+          })(),
         });
       }
     }
@@ -971,7 +977,11 @@ function assertSafeChildSegment(name: string): void {
     name.includes("\0") ||
     isWindowsReservedDeviceName(name)
   ) {
-    throw new HostError(`Unsafe export path segment "${name}".`);
+    throw new HostError(
+      `Unsafe export path segment "${name}".`,
+      2,
+      "PATH_INVALID",
+    );
   }
 }
 
@@ -1011,15 +1021,22 @@ function deriveSingleFileName(
 ): string {
   const rawName = sourcePath?.split("/").filter(Boolean).at(-1);
   if (rawName) {
-    try {
-      assertSafeChildSegment(rawName);
-      relativePath(rawName);
-      return rawName;
-    } catch {
-      // Fall back to CID-based filename.
-    }
+    assertSafeChildSegment(rawName);
+    return relativePath(rawName);
   }
   return `${cid}.bin`;
+}
+
+function resolveDownloadDestination(output: string): string {
+  const destination = resolve(output);
+  if (process.platform === "win32") {
+    for (const segment of destination
+      .slice(parse(destination).root.length)
+      .split(sep)) {
+      if (segment) relativePath(segment);
+    }
+  }
+  return destination;
 }
 
 function readUnixfsFileBytes(
@@ -1087,6 +1104,7 @@ function extractUnixfsDirectory(
       const name = isHamt ? rawName.slice(2) : rawName;
       assertSafeChildSegment(name);
       const childRel = prefix ? `${prefix}/${name}` : name;
+      relativePath(childRel);
       const childCid = link.Hash.toV1();
       const childBytes = blocks.get(childCid.toString());
       if (!childBytes) {
@@ -1173,7 +1191,7 @@ export async function fsGet(
     const kind = inspection.node.kind;
 
     if (kind === "file" || kind === "block") {
-      const destination = resolve(
+      const destination = resolveDownloadDestination(
         options.output ?? deriveSingleFileName(target.path, inspection.cid),
       );
       await assertNoSymlinkAncestors(destination, true);
@@ -1243,11 +1261,15 @@ export async function fsGet(
       };
     }
 
-    const defaultDirName =
-      target.path !== "/"
-        ? (target.path.split("/").filter(Boolean).at(-1) ?? inspection.cid)
-        : inspection.cid;
-    const destination = resolve(options.output ?? defaultDirName);
+    const defaultDirName = () => {
+      const name = target.path.split("/").at(-1);
+      if (!name) return inspection.cid;
+      assertSafeChildSegment(name);
+      return relativePath(name);
+    };
+    const destination = resolveDownloadDestination(
+      options.output ?? defaultDirName(),
+    );
     await assertNoSymlinkAncestors(destination, false);
 
     const download = await client.downloadCar({
@@ -1290,20 +1312,19 @@ async function resolveAndUploadSource(
   source: string,
   options: KernelContentOptions = {},
 ): Promise<{ cid: string; upload: ProbeUploadResult | null }> {
-  const trimmed = source.trim();
   const callOpts = options.signal ? { signal: options.signal } : undefined;
 
   // 1. Check if `source` is a bare CID already in the kernel.
-  if (!trimmed.includes("/") && !trimmed.includes("\\")) {
+  if (!source.includes("/") && !source.includes("\\")) {
     try {
-      const parsed = CID.parse(trimmed);
+      const parsed = CID.parse(source);
       return { cid: parsed.toV1().toString(), upload: null };
     } catch {
       // Not a CID; treat as local filesystem path.
     }
   }
 
-  const absPath = resolve(trimmed);
+  const absPath = resolve(source);
   let stat;
   try {
     stat = await lstat(absPath);
@@ -2196,13 +2217,12 @@ export async function bindingResolve(
   targetOrSchemaCid: string,
   options: KernelContentOptions = {},
 ): Promise<KernelBindingResolution> {
-  const trimmed = targetOrSchemaCid.trim();
   let schemaCid: string;
   let targetLabel: string | null = null;
 
   let parsedCid: CID | undefined;
   try {
-    parsedCid = CID.parse(trimmed);
+    parsedCid = CID.parse(targetOrSchemaCid);
   } catch {
     parsedCid = undefined;
   }
@@ -2210,17 +2230,17 @@ export async function bindingResolve(
   if (parsedCid?.code === 0x71) {
     schemaCid = parsedCid.toV1().toString();
   } else {
-    const target = parseKernelTarget(trimmed, { allowEmpty: false });
+    const target = parseKernelTarget(targetOrSchemaCid, { allowEmpty: false });
     const stat = await fsStat(client, target, options);
     if (!stat.isBundle || !stat.tid) {
       throw new HostError(
-        `Target "${trimmed}" is not a Content Bundle with a Schema TID.`,
+        `Target "${targetOrSchemaCid}" is not a Content Bundle with a Schema TID.`,
         1,
         "WRONG_KIND",
       );
     }
     schemaCid = stat.tid;
-    targetLabel = trimmed;
+    targetLabel = targetOrSchemaCid;
   }
 
   return bindingResolveBySchemaCid(client, schemaCid, targetLabel, options);

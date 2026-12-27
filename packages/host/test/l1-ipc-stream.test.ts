@@ -20,6 +20,7 @@ import {
 import { createL1HostApi } from "../src/l1-host-api.js";
 import { parseContentTargetQuery, sendJson } from "../src/l1-ipc-stream.js";
 import { L1IpcClient, L1IpcServer } from "../src/l1-ipc.js";
+import { invalidContentQueries } from "./helpers/content-query-fixtures.js";
 
 const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
   process.platform === "win32"
@@ -99,6 +100,54 @@ describe(
       expect(() => parseContentTargetQuery("?root=head&path=%ZZ")).toThrow();
     });
 
+    it("rejects malformed raw File/CAR GET targets on the local IPC socket before content reads", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-content-query-"));
+      const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
+      const api = createL1HostApi({
+        getStatus: vi.fn(),
+        requestShutdown: vi.fn(),
+        isStopping: () => false,
+        getKernelClient: vi.fn(),
+        getDeviceId: vi.fn(),
+        serviceManager: {} as never,
+        activityManager: {} as never,
+        handoffNote: {} as never,
+      });
+      const file = vi.spyOn(api.content, "getFile");
+      const car = vi.spyOn(api.content, "getCar");
+      const server = new L1IpcServer({
+        endpoint,
+        verifyDirectory: false,
+        hostApi: api,
+      });
+      try {
+        await server.start();
+        for (const query of invalidContentQueries) {
+          expect(() => parseContentTargetQuery(query)).toThrow();
+          for (const route of ["file", "car"]) {
+            const socket = net.createConnection(endpoint);
+            socket.setTimeout(5_000, () =>
+              socket.destroy(new Error("IPC response timed out")),
+            );
+            socket.write(
+              `GET /v1/content/${route}?${query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`,
+            );
+            try {
+              const response = (await drainReadable(socket)).toString("utf8");
+              expect(response, `${route}?${query}`).toMatch(/^HTTP\/1\.1 400 /);
+              expect(response).toContain('"code":"INVALID_INPUT"');
+            } finally {
+              socket.destroy();
+            }
+          }
+        }
+        expect(file).not.toHaveBeenCalled();
+        expect(car).not.toHaveBeenCalled();
+      } finally {
+        await server.stop();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
     it("streams >3 MiB File & CAR uploads/downloads, Range 206/416/400, early 4xx reject, and cleans up active streams on cancel & stop", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-stream-"));
       const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);

@@ -88,6 +88,45 @@ ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]
 
 ## L0 内容树与 Bundle 命令
 
+<a id="content-path-encoding"></a>
+
+### 字面路径与 URI 转义
+
+CLI 和 MCP 的内容树路径、`fs set` / `fs_set` 的绑定路径、本地来源与
+`--output` / `output`、Bundle 内部文件名，以及 Host/Gateway JSON 的
+`target.path` 都是**字面路径**。不要把其中的 `#` 或 `%` 改写为转义串。
+给 shell 参数加引号，例如
+`ipab fs get '/demo/C#/%20literal.txt' -o ' copy #%.txt'`。
+
+读取目标也可用裸 CID 或 `ipfs://<CID>/<子路径>`。URI 子路径按 `/` 分段，各段
+只解码一次。HTTP `GET /v1/content/{file,car}` 的 `path` 则是**整个绝对路径**
+编码一次，`root` 必填（`head` 或显式 CID）。`+` 是加号，不是空格；发送端可用
+`%2B`。两种传输不要混用：
+
+| 字面文件路径        | `ipfs://<CID>/` 后缀    | 显式根下的 HTTP `path=` 值   |
+| ------------------- | ----------------------- | ---------------------------- |
+| `issue #37.md`      | `issue%20%2337.md`      | `%2Fissue%20%2337.md`        |
+| `100% complete.txt` | `100%25%20complete.txt` | `%2F100%25%20complete.txt`   |
+| `C#/%20literal.txt` | `C%23/%2520literal.txt` | `%2FC%23%2F%2520literal.txt` |
+| `C#/ literal.txt`   | `C%23/%20literal.txt`   | `%2FC%23%2F%20literal.txt`   |
+
+例如当前树的 JSON inspect 请求使用
+`{"target":{"root":null,"path":"/demo/C#/%20literal.txt"}}`；对应 GET 为
+`/v1/content/file?root=head&path=%2Fdemo%2FC%23%2F%2520literal.txt`。
+`/notes/a%GGb.txt` 可作字面 JSON 路径；在 URI 中应写 `notes/a%25GGb.txt`。
+URI 中的裸 `#`、`?`、空格、`%GG`、无效 UTF-8、段内 `%2F` 和点段会被拒绝；
+HTTP 内容查询中的裸 `#`、坏转义、空段、点段、重复或缺失键返回
+`400 / INVALID_INPUT`。浏览器活动链接的 `#` 仍是能力片段，不应转义或公开。
+逻辑路径要求 NFC；导入本地普通目录时名称转为 NFC，碰撞会在上传前拒绝。
+导出不以 CID 替换不安全的文件名，Windows 设备名和其他落盘限制仍适用。
+
+配套版本：Bundle/Builder `0.3.0-rc.1`，Kernel、平台制品和 Kernel Client
+`0.3.1-rc.1`（ABI `1.0.0`），Open SDK `0.2.0-rc.1` 与 Viewer SDK
+`0.3.0-rc.1`。先确认配套依赖可用，再升级 Host Client、Host、CLI；停止旧的
+常驻 Host/Gateway/Kernel，升级后重启、重连 MCP，并核对远端 Host 版本。
+既有对象不需要改名或迁移。回退时先暂停相关写入，整体恢复兼容版本并重启，
+不要为旧版本改名、重建或清理对象。
+
 ### `fs` — 内容树文件系统
 
 目标路径 `TARGET` 支持内容树路径（如 `/`、`/notes/readme.md`）或直接内容寻址

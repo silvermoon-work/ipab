@@ -11,11 +11,7 @@ import {
   MEDIA_TYPE_SSE,
   type OpenBytes,
 } from "@ipab/host-client";
-import {
-  KernelProtocolError,
-  parseStrictJson,
-  type Target,
-} from "@ipab/kernel-client";
+import { KernelProtocolError, parseStrictJson } from "@ipab/kernel-client";
 
 export {
   L1IpcError,
@@ -527,83 +523,7 @@ export async function readBoundedJsonBody(
   return parsed as Record<string, unknown>;
 }
 
-/**
- * Strictly parse `?root=<head|CID>&path=<percent-encoded-path>` without converting `+` to space.
- * Rejects duplicate `root` or `path` keys and invalid percent encodings.
- */
-export function parseContentTargetQuery(rawSearch: string): Target {
-  const query = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
-  if (!query) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Query parameters "root" and "path" are required.',
-      400,
-    );
-  }
-
-  let rootRaw: string | undefined;
-  let pathRaw: string | undefined;
-
-  for (const part of query.split("&")) {
-    if (!part) continue;
-    const eq = part.indexOf("=");
-    const rawKey = eq === -1 ? part : part.slice(0, eq);
-    const rawVal = eq === -1 ? "" : part.slice(eq + 1);
-
-    let key: string;
-    let val: string;
-    try {
-      key = decodeURIComponent(rawKey);
-      val = decodeURIComponent(rawVal);
-    } catch {
-      throw new L1IpcError(
-        "INVALID_INPUT",
-        "Invalid percent-encoding in query parameters.",
-        400,
-      );
-    }
-
-    if (key === "root") {
-      if (rootRaw !== undefined) {
-        throw new L1IpcError(
-          "INVALID_INPUT",
-          'Duplicate query parameter "root".',
-          400,
-        );
-      }
-      rootRaw = val;
-    } else if (key === "path") {
-      if (pathRaw !== undefined) {
-        throw new L1IpcError(
-          "INVALID_INPUT",
-          'Duplicate query parameter "path".',
-          400,
-        );
-      }
-      pathRaw = val;
-    }
-  }
-
-  if (rootRaw === undefined || !rootRaw) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Query parameter "root" is required.',
-      400,
-    );
-  }
-  if (pathRaw === undefined || !pathRaw) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Query parameter "path" is required.',
-      400,
-    );
-  }
-
-  return {
-    root: rootRaw === "head" ? null : rootRaw,
-    path: pathRaw,
-  };
-}
+export { parseContentTargetQuery } from "@ipab/host-client";
 
 function waitForDrain(
   res: ServerResponse,

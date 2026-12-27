@@ -6,6 +6,7 @@ import {
   type Target,
 } from "@ipab/kernel-client";
 import {
+  contentPathError,
   HostApiError,
   isHostFailureError,
   type CarRead,
@@ -70,6 +71,11 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   VERSION_CONFLICT: 409,
   IDEMPOTENCY_CONFLICT: 409,
 };
+
+function validateContentTarget(target: Target): void {
+  const error = contentPathError(target.path);
+  if (error) throw new HostApiError("INVALID_INPUT", error, 400);
+}
 
 /**
  * Translate L1 domain errors into `HostApiError` while preserving L0 `KernelApiError` verbatim.
@@ -535,6 +541,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         }),
       inspect: (req, ctx) =>
         guardWork(async () => {
+          validateContentTarget(req.target);
           const client = deps.getKernelClient();
           const inspection = await client.content.inspect(req, {
             signal: ctx.signal,
@@ -547,6 +554,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         }),
       list: (req, ctx) =>
         guardWork(async () => {
+          validateContentTarget(req.target);
           const client = deps.getKernelClient();
           const page = await client.content.list(req, { signal: ctx.signal });
           return reconcileRawLeafBundleList(client, page, ctx.signal);
@@ -573,6 +581,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         ),
       getFile: (target, range, ctx) =>
         guardWork(async () => {
+          validateContentTarget(target);
           const download = await deps.getKernelClient().downloadFile({
             target,
             ...(range !== undefined ? { range } : {}),
@@ -597,6 +606,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         }),
       getCar: (target, ctx, range) =>
         guardWork(async () => {
+          validateContentTarget(target);
           const client = deps.getKernelClient();
           if (range !== undefined) {
             return await openCarRangeFn(

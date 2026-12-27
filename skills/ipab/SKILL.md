@@ -66,6 +66,11 @@ L1 宿主壳** 双层架构：
   目录、`.car` 或已有 CID；覆写已有路径须传 `--expect OLD_CID`（精确路径
   CAS）或 `--replace`，亦可传 `--expected-head HEAD_CID` 校验树头（CAS 冲突
   返回 `CONFLICT` / 退出码 `3`）。
+- **字面路径与 URI**：树路径、本地路径、MCP 字段及 Host JSON `target.path`
+  按原文传递；命令行中用引号保护空格和 `#`。只有 `ipfs://` 子路径和 HTTP
+  内容查询需要 percent-encoding：`%23` 表示 `#`，`%25` 表示 `%`，
+  `%2520` 表示字面 `%20`，不等于空格的 `%20`。旧对象无需迁移；配套升级后
+  重启 Host/Kernel 并重连 MCP。
 - **全局选项**：`--state-dir PATH`（或环境变量 `IPAB_STATE_DIR`）、
   `--remote NAME`（与 `--state-dir` 互斥，指向已配置远端工作台）、`--json`
   （`fs cat` 与 `mcp` 除外）、`-h/--help`、`-V/--version`。

@@ -68,6 +68,45 @@ export function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
   return out as Partial<T>;
 }
 
+export function hasInvalidPathCharacters(path: string): boolean {
+  for (const character of path) {
+    const code = character.codePointAt(0)!;
+    if (code < 32 || code === 127 || (code >= 0xd800 && code <= 0xdfff)) {
+      return true;
+    }
+  }
+  return path.includes("\\");
+}
+
+export function contentPathError(path: string): string | undefined {
+  if (path === "/") return undefined;
+  if (!path.startsWith("/") || hasInvalidPathCharacters(path)) {
+    return "Invalid kernel path: expected a well-formed absolute path without backslashes or control characters.";
+  }
+  const segments = path.slice(1).split("/");
+  if (segments.length > 256)
+    return "Path exceeds maximum depth of 256 segments.";
+  for (const segment of segments) {
+    if (!segment || segment === "." || segment === "..") {
+      return "Invalid path segment: empty and dot segments are not allowed.";
+    }
+    if (segment !== segment.normalize("NFC")) {
+      return "Invalid path segment: expected Unicode NFC.";
+    }
+    if (Buffer.byteLength(segment, "utf8") > 255) {
+      return "Path segment exceeds 255 UTF-8 bytes.";
+    }
+  }
+  if (Buffer.byteLength(path, "utf8") > 4096)
+    return "Path exceeds 4096 UTF-8 bytes.";
+  return undefined;
+}
+
+export function assertContentPath(path: string): void {
+  const error = contentPathError(path);
+  if (error !== undefined) throw new L1IpcError("INVALID_INPUT", error, 400);
+}
+
 export function parseTargetField(raw: unknown): Target {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new L1IpcError(
@@ -93,25 +132,57 @@ export function parseTargetField(raw: unknown): Target {
       400,
     );
   }
+  assertContentPath(pathVal);
   return { root, path: pathVal };
 }
 
 export function parseContentTargetQuery(rawSearch: string): Target {
-  const query = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
-  const params = new URLSearchParams(query);
-  const pathVal = params.get("path");
-  if (pathVal === null) {
+  if (rawSearch.includes("#")) {
     throw new L1IpcError(
       "INVALID_INPUT",
-      'Missing required query parameter "path".',
+      "Query parameters must not contain a literal fragment delimiter.",
       400,
     );
   }
-  const rootVal = params.get("root");
-  return {
-    root: rootVal !== null && rootVal.length > 0 ? rootVal : null,
-    path: pathVal,
-  };
+  const query = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  const params = new Map<string, string>();
+  for (const part of query.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    let key: string;
+    let value: string;
+    try {
+      key = decodeURIComponent(eq === -1 ? part : part.slice(0, eq));
+      value = decodeURIComponent(eq === -1 ? "" : part.slice(eq + 1));
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      throw new L1IpcError(
+        "INVALID_INPUT",
+        "Invalid percent-encoding in query parameters.",
+        400,
+      );
+    }
+    if (key !== "root" && key !== "path") continue;
+    if (params.has(key)) {
+      throw new L1IpcError(
+        "INVALID_INPUT",
+        `Duplicate query parameter "${key}".`,
+        400,
+      );
+    }
+    params.set(key, value);
+  }
+  const root = params.get("root");
+  const path = params.get("path");
+  if (!root || !path) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Query parameters "root" and "path" are required.',
+      400,
+    );
+  }
+  assertContentPath(path);
+  return { root: root === "head" ? null : root, path };
 }
 
 export function parseContentInspectBody(

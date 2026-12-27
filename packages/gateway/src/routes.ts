@@ -497,7 +497,7 @@ async function handleGatewayRequest(
   options: GatewayRouterOptions,
 ): Promise<void> {
   const method = (req.method ?? "").toUpperCase();
-  const { rawPath, rawSearch } = parseRawOriginTarget(req.url);
+  const { rawPath, rawSearch } = parseRawOriginTarget(req.url, req.method);
   validateGatewayRequestHeaders(req);
 
   const routeKey = `${method} ${rawPath}`;

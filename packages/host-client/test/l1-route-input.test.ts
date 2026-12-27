@@ -26,7 +26,7 @@ import {
   reqStr,
 } from "../src/l1-route-input.js";
 
-describe("l1-route-input parsers", () => {
+describe("l1-route-input parsers", { tags: ["unit"] }, () => {
   it("parses primitive helpers and rejects invalid inputs", () => {
     expect(reqStr({ a: "ok" }, "a")).toBe("ok");
     expect(() => reqStr({ a: "" }, "a")).toThrow();
@@ -58,7 +58,7 @@ describe("l1-route-input parsers", () => {
     expect(() => parseTargetField({ root: 1, path: "/a" })).toThrow();
     expect(() => parseTargetField({ root: null, path: 1 })).toThrow();
 
-    expect(parseContentTargetQuery("?path=%2Fdoc.txt")).toEqual({
+    expect(parseContentTargetQuery("?root=head&path=%2Fdoc.txt")).toEqual({
       root: null,
       path: "/doc.txt",
     });
@@ -67,8 +67,48 @@ describe("l1-route-input parsers", () => {
       path: "/doc.txt",
     });
     expect(() => parseContentTargetQuery("?root=head")).toThrow();
+    expect(() => parseContentTargetQuery("?path=%2Fa")).toThrow();
   });
 
+  it("distinguishes literal JSON paths from single-pass HTTP queries", () => {
+    for (const [encoded, path] of [
+      ["%2FC%23%2F%2520literal.txt", "/C#/%20literal.txt"],
+      ["%2FC%23%2F%20literal.txt", "/C#/ literal.txt"],
+      ["%2Fnotes%2Fa%25GGb.txt", "/notes/a%GGb.txt"],
+      ["%2Fa+b", "/a+b"],
+      ["%2Fa%2Bb", "/a+b"],
+    ]) {
+      const target = { root: null, path };
+      expect(parseTargetField(target)).toEqual(target);
+      expect(parseContentTargetQuery(`root=head&path=${encoded}`)).toEqual(
+        target,
+      );
+    }
+  });
+
+  it("enforces logical path limits in bytes and preserves valid astral characters", () => {
+    const exact = `/${Array<string>(16).fill("x".repeat(255)).join("/")}`;
+    const segments = "/a".repeat(256);
+    const multibyte = `/${"\u00e9".repeat(127)}`;
+    for (const path of [
+      exact,
+      segments,
+      `${multibyte}#`,
+      "/emoji-\u{1f680}%",
+    ]) {
+      expect(parseTargetField({ root: null, path }).path).toBe(path);
+    }
+    for (const path of [
+      `${exact.slice(0, -1)}/a`,
+      `${segments}/#`,
+      `${multibyte}#%`,
+      "/cafe\u0301#1.txt",
+      "/issue #\ud800.md",
+      "/100%\udc00.txt",
+    ]) {
+      expect(() => parseTargetField({ root: null, path })).toThrow();
+    }
+  });
   it("parses content inspect, list, probe, and commit bodies", () => {
     expect(
       parseContentInspectBody({ target: { root: null, path: "/" } }),

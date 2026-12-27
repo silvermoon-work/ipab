@@ -14,15 +14,20 @@ import {
   writeFile,
 } from "node:fs/promises";
 import net from "node:net";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { Readable } from "node:stream";
+import { CarReader } from "@ipld/car";
+import { describe, expect, it, vi } from "vitest";
 import { connectRemoteHostDirect, importGatewayIdentity } from "@ipab/gateway";
 import { RemoteError } from "@ipab/host-client";
 import { L1Host } from "../src/l1-host.js";
+import { invalidContentQueries } from "./helpers/content-query-fixtures.js";
 import {
   createTestAuthorityFixture,
   createTestLeafIdentity,
+  type TestLeafIdentity,
 } from "./helpers/pki-fixture.js";
 
 interface PublicJwk {
@@ -126,6 +131,175 @@ async function waitFor(
   );
 }
 
+async function verifyContentPaths(
+  host: L1Host,
+  port: number,
+  server: TestLeafIdentity,
+  member: TestLeafIdentity,
+) {
+  const api = host.getHostApi();
+  const ctx = {
+    source: "local" as const,
+    signal: new AbortController().signal,
+  };
+  const fixtures = [
+    [
+      "/issue #37.md",
+      "%2Fissue%20%2337.md",
+      "fixture-A: issue #37 markdown body\n",
+    ],
+    [
+      "/100% complete.txt",
+      "%2F100%25%20complete.txt",
+      "fixture-B: 100% complete text body\n",
+    ],
+    [
+      "/C#/%20literal.txt",
+      "%2FC%23%2F%2520literal.txt",
+      "fixture-C: literal %20 filename body\n",
+    ],
+    [
+      "/C#/ literal.txt",
+      "%2FC%23%2F%20literal.txt",
+      "fixture-D: leading space filename body\n",
+    ],
+    ["/notes/a%GGb.txt", "%2Fnotes%2Fa%25GGb.txt", "literal malformed escape"],
+    ["/notes/a+b.txt", "%2Fnotes%2Fa+b.txt", "literal plus"],
+    ["/notes/a b.txt", "%2Fnotes%2Fa%20b.txt", "space, not plus"],
+  ] as const;
+  const rows = [];
+  for (const [path, encoded, text] of fixtures) {
+    const bytes = Buffer.from(text);
+    const { cid } = await api.content.putFile(
+      Readable.from([bytes], { objectMode: false }),
+      ctx,
+    );
+    rows.push({ path, encoded, bytes, cid });
+  }
+  const snapshot = await api.content.snapshot(ctx);
+  await api.content.commit(
+    {
+      expectedHead: snapshot.headCid,
+      changes: rows.map(({ path, cid }) => ({
+        kind: "bind",
+        path,
+        cid,
+        expect: { kind: "absent" },
+      })),
+    },
+    ctx,
+  );
+  const { headCid } = await api.content.snapshot(ctx);
+  const agent = new https.Agent({
+    ca: server.certPem,
+    servername: server.sanDns,
+    key: member.keyPem,
+    cert: member.certPem,
+    minVersion: "TLSv1.3",
+    keepAlive: true,
+  });
+  const wire = (path: string, json?: object) =>
+    new Promise<{
+      status?: number;
+      nodeCid?: string | string[];
+      bytes: Buffer;
+    }>((resolve, reject) => {
+      const data = json === undefined ? undefined : JSON.stringify(json);
+      const req = https.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path,
+          agent,
+          method: data ? "POST" : "GET",
+          ...(data
+            ? {
+                headers: {
+                  "content-type": "application/json",
+                  "content-length": Buffer.byteLength(data),
+                },
+              }
+            : {}),
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("error", reject);
+          res.on("end", () => {
+            resolve({
+              ...(res.statusCode === undefined
+                ? {}
+                : { status: res.statusCode }),
+              ...(res.headers["ipab-node-cid"] === undefined
+                ? {}
+                : { nodeCid: res.headers["ipab-node-cid"] }),
+              bytes: Buffer.concat(chunks),
+            });
+          });
+        },
+      );
+      req.setTimeout(5_000, () =>
+        req.destroy(new Error("Gateway request timed out")),
+      );
+      req.on("error", reject);
+      req.end(data);
+    });
+  const getFile = vi.spyOn(api.content, "getFile");
+  const getCar = vi.spyOn(api.content, "getCar");
+  try {
+    for (const query of invalidContentQueries) {
+      for (const route of ["file", "car"]) {
+        const result = await wire(`/v1/content/${route}?${query}`);
+        expect(result.status, `${route}?${query}`).toBe(400);
+        expect(JSON.parse(result.bytes.toString()) as unknown).toMatchObject({
+          error: { code: "INVALID_INPUT" },
+        });
+      }
+    }
+    expect(getFile).not.toHaveBeenCalled();
+    expect(getCar).not.toHaveBeenCalled();
+    expect((await wire("/v1/host/status?path=/a#b")).status).toBe(400);
+    for (const root of ["head", headCid]) {
+      for (const { path, encoded, bytes, cid } of rows) {
+        const target = { root: root === "head" ? null : root, path };
+        const inspection = await wire("/v1/content/inspect", { target });
+        expect(inspection.status).toBe(200);
+        expect(
+          JSON.parse(inspection.bytes.toString()) as unknown,
+        ).toMatchObject({ cid });
+        for (const pathParam of encoded.includes("+")
+          ? [encoded, encoded.replace("+", "%2B")]
+          : [encoded]) {
+          const query = `root=${root}&path=${pathParam}`;
+          const file = await wire(`/v1/content/file?${query}`);
+          expect(file).toEqual({ status: 200, nodeCid: cid, bytes });
+          const car = await wire(`/v1/content/car?${query}`);
+          expect(car).toMatchObject({ status: 200, nodeCid: cid });
+          const reader = await CarReader.fromBytes(car.bytes);
+          const [carRoot] = await reader.getRoots();
+          expect(carRoot?.toString()).toBe(cid);
+          const blocks = [];
+          for await (const block of reader.blocks()) {
+            if (block.cid.code === 0x55) blocks.push(block.bytes);
+          }
+          expect(Buffer.concat(blocks)).toEqual(bytes);
+          console.log("Gateway literal target", {
+            root,
+            path,
+            pathParam,
+            cid,
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+          });
+        }
+      }
+    }
+  } finally {
+    getCar.mockRestore();
+    getFile.mockRestore();
+    agent.destroy();
+  }
+}
+
 describe(
   "Gateway real L0 ipab-kernel integration (GW-08, GW-14)",
   { tags: ["release-e2e"] },
@@ -174,7 +348,7 @@ describe(
         });
         try {
           const bootStatus = await bootstrapHost.start();
-          expect(bootStatus.kernel?.implementation.version).toBe("0.3.1-rc.0");
+          expect(bootStatus.kernel?.implementation.version).toBe("0.3.1-rc.1");
           hostDeviceId = bootStatus.deviceId;
           const gen1Roster = signRealRoster(root, "1", "1", [
             { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
@@ -293,6 +467,7 @@ describe(
             expect(bStatus.gateway.endpoint).toBe(origin);
             const cAuth1 = await clientC.trustInspect();
             expect(cAuth1.generation).toBe("1");
+            await verifyContentPaths(host, port, hostLeaf, memberBLeaf);
 
             // Open real SSE event streams for both B and C.
             const acB1 = new AbortController();

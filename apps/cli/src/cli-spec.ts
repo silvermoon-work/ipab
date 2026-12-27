@@ -185,7 +185,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [0, 1],
     acceptsJson: true,
     arguments: [
-      "TARGET  Optional tree path (/path) or ipfs://<cid>[/<subpath>] (default: /)",
+      "TARGET  Literal tree path or ipfs://<cid>[/<percent-encoded subpath>] (default: /)",
     ],
     options: [
       "--all        Include hidden entries starting with '.'",
@@ -203,10 +203,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [0, 1],
     acceptsJson: true,
     arguments: [
-      "TARGET  Optional tree path (/path) or ipfs://<cid>[/<subpath>] (default: /)",
+      "TARGET  Literal tree path or ipfs://<cid>[/<percent-encoded subpath>] (default: /)",
     ],
     examples: [
-      "ipab fs stat /notes/readme.md",
+      "ipab fs stat '/demo/C#/%20literal.txt'",
       "ipab fs stat / --json",
       "ipab --remote lab fs stat /",
     ],
@@ -222,7 +222,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: false,
-    arguments: ["TARGET  Tree path (/path) or ipfs://<cid>[/<subpath>]"],
+    arguments: [
+      "TARGET  Literal tree path or ipfs://<cid>[/<percent-encoded subpath>]",
+    ],
     options: [
       "--entry        When TARGET is a Bundle, read its manifest entry file",
       "--raw          Output binary content without TTY guard",
@@ -244,7 +246,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsJson: true,
-    arguments: ["TARGET  Tree path (/path) or ipfs://<cid>[/<subpath>]"],
+    arguments: [
+      "TARGET  Literal tree path or ipfs://<cid>[/<percent-encoded subpath>]",
+    ],
     options: ["-o, --output PATH  Destination local file or directory path"],
     examples: [
       "ipab fs get /notes/readme.md -o ./readme.md",
@@ -263,8 +267,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [2, 2],
     acceptsJson: true,
     arguments: [
-      "PATH           Target path in the content tree (must not be /)",
-      "SOURCE_OR_CID  Local file, directory, .car file, or existing CID",
+      "PATH           Literal target path in the content tree (must not be /)",
+      "SOURCE_OR_CID  Literal local file, directory, .car file, or existing CID",
     ],
     options: [
       "--expect CID         CAS: require PATH currently points to CID",

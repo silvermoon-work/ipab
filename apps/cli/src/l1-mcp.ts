@@ -496,7 +496,7 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
           target: {
             type: "string",
             description:
-              "Directory path (e.g. /docs) or ipfs://<cid>[/<subpath>] directory target (default: /). Must be a directory, not a file.",
+              "Literal directory tree path or ipfs://<cid>[/<subpath>] with percent-encoded URI segments (default: /).",
           },
           all: { type: "boolean" },
           recursive: { type: "boolean" },
@@ -535,7 +535,7 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
           target: {
             type: "string",
             description:
-              "Tree path (/path) or ipfs://<cid>[/<subpath>] (default: /).",
+              "Literal tree path or ipfs://<cid>[/<subpath>] with percent-encoded URI segments (default: /).",
           },
         },
         additionalProperties: false,
@@ -564,13 +564,13 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
             type: "string",
             minLength: 1,
             description:
-              "Destination path in the IPAB content tree (e.g. /docs/note.md).",
+              "Literal destination tree path (e.g. /docs/C#/%20literal.txt). Do not URI-encode.",
           },
           source: {
             type: "string",
             minLength: 1,
             description:
-              "CID (bafy.../Qm...), ipfs://<cid>, or local file/directory/CAR path to import and bind.",
+              "CID (bafy.../Qm...) or literal local file/directory/CAR path to import and bind.",
           },
           expect: {
             type: "string",
@@ -623,7 +623,8 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
           target: {
             type: "string",
             minLength: 1,
-            description: "Tree path (/path) or ipfs://<cid>[/<subpath>].",
+            description:
+              "Literal tree path or ipfs://<cid>[/<subpath>] with percent-encoded URI segments.",
           },
           output: {
             type: "string",

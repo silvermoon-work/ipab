@@ -138,6 +138,7 @@ describe(
         root: null,
         path: "/docs/readme.md",
       });
+
       expect(parseKernelTarget(`ipfs://${sampleCid}`)).toEqual({
         root: sampleCid,
         path: "/",
@@ -153,6 +154,46 @@ describe(
       expect(() => parseKernelTarget("ipab://local/docs")).toThrow(
         "Unsupported URI scheme",
       );
+    });
+
+    it("decodes only URI path segments and rejects malformed URIs without normalization", () => {
+      const root =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+      for (const [uri, path] of [
+        ["C%23/%2520literal.txt", "/C#/%20literal.txt"],
+        ["C%23/%20literal.txt", "/C#/ literal.txt"],
+        ["notes/%252F.txt", "/notes/%2F.txt"],
+        ["notes/%25GG.txt", "/notes/%GG.txt"],
+        ["notes/a+b.txt", "/notes/a+b.txt"],
+        ["%20file%20", "/ file "],
+      ] as const) {
+        expect(parseKernelTarget(`ipfs://${root}/${uri}`)).toEqual({
+          root,
+          path,
+        });
+        expect(parseKernelTarget(path)).toEqual({ root: null, path });
+      }
+      for (const target of [
+        `ipfs://user@${root}/a`,
+        `ipfs://${root}:80/a`,
+        ...[
+          "a?b",
+          "a#frag",
+          "a b",
+          "a\u0001b",
+          "a\ud800b",
+          "a\\b",
+          "%GG",
+          "%FF",
+          "%00",
+          "C%23%2Fx",
+          "C%23/%2e%2e/x",
+          "C%23//x",
+          "C%23/",
+        ].map((path) => `ipfs://${root}/${path}`),
+      ]) {
+        expect(() => parseKernelTarget(target), target).toThrow();
+      }
     });
 
     it("rejects removed swarm and store commands and validates CAS flags", () => {

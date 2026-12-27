@@ -15,7 +15,7 @@ Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
 - `openSdkDependency`: `@ipab/open-sdk` dependency version (default defined in
-  `template.yaml`, synced with `apps/cli/template-sdk-versions.json`).
+  `template.yaml`).
 - `cliDependency`: `@ipab/cli` devDependency version (default defined in
   `template.yaml`).
 
@@ -28,10 +28,10 @@ pnpm typecheck
 pnpm build
 ```
 
-## Graceful Shutdown
+## Derived Bundles and Shutdown
 
-`runEditor` automatically wires IPAB graceful shutdown negotiation
-(`CLEAN_CLOSE` when clean, Hot Exit local draft suspension with
-`DRAFT_SUSPENDED` when dirty). Pass an optional `onShutdownRequest` callback to
-`runEditor({ editor, onShutdownRequest })` to customize shutdown decisions or
-run extra cleanup before exit.
+The editor can derive a new immutable Bundle from its current model without
+changing a content-tree path. To support publishing into a namespace, supply an
+explicit `createSubmit` handler and call `submit` separately; this template does
+not infer a writable path from the input Bundle. `runEditor` closes the editor
+session on shutdown without implicitly deriving or submitting changes.

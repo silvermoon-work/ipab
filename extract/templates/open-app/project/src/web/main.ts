@@ -29,14 +29,6 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
     return;
   }
 
-  type PendingConfirmation =
-    | {
-        readonly kind: "overwrite";
-        readonly uri: string;
-        readonly remoteCid: string;
-      }
-    | { readonly kind: "close" };
-
   let confirmBar = container.querySelector<HTMLElement>("#confirm-bar");
   let confirmMessage = container.querySelector<HTMLElement>("#confirm-message");
   let confirmAcceptBtn = container.querySelector<HTMLButtonElement>(
@@ -81,11 +73,11 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
   }
 
   let busy = false;
-  let pendingConfirmation: PendingConfirmation | null = null;
+  let confirmingClose = false;
 
   function renderConfirmation(isOpen: boolean): void {
-    if (!pendingConfirmation || !isOpen) {
-      pendingConfirmation = null;
+    if (!confirmingClose || !isOpen) {
+      confirmingClose = false;
       confirmBar!.hidden = true;
       confirmMessage!.textContent = "";
       confirmAcceptBtn!.disabled = true;
@@ -93,22 +85,16 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
       return;
     }
     confirmBar!.hidden = false;
-    if (pendingConfirmation.kind === "overwrite") {
-      confirmMessage!.textContent = `Remote target changed (${pendingConfirmation.remoteCid}). Overwrite remote with your local version?`;
-      confirmAcceptBtn!.textContent = "Overwrite Remote";
-      confirmCancelBtn!.textContent = "Cancel";
-    } else {
-      confirmMessage!.textContent =
-        "You have unsaved changes that will not be committed. Close session anyway?";
-      confirmAcceptBtn!.textContent = "Close Anyway";
-      confirmCancelBtn!.textContent = "Keep Editing";
-    }
+    confirmMessage!.textContent =
+      "You have changes that have not been derived. Close session anyway?";
+    confirmAcceptBtn!.textContent = "Close Anyway";
+    confirmCancelBtn!.textContent = "Keep Editing";
     confirmAcceptBtn!.disabled = busy;
     confirmCancelBtn!.disabled = busy;
   }
 
-  function setConfirmation(next: PendingConfirmation | null): void {
-    pendingConfirmation = next;
+  function confirmClose(next: boolean): void {
+    confirmingClose = next;
     renderConfirmation(runtime.current.meta.status === "open");
   }
 
@@ -119,23 +105,21 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
 
     const mode = meta.readOnly ? "read-only" : "editable";
     const dirtyLabel = meta.dirty ? "dirty" : "clean";
-    metaEl!.textContent = `Rev ${String(meta.revision)} · ${dirtyLabel} · ${meta.status} · ${mode} · confirmed ${meta.confirmedCid}`;
+    metaEl!.textContent = `Rev ${String(meta.revision)} · ${dirtyLabel} · ${meta.status} · ${mode} · ${meta.derivedCid ?? meta.baseCid}`;
 
     const isOpen = meta.status === "open";
     const editable = !busy && !meta.readOnly && isOpen;
     titleInput!.disabled = !editable;
     textInput!.disabled = !editable;
     applyBtn!.disabled = !editable;
-    saveBtn!.hidden = meta.readOnly;
-    saveBtn!.disabled = !editable;
-    saveBtn!.textContent =
-      meta.target?.writable === true ? "Save to Target" : "Save Checkpoint";
+    saveBtn!.hidden = !meta.canDerive;
+    saveBtn!.disabled = !editable || !meta.canDerive;
     closeBtn!.disabled = busy || !isOpen;
     renderConfirmation(isOpen);
   }
 
   const runAction = (label: string, action: () => Promise<void>) => {
-    pendingConfirmation = null;
+    confirmingClose = false;
     busy = true;
     render(runtime.current);
     statusEl.textContent = `${label}...`;
@@ -162,73 +146,44 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
   });
 
   saveBtn.addEventListener("click", () => {
-    runAction("Saving", async () => {
-      const result = await runtime.save();
-      if (result.status === "saved") {
-        statusEl.textContent = result.uri
-          ? `Saved to ${result.uri}: ${result.bundleCid}`
-          : `Checkpoint saved: ${result.bundleCid}`;
-        return;
-      }
-      if (result.status === "unchanged") {
-        statusEl.textContent = `No changes to save (${result.bundleCid}).`;
-        return;
-      }
-      if (result.remoteCid !== null) {
-        setConfirmation({
-          kind: "overwrite",
-          uri: result.uri,
-          remoteCid: result.remoteCid,
-        });
-        statusEl.textContent = `Save conflict on ${result.uri} (remote: ${result.remoteCid}). Confirm overwrite below or cancel.`;
-      } else {
-        statusEl.textContent = `Save conflict on ${result.uri} (remote: missing).`;
-      }
+    runAction("Deriving Bundle", async () => {
+      const result = await runtime.derive();
+      statusEl.textContent =
+        result.status === "derived"
+          ? `Derived Bundle: ${result.bundleCid}`
+          : `No changes (${result.bundleCid}).`;
     });
   });
 
   closeBtn.addEventListener("click", () => {
-    if (runtime.current.meta.dirty) {
-      setConfirmation({ kind: "close" });
+    if (
+      runtime.current.meta.dirty &&
+      runtime.current.meta.derivedCid === null
+    ) {
+      confirmClose(true);
       statusEl.textContent =
         "Unsaved changes detected. Confirm closing below or keep editing.";
       return;
     }
     runAction("Closing session", async () => {
       await runtime.close();
-      statusEl.textContent = `Session closed (confirmed: ${runtime.current.meta.confirmedCid}).`;
+      statusEl.textContent = "Session closed.";
     });
   });
 
   confirmAcceptBtn.addEventListener("click", () => {
-    const confirmation = pendingConfirmation;
-    if (!confirmation) return;
-    if (confirmation.kind === "overwrite") {
-      runAction("Overwriting remote", async () => {
-        const forced = await runtime.save({
-          expectCid: confirmation.remoteCid,
-        });
-        statusEl.textContent =
-          forced.status === "saved"
-            ? `Saved to ${confirmation.uri}: ${forced.bundleCid}`
-            : `Save status: ${forced.status}`;
-      });
-      return;
-    }
+    if (!confirmingClose) return;
     runAction("Closing session", async () => {
       await runtime.close();
-      statusEl.textContent = `Session closed (confirmed: ${runtime.current.meta.confirmedCid}).`;
+      statusEl.textContent = "Session closed.";
     });
   });
 
   confirmCancelBtn.addEventListener("click", () => {
-    const confirmation = pendingConfirmation;
-    if (!confirmation) return;
-    setConfirmation(null);
+    if (!confirmingClose) return;
+    confirmClose(false);
     statusEl.textContent =
-      confirmation.kind === "overwrite"
-        ? `Save conflict on ${confirmation.uri} (remote: ${confirmation.remoteCid}). Overwrite cancelled.`
-        : "Close cancelled. Your edits remain in session memory.";
+      "Close cancelled. Your edits remain in session memory.";
   });
 
   const unsubscribe = runtime.subscribe((state) => {
@@ -254,7 +209,7 @@ if (container) {
       window.addEventListener(
         "pagehide",
         () => {
-          handle.dispose();
+          handle.destroy();
         },
         { once: true },
       );

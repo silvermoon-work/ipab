@@ -1,10 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   Change,
-  ContentInspectRequest,
-  ContentListRequest,
   ContentProbeRequest,
-  Target,
   TrustApplyRequest,
   TrustInstallRequest,
   TrustListRequest,
@@ -13,6 +10,8 @@ import {
   parseActivitiesNotifyBody,
   parseActivitiesRequestBody,
   parseActivitiesWaitBody,
+  parseContentInspectBody,
+  parseContentListBody,
   type HostApi,
   type HostCallContext,
 } from "@ipab/host-client";
@@ -87,63 +86,6 @@ function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
     if (v !== undefined) out[k] = v;
   }
   return out as Partial<T>;
-}
-
-function parseTargetField(raw: unknown): Target {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "target" must be an object with "root" and "path".',
-      400,
-    );
-  }
-  const obj = raw as Record<string, unknown>;
-  const root = obj.root;
-  const pathVal = obj.path;
-  if (root !== null && typeof root !== "string") {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "target.root" must be a CID string or null.',
-      400,
-    );
-  }
-  if (typeof pathVal !== "string") {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "target.path" must be a string.',
-      400,
-    );
-  }
-  return { root, path: pathVal };
-}
-
-function parseContentInspectBody(
-  body: Record<string, unknown>,
-): ContentInspectRequest {
-  return { target: parseTargetField(body.target) };
-}
-
-function parseContentListBody(
-  body: Record<string, unknown>,
-): ContentListRequest {
-  const target = parseTargetField(body.target);
-  const after = body.after;
-  if (after !== null && typeof after !== "string") {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "after" must be a string or null.',
-      400,
-    );
-  }
-  const limit = body.limit;
-  if (typeof limit !== "number" || !Number.isInteger(limit)) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "limit" must be an integer.',
-      400,
-    );
-  }
-  return { target, after, limit };
 }
 
 function parseContentProbeBody(

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -10,10 +11,17 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CarReader, CarWriter } from "@ipld/car";
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import { L1IpcClient } from "@ipab/host-client";
 import { describe, expect, it } from "vitest";
 import {
   appInspect,
@@ -39,6 +47,33 @@ import { ensureKernel, L1Host, type KernelHandle } from "@ipab/host";
 const execFileAsync = promisify(execFile);
 const cliMain = fileURLToPath(new URL("../dist/main.js", import.meta.url));
 
+const goldenPaths = [
+  [
+    "issue #37.md",
+    "issue%20%2337.md",
+    "fixture-A: issue #37 markdown body\n",
+    "bafybeib2yagw7pnij6kyiym75vhohxjhttly5qi4ovrcerw7osi56edhli",
+  ],
+  [
+    "100% complete.txt",
+    "100%25%20complete.txt",
+    "fixture-B: 100% complete text body\n",
+    "bafybeiacqgghw6epn36bkq6yq56gqtwcizsvob5sdq2edswchkqgcbx7va",
+  ],
+  [
+    "C#/%20literal.txt",
+    "C%23/%2520literal.txt",
+    "fixture-C: literal %20 filename body\n",
+    "bafybeia3ei6dwtcmuyhmxemqybfoyopppmtn2vjn5iyz623znv7cajfyiu",
+  ],
+  [
+    "C#/ literal.txt",
+    "C%23/%20literal.txt",
+    "fixture-D: leading space filename body\n",
+    "bafybeidch5hk4qgwabv2ojwovsn3xku223rplliknhfy6epigzwbccmawe",
+  ],
+] as const;
+
 async function readTree(root: string) {
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
   return Object.fromEntries<"directory" | Buffer>(
@@ -62,6 +97,419 @@ describe(
   "kernel-content real ipab-kernel e2e",
   { tags: ["release-e2e"] },
   () => {
+    it(
+      "round-trips literal hash/percent names through the built CLI, Host and stdio MCP",
+      { timeout: 180_000 },
+      async () => {
+        const root = await mkdtemp(
+          path.join(await realpath(tmpdir()), "ipab-literal-"),
+        );
+        const stateDir = path.join(root, "state");
+        const host = new L1Host({
+          stateDir,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+        });
+        const args = [cliMain, "--state-dir", stateDir];
+        const run = (...command: string[]) =>
+          execFileAsync(process.execPath, [...args, ...command], {
+            cwd: root,
+            timeout: 15_000,
+          });
+        const cli = async (...command: string[]): Promise<unknown> =>
+          JSON.parse((await run("--json", ...command)).stdout) as unknown;
+        const cidOf = (result: unknown) => {
+          if (
+            typeof result === "object" &&
+            result !== null &&
+            "cid" in result &&
+            typeof result.cid === "string"
+          )
+            return result.cid;
+          throw new Error("CLI result did not contain a CID");
+        };
+        const transport = new StdioClientTransport({
+          command: process.execPath,
+          args: [...args, "mcp"],
+          cwd: root,
+        });
+        const mcp = new Client({ name: "literal-paths", version: "1.0.0" });
+        try {
+          const status = await host.start();
+          const ipc = new L1IpcClient({ endpoint: status.endpoint });
+          expect(status.kernel?.implementation.version).toBe("0.3.1-rc.1");
+          expect(status.kernel?.abiVersion).toBe("1.0.0");
+          console.log("Golden tree runtime", {
+            implementation: status.kernel?.implementation,
+            abi: status.kernel?.abiVersion,
+            platform: process.platform,
+            arch: process.arch,
+          });
+          await mcp.connect(transport);
+          const source = " plain #%";
+          await mkdir(path.join(root, source, "C#"), { recursive: true });
+          const expectedTree: Record<string, Buffer | "directory"> = {
+            "C#": "directory",
+          };
+          for (const [name, , body] of goldenPaths) {
+            await writeFile(path.join(root, source, name), body);
+            expectedTree[name] = Buffer.from(body);
+          }
+          const mount = "/demo #%";
+          const plainCid = cidOf(await cli("fs", "set", mount, source));
+          expect(plainCid).toBe(
+            "bafybeich2irj32imhfxal2r3pff63flh6wd75wlvkokugcntqsdj34lbuu",
+          );
+          expect(await cli("fs", "stat", mount)).toMatchObject({
+            cid: plainCid,
+          });
+          const output = " output #%";
+          await cli("fs", "get", mount, "--output", output);
+          expect(await readTree(path.join(root, output))).toEqual(expectedTree);
+          expect(cidOf(await cli("fs", "set", "/again", output))).toBe(
+            plainCid,
+          );
+
+          for (const [name, encoded, body, expectedCid] of goldenPaths) {
+            const defaultName = name.split("/").at(-1)!;
+            const cid = cidOf(await cli("fs", "stat", `${mount}/${name}`));
+            expect(cid).toBe(expectedCid);
+            expect(await cli("fs", "get", `${mount}/${name}`)).toMatchObject({
+              cid,
+              destination: path.join(root, defaultName),
+            });
+            expect(await readFile(path.join(root, defaultName), "utf8")).toBe(
+              body,
+            );
+            const parent = name.includes("/") ? "/C#" : "";
+            const encodedParent = parent ? "/C%23" : "";
+            for (const target of [
+              { root: null, path: `${mount}/${name}` },
+              { root: plainCid, path: `/${name}` },
+            ]) {
+              const file = await ipc.downloadFile({ target });
+              expect(file.nodeCid).toBe(cid);
+              expect(await buffer(file.stream)).toEqual(Buffer.from(body));
+              const car = await ipc.downloadCar({ target });
+              expect(car.nodeCid).toBe(cid);
+              const reader = await CarReader.fromBytes(
+                await buffer(car.stream),
+              );
+              expect((await reader.getRoots()).map(String)).toEqual([cid]);
+              const chunks: Uint8Array[] = [];
+              for await (const block of reader.blocks()) {
+                if (block.cid.code === 0x55) chunks.push(block.bytes);
+              }
+              expect(Buffer.concat(chunks)).toEqual(Buffer.from(body));
+            }
+            for (const [target, directory] of [
+              [`${mount}/${name}`, `${mount}${parent}`],
+              [
+                `ipfs://${plainCid}/${encoded}`,
+                `ipfs://${plainCid}${encodedParent}`,
+              ],
+            ] as const) {
+              expect(await cli("fs", "ls", directory)).toMatchObject({
+                entries: expect.arrayContaining([
+                  expect.objectContaining({ name: defaultName, cid }),
+                ]) as unknown,
+              });
+              expect(await cli("fs", "stat", target)).toMatchObject({ cid });
+              expect((await run("fs", "cat", target)).stdout).toBe(body);
+              expect(
+                await mcp.callTool({
+                  name: "fs_ls",
+                  arguments: { target: directory },
+                }),
+              ).toMatchObject({
+                structuredContent: {
+                  entries: {
+                    entries: expect.arrayContaining([
+                      expect.objectContaining({ name: defaultName, cid }),
+                    ]) as unknown,
+                  },
+                },
+              });
+              expect(
+                await mcp.callTool({ name: "fs_stat", arguments: { target } }),
+              ).toMatchObject({ structuredContent: { cid } });
+              const cliOutput = ` cli #%-${defaultName}`;
+              const mcpOutput = ` mcp #%-${defaultName}`;
+              expect(
+                await cli("fs", "get", target, "--output", cliOutput),
+              ).toMatchObject({ cid });
+              expect(
+                await mcp.callTool({
+                  name: "fs_get",
+                  arguments: { target, output: path.join(root, mcpOutput) },
+                }),
+              ).toMatchObject({ structuredContent: { cid } });
+              expect(await readFile(path.join(root, cliOutput), "utf8")).toBe(
+                body,
+              );
+              expect(await readFile(path.join(root, mcpOutput), "utf8")).toBe(
+                body,
+              );
+              await Promise.all(
+                [cliOutput, mcpOutput].map((file) => rm(path.join(root, file))),
+              );
+            }
+            console.log("Golden leaf", {
+              literal: `${mount}/${name}`,
+              uri: `ipfs://${plainCid}/${encoded}`,
+              cid,
+              sha256: createHash("sha256").update(body).digest("hex"),
+            });
+          }
+          const aliasFile = " upload a%GGb#.txt";
+          await writeFile(path.join(root, aliasFile), "literal");
+          const alias = "/notes/a%GGb#.txt";
+          const set = await mcp.callTool({
+            name: "fs_set",
+            arguments: { path: alias, source: path.join(root, aliasFile) },
+          });
+          expect(set).toMatchObject({ structuredContent: { path: alias } });
+          expect((await run("fs", "cat", alias)).stdout).toBe("literal");
+          const aliasDownload = await ipc.downloadFile({
+            target: { root: null, path: alias },
+          });
+          expect(await buffer(aliasDownload.stream)).toEqual(
+            Buffer.from("literal"),
+          );
+          for (const [name, encoded] of [
+            ["%2F.txt", "%252F.txt"],
+            ["%GG.txt", "%25GG.txt"],
+            ["a+b.txt", "a+b.txt"],
+          ] as const) {
+            const cid = cidOf(
+              await cli("fs", "set", `/notes/${name}`, aliasFile),
+            );
+            const head = cidOf(await cli("fs", "stat", "/"));
+            const target = `ipfs://${head}/notes/${encoded}`;
+            expect(await cli("fs", "stat", target)).toMatchObject({ cid });
+            expect(
+              await mcp.callTool({ name: "fs_stat", arguments: { target } }),
+            ).toMatchObject({ structuredContent: { cid } });
+            const file = await ipc.downloadFile({
+              target: { root: head, path: `/notes/${name}` },
+            });
+            expect(file.nodeCid).toBe(cid);
+            expect(await buffer(file.stream)).toEqual(Buffer.from("literal"));
+          }
+          for (const suffix of [
+            "C%23/%GG.txt",
+            "C%23%2F%20literal.txt",
+            "C%23/ literal.txt",
+            "C%23/#frag",
+            "C%23/%FF",
+            "C%23/%00",
+            "C%23/%2e%2e",
+            "C%23//file",
+            "a?b",
+            "a\\b",
+          ]) {
+            const target = `ipfs://${plainCid}/${suffix}`;
+            await expect(
+              cli("fs", "get", target, "--output", "must-not-exist"),
+            ).rejects.toMatchObject({ code: 2 });
+            expect(
+              await mcp.callTool({
+                name: "fs_get",
+                arguments: {
+                  target,
+                  output: path.join(root, "must-not-exist"),
+                },
+              }),
+            ).toMatchObject({ isError: true });
+          }
+          expect(await readdir(root)).not.toContain("must-not-exist");
+
+          const manifest =
+            'title: "Paths"\ndescription: "Literal paths"\nentry: "issue #37.md"\ntype: ".bundle-type.yaml"\n';
+          const type = 'contentType: "text/markdown"\n';
+          await writeFile(path.join(root, source, ".bundle.yaml"), manifest);
+          await writeFile(path.join(root, source, ".bundle-type.yaml"), type);
+          const firstCar = " original #%.car";
+          const bundleCid = cidOf(
+            await cli("bundle", "build", source, "--output", firstCar),
+          );
+          const car = await CarReader.fromBytes(
+            await readFile(path.join(root, firstCar)),
+          );
+          expect((await car.getRoots()).map(String)).toEqual([bundleCid]);
+          expect(await cli("bundle", "import", firstCar)).toMatchObject({
+            cid: bundleCid,
+          });
+          expect(await cli("fs", "set", "/bundle #%", bundleCid)).toMatchObject(
+            { cid: bundleCid },
+          );
+          expect(await cli("fs", "stat", "/bundle #%")).toMatchObject({
+            cid: bundleCid,
+          });
+          expect((await run("fs", "cat", "/bundle #%", "--entry")).stdout).toBe(
+            goldenPaths[0][2],
+          );
+          const exported = " bundle #%-export";
+          await cli("fs", "get", "/bundle #%", "--output", exported);
+          expect(await readTree(path.join(root, exported))).toEqual({
+            ...expectedTree,
+            ".bundle.yaml": Buffer.from(manifest),
+            ".bundle-type.yaml": Buffer.from(type),
+          });
+          const rebuilt = " rebuilt #%.car";
+          expect(
+            cidOf(await cli("bundle", "build", exported, "--output", rebuilt)),
+          ).toBe(bundleCid);
+          expect(await cli("bundle", "diff", firstCar, rebuilt)).toMatchObject({
+            added: [],
+            modified: [],
+            removed: [],
+            manifestChanges: [],
+          });
+          await writeFile(
+            path.join(root, exported, goldenPaths[2][0]),
+            "changed\n",
+          );
+          expect(await cli("bundle", "diff", firstCar, exported)).toMatchObject(
+            {
+              added: [],
+              modified: [{ path: goldenPaths[2][0] }],
+              removed: [],
+              manifestChanges: [],
+            },
+          );
+          expect(
+            await readFile(
+              path.join(root, exported, goldenPaths[3][0]),
+              "utf8",
+            ),
+          ).toBe(goldenPaths[3][2]);
+
+          const unicodeSource = path.join(root, "unicode");
+          await mkdir(unicodeSource);
+          await writeFile(
+            path.join(unicodeSource, "cafe\u0301#1.txt"),
+            "NFC round trip",
+          );
+          const unicodeCid = cidOf(
+            await cli("fs", "set", "/unicode", unicodeSource),
+          );
+          expect(
+            (await run("fs", "cat", "/unicode/caf\u00e9#1.txt")).stdout,
+          ).toBe("NFC round trip");
+          await expect(
+            cli("fs", "stat", "/unicode/cafe\u0301#1.txt"),
+          ).rejects.toMatchObject({ code: 2 });
+          await cli("fs", "get", "/unicode", "--output", "unicode-out");
+          expect(
+            (await readdir(path.join(root, "unicode-out"))).map((name) =>
+              name.normalize("NFC"),
+            ),
+          ).toEqual(["caf\u00e9#1.txt"]);
+          expect(
+            cidOf(await cli("fs", "set", "/unicode-again", "unicode-out")),
+          ).toBe(unicodeCid);
+          console.log("Golden directory and Bundle CIDs", {
+            plainCid,
+            bundleCid,
+            unicodeCid,
+          });
+
+          await mkdir(path.join(root, "ordinary", "docs"), { recursive: true });
+          await writeFile(path.join(root, "ordinary", "a.txt"), "alpha\n");
+          await writeFile(
+            path.join(root, "ordinary", "docs", "b.txt"),
+            "beta\n",
+          );
+          expect(cidOf(await cli("fs", "set", "/ordinary", "ordinary"))).toBe(
+            "bafybeihgwmpgzurfna657wggkb24jicauq3u5m72msc5nuxze7iwb75kcq",
+          );
+
+          const bytes = Buffer.from("portable CAR test");
+          const file = {
+            bytes,
+            cid: CID.createV1(0x55, await sha256.digest(bytes)),
+            size: bytes.byteLength,
+          };
+          const makeDir = async (
+            children: ReadonlyArray<
+              readonly [string, { cid: CID; size: number }]
+            >,
+          ) => {
+            const data = dagPb.encode(
+              dagPb.prepare({
+                Data: new UnixFS({ type: "directory" }).marshal(),
+                Links: children.map(([Name, block]) => ({
+                  Name,
+                  Hash: block.cid,
+                  Tsize: block.size,
+                })),
+              }),
+            );
+            return {
+              cid: CID.createV1(dagPb.code, await sha256.digest(data)),
+              bytes: data,
+              size: children.reduce(
+                (size, [, block]) => size + block.size,
+                data.byteLength,
+              ),
+            };
+          };
+          for (const [directory, fileNames, exitCode] of [
+            ["C#", ["NUL.txt"], 2],
+            ["100%", ["con.md"], 2],
+            ["#1", ["COM1"], 2],
+            ["notes%", ["LPT9.txt"], 2],
+            ["C#", ["File%.txt", "file%.txt"], 1],
+          ] as const) {
+            const child = await makeDir(
+              fileNames.map((name) => [name, file] as const),
+            );
+            const unsafe = await makeDir([
+              ["!valid.txt", file],
+              [directory, child],
+            ]);
+            const { writer, out } = CarWriter.create([unsafe.cid]);
+            const uploaded = host.getHostApi().content.putCar(out, {
+              source: "local",
+              signal: new AbortController().signal,
+            });
+            const [receipt] = await Promise.all([
+              uploaded,
+              (async () => {
+                for (const block of [unsafe, child, file])
+                  await writer.put(block);
+                await writer.close();
+              })(),
+            ]);
+            expect(receipt.cid).toBe(unsafe.cid.toString());
+            await expect(
+              cli(
+                "fs",
+                "get",
+                `ipfs://${receipt.cid}`,
+                "--output",
+                "unsafe-out",
+              ),
+            ).rejects.toMatchObject({ code: exitCode });
+            expect(await readdir(root)).not.toContain("unsafe-out");
+          }
+        } finally {
+          try {
+            await transport.close();
+          } finally {
+            await host.stop();
+            await rm(root, {
+              recursive: true,
+              force: true,
+              maxRetries: 10,
+              retryDelay: 100,
+            });
+          }
+        }
+      },
+    );
+
     it(
       "round-trips empty directories through CLI fs get and MCP fs_get after a Host restart",
       { timeout: 60_000 },

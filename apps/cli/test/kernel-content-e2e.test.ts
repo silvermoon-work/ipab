@@ -22,7 +22,7 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { L1IpcClient } from "@ipab/host-client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   appInspect,
   appList,
@@ -91,6 +91,26 @@ async function readTree(root: string) {
       }),
     ),
   );
+}
+
+async function expectIpcFileAndCar(
+  ipc: L1IpcClient,
+  target: { root: string | null; path: string },
+  cid: string,
+  body: string,
+) {
+  const file = await ipc.downloadFile({ target });
+  expect(file.nodeCid).toBe(cid);
+  expect(await buffer(file.stream)).toEqual(Buffer.from(body));
+  const car = await ipc.downloadCar({ target });
+  expect(car.nodeCid).toBe(cid);
+  const reader = await CarReader.fromBytes(await buffer(car.stream));
+  expect((await reader.getRoots()).map(String)).toEqual([cid]);
+  const chunks: Uint8Array[] = [];
+  for await (const block of reader.blocks()) {
+    if (block.cid.code === 0x55) chunks.push(block.bytes);
+  }
+  expect(Buffer.concat(chunks)).toEqual(Buffer.from(body));
 }
 
 describe(
@@ -187,20 +207,7 @@ describe(
               { root: null, path: `${mount}/${name}` },
               { root: plainCid, path: `/${name}` },
             ]) {
-              const file = await ipc.downloadFile({ target });
-              expect(file.nodeCid).toBe(cid);
-              expect(await buffer(file.stream)).toEqual(Buffer.from(body));
-              const car = await ipc.downloadCar({ target });
-              expect(car.nodeCid).toBe(cid);
-              const reader = await CarReader.fromBytes(
-                await buffer(car.stream),
-              );
-              expect((await reader.getRoots()).map(String)).toEqual([cid]);
-              const chunks: Uint8Array[] = [];
-              for await (const block of reader.blocks()) {
-                if (block.cid.code === 0x55) chunks.push(block.bytes);
-              }
-              expect(Buffer.concat(chunks)).toEqual(Buffer.from(body));
+              await expectIpcFileAndCar(ipc, target, cid, body);
             }
             for (const [target, directory] of [
               [`${mount}/${name}`, `${mount}${parent}`],
@@ -276,53 +283,126 @@ describe(
           expect(await buffer(aliasDownload.stream)).toEqual(
             Buffer.from("literal"),
           );
-          for (const [name, encoded] of [
-            ["%2F.txt", "%252F.txt"],
-            ["%GG.txt", "%25GG.txt"],
-            ["a+b.txt", "a+b.txt"],
-          ] as const) {
+          const notes = [
+            ["%2F.txt", "%252F.txt", "literal percent slash"],
+            ["%GG.txt", "%25GG.txt", "literal percent GG"],
+            ["a%GGb.txt", "a%25GGb.txt", "literal malformed escape"],
+            ["a+b.txt", "a+b.txt", "literal plus"],
+            ["a b.txt", "a%20b.txt", "space, not plus"],
+          ] as const;
+          const entries = [];
+          for (const [name, encoded, body] of notes) {
+            await writeFile(path.join(root, aliasFile), body);
             const cid = cidOf(
               await cli("fs", "set", `/notes/${name}`, aliasFile),
             );
-            const head = cidOf(await cli("fs", "stat", "/"));
+            entries.push({ name, encoded, body, cid });
+          }
+          await cli("fs", "set", "/a", goldenPaths[0][3]);
+          const head = cidOf(await cli("fs", "stat", "/"));
+          for (const { encoded, cid } of entries) {
             const target = `ipfs://${head}/notes/${encoded}`;
             expect(await cli("fs", "stat", target)).toMatchObject({ cid });
             expect(
               await mcp.callTool({ name: "fs_stat", arguments: { target } }),
             ).toMatchObject({ structuredContent: { cid } });
-            const file = await ipc.downloadFile({
-              target: { root: head, path: `/notes/${name}` },
-            });
-            expect(file.nodeCid).toBe(cid);
-            expect(await buffer(file.stream)).toEqual(Buffer.from("literal"));
           }
-          for (const suffix of [
-            "C%23/%GG.txt",
-            "C%23%2F%20literal.txt",
-            "C%23/ literal.txt",
-            "C%23/#frag",
-            "C%23/%FF",
-            "C%23/%00",
-            "C%23/%2e%2e",
-            "C%23//file",
-            "a?b",
-            "a\\b",
-          ]) {
-            const target = `ipfs://${plainCid}/${suffix}`;
-            await expect(
-              cli("fs", "get", target, "--output", "must-not-exist"),
-            ).rejects.toMatchObject({ code: 2 });
+          for (const rootCid of [null, head]) {
+            const listed = await ipc.content.list({
+              target: { root: rootCid, path: "/notes" },
+              after: null,
+              limit: 20,
+            });
+            for (const { name, cid, body } of entries) {
+              expect(listed.entries).toContainEqual(
+                expect.objectContaining({ name, cid }),
+              );
+              const target = { root: rootCid, path: `/notes/${name}` };
+              expect(await ipc.content.inspect({ target })).toMatchObject({
+                cid,
+              });
+              await expectIpcFileAndCar(ipc, target, cid, body);
+            }
+          }
+
+          const content = host.getHostApi().content;
+          const inspect = vi.spyOn(content, "inspect");
+          const calls = [
+            inspect,
+            vi.spyOn(content, "list"),
+            vi.spyOn(content, "probe"),
+            vi.spyOn(content, "commit"),
+            vi.spyOn(content, "getFile"),
+            vi.spyOn(content, "getCar"),
+            vi.spyOn(content, "putFile"),
+            vi.spyOn(content, "putCar"),
+          ];
+          for (const [target, cid, body] of [
+            [`ipfs://${head}/a`, goldenPaths[0][3], goldenPaths[0][2]],
+            [
+              `ipfs://${plainCid}/C%23/%20literal.txt`,
+              goldenPaths[3][3],
+              goldenPaths[3][2],
+            ],
+          ] as const) {
+            expect((await run("fs", "cat", target)).stdout).toBe(body);
+            expect(
+              await mcp.callTool({ name: "fs_stat", arguments: { target } }),
+            ).toMatchObject({ structuredContent: { cid } });
+          }
+          expect(inspect).toHaveBeenCalled();
+          for (const call of calls) call.mockClear();
+          const outputBefore = (await readdir(root)).sort();
+          const badOutput = path.join(root, "must-not-exist", "output");
+          const uri = `ipfs://${head}`;
+          const treeUri = `ipfs://${plainCid}`;
+          for (const [target, stdioOnly] of [
+            [`${treeUri}/issue #37.md`],
+            [`${treeUri}/C%23/ literal.txt`],
+            [`${treeUri}/C%23%2F%20literal.txt`],
+            [`${treeUri}/C%23//%20literal.txt`],
+            [`${treeUri}/C%23\\%20literal.txt`],
+            [`${uri}/a#frag`],
+            [`${uri}/a?b=1`],
+            [`${uri}/a\u0001`],
+            [`${uri}/a\u0000`, true],
+            [`${uri}/a\ud800`, true],
+            ["/notes/100%\udc00.txt", true],
+            [`${uri}/notes/a%GGb.txt`],
+            [`${uri}/a%FF`],
+            [`${uri}/a%00`],
+            [`${uri}/notes/%2e%2e/a`],
+            [`ipfs://user@${head}/a`],
+            [`ipfs://${head}:80/a`],
+            [`unknown://${head}/a`],
+          ] as const) {
+            if (!stdioOnly) {
+              await expect(
+                run("--json", "fs", "get", target, "--output", badOutput),
+                JSON.stringify(target),
+              ).rejects.toMatchObject({
+                code: 2,
+                stdout: expect.stringContaining(
+                  '"code":"INVALID_ARGUMENT"',
+                ) as unknown,
+              });
+            }
             expect(
               await mcp.callTool({
                 name: "fs_get",
-                arguments: {
-                  target,
-                  output: path.join(root, "must-not-exist"),
-                },
+                arguments: { target, output: badOutput },
               }),
-            ).toMatchObject({ isError: true });
+              JSON.stringify(target),
+            ).toMatchObject({
+              isError: true,
+              structuredContent: { error: { code: "INVALID_ARGUMENT" } },
+            });
+            for (const call of calls) {
+              expect(call, JSON.stringify(target)).not.toHaveBeenCalled();
+            }
+            expect((await readdir(root)).sort()).toEqual(outputBefore);
           }
-          expect(await readdir(root)).not.toContain("must-not-exist");
+          for (const call of calls) call.mockRestore();
 
           const manifest =
             'title: "Paths"\ndescription: "Literal paths"\nentry: "issue #37.md"\ntype: ".bundle-type.yaml"\n';

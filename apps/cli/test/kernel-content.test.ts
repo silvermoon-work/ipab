@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import {
   mkdtemp,
   readdir,
@@ -11,7 +12,8 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { CarWriter } from "@ipld/car";
 import * as dagPb from "@ipld/dag-pb";
-import { HostFailureError } from "@ipab/host-client";
+import { HostError, HostFailureError } from "@ipab/host-client";
+import { importer as importUnixfs } from "ipfs-unixfs-importer";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -34,6 +36,9 @@ import {
 } from "../src/kernel-content.js";
 import { buildBundle } from "../src/authoring.js";
 import { makeBundle } from "./bundle-diff-fixture.js";
+
+vi.mock(import("node:fs/promises"), { spy: true });
+vi.mock(import("ipfs-unixfs-importer"), { spy: true });
 
 function createTestIO(): {
   io: IO;
@@ -226,6 +231,52 @@ describe(
 );
 
 describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
+  it("rejects NFC-colliding ordinary directory entries before building or importing blocks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ipab-nfc-collision-"));
+    const enumerate =
+      vi.mocked<
+        (path: string, options: { withFileTypes: true }) => Promise<Dirent[]>
+      >(readdir);
+    const importer = vi.mocked(importUnixfs);
+    try {
+      // APFS may not allow both spellings to coexist on disk.
+      await writeFile(join(root, "first.txt"), "first");
+      await writeFile(join(root, "second.txt"), "second");
+      const entries = await readdir(root, { withFileTypes: true });
+      entries.find((entry) => entry.name === "first.txt")!.name =
+        "cafe\u0301#1.txt";
+      entries.find((entry) => entry.name === "second.txt")!.name =
+        "caf\u00e9#1.txt";
+      enumerate.mockClear();
+      enumerate.mockImplementationOnce(() => Promise.resolve(entries));
+      importer.mockClear();
+      const uploadFile = vi.fn<ContentClient["uploadFile"]>();
+      const uploadCar = vi.fn<ContentClient["uploadCar"]>();
+      const probe = vi.fn<ContentClient["content"]["probe"]>();
+      const commit = vi.fn<ContentClient["content"]["commit"]>();
+      const client = contentClient(
+        { uploadFile, uploadCar },
+        { probe, commit },
+      );
+
+      const result = fsSet(client, "/collision", root);
+      await expect(result).rejects.toBeInstanceOf(HostError);
+      await expect(result).rejects.toMatchObject({
+        code: "PATH_INVALID",
+        message: "Directory contains NFC-colliding names: caf\u00e9#1.txt",
+      });
+      expect(enumerate).toHaveBeenCalledExactlyOnceWith(root, {
+        withFileTypes: true,
+      });
+      for (const call of [importer, uploadFile, uploadCar, probe, commit]) {
+        expect(call).not.toHaveBeenCalled();
+      }
+    } finally {
+      enumerate.mockReset();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("uses the supplied signal when inspecting the pinned CAR root", async () => {
     const root = await mkdtemp(join(tmpdir(), "ipab-inspect-pinned-"));
     try {

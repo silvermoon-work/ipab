@@ -287,7 +287,10 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
       now: 1000,
       sample: {
         observation: offline,
-        management: { kind: "ok", value: { report: base, idle: true } },
+        management: {
+          kind: "ok",
+          value: { report: base, idle: true, version: undefined },
+        },
       },
     });
     expect(removing.state).toEqual({ kind: "Error", reason: "Conflict" });
@@ -303,9 +306,10 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
             report: {
               ...base,
               phase: "stopped",
-              error: { code: "STOP_TIMEOUT", message: "timed out" },
+              error: { code: "STOP_TIMEOUT", step: "stop", remedy: "retry" },
             },
             idle: true,
+            version: undefined,
           },
         },
       },
@@ -325,6 +329,7 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
           value: {
             report: { ...base, registration: "unknown", phase: "stopped" },
             idle: true,
+            version: undefined,
           },
         },
       },
@@ -344,6 +349,7 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
           value: {
             report: { ...base, registration: "partial", phase: "stopped" },
             idle: true,
+            version: undefined,
           },
         },
       },
@@ -361,7 +367,7 @@ describe("shared tray menu", { tags: ["unit"] }, () => {
           kind: "sample",
           runId: "run",
           running: 0,
-          health: { host: "degraded", kernel: "degraded" },
+          health: { host: "fault", kernel: "unhealthy" },
         },
         management: {
           kind: "ok",

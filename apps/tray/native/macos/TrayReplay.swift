@@ -252,11 +252,18 @@ func runTrayReplay() throws {
     click("Tray Diagnostics", inDiagnostics: true)
     precondition(notices.last?.0 == "DIAGNOSTICS_UNAVAILABLE" && sent.count == count)
     try snapshot(2)
-    now += 7
-    tray.tick()
-    precondition(menu.item(withTitle: "Open Console") == nil && menu.items[0].title.contains("expired"))
-    wall += 7
-    try snapshot(2)
+    let stableRevision = sequence
+    let stableImageUpdates = tray.imageUpdates
+    let stableMenuRebuilds = tray.menuRebuilds
+    for _ in 0..<3 {
+        now += 10
+        wall += 10
+        tray.tick()
+        try snapshot(2, revision: stableRevision)
+        precondition(menu.items[0].title == "Host: Running · 3 services")
+        precondition(tray.imageUpdates == stableImageUpdates)
+        precondition(tray.menuRebuilds == stableMenuRebuilds)
+    }
     tray.wake()
     precondition(menu.item(withTitle: "Open Console") == nil && menu.items[0].title == "Host: Error · Checking")
     precondition(sent.last?["kind"] as? String == "refresh")
@@ -299,7 +306,13 @@ func runTrayReplay() throws {
     nodes.insert(nodes[1], at: 2)
     invalid["menu"] = nodes
     try rejects(invalid, session: 47)
-    print("macOS tray: v2 menus, action dispatch, clipboard, login registration, runtime preflight and session locks passed")
+    let disconnectedTray = Tray()
+    disconnectedTray.configureMenu()
+    disconnectedTray.replayBridgeDisconnect()
+    precondition(disconnectedTray.menu.items[0].title ==
+                 "Host: Error · Local client disconnected; reopen IPAB Tray")
+    precondition(disconnectedTray.menu.item(withTitle: "Open Console") == nil)
+    print("macOS tray: stable 30-second status, no-op AppKit replay, wake fencing, action dispatch and runtime checks passed")
 }
 
 @MainActor
@@ -344,7 +357,7 @@ private func backpressureReplay(_ fixture: [String: Any], workbench: URL, locks:
     wall += 6
     now += 6
     tray.tick()
-    precondition(tray.menu.items[0].title == "Host: Error · Local status expired")
+    precondition(tray.menu.items[0].title == "Host: Error · Checking")
     precondition(tray.menu.item(withTitle: "Open Console") == nil)
     precondition(byte.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) } == -1 && errno == EAGAIN)
     _ = try pipe.fileHandleForReading.read(upToCount: 1)
@@ -360,7 +373,7 @@ private func backpressureReplay(_ fixture: [String: Any], workbench: URL, locks:
     let quit = ProcessInfo.processInfo.systemUptime
     tray.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
     precondition(ProcessInfo.processInfo.systemUptime - quit <= 1)
-    print("macOS full pipe: native menu callback <= 1 s; expiry at 7 s; fresh snapshot replaces old values")
+    print("macOS full pipe: native menu callback <= 1 s; stale wake snapshot discarded; fresh probe recovers")
 }
 
 private func runtimeReplay(_ root: URL) throws {

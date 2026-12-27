@@ -45,6 +45,7 @@ const duration = {
   start: 60_000,
   stop: 30_000,
 } as const;
+const actionAuthorityMs = 7000;
 
 function hostAction(action: Action): ControlAction | "install" | undefined {
   if (
@@ -426,7 +427,7 @@ export async function serveTray(
         actionGeneration === wakeGeneration &&
         now < request.validBefore &&
         now >= actionSampledAt &&
-        now < actionSampledAt + 7000
+        now < actionSampledAt + actionAuthorityMs
       );
     }
     const selectionIsCurrent = () =>
@@ -678,7 +679,7 @@ export async function serveTray(
   let lastSeq = 0;
   if (scopeLost) loseScope();
   else publish();
-  const timer = setInterval(() => void refresh(), 3000);
+  const timer = setInterval(() => void refresh(), 10_000);
   void refresh();
   try {
     for await (const frame of readFrames(input)) {
@@ -694,6 +695,7 @@ export async function serveTray(
         consoleCid = undefined;
         paths = { state: false, logs: false };
         machine = { ...machine, absent: 0 };
+        void refresh();
       } else if (desktop?.id === request.id)
         desktop.acknowledge?.(request.launched);
     }

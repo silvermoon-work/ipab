@@ -387,8 +387,11 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var diagnosticDirectory: String?
     private var instanceLock: WorkbenchInstanceLock?
     private var loginAgent: LoginAgent?
-    private var validUntil: TimeInterval = 0
     private var validBefore = 0
+    private var renderedSymbol: String?
+    private var renderedTitle: String?
+    private(set) var imageUpdates = 0
+    private(set) var menuRebuilds = 0
     private var sampleFloor: Int = 0
     private var wakeGeneration = 0
     private var lastTick: (uptime: TimeInterval, wall: TimeInterval)?
@@ -462,7 +465,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             RunLoop.main.add(tick, forMode: mode)
         }
         timer = tick
-        validUntil = uptime() + 7
         lastTick = (uptime(), wallTime())
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -597,7 +599,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func currentSample() -> Bool {
         let wall = wallTime() * 1000
-        return uptime() < validUntil && Double(sampleFloor) <= wall && wall < Double(validBefore)
+        return Double(sampleFloor) <= wall && wall < Double(validBefore)
     }
 
     private func confirmControl(_ title: String, _ scope: String) -> Bool {
@@ -716,7 +718,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             sampleFloor = snapshot.sampledAt
             validBefore = snapshot.sampledAt + 7000
-            validUntil = uptime() + 7 - age
             scope = snapshot.scopeLabel
             if let directory = snapshot.scopeDirectory {
                 guard boundScope.map({ samePath($0, directory) }) != false else {
@@ -875,11 +876,20 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func render(_ nodes: [MenuNode], symbol: String, revision: Int) {
         let title = nodes[0].text!
-        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-        statusItem?.button?.toolTip = "IPAB " + title
+        let titleChanged = renderedTitle != title
+        if renderedSymbol != symbol || titleChanged {
+            statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            imageUpdates += 1
+            renderedSymbol = symbol
+            renderedTitle = title
+        }
+        if titleChanged {
+            statusItem?.button?.toolTip = "IPAB " + title
+        }
         guard self.nodes != nodes || self.revision != revision else { return }
         self.nodes = nodes
         self.revision = revision
+        menuRebuilds += 1
         menu.removeAllItems()
         items.removeAll()
         actions.removeAll()
@@ -911,7 +921,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func reset(_ detail: String, checking: Bool = false) {
-        validUntil = 0
         validBefore = 0
         canonicalScope = nil
         diagnosticDirectory = nil
@@ -969,9 +978,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
             invalidateSample(uptime: now, wall: wall)
         }
         lastTick = (now, wall)
-        if validUntil != 0 && now >= validUntil {
-            reset("Local status expired")
-        }
         if pollUntil != 0 && now >= pollUntil { finishPoll() }
         for slot in RequestSlot.allCases {
             guard var selection = pending[slot], selection.deadline != 0, now >= selection.deadline else { continue }
@@ -999,9 +1005,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func invalidateSample(uptime: TimeInterval, wall: TimeInterval) {
         wakeGeneration += 1
         sampleFloor = Int((wall * 1000).rounded(.down))
-        let expiry = validUntil == 0 ? uptime : validUntil
         reset("Checking", checking: true)
-        validUntil = expiry
         pollUntil = 0
         pollQueued = false
         send(["kind": "refresh"])
@@ -1016,6 +1020,12 @@ final class Tray: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do { try pipeIn.fileHandleForWriting.close() }
         catch { NSLog("IPAB Tray: could not close local client input") }
     }
+
+#if TRAY_REPLAY
+    func replayBridgeDisconnect() {
+        disconnect("Local client disconnected; reopen IPAB Tray")
+    }
+#endif
 }
 
 #if TRAY_REPLAY

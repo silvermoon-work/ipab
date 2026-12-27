@@ -97,6 +97,27 @@ class TrayTest(unittest.TestCase):
         self.tray.receive(frame)
         return frame
 
+    def test_running_status_remains_valid_across_stable_poll_intervals(self):
+        self.sample(2)
+        title = self.tray.title
+        start_mono, start_wall = time.monotonic(), time.time()
+        self.tray.last_tick = (start_mono, start_wall)
+        for elapsed in range(1, 31):
+            with patch.object(time, "monotonic", return_value=start_mono + elapsed), \
+                    patch.object(time, "time", return_value=start_wall + elapsed):
+                self.tray.tick()
+            self.assertEqual(self.tray.title, title)
+        self.assertIn("Host: Running", title)
+
+    def test_bridge_disconnect_replaces_the_confirmed_status_with_error(self):
+        self.sample(2)
+        self.tray.disconnected("Local client disconnected; reopen IPAB Tray")
+        self.assertEqual(
+            self.tray.title,
+            "Host: Error · Local client disconnected; reopen IPAB Tray",
+        )
+        self.assertNotIn(IDS["stop"], self.tray.nodes)
+
     def receive(self, kind, **values):
         self.tray.receive(dict(v=2, seq=self.tray.received + 1, kind=kind, **values))
 
@@ -105,7 +126,7 @@ class TrayTest(unittest.TestCase):
         self.tray.menu_call(None, sender, None, None, method, GLib.Variant(fmt, args), call)
         return call.result.unpack() if isinstance(call.result, GLib.Variant) else call.result
 
-    def test_shared_snapshots_rebuild_the_menu_and_expired_actions_are_removed(self):
+    def test_shared_snapshots_rebuild_the_menu_and_actions_keep_an_authority_window(self):
         for i, shared in enumerate(FRAMES):
             self.sample(i)
             _, (_, _, nodes) = self.menu("GetLayout", "(iias)", (0, -1, []))
@@ -123,9 +144,7 @@ class TrayTest(unittest.TestCase):
         self.assertIn("NewIcon", [signal[2] for signal in self.tray.bus.signals])
         self.tray.receive(snapshot(0, self.scope))
         self.assertNotIn(IDS["install"], self.tray.nodes)
-        self.tray.valid_until = time.monotonic() - 0.1
-        self.tray.tick()
-        self.assertEqual(self.tray.title, "Host: Error · Local status expired")
+        self.assertEqual(self.tray.valid_before, self.tray.sample_floor + 7000)
 
     def test_layout_depth_properties_and_root_only_poll(self):
         self.sample(0)
@@ -214,9 +233,7 @@ class TrayTest(unittest.TestCase):
         self.assertEqual(self.tray.title, "Host: Error · Checking")
         self.tray.receive(dict(frame, seq=3))
         self.assertEqual(self.tray.title, "Host: Error · Checking")
-        self.tray.valid_until = time.monotonic() - 0.01
         self.tray.tick()
-        self.assertEqual(self.tray.title, "Host: Error · Local status expired")
         self.assertNotIn(IDS["openConsole"], self.tray.nodes)
         with self.assertRaises(BlockingIOError):
             os.write(writer, b"\0")

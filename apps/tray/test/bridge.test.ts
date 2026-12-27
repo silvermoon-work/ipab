@@ -770,18 +770,18 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
           Number(initial.sampledAt) + offset - Date.now(),
         );
       observe.mockReturnValueOnce(stalled.promise).mockResolvedValue(online);
-      await advanceTo(3000);
+      await advanceTo(10_000);
       const signal = observe.mock.calls[1]?.[2];
-      await advanceTo(5499);
+      await advanceTo(12_499);
       expect(signal?.aborted).toBe(false);
-      await advanceTo(5500);
+      await advanceTo(12_500);
       expect(signal?.aborted).toBe(true);
       const timedOut = await bridge.snapshot("Error · Check timed out", []);
-      expect(timedOut.sampledAt).toBe(Number(initial.sampledAt) + 3000);
-      await advanceTo(11000);
+      expect(timedOut.sampledAt).toBe(Number(initial.sampledAt) + 10_000);
+      await advanceTo(20_000);
       expect(observe).toHaveBeenCalledTimes(2);
       stalled.resolve({ ...online, running: 99 });
-      await advanceTo(12000);
+      await advanceTo(22_500);
       const recovered = await bridge.snapshot("Running · 8 services", [
         "restart",
         "stop",
@@ -801,6 +801,62 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       expect(apply).not.toHaveBeenCalled();
     } finally {
       stalled.resolve(online);
+      await bridge.close();
+    }
+  });
+
+  it("probes every 10 seconds and preserves a stable status revision", async () => {
+    vi.useFakeTimers();
+    running();
+    inspect.mockResolvedValue(ready());
+    const probeTimes: number[] = [];
+    observe.mockImplementation(() => {
+      probeTimes.push(Date.now());
+      return Promise.resolve({
+        kind: "sample",
+        runId: next.workbenchRunId,
+        running: 0,
+        health: { host: "online", kernel: "healthy" },
+      });
+    });
+    const bridge = fixture();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = await bridge.snapshot("Running · 0 services", [
+        "restart",
+        "stop",
+      ]);
+      const advanceToNextSnapshot = async (count: number) => {
+        const before = bridge.frames.filter(
+          (frame) => frame.kind === "snapshot",
+        ).length;
+        const target = probeTimes[0]! + count * 10_000;
+        await vi.advanceTimersByTimeAsync(target - Date.now());
+        await vi.waitFor(() => {
+          expect(
+            bridge.frames.filter((frame) => frame.kind === "snapshot"),
+          ).toHaveLength(before + 1);
+        });
+        const snapshot = bridge.frames
+          .filter((frame) => frame.kind === "snapshot")
+          .at(-1)!;
+        expect(snapshot.revision).toBe(initial.revision);
+        expect(snapshot.sampledAt).toBeGreaterThan(
+          Number(initial.sampledAt) + (count - 1) * 10_000,
+        );
+        expect(snapshot.menu?.[0]?.text).toBe("Host: Running · 0 services");
+      };
+
+      expect(observe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(probeTimes[0]! + 9_999 - Date.now());
+      expect(observe).toHaveBeenCalledTimes(1);
+      for (let count = 1; count <= 3; count++)
+        await advanceToNextSnapshot(count);
+      expect(observe).toHaveBeenCalledTimes(4);
+      expect(JSON.stringify(bridge.frames)).not.toMatch(
+        /Local status expired|Status expired/,
+      );
+    } finally {
       await bridge.close();
     }
   });
@@ -859,7 +915,7 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     },
   );
 
-  it("rejects pre-wake samples and directory selections and recovers after wall-clock rollback", async () => {
+  it("rejects pre-wake results and immediately probes again after wake", async () => {
     vi.useFakeTimers();
     running();
     inspect.mockResolvedValue(ready());
@@ -880,13 +936,13 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       ]);
       observe.mockReturnValueOnce(stalled.promise).mockResolvedValue(online);
       await vi.advanceTimersByTimeAsync(
-        Number(initial.sampledAt) + 3000 - Date.now(),
+        Number(initial.sampledAt) + 10_000 - Date.now(),
       );
       expect(observe).toHaveBeenCalledTimes(2);
       diagnostic.mockReturnValueOnce(openDirectory.promise);
       bridge.request("state", 1, initial.revision);
       await vi.advanceTimersByTimeAsync(0);
-      expect(diagnostic).toHaveBeenLastCalledWith("state");
+      expect(diagnostic.mock.calls).toContainEqual(["state", false]);
       const framesBeforeWake = bridge.frames.length;
       bridge.send({ kind: "refresh" });
       await vi.advanceTimersByTimeAsync(1);
@@ -898,12 +954,12 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       expect(
         bridge.frames
           .slice(framesBeforeWake)
-          .filter(({ kind }) => kind === "snapshot"),
-      ).toHaveLength(0);
+          .some(({ menu }) => menu?.[0]?.text?.includes("99")),
+      ).toBe(false);
       expect(bridge.frames).not.toContainEqual(
         expect.objectContaining({ kind: "launch", id: 1 }),
       );
-      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(1);
       const recovered = await bridge.snapshot(
         "Running · 8 services",
         ["restart", "stop"],
@@ -953,14 +1009,14 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
     }
   });
 
-  it("discards a pre-wake Console probe without renewing its sample time", async () => {
+  it("discards a stale Console probe and refreshes the Host sample after wake", async () => {
     vi.useFakeTimers();
     running();
     inspect.mockResolvedValue(ready());
     const probe = deferred<string | undefined>();
     vi.mocked(probeConsole)
       .mockReturnValueOnce(probe.promise)
-      .mockResolvedValue("new-console");
+      .mockResolvedValue(undefined);
     const bridge = fixture();
     try {
       await vi.advanceTimersByTimeAsync(0);
@@ -972,20 +1028,18 @@ describe("private tray bridge", { tags: ["mock"] }, () => {
       await vi.advanceTimersByTimeAsync(1);
       probe.resolve("pre-wake-console");
       await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => {
+        expect(
+          bridge.frames.filter(({ kind }) => kind === "snapshot").at(-1)
+            ?.sampledAt,
+        ).toBeGreaterThan(Number(initial.sampledAt));
+      });
       expect(
         bridge.frames.some(({ menu }) =>
           menu?.some(({ action }) => action === "openConsole"),
         ),
       ).toBe(false);
-      const nextRound = Number(initial.sampledAt) + 3000;
-      await vi.advanceTimersByTimeAsync(nextRound - Date.now());
-      const fresh = await bridge.snapshot("Running · 0 services", [
-        "openConsole",
-        "restart",
-        "stop",
-      ]);
-      expect(fresh.sampledAt).toBe(nextRound);
-      expect(fresh.revision).toBeGreaterThan(initial.revision);
+      expect(probeConsole).toHaveBeenCalledTimes(2);
     } finally {
       probe.resolve(undefined);
       await bridge.close();

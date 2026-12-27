@@ -13,7 +13,8 @@ using Microsoft.Win32;
 
 internal sealed class Tray : ApplicationContext
 {
-    private const int MaxFrame = 65536, SnapshotAge = 7000, WakeGap = 2000;
+    private const int MaxFrame = 65536, MaxSampleAge = 7000, ActionAuthorityMs = 7000,
+        RefreshTimeoutMs = 7000, WakeGap = 2000;
     private const string ProtocolError = "Local protocol error; reopen IPAB Tray";
     private const string StatusChanged = "Status changed; reopen menu";
     private const string MissingDiagnostics = "DIAGNOSTICS_UNAVAILABLE: Check the private directory permissions and reopen IPAB Tray.";
@@ -34,7 +35,7 @@ internal sealed class Tray : ApplicationContext
     private readonly Action<string> launch;
     private readonly Func<string, string, bool> confirm;
     private readonly Func<long> monotonicNow, wallNow;
-    private long inSeq, outSeq, revision, requestId, ageLimit, lastTick, refreshLimit, latestSample;
+    private long inSeq, outSeq, revision, requestId, actionAuthorityUntil, lastTick, refreshLimit, latestSample;
     private long sampleFloor, wakeGeneration, lastWall, lastMonotonic;
     private int systemWake;
     private string scope, canonicalScope, scopeDirectory, diagnosticDirectory;
@@ -319,7 +320,7 @@ internal sealed class Tray : ApplicationContext
             (protectedScope == null || (!SamePath(diagnostic, protectedScope) &&
                 !SamePath(diagnostic, Path.Combine(protectedScope, "logs"))))));
         var model = ReadMenu(frame, directory != null);
-        if (receivedAge < 0 || receivedAge >= SnapshotAge || sample < latestSample ||
+        if (receivedAge < 0 || receivedAge >= MaxSampleAge || sample < latestSample ||
             (awaitingWake && (sample <= sampleFloor || nextRevision <= revision))) return;
         Require(nextRevision >= revision);
         if (directory != null && desktop == null)
@@ -337,7 +338,7 @@ internal sealed class Tray : ApplicationContext
                 return;
             }
         }
-        var changed = ageLimit == 0 || nextRevision != revision || !SameMenu(model, rendered) ||
+        var changed = actionAuthorityUntil == 0 || nextRevision != revision || !SameMenu(model, rendered) ||
             scopeDirectory != directory || diagnosticDirectory != diagnostic;
         scope = label;
         canonicalScope = directory ?? canonicalScope;
@@ -346,7 +347,7 @@ internal sealed class Tray : ApplicationContext
         revision = nextRevision;
         latestSample = sample;
         awaitingWake = false;
-        ageLimit = monotonicNow() + SnapshotAge - receivedAge;
+        actionAuthorityUntil = monotonicNow() + ActionAuthorityMs - receivedAge;
         if (changed) Render(model);
         CompleteRefresh();
     }
@@ -585,7 +586,7 @@ internal sealed class Tray : ApplicationContext
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    private bool Fresh { get { return !disconnected && ageLimit != 0 && monotonicNow() < ageLimit; } }
+    private bool Fresh { get { return !disconnected && actionAuthorityUntil != 0 && monotonicNow() < actionAuthorityUntil; } }
 
     private void Render(MenuModel model)
     {
@@ -683,9 +684,9 @@ internal sealed class Tray : ApplicationContext
                 return;
             }
         }
-        var remaining = ageLimit - monotonicNow();
+        var remaining = actionAuthorityUntil - monotonicNow();
         if (remaining <= 0) { Wake(); notify(StatusChanged); return; }
-        var validBefore = Math.Min(latestSample + SnapshotAge, wallNow() + remaining);
+        var validBefore = Math.Min(latestSample + ActionAuthorityMs, wallNow() + remaining);
         var pending = new Pending {
             Id = ++requestId, Action = name, Revision = observedRevision,
             Generation = wakeGeneration,
@@ -765,7 +766,7 @@ internal sealed class Tray : ApplicationContext
     {
         if (disconnected || stopping || awaitingWake) return;
         if (refreshLimit != 0) { refreshAgain = true; return; }
-        if (Send(new { kind = "poll" }, poll: true)) refreshLimit = monotonicNow() + SnapshotAge;
+        if (Send(new { kind = "poll" }, poll: true)) refreshLimit = monotonicNow() + RefreshTimeoutMs;
     }
 
     private void CompleteRefresh()
@@ -778,7 +779,7 @@ internal sealed class Tray : ApplicationContext
 
     private void InvalidateMenu(string reason)
     {
-        ageLimit = 0;
+        actionAuthorityUntil = 0;
         scopeDirectory = diagnosticDirectory = null;
         Render(new MenuModel { State = "Error", Text = "Host: Error \u00b7 " + reason, Primary = new string[0],
             Children = new[] { "workbench", "copy", "diagnostics" },
@@ -824,8 +825,7 @@ internal sealed class Tray : ApplicationContext
         var elapsed = now - lastMonotonic;
         var wallElapsed = wall - lastWall;
         if (Interlocked.Exchange(ref systemWake, 0) != 0 || now - lastTick > WakeGap ||
-            elapsed < 0 || wallElapsed < 0 || Math.Abs(wallElapsed - elapsed) > WakeGap ||
-            (ageLimit != 0 && now >= ageLimit)) Wake();
+            elapsed < 0 || wallElapsed < 0 || Math.Abs(wallElapsed - elapsed) > WakeGap) Wake();
         lastWall = wall;
         lastMonotonic = now;
     }
@@ -842,7 +842,7 @@ internal sealed class Tray : ApplicationContext
         lastWall = sampleFloor;
         refreshLimit = 0;
         refreshAgain = false;
-        InvalidateMenu("Status expired");
+        InvalidateMenu("Checking");
         Send(new { kind = "refresh" });
     }
 
@@ -854,7 +854,7 @@ internal sealed class Tray : ApplicationContext
         Refresh();
     }
 
-    private void Disconnected(string reason)
+    internal void Disconnected(string reason)
     {
         if (stopping || disconnected) return;
         disconnected = true;

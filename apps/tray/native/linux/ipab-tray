@@ -429,7 +429,6 @@ class Tray:
         self.lock = None
         self.seq = self.received = self.request_id = self.revision = 0
         self.pending = {}
-        self.valid_until = 0
         self.valid_before = 0
         self.sample_floor = 0
         self.wake_generation = 0
@@ -535,7 +534,6 @@ class Tray:
             self.exit("Could not register the tray or start the local client")
             return
         self.started = True
-        self.valid_until = time.monotonic() + 7
         threading.Thread(target=self.read_bridge, daemon=True).start()
         self.glib.timeout_add(500, self.tick)
         self.glib.timeout_add(2000, self.poll_registration)
@@ -805,7 +803,7 @@ class Tray:
 
     def current_sample(self):
         wall = time.time() * 1000
-        return time.monotonic() < self.valid_until and self.sample_floor <= wall < self.valid_before
+        return self.sample_floor <= wall < self.valid_before
 
     def send(self, **frame):
         if self.bridge_input is None or self.client_disconnected or self.exiting:
@@ -912,7 +910,6 @@ class Tray:
             self.bound_directory = directory
         self.sample_floor = frame["sampledAt"]
         self.valid_before = frame["sampledAt"] + 7000
-        self.valid_until = time.monotonic() + 7 - age
         self.diagnostic_directory = diagnostic_directory
         if directory is None:
             self.autostart = None
@@ -996,14 +993,10 @@ class Tray:
                                abs((wall - self.last_tick[1]) - (now - self.last_tick[0])) > 2):
             self.wake_generation += 1
             self.sample_floor = int(wall * 1000)
-            expiry = self.valid_until or now
             self.reset("Checking", checking=True)
-            self.valid_until = expiry
             self.poll_until, self.poll_queued = 0, False
             self.send(kind="refresh")
         self.last_tick = (now, wall)
-        if self.valid_until and self.valid_until <= now:
-            self.reset("Local status expired")
         if self.poll_until and now >= self.poll_until:
             self.finish_poll()
         for slot, (request, action, until, launched, diagnostics, scope, generation) in list(self.pending.items()):
@@ -1019,7 +1012,6 @@ class Tray:
         return not self.exiting
 
     def reset(self, message, checking=False):
-        self.valid_until = 0
         self.valid_before = 0
         self.scope_directory = None
         self.diagnostic_directory = None

@@ -51,6 +51,7 @@ internal static class DesktopSessionTest
             var fixture = args.Length == 1 || args.Length == 3 ? args[args.Length - 1] : @"apps\tray\native\menu-replay.json";
             Replay(root, fixture, args.Length != 1);
             SlowHostReplay(fixture);
+            StableStatus(fixture);
             Backpressure(fixture, false);
             Backpressure(fixture, true);
             ClosedInputOnExit();
@@ -638,6 +639,7 @@ internal static class DesktopSessionTest
                         Assert(tray.Menu.Visible && !timedOut.IsSet && response <= 1000,
                             "Native menu responds while awaiting the Host replay");
                     }
+
                     if (!timedOut.IsSet) return;
                     var fault = "Host: Error \u00b7 Check timed out";
                     tray.Receive(StatusSample(fixture, 2, "Error", fault));
@@ -660,6 +662,40 @@ internal static class DesktopSessionTest
             Console.WriteLine("Windows slow Host replay: menu open/close/reopen in {0} ms before the 2500 ms timeout",
                 response);
         }
+    }
+
+    private static void StableStatus(string fixture)
+    {
+        long monotonic = 0;
+        var sample = StatusSample(fixture, 1, "Running", "Host: Running \u00b7 4 services");
+        long wall = Convert.ToInt64(sample["sampledAt"]);
+        using (var tray = new Tray(new StringWriter(), null, _ => { }, null, null, null,
+            () => monotonic, null, () => wall))
+        {
+            tray.Receive(sample);
+            for (var second = 1; second <= 30; second++)
+            {
+                monotonic += 1000;
+                wall += 1000;
+                tray.Tick();
+                if (second % 10 == 0)
+                {
+                    var refresh = StatusSample(fixture, 1, "Running", "Host: Running \u00b7 4 services");
+                    refresh["seq"] = second / 10 + 1;
+                    refresh["revision"] = 1;
+                    refresh["sampledAt"] = wall;
+                    tray.Receive(refresh);
+                }
+                Assert(tray.Menu.Items[0].Text == "Host: Running \u00b7 4 services",
+                    "Elapsed time and stable poll frames preserve the confirmed Host status");
+            }
+            tray.Disconnected("Local client disconnected; reopen IPAB Tray");
+            Assert(tray.Menu.Items[0].Text ==
+                "Host: Error \u00b7 Local client disconnected; reopen IPAB Tray" &&
+                tray.Menu.Items.Find("stop", true).Length == 0,
+                "Bridge disconnection removes control actions and reports Error");
+        }
+        Console.WriteLine("Windows stable status replay: 30 seconds and three unchanged polls without status expiry");
     }
 
     private static void Backpressure(string fixture, bool exitWhileBlocked)
@@ -685,7 +721,7 @@ internal static class DesktopSessionTest
                 {
                     tray.Receive(StatusSample(fixture, 1, "Running", "Host: Running \u00b7 4 services"));
                     var stale = StatusSample(fixture, 2, "Running", "Host: Running \u00b7 7 services");
-                    long started = 0, firstResponse = 0, expired = 0, restored = 0;
+                    long started = 0, firstResponse = 0, staleDiscarded = 0, restored = 0;
                     Exception failure = null;
                     tick.Tick += delegate {
                         try
@@ -715,16 +751,16 @@ internal static class DesktopSessionTest
                                     return;
                                 }
                             }
-                            if (expired == 0 && firstResponse != 0)
+                            if (staleDiscarded == 0 && firstResponse != 0)
                             {
                                 tray.Receive(stale);
-                                expired = clock.ElapsedMilliseconds;
-                                Assert(tray.Menu.Visible && tray.Menu.Items[0].Text == "Host: Error \u00b7 Status expired" &&
-                                    !writer.Finished.IsSet && expired - started <= 1000,
-                                    "Wake removes stale values while the menu remains open and the pipe blocked");
+                                staleDiscarded = clock.ElapsedMilliseconds;
+                                Assert(tray.Menu.Visible && tray.Menu.Items[0].Text == "Host: Error \u00b7 Checking" &&
+                                    !writer.Finished.IsSet && staleDiscarded - started <= 1000,
+                                    "Wake rejects stale samples while awaiting the fresh probe");
                                 restore.Set();
                             }
-                            if (expired != 0 && writer.Finished.IsSet)
+                            if (staleDiscarded != 0 && writer.Finished.IsSet)
                             {
                                 var healthy = "Host: Running \u00b7 8 services";
                                 tray.Receive(StatusSample(fixture, 3, "Running", healthy));
@@ -749,9 +785,9 @@ internal static class DesktopSessionTest
                             clock.ElapsedMilliseconds - started);
                         return;
                     }
-                    Assert(firstResponse != 0 && expired != 0 && restored != 0, "Complete native menu timeline");
-                    Console.WriteLine("Windows stalled input: menu open/close/reopen {0} ms after wake; expiry {1} ms, recovery {2} ms",
-                        firstResponse - started, expired, restored);
+                    Assert(firstResponse != 0 && staleDiscarded != 0 && restored != 0, "Complete native menu timeline");
+                    Console.WriteLine("Windows stalled input: menu open/close/reopen {0} ms after wake; stale sample rejected at {1} ms, recovery {2} ms",
+                        firstResponse - started, staleDiscarded, restored);
                 }
                 finally
                 {

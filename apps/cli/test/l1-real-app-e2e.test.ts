@@ -974,15 +974,11 @@ describe(
             trustRoot: broadRootPath,
             verifyDirectory: false,
           });
-          await hostBroad.start();
-          const clientBroad = new L1IpcClient({
-            endpoint: hostBroad.getEndpoint(),
+          await expect(hostBroad.start()).rejects.toMatchObject({
+            code: "INVALID_TRUST_ROOT",
+            phase: "startup",
           });
-          await expect(clientBroad.trustInspect()).rejects.toMatchObject({
-            code: "trust.unavailable",
-            httpStatus: 503,
-          });
-          await hostBroad.stop();
+          await hostBroad.stop().catch(() => {});
           hostBroad = undefined;
 
           // 2. Hard-linked 0400 trust-root file rejected by real L0 kernel
@@ -1001,15 +997,11 @@ describe(
             trustRoot: linkedRootPath,
             verifyDirectory: false,
           });
-          await hostLinked.start();
-          const clientLinked = new L1IpcClient({
-            endpoint: hostLinked.getEndpoint(),
+          await expect(hostLinked.start()).rejects.toMatchObject({
+            code: "INVALID_TRUST_ROOT",
+            phase: "startup",
           });
-          await expect(clientLinked.trustInspect()).rejects.toMatchObject({
-            code: "trust.unavailable",
-            httpStatus: 503,
-          });
-          await hostLinked.stop();
+          await hostLinked.stop().catch(() => {});
           hostLinked = undefined;
         } finally {
           await hostBroad?.stop().catch(() => {});

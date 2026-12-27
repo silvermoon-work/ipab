@@ -9,6 +9,7 @@ import {
   parseActivitiesNotifyBody,
   parseActivitiesOpenBody,
   parseActivitiesRequestBody,
+  parseActivitiesWaitBody,
   parseContentCommitBody,
   parseContentInspectBody,
   parseContentListBody,
@@ -66,8 +67,23 @@ describe("l1-route-input parsers", { tags: ["unit"] }, () => {
       root: "bafy1",
       path: "/doc.txt",
     });
+    expect(
+      parseContentTargetQuery("?&&extra=1&flag&root=head&path=%2Fdoc.txt"),
+    ).toEqual({
+      root: null,
+      path: "/doc.txt",
+    });
     expect(() => parseContentTargetQuery("?root=head")).toThrow();
     expect(() => parseContentTargetQuery("?path=%2Fa")).toThrow();
+    expect(() => parseContentTargetQuery("?root=head&path=%2Fa#frag")).toThrow(
+      /fragment/,
+    );
+    expect(() => parseContentTargetQuery("?root=head&path=%2F%GG")).toThrow(
+      /percent-encoding/,
+    );
+    expect(() =>
+      parseContentTargetQuery("?root=head&root=head&path=%2Fa"),
+    ).toThrow(/Duplicate query parameter/);
   });
 
   it("distinguishes literal JSON paths from single-pass HTTP queries", () => {
@@ -317,6 +333,31 @@ describe("l1-route-input parsers", { tags: ["unit"] }, () => {
       activityId: "act-1",
       offset: null,
     });
+
+    expect(
+      parseActivitiesWaitBody({
+        activityId: "act-1",
+        afterSeq: 5,
+        timeoutMs: 1000,
+        maxBytes: 4096,
+        snapshotTail: 10,
+      }),
+    ).toEqual({
+      activityId: "act-1",
+      afterSeq: 5,
+      timeoutMs: 1000,
+      maxBytes: 4096,
+      snapshotTail: 10,
+    });
+    expect(
+      parseActivitiesWaitBody({ activityId: "act-1", afterSeq: null }),
+    ).toEqual({ activityId: "act-1" });
+    expect(() =>
+      parseActivitiesWaitBody({ activityId: "act-1", timeoutMs: 1.5 }),
+    ).toThrow(/safe integer/);
+    expect(() =>
+      parseActivitiesWaitBody({ activityId: "act-1", maxBytes: "10" }),
+    ).toThrow(/safe integer/);
 
     expect(
       parseNotesSetBody({

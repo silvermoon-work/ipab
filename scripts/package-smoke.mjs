@@ -302,7 +302,6 @@ for (const name of names) {
         const { L1Host } = await import("@ipab/host");
         const diffHost = new L1Host({
           stateDir: coldState,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
         });
         try {
@@ -792,7 +791,6 @@ for (const name of names) {
           stateDir: gwStateDir,
           trustRoot: rootJwkPath,
           initTrust: true,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           env: gwEnv,
         });
@@ -963,7 +961,6 @@ for (const name of names) {
         const liveHost = new L1Host({
           stateDir: gwStateDir,
           trustRoot: rootJwkPath,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           env: gwEnv,
         });

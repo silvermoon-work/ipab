@@ -258,7 +258,11 @@ for (const name of names) {
         const runInstalled = (...args) => {
           const result = spawnSync(
             process.execPath,
-            [join(cliPackageDir, entry), ...args],
+            [
+              "--disable-warning=ExperimentalWarning",
+              join(cliPackageDir, entry),
+              ...args,
+            ],
             {
               cwd: cliSmokeDir,
               encoding: "utf8",

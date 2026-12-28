@@ -205,9 +205,10 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 
 ### 上层 SDK、官方应用与测试仓
 
-- [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)：5
+- [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)：6
   个 npm 包（Layer 0 `@ipab/app-sdk`、Layer 1 `@ipab/mcp-apps-sdk`、Layer 2
-  纯单轨 `@ipab/open-sdk`、独立本地 Web App `@ipab/web-app-sdk`、
+  纯单轨 `@ipab/open-sdk`、只读 Viewer SDK `@ipab/viewer-sdk`、独立本地 Web App
+  `@ipab/web-app-sdk`、
   `@ipab/bundle-preview-ui`）。SDK 的 App 侧薄运行时依赖并兼容重导出核心
   `@ipab/app-protocol`；CLI／Daemon 生产只依赖协议，不依赖 SDK 实现。
 - [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方

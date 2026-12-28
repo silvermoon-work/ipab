@@ -142,6 +142,22 @@ describe("preview installation runtime", { tags: ["unit"] }, () => {
   );
 
   it.skipIf(process.platform !== "win32")(
+    "rejects a modified Windows supervisor after a successful check",
+    async () => {
+      const artifact = await preview();
+      await runtimeInputs(artifact.root);
+      await writeFile(
+        artifact.toPath(supervisor),
+        "x".repeat(supervisor.length),
+      );
+      await expect(runtimeInputs(artifact.root)).rejects.toMatchObject({
+        message: "RUNTIME_UNAVAILABLE",
+        cause: { message: `Modified runtime file: ${supervisor}` },
+      });
+    },
+  );
+
+  it.skipIf(process.platform !== "win32")(
     "rejects a Windows preview missing the supervisor, even if the inventory omits it",
     async () => {
       const incomplete = await preview(false);

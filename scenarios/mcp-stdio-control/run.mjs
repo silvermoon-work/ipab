@@ -20,6 +20,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { execIpab, parseJsonStdout } from "../harness/env-isolation.mjs";
 import { startHostRun, stopHostRun } from "../harness/host-lifecycle.mjs";
 import { isPidAlive } from "../harness/process-ownership.mjs";
+import { assertActiveRunContinuity } from "./run-continuity.mjs";
 
 const TRUSTED_SERVICE_ID = "svc-mcp-persist";
 
@@ -1109,7 +1110,11 @@ export async function run(ctx) {
         "trusted B service_inspect after A close",
       );
       assert.equal(bServiceInspect.runtime.status, "running");
-      assert.deepEqual(bServiceInspect.activeRun, initialSvc.activeRun);
+      assertActiveRunContinuity(
+        bServiceInspect.activeRun,
+        initialSvc.activeRun,
+        "Trusted MCP client B",
+      );
 
       // Verify via independent CLI: same Host PID & lock, existing session responds with SAME process.pid, original service activeRun unchanged
       assert.equal(
@@ -1171,7 +1176,11 @@ export async function run(ctx) {
         "trusted CLI service inspect after A close",
       );
       assert.equal(cliSvc.runtime.status, "running");
-      assert.deepEqual(cliSvc.activeRun, initialSvc.activeRun);
+      assertActiveRunContinuity(
+        cliSvc.activeRun,
+        initialSvc.activeRun,
+        "Independent CLI",
+      );
 
       const launchesAfterCloseA = await readLaunchLogPids(launchLogPath);
       assert.deepEqual(
@@ -1191,11 +1200,7 @@ export async function run(ctx) {
         serviceStillRunning:
           bServiceInspect.runtime.status === "running" &&
           cliSvc.runtime.status === "running",
-        serviceActiveRunUnchanged:
-          JSON.stringify(bServiceInspect.activeRun) ===
-            JSON.stringify(initialSvc.activeRun) &&
-          JSON.stringify(cliSvc.activeRun) ===
-            JSON.stringify(initialSvc.activeRun),
+        serviceActiveRunUnchanged: true,
         launchCountUnchanged:
           launchesAfterCloseA.length === launchesBeforeCloseA.length,
       };

@@ -47,6 +47,18 @@ import { ensureKernel, L1Host, type KernelHandle } from "@ipab/host";
 const execFileAsync = promisify(execFile);
 const cliMain = fileURLToPath(new URL("../dist/main.js", import.meta.url));
 
+const rejectMcpImports = `data:text/javascript,${encodeURIComponent(`
+  import { registerHooks } from "node:module";
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith("@modelcontextprotocol/sdk/")) {
+        throw new Error("Non-MCP CLI command loaded the MCP SDK: " + specifier);
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+`)}`;
+
 const goldenPaths = [
   [
     "issue #37.md",
@@ -179,7 +191,20 @@ describe(
           expect(plainCid).toBe(
             "bafybeich2irj32imhfxal2r3pff63flh6wd75wlvkokugcntqsdj34lbuu",
           );
-          expect(await cli("fs", "stat", mount)).toMatchObject({
+          const stat = await execFileAsync(
+            process.execPath,
+            [
+              "--import",
+              rejectMcpImports,
+              ...args,
+              "--json",
+              "fs",
+              "stat",
+              mount,
+            ],
+            { cwd: root, timeout: 15_000 },
+          );
+          expect(JSON.parse(stat.stdout) as unknown).toMatchObject({
             cid: plainCid,
           });
           const output = " output #%";

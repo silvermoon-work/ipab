@@ -18,7 +18,6 @@ import {
   parseKernelTarget,
   resolveOpenApp,
 } from "../kernel-content.js";
-import { runL1McpStdio } from "../l1-mcp.js";
 import type { CliCommandContext } from "./context.js";
 import { printable, shortCid, table } from "./format.js";
 import {
@@ -1235,6 +1234,7 @@ export async function runSessionCommand(
 
   // ── mcp ──
   if (cmd === "mcp") {
+    const { runL1McpStdio } = await import("../l1-mcp.js");
     await runL1McpStdio({
       target,
       workbenchOptions,

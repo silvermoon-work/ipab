@@ -240,13 +240,30 @@ describe(
                 `ipfs://${plainCid}${encodedParent}`,
               ],
             ] as const) {
-              expect(await cli("fs", "ls", directory)).toMatchObject({
-                entries: expect.arrayContaining([
-                  expect.objectContaining({ name: defaultName, cid }),
-                ]) as unknown,
-              });
-              expect(await cli("fs", "stat", target)).toMatchObject({ cid });
-              expect((await run("fs", "cat", target)).stdout).toBe(body);
+              const cliOutput = ` cli #%-${defaultName}`;
+              const mcpOutput = ` mcp #%-${defaultName}`;
+              // Only the export writes a local file; all four read the same tree.
+              const pending = [
+                cli("fs", "ls", directory),
+                cli("fs", "stat", target),
+                run("fs", "cat", target),
+                cli("fs", "get", target, "--output", cliOutput),
+              ] as const;
+              try {
+                const [listed, inspected, cat, exported] =
+                  await Promise.all(pending);
+                expect(listed).toMatchObject({
+                  entries: expect.arrayContaining([
+                    expect.objectContaining({ name: defaultName, cid }),
+                  ]) as unknown,
+                });
+                expect(inspected).toMatchObject({ cid });
+                expect(cat.stdout).toBe(body);
+                expect(exported).toMatchObject({ cid });
+              } finally {
+                // Drain the batch before closing the Host or deleting its state.
+                await Promise.allSettled(pending);
+              }
               expect(
                 await mcp.callTool({
                   name: "fs_ls",
@@ -264,11 +281,6 @@ describe(
               expect(
                 await mcp.callTool({ name: "fs_stat", arguments: { target } }),
               ).toMatchObject({ structuredContent: { cid } });
-              const cliOutput = ` cli #%-${defaultName}`;
-              const mcpOutput = ` mcp #%-${defaultName}`;
-              expect(
-                await cli("fs", "get", target, "--output", cliOutput),
-              ).toMatchObject({ cid });
               expect(
                 await mcp.callTool({
                   name: "fs_get",

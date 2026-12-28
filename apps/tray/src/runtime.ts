@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
-import { constants, createReadStream, statSync } from "node:fs";
-import { access, lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { constants, statSync } from "node:fs";
+import {
+  access,
+  lstat,
+  open,
+  readdir,
+  readFile,
+  realpath,
+} from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,8 +23,12 @@ const requiredFiles =
 const maxManifestSize = 4 * 1024 * 1024;
 const maxEntries = 30_000;
 
+function fileVersion(stat: Awaited<ReturnType<typeof inspect>>) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+}
+
 function fingerprint(stat: Awaited<ReturnType<typeof inspect>>) {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  return `${fileVersion(stat)}:${stat.ctimeNs}`;
 }
 
 const startedNode = fingerprint(statSync(process.execPath, { bigint: true }));
@@ -131,18 +142,36 @@ async function checkFiles(resources: string, files: Record<string, unknown>) {
         const before = fingerprint(stat);
         const prior = verified.get(absolute);
         if (prior?.fingerprint === before && prior.digest === digest) return;
-        const hash = createHash("sha256");
-        for await (const chunk of createReadStream(absolute)) {
-          hash.update(chunk as Uint8Array);
+        const file = await open(absolute, "r");
+        try {
+          const opened = await file.stat({ bigint: true });
+          const baseline = fingerprint(opened);
+          // A read-only open can advance ctime on Windows. Verify the same
+          // file was opened, then use its full fingerprint for hashing and caching.
+          if (
+            process.platform === "win32"
+              ? fileVersion(opened) !== fileVersion(stat)
+              : baseline !== before
+          ) {
+            unavailable(`Modified runtime file: ${relative}`);
+          }
+          const hash = createHash("sha256");
+          for await (const chunk of file.createReadStream({
+            autoClose: false,
+          })) {
+            hash.update(chunk as Uint8Array);
+          }
+          if (
+            hash.digest("hex") !== digest ||
+            fingerprint(await inspect(absolute, false)) !== baseline
+          ) {
+            unavailable(`Modified runtime file: ${relative}`);
+          }
+          if (verified.size >= maxEntries) verified.clear();
+          verified.set(absolute, { fingerprint: baseline, digest });
+        } finally {
+          await file.close();
         }
-        if (
-          hash.digest("hex") !== digest ||
-          fingerprint(await inspect(absolute, false)) !== before
-        ) {
-          unavailable(`Modified runtime file: ${relative}`);
-        }
-        if (verified.size >= maxEntries) verified.clear();
-        verified.set(absolute, { fingerprint: before, digest });
       }),
     );
   }

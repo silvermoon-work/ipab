@@ -13,7 +13,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`）**
 长期协议与仓库分工遵循**“协议跟随能力提供方”**原则：L0 子进程传输 ABI 归
 `ipab-kernel`，上层宿主与 App 协议（含当前 Host API 及未来 Host 提供的 Open /
 MCP 等上层协议能力）归本仓 Host，`silvermoon-work/ipab-sdk`
-仅消费契约并承接脚手架模板（`extract/templates/*`）与 SDK 封装，不拥有协议定义。旧版
+仅消费契约并维护[脚手架模板](https://github.com/silvermoon-work/ipab-sdk/tree/main/templates)
+与 SDK 封装，不拥有协议定义。旧版
 `@ipab/hub`、`@ipab/hub-protocol` 与 `@ipab/ipfs-store`
 已退出本仓源码与交付（历史记录与迁移注意事项见
 [旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md)）。
@@ -44,16 +45,13 @@ pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true
 - `packages/`：3 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）与私有可选 mTLS
   Gateway 库（`@ipab/gateway`，`private: true`，编译期嵌入 `@ipab/host` 与
   `@ipab/cli`、不独立发布到 npm）。`@ipab/app-protocol`、`@ipab/bundle` 与
-  `@ipab/bundle-builder` 已迁出主仓并通过 npm catalog 消费。
+  `@ipab/bundle-builder` 由 `ipab-kernel` 维护，主仓通过 npm catalog 消费。
 - `apps/`：`@ipab/cli` 提供 CLI 与内置 stdio MCP 控制桥；
   私有 `@ipab/tray` 包含本机 IPC 观测、现有 System Console 打开逻辑及三平台
   原生托盘预览和受管限定控制，不发布到 npm。参见
   [桌面伴侣开发说明](docs/tray-preview.md)。
 - `skills/ipab`、`scenarios/`：配套 Agent Skill 规范与 Tier 2 黑盒 Scenario
   Bundles（非代码 workspace）。
-- `extract/`：非 npm 待抽离资产暂存区（原根级
-  `templates/`、`examples/`、`experiments/`，非 workspace 成员且不随主仓 npm 发布，详见
-  [`extract/README.md`](extract/README.md)）。
 
 共享第三方依赖统一在 [`pnpm-workspace.yaml`](pnpm-workspace.yaml) `catalog`
 中声明，跨包依赖使用 `workspace:*`；所有代码包与根包统一声明
@@ -105,8 +103,8 @@ pnpm exec turbo run typecheck --filter=@ipab/host
 - `pnpm build` 100% 离线执行，仅编译 `packages/*` 与 `apps/cli`
   的 TypeScript 产物（含 ESM 代码、类型声明、source map 与 declaration
   map）。0.3.0 已彻底剥离 `template` 与 `skill` 子命令，不再随 `@ipab/cli`
-  离线打包模板或 Skill CAR 资产；脚手架模板与示例统一归置在
-  [`extract/`](extract/README.md)（非 workspace 成员，不参与构建与 npm 交付）。
+  离线打包模板或 Skill CAR 资产。脚手架模板、MCP Apps 探针和 Bundle 示例见
+  [非 npm 资产](README.md#非-npm-资产)，均不参与主仓构建与 npm 交付。
 - `pnpm test-package-smoke` 通过 `@silvermoon-work/devtool.package-smoke` 将 3
   个公开包分别打包为 tarball 并在隔离临时目录安装，执行
   [`scripts/package-smoke.mjs`](scripts/package-smoke.mjs) 验证公开 `exports`

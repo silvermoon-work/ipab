@@ -189,7 +189,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   API（`packages/host-client/src/host-api.ts`）以及未来若 Host 提供 Open /
   MCP 等上层 App 协议能力，相关协议定义均归属本仓；
 - **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
-  承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
+  维护[开发者脚手架模板](https://github.com/silvermoon-work/ipab-sdk/tree/main/templates)
+  与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
 ### 核心仓 npm 交付包（共 3 个公开 npm 包）
 
@@ -198,10 +199,19 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 | **L1 宿主与访问层核心包（长期留仓）** | `@ipab/host`、`@ipab/host-client`、`@ipab/cli` | 本机 L1 宿主运行期（唯一托管 L0 `ipab-kernel`）、零运行期依赖 L1 本地 IPC 客户端与 Host API 契约、客户端 CLI 与内置 stdio MCP 控制桥 |
 
 > 注：`@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
-> 已迁出核心仓并由本仓通过 npm catalog 外部消费（Bundle/Builder 为
+> 由
+> [`ipab-kernel`](https://github.com/silvermoon-work/ipab-kernel/tree/main/packages)
+> 维护，主仓通过 npm catalog 外部消费（Bundle/Builder 为
 > `0.3.0-rc.1`）；`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store`
-> 已退出核心仓交付；已发布的 npm 历史版本不会自动撤包，下游仓依赖升级与存量部署迁移独立推进。非 npm 待抽离资产（`templates/*`、`examples/*`、`experiments/mcp-apps-probe`）已统一归置至
-> [`extract/`](extract/README.md)（非 workspace 成员、不随主仓 npm 发布）。
+> 已退出核心仓交付；已发布的 npm 历史版本不会自动撤包，下游仓依赖升级与存量部署迁移独立推进。
+
+### 非 npm 资产
+
+- [`ipab-sdk` 脚手架模板](https://github.com/silvermoon-work/ipab-sdk/tree/main/templates)：Node、Web
+  App、MCP App 和 Open App。
+- [`ipab-testlab` MCP Apps 能力探针](https://github.com/silvermoon-work/ipab-testlab/tree/main/experiments/mcp-apps-probe)及[原始报告](https://github.com/silvermoon-work/ipab-testlab/blob/main/experiments/mcp-apps-probe/REPORT.md)。
+- [`ipab-kernel` Bundle 测试示例](https://github.com/silvermoon-work/ipab-kernel/tree/main/packages/fixtures/examples)：`agent-skill`
+  与 `note-type`，由内核仓测试直接消费。
 
 ### 上层 SDK、官方应用与测试仓
 
@@ -242,7 +252,6 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 - [App SDK 分层](docs/design-overview.md#app-sdk-分层) 与
   [标准 Open App 协议](docs/open-app.md)：开发面向 MCP
   Apps 与本地 Web 的统一应用。
-- [待抽离非核心资产暂存区（`extract/`）](extract/README.md)：非 npm 脚手架模板、Bundle 示例与协议探针的目标仓库映射。
 - [正式版路线图与仓库拆分](docs/release-roadmap.md)：里程碑演进与交付边界（前代单机 Local
   Swarm、Swarm Meta、旧回环静态资源代理等已退役文档统一归档于
   [`docs/archive/`](docs/archive/README.md)）。
@@ -266,9 +275,8 @@ ipab --version
 - **Monorepo 结构**：`apps/`（`@ipab/cli`）、`packages/`（3 个包：L1 核心
   `@ipab/host` / `@ipab/host-client` 与私有内嵌可选 Gateway
   `@ipab/gateway`）、`skills/ipab`、`scenarios/`；`@ipab/app-protocol`、
-  `@ipab/bundle` 与 `@ipab/bundle-builder` 已迁出主仓并通过 npm catalog
-  消费；非 npm 待抽离资产统一置于
-  [`extract/`](extract/README.md)。
+  `@ipab/bundle` 与 `@ipab/bundle-builder` 由 `ipab-kernel` 维护，主仓通过
+  npm catalog 消费。
 - **验证分层**：日常 `pnpm check`／`pnpm check-ci` 执行 unit/mock；发布前只读
   `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 3 包安装 smoke。详见
   [参与贡献（CONTRIBUTING.md）](CONTRIBUTING.md) ·

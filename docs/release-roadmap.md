@@ -7,42 +7,37 @@
 延续
 [Vision](../VISION.md)，Artifact 仍是协作与交接的中心，App 是理解、展示和操作 Artifact 的方法。
 
-## 仓库版图（1 内核仓 + 3 上层平台仓 + 3 外部领域仓）
+## 仓库版图（内核、宿主、上层平台和外部领域仓）
 
 已完成三层减法拆分，上层平台仓与外围领域仓全部通过已发布的 `@ipab/*`
 npm 包独立构建与验证，不再引用内核仓源码路径。
 
-| 仓库                                                                                  | 定位                                                   | 主要成员                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`silvermoon-work/ipab`](https://github.com/silvermoon-work/ipab)（L1 宿主核心仓）    | L1 Host Daemon 及其访问层（旧 Hub 与 TS Store 已退役） | **L1 核心（长期留仓）**：`packages/host`（`@ipab/host`）、`packages/host-client`（`@ipab/host-client`）、`apps/cli`（`@ipab/cli`）、`skills/ipab`、`scenarios/`<br>**0.3.0 暂留非核心包**：`packages/bundle`、`packages/bundle-builder`（待抽离至 `ipab-bundle`）、`packages/app-protocol`（Kernel ABI 1.0.0 子进程口纯协议原语包，0.3.0 后计划迁入 `ipab-kernel`）<br>**非 npm 待抽离暂存区**：[`extract/`](../extract/README.md)（`templates/*` → `ipab-sdk`，`examples/*` → `ipab-bundle`，`experiments/mcp-apps-probe` → `ipab-testlab`） |
-| [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)             | Layer 0 ABI、上层 SDK 与开发者组件（5 个 npm 包）      | `@ipab/app-sdk`（Layer 0）、`@ipab/mcp-apps-sdk`（Layer 1）、`@ipab/open-sdk`（Layer 2 纯单轨）、`@ipab/web-app-sdk`（独立本地 Web App）、`@ipab/bundle-preview-ui`                                                                                                                                                                                                                                                                                                                                                                           |
-| [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)           | 官方应用（GitHub Releases 独立交付 CAR）               | `system-console`（`app.console.car`，用户按需导入并配置 `console.cid`）、`template-viewer`、`open-note` 等（原 `hub-ui` 与 `builtin://swarm-explorer` 已退役）                                                                                                                                                                                                                                                                                                                                                                                |
-| [`silvermoon-work/ipab-testlab`](https://github.com/silvermoon-work/ipab-testlab)     | 离线 Docker Testlab 与跨设备自测闭环                   | 离线 Docker Testlab、壳层 smoke 与测试用例 Bundle                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| [`silvermoon-work/silvermoon`](https://github.com/silvermoon-work/silvermoon)         | 通用 Check 协议/SDK/Viewer 与 Silvermoon 工作流        | `packages/check-spec`、`packages/check-sdk`、`bundles/check-viewer`、`templates/check`、`examples/check-spec`、`silvermoon/*`                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| [`silvermoon-work/ipab-slides`](https://github.com/silvermoon-work/ipab-slides)       | 开放 HTML Slides 协议、模板与协作应用                  | `packages/slides-spec`、`bundles/slides-templates`、`bundles/slides-app`、`bundles/slide-template-viewer`                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| [`silvermoon-work/ipab-incubator`](https://github.com/silvermoon-work/ipab-incubator) | 领域 App Bundles 孵化器（成熟后毕业单开仓库）          | `bundles/bug-app`、`bundles/weekly-draft-editor`、`bundles/markdown-reader`、`bundles/office-opener`                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 仓库                                                                                  | 定位                                                   | 主要成员                                                                                                                                                               |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`silvermoon-work/ipab-kernel`](https://github.com/silvermoon-work/ipab-kernel)       | L0 内核、传输 ABI 与 Bundle 工具                       | `@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder` 和 [Bundle 测试示例](https://github.com/silvermoon-work/ipab-kernel/tree/main/packages/fixtures/examples) |
+| [`silvermoon-work/ipab`](https://github.com/silvermoon-work/ipab)（L1 宿主核心仓）    | L1 Host Daemon 及其访问层（旧 Hub 与 TS Store 已退役） | **L1 核心（长期留仓）**：`packages/host`（`@ipab/host`）、`packages/host-client`（`@ipab/host-client`）、`apps/cli`（`@ipab/cli`）、`skills/ipab`、`scenarios/`        |
+| [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)             | Layer 0 ABI、上层 SDK 与开发者组件（5 个 npm 包）      | `@ipab/app-sdk`（Layer 0）、`@ipab/mcp-apps-sdk`（Layer 1）、`@ipab/open-sdk`（Layer 2 纯单轨）、`@ipab/web-app-sdk`（独立本地 Web App）、`@ipab/bundle-preview-ui`    |
+| [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)           | 官方应用（GitHub Releases 独立交付 CAR）               | `system-console`（`app.console.car`，用户按需导入并配置 `console.cid`）、`template-viewer`、`open-note` 等（原 `hub-ui` 与 `builtin://swarm-explorer` 已退役）         |
+| [`silvermoon-work/ipab-testlab`](https://github.com/silvermoon-work/ipab-testlab)     | 离线 Docker Testlab 与跨设备自测闭环                   | 离线 Docker Testlab、壳层 smoke 与测试用例 Bundle                                                                                                                      |
+| [`silvermoon-work/silvermoon`](https://github.com/silvermoon-work/silvermoon)         | 通用 Check 协议/SDK/Viewer 与 Silvermoon 工作流        | `packages/check-spec`、`packages/check-sdk`、`bundles/check-viewer`、`templates/check`、`examples/check-spec`、`silvermoon/*`                                          |
+| [`silvermoon-work/ipab-slides`](https://github.com/silvermoon-work/ipab-slides)       | 开放 HTML Slides 协议、模板与协作应用                  | `packages/slides-spec`、`bundles/slides-templates`、`bundles/slides-app`、`bundles/slide-template-viewer`                                                              |
+| [`silvermoon-work/ipab-incubator`](https://github.com/silvermoon-work/ipab-incubator) | 领域 App Bundles 孵化器（成熟后毕业单开仓库）          | `bundles/bug-app`、`bundles/weekly-draft-editor`、`bundles/markdown-reader`、`bundles/office-opener`                                                                   |
 
-### 核心仓 npm 交付包（0.3.0 共 6 个公开 npm 包）
+### L1 宿主仓 npm 交付包（共 3 个公开 npm 包）
 
 长期协议与仓库分工遵循**“协议跟随能力提供方”**原则：L0 子进程传输 ABI 由
 `ipab-kernel` 定义并演进；上层宿主与 App 协议（当前 Host API 及未来 Host
 提供的 Open / MCP 等上层协议能力）归属本仓（`silvermoon-work/ipab`）；
 `silvermoon-work/ipab-sdk`
-只消费契约、承接开发者脚手架模板（`extract/templates/*`）
+只消费契约、维护[开发者脚手架模板](https://github.com/silvermoon-work/ipab-sdk/tree/main/templates)
 与 SDK 封装，不拥有协议定义。
 
 - **L1 宿主与访问层核心包（长期留仓）**：`@ipab/host`、`@ipab/host-client`、`@ipab/cli`
-- **0.3.0 暂留待抽离内容包**：`@ipab/bundle`、`@ipab/bundle-builder`（0.3.0
-  期间保留原位不扰动发布门禁，0.3.0 后抽离至独立仓
-  `silvermoon-work/ipab-bundle`）
-- **0.3.0 暂留待迁移协议包**：`@ipab/app-protocol`（零运行期依赖的 Kernel ABI
-  1.0.0 §5.1–§5.2 子进程 stdin/stdout 纯协议原语包；0.3.0 期间保留原位，0.3.0 后
-  计划迁入 `ipab-kernel` 与 `@ipab/kernel-client` 成对维护，**不迁往
-  `ipab-sdk`**）
-- **非 npm 待抽离资产暂存区**：[`extract/`](../extract/README.md) 集中归置原根级
-  `templates/*`（→ `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与
-  `experiments/mcp-apps-probe`（→ `ipab-testlab`），非 workspace 成员且不随主仓
-  npm 发布。
+- **内核仓包**：`@ipab/app-protocol`（Kernel ABI 1.0.0 子进程协议原语）、
+  `@ipab/bundle` 与 `@ipab/bundle-builder` 均由 `ipab-kernel` 维护，CLI
+  通过 npm catalog 消费。
+- **非 npm 资产**：SDK 模板、[Testlab MCP Apps 能力探针及报告](https://github.com/silvermoon-work/ipab-testlab/tree/main/experiments/mcp-apps-probe)
+  和内核仓 Bundle 示例不随 L1 宿主仓 npm 发布。
 - 旧版 `@ipab/hub`、`@ipab/hub-protocol` 与 `@ipab/ipfs-store`
   已退出核心仓源码与
   npm 交付（详见 [旧自托管 Hub 退役与迁移说明](self-hosted-hub.md)）。需注意：
@@ -55,11 +50,9 @@ npm 包独立构建与验证，不再引用内核仓源码路径。
   `silvermoon-work/ipab-sdk` 交付；原 `@ipab/bundle-viewer-sdk` 与
   `templates/bundle-viewer` 已在 Phase 3 下线移除。
 
-CLI／Daemon 生产只依赖零运行期依赖的 `@ipab/app-protocol`；SDK 实现仍在
-SDK 仓并兼容重导出协议。新协议初始候选尚未发布，SDK registry 验证必须
-等待首次授权发布，不能以临时 tarball 联调替代。新协议 Publisher 配置、
-App SDK Publisher 归属与后续逐包发布要求见
-[发布交接](../CONTRIBUTING.md#layer-0-abi-跨仓边界与发布交接)；迁移本身不是发版。
+CLI／Daemon 使用 `@ipab/app-protocol` 而不依赖 SDK 实现；SDK 仓的 App SDK
+兼容重导出协议。Publisher 配置、App SDK Publisher 归属与逐包发布要求见
+[贡献指南](../CONTRIBUTING.md)；迁移本身不是发版。
 
 > **发布分支策略（2026-12-17 起生效）**：核心仓所有 npm 发布均仅从专用
 > `release/*` 分支（如 `release/0.1.1`、`release/0.2.0`）执行，绝不直接从

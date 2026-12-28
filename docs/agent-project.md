@@ -63,8 +63,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 及私有内嵌可选 Gateway `@ipab/gateway`）**，workspace 为 `apps/*` 与
 `packages/*`，交付 **3 个公开 npm 包**（根包与 `@ipab/gateway` 保持
 `private: true`）；`@ipab/app-protocol`、`@ipab/bundle` 与
-`@ipab/bundle-builder` 已迁出本仓源码并通过 `pnpm-workspace.yaml`
-`catalog`（`0.3.0-rc.0`）从 npm 消费：
+`@ipab/bundle-builder` 由 `ipab-kernel` 维护，本仓通过 `pnpm-workspace.yaml`
+的 `catalog` 从 npm 消费：
 
 **长期协议与仓库分工原则（协议跟随能力提供方）**：
 
@@ -75,7 +75,8 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   API（`packages/host-client/src/host-api.ts`）以及未来若 Host 提供 Open /
   MCP 等上层 App 协议能力，相关协议定义均归属本仓；
 - **`ipab-sdk` 只消费契约，不拥有协议定义**：`silvermoon-work/ipab-sdk`
-  负责承接开发者脚手架模板（`extract/templates/*`）与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
+  维护[开发者脚手架模板](https://github.com/silvermoon-work/ipab-sdk/tree/main/templates)
+  与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
 | 分类                      | 目录                   | 包名                | 角色                                                                                                                                                                                        |
 | ------------------------- | ---------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -85,11 +86,9 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 | **L1 核心（长期留仓）**   | `apps/cli`             | `@ipab/cli`         | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖）                                               |
 | **私有桌面伴侣（在建）**  | `apps/tray`            | `@ipab/tray`        | 通过 `@ipab/host-client` 使用本机 L1 IPC，通过 `@ipab/host/managed-service` 执行显式受管控制；不纳入 npm 交付                                                                               |
 
-- **非 npm 待抽离资产暂存区（`extract/`）**：原根级 `templates/*`（→
-  `ipab-sdk`）、`examples/*`（→ `ipab-bundle`）与
-  `experiments/mcp-apps-probe`（→ `ipab-testlab`）已统一迁入
-  [`extract/`](../extract/README.md)；该目录**不是** pnpm
-  workspace 成员，也不随主仓 npm 发布。
+- **非 npm 资产**：SDK 模板、Testlab MCP Apps 探针与报告、kernel Bundle 示例
+  分别由目标仓维护（见 [非 npm 资产](../README.md#非-npm-资产)），不进入主仓
+  workspace 或 npm 交付。
 
 跨仓与离线构建边界：
 

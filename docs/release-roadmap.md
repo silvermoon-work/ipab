@@ -109,8 +109,8 @@ CLI／Daemon 使用 `@ipab/app-protocol` 而不依赖 SDK 实现；SDK 仓的 Ap
   `session_open` / `session_exec` / `session_call` / `session_close` 等 Session
   入口与统一 `ui://ipab/session-host`
   容器；断开宿主仅脱管，不隐式保存或关闭 App。
-  当前行为见 [Open App 文档](open-app.md#mcp-apps-and-ipab-mcp-stdio-bridge)与
-  [Daemon 部署台账](../.silvermoon/i/202612071003a689/deployment/Ledger.md)；
+  当前行为见 [Open App 文档](open-app.md#mcp-apps-and-ipab-mcp-stdio-bridge)；
+  当时的 Daemon 部署台账保留在 Git 提交历史中；
 - 完成 `bundles/open-note`（读写 + Markdown 分块共振 + 原子 `expectedRevision`
   冲突检测 + 会话结束只读快照优雅收尾）与
   `bundles/testcase-viewer`（只读 Format + MCP
@@ -133,19 +133,19 @@ Apps，保留 Web 回退）：
    合并运行／Session 与客户端系统／存储控制面，覆盖运行历史与日志、
    Hub 连接、本地缓存及保留归属、路径冲突诊断和显式受控关闭。
    入口为 `ipab exec system-console` 或 MCP `session_exec`；
-   [部署台账](../.silvermoon/i/20261206151866c9/deployment/Ledger.md)记录各项真实自测与验收基线。
+   当时的部署台账记录了各项真实自测与验收基线。
 4. **Swarm Explorer 适配自托管 Hub**（Idea `202612061518bf1a` /
    `swarm-explorer-hub`，**已获用户部署接受**）：适配自托管 Hub 发现与块层只读浏览（后续可按需接入 Post-GA 的
    `hub-fs-api`），区分“当前查看的不可变快照”与“最近观测的远端
    HEAD”，明确区分 FS binding 与本机保留状态（0.1.0 历史阶段曾展示 Artifact
    版本链；0.2.0 起内核统一为直接路径绑定）。
-   [部署台账](../.silvermoon/i/202612061518bf1a/deployment/Ledger.md)记录真实回环 Hub、
+   当时的部署台账记录了真实回环 Hub、
    Daemon 与内置 CAR 验证；后续焦点上下文
-   `202612080842b80a`（`explorer-focus-context`）也已获用户部署接受，
-   见其[部署台账](../.silvermoon/i/202612080842b80a/deployment/Ledger.md)。
+   `202612080842b80a`（`explorer-focus-context`）也已获用户部署接受。
 
-上述状态以各 Idea 的 `events.jsonl` 中匹配当前部署目录的
-`accept`（`authority: "user"`）为准；台账中的原验收指引不是当前仍待接受的结论。
+上述状态以各 Idea 的 `events.jsonl` 中匹配当时部署目录的
+`accept`（`authority: "user"`）为准；原始事件与部署台账保留在 Git 提交历史中，
+台账中的原验收指引不是当前仍待接受的结论。
 
 > 兜底原则：Daemon 或系统应用本身异常时，仍须保留最小免 App 的诊断入口（`ipab doctor`
 > / Daemon 本地只读状态页）。
@@ -232,8 +232,8 @@ GA 正式版定型边界：
   `@ipab/cli@0.1.0-rc.23` @ `e23eb24d`）**
   下完成 `office-ubuntu`（独立 Hub + 设备 B）与 Windows（设备 A /
   Owner）零 Kubo 隔离跨机终验：**5/5 主链路 +
-  6/6 异常路径全部 PASS、零缺陷**，完整命令、CID 与 SHA256 证据已归档至
-  [部署台账](../.silvermoon/i/202612061518501a/deployment/Ledger.md)；
+  6/6 异常路径全部 PASS、零缺陷**，完整命令、CID 与 SHA256 证据记录于
+  Git 提交历史保留的部署台账中；
 - 剩余 M4 准入项：`README.md` 与对外宣传文案最终确认、三外仓（`silvermoon` /
   `ipab-slides` / `ipab-incubator`）升级验证，以及 `0.1.0`
   正式版冻结与 10 包逐包授权 `latest` 发布。

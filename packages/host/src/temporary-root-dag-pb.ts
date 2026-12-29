@@ -1,10 +1,23 @@
 import * as pb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
 import type { CID } from "multiformats/cid";
 import { graphError } from "./temporary-root-car.js";
 
 export type Link = { Hash: CID; Tsize: bigint; Name: string };
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+export function hamtChildren(bytes: Uint8Array): CID[] | undefined {
+  const { Data, Links } = pb.decode(bytes);
+  if (!Data) return undefined;
+  const unixfs = UnixFS.unmarshal(Data);
+  if (unixfs.type !== "hamt-sharded-directory" || unixfs.fanout !== 256n)
+    return undefined;
+  return Links.filter(
+    ({ Name, Hash }) =>
+      Name?.length === 2 && /^[0-9A-F]{2}$/.test(Name) && Hash.code === pb.code,
+  ).map(({ Hash }) => Hash);
+}
 
 function uvar(value: bigint) {
   if (value < 0n || value > MAX_U64) graphError("Invalid UnixFS U64.");

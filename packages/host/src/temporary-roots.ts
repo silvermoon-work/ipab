@@ -10,7 +10,14 @@ import {
   type Target,
   type TemporaryRootLease,
 } from "@ipab/host-client";
-import { parseCid, sparseCar } from "./temporary-root-car.js";
+import { code as dagPb } from "@ipld/dag-pb";
+import {
+  parseCid,
+  peekRootBlock,
+  readRootBlock,
+  sparseCar,
+} from "./temporary-root-car.js";
+import { hamtChildren } from "./temporary-root-dag-pb.js";
 import {
   fail,
   TemporaryRootEditor,
@@ -26,6 +33,7 @@ type Instance = {
   lease: TemporaryRootLease;
   abort: AbortController;
   grants: Set<string>;
+  shards: Set<string>;
   protected: Set<string>;
   timer?: NodeJS.Timeout;
   tail: Promise<void>;
@@ -33,6 +41,14 @@ type Instance = {
 };
 
 const MARGIN = 30_000;
+
+function forbidden(): never {
+  return fail(
+    "temporaryRoot.forbidden",
+    "CID is outside this temporary root.",
+    403,
+  );
+}
 
 function local(ctx: HostCallContext) {
   if (ctx.source !== "local")
@@ -147,12 +163,7 @@ export class TemporaryRoots {
 
   private require(state: Instance, value: unknown) {
     const cid = parseCid(value).toString();
-    if (!state.grants.has(cid))
-      fail(
-        "temporaryRoot.forbidden",
-        "CID is outside this temporary root.",
-        403,
-      );
+    if (!state.grants.has(cid)) forbidden();
     return cid;
   }
 
@@ -246,6 +257,7 @@ export class TemporaryRoots {
         lease,
         abort: new AbortController(),
         grants: new Set([cid]),
+        shards: new Set(),
         protected: new Set([cid]),
         tail: Promise.resolve(),
         queued: 0,
@@ -332,13 +344,21 @@ export class TemporaryRoots {
         throw error;
       }
     };
-    const grant = (cids: string[]) => {
+    const grant = (cids: string[], shardsOnly = false) => {
       this.alive(handle);
       call.signal.throwIfAborted();
-      const fresh = new Set(cids.filter((cid) => !state.grants.has(cid)));
-      if (state.grants.size + fresh.size > 65_536)
+      const eligible = new Set(cids.filter((cid) => !state.grants.has(cid)));
+      const fresh = [...eligible].filter((cid) => !state.shards.has(cid));
+      if (state.grants.size + state.shards.size + fresh.length > 65_536)
         fail("temporaryRoot.limit", "Temporary root grant quota reached.", 429);
-      for (const cid of fresh) state.grants.add(cid);
+      if (shardsOnly) {
+        for (const cid of fresh) state.shards.add(cid);
+      } else {
+        for (const cid of eligible) {
+          state.shards.delete(cid);
+          state.grants.add(cid);
+        }
+      }
     };
     const retain = (cid: string, until: string) => {
       assertWindow(until, time(state.lease.expiresAt));
@@ -389,11 +409,59 @@ export class TemporaryRoots {
         throw call.signal.reason;
       },
       getCar: async (t, _ctx, range) => {
-        const car = await this.io.getCar(target(t), call, range);
-        if (!call.signal.aborted) return car;
-        car.cancel();
-        this.alive(handle);
-        throw call.signal.reason;
+        const explicit =
+          t.root !== null && t.path === "/" && range === undefined
+            ? parseCid(t.root)
+            : undefined;
+        const shard =
+          explicit && state.shards.has(explicit.toString())
+            ? explicit
+            : undefined;
+        const selected = shard ? t : target(t);
+        const car = await this.io.getCar(selected, call, range);
+        try {
+          this.alive(handle);
+          call.signal.throwIfAborted();
+          if (range !== undefined) return car;
+          if (shard) {
+            const block = await readRootBlock(car, shard);
+            const children = hamtChildren(block.bytes);
+            if (!children) forbidden();
+            grant(
+              children.map((child) => parseCid(child.toString()).toString()),
+              true,
+            );
+            const bytes = addAbortSignal(
+              call.signal,
+              sparseCar(block.cid, [block]),
+            );
+            const cid = shard.toString();
+            return {
+              rootCid: cid,
+              nodeCid: cid,
+              bytes,
+              cancel: () => {
+                bytes.destroy();
+              },
+            };
+          }
+          const cid = parseCid(car.nodeCid);
+          if (cid.code !== dagPb) return car;
+          const { block, bytes } = await peekRootBlock(car, cid, call.signal);
+          this.alive(handle);
+          call.signal.throwIfAborted();
+          const children = hamtChildren(block.bytes);
+          if (children)
+            grant(
+              children.map((child) => parseCid(child.toString()).toString()),
+              true,
+            );
+          return { ...car, bytes };
+        } catch (error) {
+          car.cancel();
+          this.alive(handle);
+          throw error;
+        }
       },
       putFile: async (source) => {
         const receipt = await live(() => this.io.putFile(source, call));

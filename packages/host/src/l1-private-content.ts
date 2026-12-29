@@ -1,4 +1,12 @@
-import { lstat, readFile, realpath, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  lstat,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import {
   HostApiError,
@@ -25,6 +33,19 @@ async function exists(file: string): Promise<boolean> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
+  }
+}
+
+const INITIALIZING = "private-v1 initializing\n";
+const ESTABLISHED = "private-v1\n";
+
+async function writeMarker(file: string, value: string): Promise<void> {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  await writeFile(temporary, value, { flag: "wx", mode: 0o600, flush: true });
+  try {
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true });
   }
 }
 
@@ -84,6 +105,7 @@ export class PrivateKernelSlot {
           );
         },
       ));
+      ctx.signal.throwIfAborted();
       const { state } = watchdog.getStatus();
       if (state !== "healthy" && state !== "busy") {
         throw new HostApiError(
@@ -98,6 +120,7 @@ export class PrivateKernelSlot {
   );
 
   private async open(): Promise<L1KernelWatchdog> {
+    this.shutdown.signal.throwIfAborted();
     const workbenchDir = await realpath(this.workbenchDir);
     const stateDir = path.join(workbenchDir, PRIVATE_DIRECTORY);
     const pair = path.join(workbenchDir, PAIR_MARKER);
@@ -108,10 +131,15 @@ export class PrivateKernelSlot {
     if (paired !== directoryExists)
       throw new Error("Missing or unrecognized private state directory.");
     if (!paired) {
-      await writeFile(pair, "private-v1\n", { flag: "wx", mode: 0o600 });
+      await writeFile(pair, INITIALIZING, { flag: "wx", mode: 0o600 });
       await ensureSecureDirectory(stateDir);
       await writeFile(marker, `${workbenchDir}\n`, { flag: "wx", mode: 0o600 });
     }
+    if (!(await lstat(pair)).isFile())
+      throw new Error("Invalid private state pair marker.");
+    let phase = await readFile(pair, "utf8");
+    if (phase !== INITIALIZING && phase !== ESTABLISHED)
+      throw new Error("Unknown private state initialization phase.");
     const verifyDirectory = async () => {
       if (!(await exists(stateDir)))
         throw new Error("Private state directory is missing.");
@@ -119,7 +147,7 @@ export class PrivateKernelSlot {
       if (
         !(await lstat(pair)).isFile() ||
         !(await lstat(marker)).isFile() ||
-        (await readFile(pair, "utf8")) !== "private-v1\n" ||
+        (await readFile(pair, "utf8")) !== phase ||
         (await readFile(marker, "utf8")) !== `${workbenchDir}\n`
       ) {
         throw new Error("Private state directory marker mismatch.");
@@ -136,7 +164,7 @@ export class PrivateKernelSlot {
     };
     await verifyDirectory();
     let expectedDeviceId: string | undefined;
-    if (paired) {
+    if (phase === ESTABLISHED || (await exists(identity))) {
       if (!(await lstat(identity)).isFile())
         throw new Error("Invalid private kernel identity file.");
       expectedDeviceId = (await readFile(identity, "utf8")).trim();
@@ -162,12 +190,15 @@ export class PrivateKernelSlot {
     });
     try {
       const info = await watchdog.start(this.shutdown.signal);
-      if (!paired) {
+      this.shutdown.signal.throwIfAborted();
+      if (expectedDeviceId === undefined) {
         expectedDeviceId = info.deviceId;
-        await writeFile(identity, `${info.deviceId}\n`, {
-          flag: "wx",
-          mode: 0o600,
-        });
+        await writeMarker(identity, `${info.deviceId}\n`);
+      }
+      if (phase === INITIALIZING) {
+        // No request can use this store until its identity and established marker are in place.
+        await writeMarker(pair, ESTABLISHED);
+        phase = ESTABLISHED;
       }
       return watchdog;
     } catch (error) {

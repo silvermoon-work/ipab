@@ -131,7 +131,7 @@ describe(
   () => {
     it(
       "isolates selected private paths through the built CLI and stdio MCP",
-      { timeout: 60_000 },
+      { timeout: 120_000 },
       async () => {
         const root = await mkdtemp(
           path.join(await realpath(tmpdir()), "ipab-private-cli-"),
@@ -154,6 +154,35 @@ describe(
         try {
           const status = await host.start();
           const ipc = new L1IpcClient({ endpoint: status.endpoint });
+          const optionPath = "/synthetic-option-path";
+          await writeFile(
+            path.join(root, "shared-value"),
+            "shared positive control",
+          );
+          await run("fs", "set", optionPath, "./shared-value");
+          for (const option of ["-o", "--output"]) {
+            const operands = ["fs", "get", optionPath, option, "--private"];
+            const remote = execFileAsync(
+              process.execPath,
+              [cliMain, "--remote", "unregistered", ...operands],
+              { cwd: root, timeout: 15_000 },
+            );
+            await expect(remote).rejects.toThrow(
+              "Option --output requires a value.",
+            );
+            await expect(run(...operands)).rejects.toThrow(
+              "Option --output requires a value.",
+            );
+            await expect(
+              readFile(path.join(root, "--private")),
+            ).rejects.toMatchObject({
+              code: "ENOENT",
+            });
+          }
+          await run("fs", "get", optionPath, "--output=--private");
+          await expect(
+            readFile(path.join(root, "--private"), "utf8"),
+          ).resolves.toBe("shared positive control");
           const shared = await ipc.content.snapshot();
           await expect(
             execFileAsync(
@@ -244,12 +273,71 @@ describe(
             inspection.cid,
           ]);
           await mcp.connect(transport);
+          for (const [scopePath, origin] of [
+            ["/", "direct"],
+            ["/uncreated/child", "inherited"],
+          ] as const) {
+            for (const space of ["shared", "private"] as const) {
+              const cli = await run(
+                "fs",
+                "scope",
+                scopePath,
+                "--json",
+                ...(space === "private" ? ["--private"] : []),
+              );
+              expect(JSON.parse(cli.stdout)).toMatchObject({
+                path: scopePath,
+                boundary: "/",
+                space,
+                origin,
+              });
+              const mcpScope = await mcp.callTool({
+                name: "fs_scope",
+                arguments: { path: scopePath, space },
+              });
+              expect(mcpScope.isError).not.toBe(true);
+              expect(JSON.stringify(mcpScope)).toContain(origin);
+            }
+          }
           const scope = await mcp.callTool({
             name: "fs_scope",
             arguments: { path: privatePath, space: "private" },
           });
           expect(scope.isError).not.toBe(true);
           expect(JSON.stringify(scope)).toContain('"private"');
+          const sharedValue = await ipc.content.inspect({
+            target: { root: null, path: optionPath },
+          });
+          const pathConflict = run(
+            "fs",
+            "set",
+            privatePath,
+            inspection.cid,
+            "--private",
+            "--expect",
+            sharedValue.cid,
+          );
+          await expect(pathConflict).rejects.toMatchObject({ code: 3 });
+          await expect(pathConflict).rejects.toThrow("content.pathConflict");
+          for (const [condition, code] of [
+            [{ expect: sharedValue.cid }, "content.pathConflict"],
+            [
+              { expectedHead: shared.headCid, replace: true },
+              "content.headConflict",
+            ],
+          ] as const) {
+            const result = await mcp.callTool({
+              name: "fs_set",
+              arguments: {
+                path: privatePath,
+                source: inspection.cid,
+                space: "private",
+                ...condition,
+              },
+            });
+            expect(result.isError).toBe(true);
+            expect(JSON.stringify(result)).toContain(code);
+          }
           const denied = await mcp.callTool({
             name: "fs_set",
             arguments: {

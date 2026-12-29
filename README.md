@@ -113,6 +113,10 @@ L1 Host。CID 仅从 `--state-dir` 选中的本地库读取：
 ipab bundle diff ./before ./after.car --json
 ```
 
+需要分步编辑或隔离预览时，本机 WorkbenchClient 支持
+[临时根](docs/temporary-roots.md)：使用与主根同构的接口，最后通过主根路径
+CAS 显式发布。
+
 默认显示文本补丁和二进制摘要；机器输出与退出码见
 [Bundle 对比参考](docs/reference.md#bundle-diff--离线版本对比)。
 

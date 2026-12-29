@@ -580,6 +580,7 @@ export class L1Host {
           hostApi.content,
           privateKernel.content,
         ),
+        temporaryRootStateDir: this.stateDir,
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;

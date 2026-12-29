@@ -5,6 +5,7 @@ import type {
   TrustListRequest,
 } from "@ipab/kernel-client";
 import {
+  HostFailureError,
   parseActivitiesNotifyBody,
   parseActivitiesRequestBody,
   parseActivitiesWaitBody,
@@ -23,6 +24,8 @@ import {
 } from "@ipab/host-client";
 import type { OpenActivityInput } from "./l1-activity-manager.js";
 import type { LocalContentApi } from "./l1-private-content.js";
+import { fail } from "./temporary-root-editor.js";
+import type { TemporaryRoots } from "./temporary-roots.js";
 import {
   assertMediaType,
   attachDisconnectAbort,
@@ -133,6 +136,7 @@ type RouteExecutor = (
   hostApi: HostApi,
   ctx: HostCallContext,
   localContent?: LocalContentApi,
+  temporary?: TemporaryRoots,
 ) => Promise<void>;
 
 interface RouteEntry {
@@ -273,6 +277,57 @@ function localPost(
         );
       const body = await readBoundedJsonBody(req, true);
       sendJson(res, 200, await operation(localContent, body, ctx));
+    },
+  };
+}
+
+const temporaryPrefix = "/v1/temporary-roots/";
+const temporaryHeader = "ipab-temporary-root";
+
+function temporaryHandle(req: IncomingMessage): string {
+  const values = req.headersDistinct[temporaryHeader];
+  if (values?.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(values[0]!)) {
+    fail("protocol.invalidRequest", "Expected one temporary root handle.", 400);
+  }
+  return values[0]!;
+}
+
+function lifecycle(
+  operation: "create" | "derive" | "renew" | "release",
+): RouteEntry {
+  return {
+    run: async (req, res, rawSearch, _api, ctx, _localContent, temporary) => {
+      if (!temporary)
+        fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);
+      assertMediaType(req, "json");
+      const body = await readBoundedJsonBody(req, true);
+      rejectContentSelectors(body);
+      rejectContentSelectors(
+        Object.fromEntries(new URLSearchParams(rawSearch)),
+      );
+      if (operation === "create") {
+        if (req.headers[temporaryHeader] !== undefined)
+          fail(
+            "protocol.invalidRequest",
+            "Unexpected temporary root handle.",
+            400,
+          );
+        sendJson(res, 200, await temporary.create(body.cid, body.ttlMs, ctx));
+        return;
+      }
+      const handle = temporaryHandle(req);
+      if (operation === "derive") {
+        sendJson(
+          res,
+          200,
+          await temporary.create(body.cid, body.ttlMs, ctx, handle),
+        );
+      } else if (operation === "renew") {
+        sendJson(res, 200, await temporary.renew(handle, body.ttlMs, ctx));
+      } else {
+        temporary.release(handle, ctx);
+        sendJson(res, 200, {});
+      }
     },
   };
 }
@@ -562,6 +617,10 @@ const ROUTE_TABLE: Readonly<
   },
 
   // ── Content Control (strict JSON) ──
+  "/v1/temporary-roots/create": { POST: lifecycle("create") },
+  "/v1/temporary-roots/derive": { POST: lifecycle("derive") },
+  "/v1/temporary-roots/renew": { POST: lifecycle("renew") },
+  "/v1/temporary-roots/release": { POST: lifecycle("release") },
   "/v1/local/content/scope": {
     POST: localPost((api, body, ctx) =>
       api.scope(parseAddress(objectFields(body, ["space", "path"])), ctx),
@@ -721,6 +780,7 @@ export async function dispatchHostApiRequest(
   registry: ActiveStreamRegistry,
   shutdownSignal: AbortSignal,
   localContent?: LocalContentApi,
+  temporary?: TemporaryRoots,
 ): Promise<void> {
   const method = String(req.method ?? "GET").toUpperCase();
   const { pathname, rawSearch } = parseRequestTarget(String(req.url ?? "/"));
@@ -728,10 +788,15 @@ export async function dispatchHostApiRequest(
   const privateContent = pathname.startsWith("/v1/local/private/content/")
     ? localContent?.private
     : undefined;
-  const methodMap =
-    ROUTE_TABLE[
-      privateContent ? pathname.replace("/v1/local/private/", "/v1/") : pathname
-    ];
+  const scoped = pathname.startsWith(`${temporaryPrefix}content/`);
+  const routePath = scoped
+    ? `/v1/${pathname.slice(temporaryPrefix.length)}`
+    : privateContent
+      ? pathname.replace("/v1/local/private/", "/v1/")
+      : pathname;
+  const methodMap = Object.hasOwn(ROUTE_TABLE, routePath)
+    ? ROUTE_TABLE[routePath]
+    : undefined;
   if (!methodMap) {
     sendJson(res, 404, {
       error: {
@@ -794,16 +859,44 @@ export async function dispatchHostApiRequest(
   };
 
   try {
-    await route.run(
-      req,
-      res,
-      rawSearch,
-      privateContent ? { ...hostApi, content: privateContent } : hostApi,
-      ctx,
-      localContent,
-    );
+    if (scoped) {
+      if (!temporary)
+        fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);
+      const content = temporary.content(temporaryHandle(req), ctx);
+      await route.run(req, res, rawSearch, { ...hostApi, content }, ctx);
+    } else {
+      if (
+        !pathname.startsWith(temporaryPrefix) &&
+        req.headers[temporaryHeader] !== undefined
+      ) {
+        fail(
+          "protocol.invalidRequest",
+          "Unexpected temporary root handle.",
+          400,
+        );
+      }
+      await route.run(
+        req,
+        res,
+        rawSearch,
+        privateContent ? { ...hostApi, content: privateContent } : hostApi,
+        ctx,
+        localContent,
+        temporary,
+      );
+    }
   } catch (err) {
-    sendHostError(res, err);
+    sendHostError(
+      res,
+      scoped && err instanceof L1IpcError && err.code === "INVALID_INPUT"
+        ? new HostFailureError({
+            code: "protocol.invalidRequest",
+            httpStatus: 400,
+            message: err.message,
+            detail: null,
+          })
+        : err,
+    );
   } finally {
     detachDisconnect();
     callCtrl.dispose();

@@ -177,14 +177,14 @@ export async function withWorkbench<T>(
 
 function wrapWorkbenchClient(
   invoke: <T>(call: (client: WorkbenchClient) => Promise<T>) => Promise<T>,
-  local: boolean,
+  local = true,
 ): WorkbenchClient {
   const invokeLocal = <T>(
     call: (client: NonNullable<WorkbenchClient["localContent"]>) => Promise<T>,
   ) => invoke((client) => call(requireLocalContent(client)));
   return {
     ...(local
-      ? {
+      ? ({
           localContent: {
             scope: (input, opts) => invokeLocal((c) => c.scope(input, opts)),
             copy: (input, opts) => invokeLocal((c) => c.copy(input, opts)),
@@ -212,7 +212,22 @@ function wrapWorkbenchClient(
                 invokeLocal((c) => c.private.downloadCar(opts)),
             },
           },
-        }
+          createTemporaryRoot: (input, opts) =>
+            invoke((c) => {
+              if (!c.createTemporaryRoot) {
+                throw new HostError(
+                  "This workbench does not support temporary roots.",
+                  1,
+                  "NOT_FOUND",
+                  "state",
+                );
+              }
+              return c.createTemporaryRoot(input, opts);
+            }),
+        } satisfies Pick<
+          WorkbenchClient,
+          "localContent" | "createTemporaryRoot"
+        >)
       : {}),
     hostStatus: (opts) => invoke((c) => c.hostStatus(opts)),
     hostShutdown: (opts) => invoke((c) => c.hostShutdown(opts)),

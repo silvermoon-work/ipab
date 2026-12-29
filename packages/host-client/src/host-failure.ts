@@ -229,6 +229,10 @@ export const HOST_ABI_ERROR_CODES = [
   "trust.unavailable",
   "session.timeout",
   "storage.full",
+  "temporaryRoot.forbidden",
+  "temporaryRoot.gone",
+  "temporaryRoot.limit",
+  "temporaryRoot.protectionUnavailable",
 ] as const;
 
 export type HostAbiErrorCode = (typeof HOST_ABI_ERROR_CODES)[number];
@@ -273,6 +277,10 @@ export const HOST_ABI_ERROR_CODE_HTTP_STATUS: Readonly<
   "trust.unavailable": 503,
   "session.timeout": 504,
   "storage.full": 507,
+  "temporaryRoot.forbidden": 403,
+  "temporaryRoot.gone": 410,
+  "temporaryRoot.limit": 429,
+  "temporaryRoot.protectionUnavailable": 503,
 });
 
 export type HostAbiDetail =

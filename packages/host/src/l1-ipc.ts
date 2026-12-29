@@ -18,6 +18,7 @@ import {
 } from "@ipab/host-client";
 import { dispatchHostApiRequest } from "./l1-ipc-routes.js";
 import type { LocalContentApi } from "./l1-private-content.js";
+import { TemporaryRoots } from "./temporary-roots.js";
 import {
   ActiveStreamRegistry,
   isEarlyClosingSocket,
@@ -46,6 +47,7 @@ export type L1IpcServerOptions =
       readonly endpoint: string;
       readonly hostApi: HostApi;
       readonly localContent?: LocalContentApi;
+      readonly temporaryRootStateDir?: string;
       readonly handler?: never;
       readonly verifyDirectory?: boolean;
       readonly shutdownDrainTimeoutMs?: number;
@@ -67,6 +69,7 @@ export class L1IpcServer {
   readonly endpoint: string;
   private readonly hostApi: HostApi | undefined;
   private readonly localContent: LocalContentApi | undefined;
+  private readonly temporaryRoots: TemporaryRoots | undefined;
   private readonly handler: L1IpcRouteHandler | undefined;
   private readonly verifyDirectory: boolean;
   private readonly shutdownDrainTimeoutMs: number;
@@ -80,6 +83,13 @@ export class L1IpcServer {
     this.endpoint = options.endpoint;
     this.hostApi = options.hostApi;
     this.localContent = options.localContent;
+    this.temporaryRoots =
+      options.hostApi && options.temporaryRootStateDir
+        ? new TemporaryRoots(
+            options.hostApi.content,
+            options.temporaryRootStateDir,
+          )
+        : undefined;
     this.handler = options.handler;
     this.verifyDirectory = options.verifyDirectory ?? true;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 1_500;
@@ -93,6 +103,7 @@ export class L1IpcServer {
     if (this.server) return;
     this.stopping = false;
     this.shutdownAbort = new AbortController();
+    await this.temporaryRoots?.start();
 
     if (process.platform !== "win32") {
       if (this.verifyDirectory) {
@@ -138,6 +149,7 @@ export class L1IpcServer {
     if (!server) return;
     this.server = null;
     this.stopping = true;
+    this.temporaryRoots?.close();
     this.shutdownAbort.abort();
 
     const closePromise = new Promise<void>((resolve) => {
@@ -192,6 +204,7 @@ export class L1IpcServer {
         this.registry,
         this.shutdownAbort.signal,
         this.localContent,
+        this.temporaryRoots,
       );
       return;
     }

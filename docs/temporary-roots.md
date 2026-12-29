@@ -87,6 +87,16 @@ try {
 正式发布只能显式提交到主根；`expectedHead: null` 让路径 CAS 在最新主树上执行，
 保留无关并发更新。若必须锁定整个主根，则传明确的主 `expectedHead`。
 
+## 本机私有空间
+
+将示例中的 `wb.content`、`wb.uploadFile` 和 `wb.createTemporaryRoot` 分别替换为
+`wb.localContent.private` 上的同名入口，即可在本机私有空间完成同样的操作。
+私有临时根只在私有库中查找基线，也可使用空私有树的 `snapshot().headCid`，
+或先向私有库导入一个空目录 CAR。候选 CID 必须通过私有路径 CAS 显式发布：
+更新现有绑定用 `equal(A)`，首次绑定用 `absent`。私有操作不修改共享 HEAD，
+也不产生共享 SSE 事件。临时句柄不得在私有与共享路由之间混用；
+远端 Gateway 不提供私有临时根操作。
+
 ## 生命周期、失败与重启
 
 默认租期 5 分钟，可在 `1_000` 到 `900_000` 毫秒间指定整数
@@ -126,3 +136,4 @@ switch (availability.states[0]) {
 
 权限、传输或协议错误继续作为未知结果处理。`probe` 本身可能延长有限保护，
 因此不能用反复探测来证明候选已经退出保护。
+恢复私有候选时使用 `wb.localContent.private.content.probe`。

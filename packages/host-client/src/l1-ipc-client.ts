@@ -14,6 +14,7 @@ import type {
   ContentCommitResponse,
   ContentAddress,
   ContentScope,
+  ContentSpace,
   ContentTransfer,
   ContentInspectRequest,
   ContentListRequest,
@@ -61,7 +62,12 @@ export interface OpenEventsClientOptions {
 export interface LocalContentClient {
   readonly private: Pick<
     L1IpcClient,
-    "content" | "uploadFile" | "uploadCar" | "downloadFile" | "downloadCar"
+    | "content"
+    | "uploadFile"
+    | "uploadCar"
+    | "downloadFile"
+    | "downloadCar"
+    | "createTemporaryRoot"
   >;
   scope(
     address: ContentAddress,
@@ -75,6 +81,12 @@ export interface LocalContentClient {
     input: ContentTransfer,
     options?: L1IpcCallOptions,
   ): Promise<ContentCommitResponse>;
+}
+
+function temporaryRootPrefix(space: ContentSpace): string {
+  return space === "private"
+    ? "/v1/local/private/temporary-roots"
+    : "/v1/temporary-roots";
 }
 
 function validateTemporaryLease(lease: unknown) {
@@ -157,6 +169,7 @@ export class L1IpcClient {
       | { stateDir: string; endpointDeps?: DeriveL1EndpointDeps }
       | { endpoint: string },
     temporaryHandle?: string,
+    temporarySpace: ContentSpace = "shared",
   ) {
     this.endpoint =
       "endpoint" in options
@@ -175,7 +188,7 @@ export class L1IpcClient {
             path: temporaryHandle
               ? params.path.replace(
                   /^\/v1\/content\//,
-                  "/v1/temporary-roots/content/",
+                  `${temporaryRootPrefix(temporarySpace)}/content/`,
                 )
               : params.path,
             agent: false,
@@ -198,6 +211,8 @@ export class L1IpcClient {
         uploadCar: (source, opts) => transport.uploadCar(source, opts),
         downloadFile: (opts) => transport.downloadFile(opts),
         downloadCar: (opts) => transport.downloadCar(opts),
+        createTemporaryRoot: (input, opts) =>
+          this.createScopedTemporaryRoot("private", input, opts),
       },
       scope: (address, opts) =>
         this.requestJson("POST", "/v1/local/content/scope", address, opts),
@@ -225,27 +240,40 @@ export class L1IpcClient {
     };
   }
 
-  async createTemporaryRoot(
+  createTemporaryRoot(
+    input: { cid: string; ttlMs?: number },
+    opts?: L1IpcCallOptions,
+  ): Promise<TemporaryRoot> {
+    return this.createScopedTemporaryRoot("shared", input, opts);
+  }
+
+  private async createScopedTemporaryRoot(
+    space: ContentSpace,
     input: { cid: string; ttlMs?: number },
     opts?: L1IpcCallOptions,
   ): Promise<TemporaryRoot> {
     const receipt = await this.requestJson<
       TemporaryRootLease & { handle: string }
-    >("POST", "/v1/temporary-roots/create", input, opts);
-    return this.temporaryRoot(receipt);
+    >("POST", `${temporaryRootPrefix(space)}/create`, input, opts);
+    return this.temporaryRoot(space, receipt);
   }
 
-  private temporaryRoot({
-    handle,
-    ...initial
-  }: TemporaryRootLease & { handle: string }): TemporaryRoot {
-    if (typeof handle !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(handle)) {
+  private temporaryRoot(
+    space: ContentSpace,
+    { handle, ...initial }: TemporaryRootLease & { handle: string },
+  ): TemporaryRoot {
+    const handlePattern =
+      space === "private"
+        ? /^private\.[A-Za-z0-9_-]{43}$/
+        : /^[A-Za-z0-9_-]{43}$/;
+    if (typeof handle !== "string" || !handlePattern.test(handle)) {
       throw new HostProtocolError(
         "Host returned an invalid temporary root handle.",
       );
     }
     validateTemporaryLease(initial);
-    const ipc = new L1IpcClient({ endpoint: this.endpoint }, handle);
+    const ipc = new L1IpcClient({ endpoint: this.endpoint }, handle, space);
+    const prefix = temporaryRootPrefix(space);
     let lease = Object.freeze(initial);
     return {
       get lease() {
@@ -261,7 +289,7 @@ export class L1IpcClient {
       renew: async (ttlMs, opts) => {
         const next = await ipc.requestJson<TemporaryRootLease>(
           "POST",
-          "/v1/temporary-roots/renew",
+          `${prefix}/renew`,
           { ttlMs },
           opts,
         );
@@ -272,13 +300,14 @@ export class L1IpcClient {
         return next;
       },
       release: async (opts) => {
-        await ipc.requestJson("POST", "/v1/temporary-roots/release", {}, opts);
+        await ipc.requestJson("POST", `${prefix}/release`, {}, opts);
       },
       derive: async (cid, ttlMs, opts) =>
         this.temporaryRoot(
+          space,
           await ipc.requestJson<TemporaryRootLease & { handle: string }>(
             "POST",
-            "/v1/temporary-roots/derive",
+            `${prefix}/derive`,
             { cid, ttlMs },
             opts,
           ),

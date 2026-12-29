@@ -506,6 +506,10 @@ async function assertPrivateRoutesAreLocal(
         ] as const,
     ),
     ["/v1/local/content/copy", {}],
+    ...["create", "derive", "renew", "release", "content/snapshot"].map(
+      (operation) =>
+        [`/v1/local/private/temporary-roots/${operation}`, {}] as const,
+    ),
   ] as const;
   for (const [path, body] of routes) {
     const result = await wire(path, body);

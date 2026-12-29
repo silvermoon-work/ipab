@@ -5,7 +5,11 @@ import * as pb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { sha256 } from "multiformats/hashes/sha2";
 import { expect, it, vi } from "vitest";
-import { readRootBlock, sparseCar } from "../src/temporary-root-car.js";
+import {
+  peekRootBlock,
+  readRootBlock,
+  sparseCar,
+} from "../src/temporary-root-car.js";
 import {
   encodeDirectory,
   exactLinks,
@@ -53,6 +57,42 @@ it(
       cid.bytes.length + bytes.length,
     );
     expect(finalizer).toHaveBeenCalledOnce();
+  },
+);
+
+it(
+  "peeks only the root record and replays the CAR byte for byte on demand",
+  { tags: ["unit"] },
+  async () => {
+    const bytes = Buffer.from("target");
+    const cid = CID.createV1(0x55, await sha256.digest(bytes));
+    const first = await buffer(sparseCar(cid, [{ cid, bytes }]));
+    const tail = Buffer.from("remaining stream");
+    const cancel = vi.fn();
+    const readTail = vi.fn();
+    const result = await peekRootBlock(
+      {
+        rootCid: cid.toString(),
+        nodeCid: cid.toString(),
+        cancel,
+        bytes: (async function* () {
+          yield await Promise.resolve(first.subarray(0, -3));
+          yield Buffer.concat([first.subarray(-3), tail.subarray(0, 3)]);
+          readTail();
+          yield tail.subarray(3);
+        })(),
+      },
+      cid,
+      new AbortController().signal,
+    );
+    expect(result.block.bytes).toEqual(new Uint8Array(bytes));
+    expect(readTail).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(await buffer(Readable.from(result.bytes))).toEqual(
+      Buffer.concat([first, tail]),
+    );
+    expect(readTail).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
   },
 );
 

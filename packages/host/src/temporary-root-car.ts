@@ -166,11 +166,7 @@ export async function readRootBlock(
 ): Promise<CarBlock> {
   const input = new CarInput(car.bytes);
   try {
-    if (!(await input.root()).equals(expected))
-      graphError("Unexpected CAR root.");
-    const block = (await input.block(false))!;
-    if (!block.cid.equals(expected))
-      graphError("Target CAR record must come first.");
+    const block = await firstBlock(input, expected);
     if (rootRead.hasSubscribers)
       rootRead.publish({
         phase: "parsed",
@@ -182,6 +178,64 @@ export async function readRootBlock(
     car.cancel();
     if (rootRead.hasSubscribers)
       rootRead.publish({ phase: "cancelled", cid: expected.toString() });
+    await input.close();
+  }
+}
+
+async function firstBlock(input: CarInput, expected: CID): Promise<CarBlock> {
+  if (!(await input.root()).equals(expected))
+    graphError("Unexpected CAR root.");
+  const block = await input.block(false);
+  if (!block?.cid.equals(expected))
+    graphError("Target CAR record must come first.");
+  return block;
+}
+
+export async function peekRootBlock(
+  car: CarRead,
+  expected: CID,
+  signal: AbortSignal,
+) {
+  const iterator = car.bytes[Symbol.asyncIterator]();
+  const prefix: Uint8Array[] = [];
+  const input = new CarInput(
+    (async function* () {
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) return;
+        prefix.push(next.value);
+        yield next.value;
+      }
+    })(),
+  );
+  try {
+    const block = await firstBlock(input, expected);
+    // Replay the original bytes, including any tail in the last buffered chunk.
+    const bytes = (async function* () {
+      try {
+        for (const chunk of prefix) {
+          signal.throwIfAborted();
+          yield chunk;
+        }
+        prefix.length = 0;
+        for (;;) {
+          signal.throwIfAborted();
+          const next = await iterator.next();
+          if (next.done) return;
+          signal.throwIfAborted();
+          yield next.value;
+        }
+      } finally {
+        car.cancel();
+        await iterator.return?.();
+      }
+    })();
+    return { block, bytes };
+  } catch (error) {
+    car.cancel();
+    await iterator.return?.();
+    throw error;
+  } finally {
     await input.close();
   }
 }

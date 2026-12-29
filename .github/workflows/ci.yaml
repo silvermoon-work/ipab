@@ -149,7 +149,7 @@ jobs:
       - run: >-
           pnpm --filter @ipab/cli exec vitest run --root . --config
           ../../vitest.config.ts --reporter=verbose
-          test/kernel-content-e2e.test.ts
+          test/kernel-content-e2e.test.ts test/temporary-root-e2e.test.ts
   tray-macos:
     name: macOS tray adapter
     runs-on: macos-15-intel

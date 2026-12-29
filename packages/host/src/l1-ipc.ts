@@ -17,6 +17,7 @@ import {
   type OpenEventsClientOptions,
 } from "@ipab/host-client";
 import { dispatchHostApiRequest } from "./l1-ipc-routes.js";
+import type { LocalContentApi } from "./l1-private-content.js";
 import { TemporaryRoots } from "./temporary-roots.js";
 import {
   ActiveStreamRegistry,
@@ -45,6 +46,7 @@ export type L1IpcServerOptions =
   | {
       readonly endpoint: string;
       readonly hostApi: HostApi;
+      readonly localContent?: LocalContentApi;
       readonly temporaryRootStateDir?: string;
       readonly handler?: never;
       readonly verifyDirectory?: boolean;
@@ -54,6 +56,7 @@ export type L1IpcServerOptions =
       readonly endpoint: string;
       readonly handler: L1IpcRouteHandler;
       readonly hostApi?: never;
+      readonly localContent?: never;
       readonly verifyDirectory?: boolean;
       readonly shutdownDrainTimeoutMs?: number;
     };
@@ -65,6 +68,7 @@ export type L1IpcServerOptions =
 export class L1IpcServer {
   readonly endpoint: string;
   private readonly hostApi: HostApi | undefined;
+  private readonly localContent: LocalContentApi | undefined;
   private readonly temporaryRoots: TemporaryRoots | undefined;
   private readonly handler: L1IpcRouteHandler | undefined;
   private readonly verifyDirectory: boolean;
@@ -78,6 +82,7 @@ export class L1IpcServer {
   constructor(options: L1IpcServerOptions) {
     this.endpoint = options.endpoint;
     this.hostApi = options.hostApi;
+    this.localContent = options.localContent;
     this.temporaryRoots =
       options.hostApi && options.temporaryRootStateDir
         ? new TemporaryRoots(
@@ -198,6 +203,7 @@ export class L1IpcServer {
         this.hostApi,
         this.registry,
         this.shutdownAbort.signal,
+        this.localContent,
         this.temporaryRoots,
       );
       return;

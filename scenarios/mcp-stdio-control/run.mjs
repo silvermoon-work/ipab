@@ -190,11 +190,15 @@ rl.on("line", (line) => {
   return appDir;
 }
 
-const EXPECTED_21_TOOLS = [
+const EXPECTED_TOOLS = [
   "app_list",
+  "fs_copy",
   "fs_get",
   "fs_ls",
+  "fs_move",
+  "fs_scope",
   "fs_set",
+  "fs_snapshot",
   "fs_stat",
   "host_status",
   "service_authorize",
@@ -238,7 +242,7 @@ async function waitForExit(pid, timeoutMs = 5_000) {
 
 export async function run(ctx) {
   // 0. Offline MCP startup (STAB-06 / STAB-30): `ipab mcp` without a running Host must
-  // complete initialize and static tools/list (21 tools), return structured HOST_NOT_RUNNING
+  // complete initialize and static tools/list, return structured HOST_NOT_RUNNING
   // on routed tool calls without auto-starting L1Host, and exit cleanly on transport close.
   const coldTransportErrors = [];
   ctx.signal?.throwIfAborted();
@@ -279,8 +283,8 @@ export async function run(ctx) {
     const coldToolNames = coldListed.tools.map((t) => t.name).sort();
     assert.deepEqual(
       coldToolNames,
-      EXPECTED_21_TOOLS,
-      `Expected 21 static tools while offline, got: ${coldToolNames.join(", ")}`,
+      EXPECTED_TOOLS,
+      "Offline MCP must expose the full static tool inventory",
     );
     const coldCallRes = await coldClient.callTool(
       { name: "host_status", arguments: {} },
@@ -377,17 +381,12 @@ export async function run(ctx) {
         `Dirty stdout or transport errors during MCP connect: ${transportErrors.map(String).join("; ")}`,
       );
 
-      // 2. tools/list returns all 21 expected static tools
+      // 2. tools/list returns the same static tool inventory with Host running
       const listed = await client.listTools(undefined, {
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
       const toolNames = listed.tools.map((t) => t.name).sort();
-      assert.equal(
-        toolNames.length,
-        21,
-        `Expected 21 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`,
-      );
-      assert.deepEqual(toolNames, EXPECTED_21_TOOLS);
+      assert.deepEqual(toolNames, EXPECTED_TOOLS);
 
       const callTool = (name, args = {}) =>
         client.callTool(

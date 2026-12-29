@@ -140,6 +140,10 @@ Code、Cursor），接入前请先确保 `ipab host run` 已在对应 `--state-d
 }
 ```
 
+仅本机保留应用状态时，在内容命令加 `--private`，用
+`ipab fs scope /project/state --private` 查询生效边界。私有树不进入共享根或远端
+Gateway，仍支持快照和 CAS；参见[本机私有路径](docs/reference.md#本机私有路径)。
+
 ---
 
 ## 核心命令速览

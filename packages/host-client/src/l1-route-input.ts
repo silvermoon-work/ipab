@@ -107,6 +107,45 @@ export function assertContentPath(path: string): void {
   if (error !== undefined) throw new L1IpcError("INVALID_INPUT", error, 400);
 }
 
+const spaceSelectors = new Set([
+  "space",
+  "private",
+  "fromSpace",
+  "toSpace",
+  "sourceSpace",
+  "scope",
+  "from-space",
+  "to-space",
+]);
+
+export function rejectContentSelectors(input: unknown): void {
+  const pending = [input];
+  while (pending.length) {
+    const node = pending.pop();
+    if (typeof node !== "object" || node === null) continue;
+    for (const [key, value] of Object.entries(node)) {
+      if (spaceSelectors.has(key)) {
+        if (
+          value === "private" &&
+          ["fromSpace", "from-space", "sourceSpace"].includes(key)
+        ) {
+          throw new L1IpcError(
+            "PRIVATE_BIND_FORBIDDEN",
+            "Cannot bind a private source directly; use explicit local copy.",
+            403,
+          );
+        }
+        throw new L1IpcError(
+          "PRIVATE_SCOPE_OVERRIDE",
+          "Content space cannot be changed inside a content request.",
+          400,
+        );
+      }
+      if (typeof value === "object" && value !== null) pending.push(value);
+    }
+  }
+}
+
 export function parseTargetField(raw: unknown): Target {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new L1IpcError(
@@ -159,6 +198,13 @@ export function parseContentTargetQuery(rawSearch: string): Target {
       throw new L1IpcError(
         "INVALID_INPUT",
         "Invalid percent-encoding in query parameters.",
+        400,
+      );
+    }
+    if (spaceSelectors.has(key)) {
+      throw new L1IpcError(
+        "PRIVATE_SCOPE_OVERRIDE",
+        "Content space cannot be selected in a content query.",
         400,
       );
     }

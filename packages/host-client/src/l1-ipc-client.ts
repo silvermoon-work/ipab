@@ -12,6 +12,9 @@ import type {
   Availability,
   ContentCommitRequest,
   ContentCommitResponse,
+  ContentAddress,
+  ContentScope,
+  ContentTransfer,
   ContentInspectRequest,
   ContentListRequest,
   ContentProbeRequest,
@@ -42,7 +45,7 @@ import type {
   Verdict,
 } from "./host-types.js";
 import { deriveL1Endpoint, type DeriveL1EndpointDeps } from "./l1-endpoint.js";
-import { L1HttpClient } from "./l1-http-client.js";
+import { L1HttpClient, type L1HttpClientConfig } from "./l1-http-client.js";
 
 export interface L1IpcCallOptions {
   readonly signal?: AbortSignal;
@@ -53,6 +56,25 @@ export interface OpenEventsClientOptions {
   readonly sessions: readonly string[] | string;
   readonly lastEventId?: Cursor;
   readonly signal?: AbortSignal;
+}
+
+export interface LocalContentClient {
+  readonly private: Pick<
+    L1IpcClient,
+    "content" | "uploadFile" | "uploadCar" | "downloadFile" | "downloadCar"
+  >;
+  scope(
+    address: ContentAddress,
+    options?: L1IpcCallOptions,
+  ): Promise<ContentScope>;
+  copy(
+    input: ContentTransfer,
+    options?: L1IpcCallOptions,
+  ): Promise<ContentCommitResponse>;
+  move(
+    input: ContentTransfer,
+    options?: L1IpcCallOptions,
+  ): Promise<ContentCommitResponse>;
 }
 
 function validateTemporaryLease(lease: unknown) {
@@ -108,6 +130,7 @@ function validateAvailability(value: unknown, count: number): Availability {
 export class L1IpcClient {
   readonly endpoint: string;
   private readonly httpClient: L1HttpClient;
+  readonly localContent: LocalContentClient;
 
   readonly content: {
     readonly snapshot: (opts?: L1IpcCallOptions) => Promise<Head>;
@@ -140,7 +163,7 @@ export class L1IpcClient {
         ? options.endpoint
         : deriveL1Endpoint(options.stateDir, options.endpointDeps).endpoint;
 
-    this.httpClient = new L1HttpClient({
+    const config: L1HttpClientConfig = {
       defaultHostHeader: "localhost",
       connectionHeader: "close",
       transportLabel: "L1 IPC",
@@ -163,21 +186,42 @@ export class L1IpcClient {
           },
           onResponse,
         ),
-    });
+    };
+    this.httpClient = new L1HttpClient(config);
+    this.content = this.contentControl("/v1/content");
+    const contentPrefix = "/v1/local/private/content";
+    const transport = new L1HttpClient({ ...config, contentPrefix });
+    this.localContent = {
+      private: {
+        content: this.contentControl(contentPrefix),
+        uploadFile: (source, opts) => transport.uploadFile(source, opts),
+        uploadCar: (source, opts) => transport.uploadCar(source, opts),
+        downloadFile: (opts) => transport.downloadFile(opts),
+        downloadCar: (opts) => transport.downloadCar(opts),
+      },
+      scope: (address, opts) =>
+        this.requestJson("POST", "/v1/local/content/scope", address, opts),
+      copy: (input, opts) =>
+        this.requestJson("POST", "/v1/local/content/copy", input, opts),
+      move: (input, opts) =>
+        this.requestJson("POST", "/v1/local/content/move", input, opts),
+    };
+  }
 
-    this.content = {
+  private contentControl(prefix: string): L1IpcClient["content"] {
+    return {
       snapshot: (opts) =>
-        this.requestJson("POST", "/v1/content/snapshot", {}, opts),
+        this.requestJson("POST", `${prefix}/snapshot`, {}, opts),
       inspect: (req, opts) =>
-        this.requestJson("POST", "/v1/content/inspect", req, opts),
+        this.requestJson("POST", `${prefix}/inspect`, req, opts),
       list: (req, opts) =>
-        this.requestJson("POST", "/v1/content/list", req, opts),
+        this.requestJson("POST", `${prefix}/list`, req, opts),
       probe: (req, opts) =>
-        this.requestJson<unknown>("POST", "/v1/content/probe", req, opts).then(
+        this.requestJson<unknown>("POST", `${prefix}/probe`, req, opts).then(
           (value) => validateAvailability(value, req.cids.length),
         ),
       commit: (req, opts) =>
-        this.requestJson("POST", "/v1/content/commit", req, opts),
+        this.requestJson("POST", `${prefix}/commit`, req, opts),
     };
   }
 

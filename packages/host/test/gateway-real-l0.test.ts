@@ -18,11 +18,18 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import { CarReader } from "@ipld/car";
-import { describe, expect, it, vi } from "vitest";
+import { SseFrameParser } from "@ipab/kernel-client";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { connectRemoteHostDirect, importGatewayIdentity } from "@ipab/gateway";
-import { RemoteError } from "@ipab/host-client";
+import {
+  L1IpcClient,
+  RemoteError,
+  type WorkbenchClient,
+} from "@ipab/host-client";
 import { L1Host } from "../src/l1-host.js";
+import { L1KernelWatchdog } from "../src/l1-watchdog.js";
 import { invalidContentQueries } from "./helpers/content-query-fixtures.js";
 import {
   createTestAuthorityFixture,
@@ -300,6 +307,268 @@ async function verifyContentPaths(
   }
 }
 
+async function assertPrivateAbsentOverGateway(
+  remote: WorkbenchClient,
+  fixture: {
+    headCid: string;
+    cid: string;
+    sharedCid: string;
+    sharedHead: string;
+    blocks: string[];
+  },
+  unknownCid: string,
+  wire: ReturnType<typeof gatewayWire>,
+  local: L1IpcClient,
+  importInto?: L1IpcClient,
+) {
+  const { headCid, cursor } = await remote.content.snapshot();
+  for (const root of new Set([headCid, fixture.sharedHead])) {
+    for (const path of ["/", "/project-private-test"]) {
+      const car = await remote.downloadCar({ target: { root, path } });
+      const bytes = await buffer(car.stream);
+      const localCar = await local.downloadCar({ target: { root, path } });
+      expect(await buffer(localCar.stream)).toEqual(bytes);
+      const archive = await CarReader.fromBytes(bytes);
+      expect((await archive.getRoots()).map(String)).toEqual([car.nodeCid]);
+      const blocks: string[] = [];
+      for await (const block of archive.blocks())
+        blocks.push(String(block.cid));
+      expect(blocks).toContain(fixture.sharedCid);
+      expect(
+        blocks.filter(
+          (cid) => fixture.blocks.includes(cid) || cid === fixture.headCid,
+        ),
+      ).toEqual([]);
+      console.log("Private fixture shared CAR", {
+        root,
+        cursor,
+        path,
+        node: car.nodeCid,
+        blocks: blocks.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+      if (importInto && root === headCid && path === "/project-private-test") {
+        await expect(importInto.uploadCar(bytes)).resolves.toMatchObject({
+          cid: car.nodeCid,
+        });
+        const target = { root: car.nodeCid, path: "/" };
+        const page = await importInto.content.list({
+          target,
+          after: null,
+          limit: 10,
+        });
+        expect(page.entries.map(({ name, cid }) => [name, cid])).toEqual([
+          ["public", fixture.sharedCid],
+        ]);
+        await expect(
+          importInto.content.probe({ cids: [fixture.cid, fixture.headCid] }),
+        ).resolves.toMatchObject({ states: ["missing", "missing"] });
+      }
+    }
+  }
+  const privateCid = fixture.cid;
+  await expect(
+    remote.content.probe({ cids: [privateCid, unknownCid] }),
+  ).resolves.toMatchObject({
+    states: ["missing", "missing"],
+  });
+  const page = await remote.content.list({
+    target: { root: headCid, path: "/project-private-test" },
+    after: null,
+    limit: 10,
+  });
+  expect(page.entries.map(({ name }) => name)).toEqual(["public"]);
+  await expect(
+    remote.content.inspect({
+      target: { root: headCid, path: "/project-private-test/private" },
+    }),
+  ).rejects.toMatchObject({ code: "content.notFound" });
+  const publicFile = await remote.downloadFile({
+    target: { root: fixture.sharedCid, path: "/" },
+    range: "bytes=0-8",
+  });
+  expect((await buffer(publicFile.stream)).toString()).toBe("synthetic");
+  const absent = async (root: string) => {
+    const target = { root, path: "/" };
+    const query = `root=${root}&path=%2F`;
+    const responses = await Promise.all([
+      wire("/v1/content/inspect", { target }),
+      wire("/v1/content/list", { target, after: null, limit: 10 }),
+      wire(`/v1/content/car?${query}`),
+      wire(`/v1/content/file?${query}`),
+      wire(`/v1/content/file?${query}`, undefined, "bytes=0-0"),
+      wire("/v1/content/commit", {
+        expectedHead: headCid,
+        changes: [
+          {
+            kind: "bind",
+            path: "/absent-probe",
+            cid: root,
+            expect: { kind: "absent" },
+          },
+        ],
+      }),
+    ]);
+    expect(JSON.parse(responses[5].text) as unknown).toMatchObject({
+      error: {
+        code: "content.incomplete",
+        detail: { kind: "missing", cids: [root] },
+      },
+    });
+    // The bind error echoes the requested CID, regardless of its origin.
+    return responses.map((response) => ({
+      ...response,
+      text: response.text.replaceAll(root, "<requested-cid>"),
+    }));
+  };
+  const privateResults = await absent(privateCid);
+  const missingResults = await absent(unknownCid);
+  const historyResults = await absent(fixture.headCid);
+  for (const [index, response] of missingResults.entries()) {
+    expect(response.status).toBe(index === 5 ? 409 : 404);
+    for (const other of [privateResults[index], historyResults[index]]) {
+      expect(other).toEqual(response);
+    }
+  }
+  await expect(remote.content.snapshot()).resolves.toEqual({ headCid, cursor });
+}
+
+function gatewayWire(
+  port: number,
+  server: TestLeafIdentity,
+  member: TestLeafIdentity,
+) {
+  return (path: string, body?: unknown, range?: string) => {
+    const data = body === undefined ? undefined : JSON.stringify(body);
+    return new Promise<{
+      status: number | undefined;
+      text: string;
+      headers: Record<string, string | string[] | undefined>;
+    }>((resolve, reject) => {
+      const request = https.request(
+        {
+          hostname: "127.0.0.1",
+          servername: server.sanDns,
+          port,
+          path,
+          method: data === undefined ? "GET" : "POST",
+          headers:
+            data === undefined
+              ? range
+                ? { range }
+                : {}
+              : {
+                  "content-type": "application/json",
+                  "content-length": Buffer.byteLength(data),
+                },
+          ca: server.certPem,
+          key: member.keyPem,
+          cert: member.certPem,
+        },
+        (response) => {
+          let text = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk: string) => {
+            text += chunk;
+          });
+          response.on("end", () => {
+            const headers = { ...response.headers };
+            delete headers.date;
+            resolve({ status: response.statusCode, text, headers });
+          });
+          response.on("error", reject);
+        },
+      );
+      request.on("error", (cause) => {
+        reject(new Error(`Gateway wire failed: ${path}`, { cause }));
+      });
+      request.setTimeout(8_000, () =>
+        request.destroy(new Error("Fixture Gateway request timed out")),
+      );
+      request.end(data);
+    });
+  };
+}
+
+async function assertPrivateRoutesAreLocal(
+  wire: ReturnType<typeof gatewayWire>,
+) {
+  const routes = [
+    ["/v1/local/content/scope", { space: "private", path: "/" }],
+    ...["list", "inspect", "probe", "commit"].map(
+      (method) => [`/v1/local/private/content/${method}`, {}] as const,
+    ),
+    ...["file", "car"].map(
+      (method) =>
+        [
+          `/v1/local/private/content/${method}?root=head&path=%2F`,
+          undefined,
+        ] as const,
+    ),
+    ["/v1/local/content/copy", {}],
+  ] as const;
+  for (const [path, body] of routes) {
+    const result = await wire(path, body);
+    expect(result.status).toBe(403);
+    expect(JSON.parse(result.text)).toMatchObject({
+      error: {
+        code: "PRIVATE_LOCAL_ONLY",
+        message: "Private content operations require local IPC.",
+      },
+    });
+  }
+}
+
+async function assertOnlySharedEvent(
+  remote: WorkbenchClient,
+  sharedCid: string,
+  path: string,
+  mutatePrivate: () => Promise<unknown>,
+) {
+  const before = await remote.content.snapshot();
+  const project = { root: null, path: "/project-private-test" };
+  const ancestor = await remote.content.inspect({ target: project });
+  const stream = await remote.openEvents({
+    topics: "content.headChanged",
+    sessions: "*",
+    lastEventId: before.cursor,
+    signal: AbortSignal.timeout(8_000),
+  });
+  try {
+    await mutatePrivate();
+    await expect(remote.content.snapshot()).resolves.toEqual(before);
+    await expect(
+      remote.content.inspect({ target: project }),
+    ).resolves.toMatchObject({ cid: ancestor.cid });
+    const { headCid } = await remote.content.commit({
+      expectedHead: before.headCid,
+      changes: [
+        { kind: "bind", path, cid: sharedCid, expect: { kind: "absent" } },
+      ],
+    });
+    const parser = new SseFrameParser();
+    for await (const chunk of stream.bytes) {
+      const event = parser
+        .push(chunk)
+        .find(({ event }) => event === "content.headChanged");
+      if (!event) continue;
+      expect(event.data).toMatchObject({
+        headCid,
+        previousHead: before.headCid,
+      });
+      console.log("Private fixture SSE", {
+        path,
+        before,
+        after: await remote.content.snapshot(),
+      });
+      return;
+    }
+    throw new Error("Missing shared content head event.");
+  } finally {
+    stream.cancel();
+  }
+}
+
 describe(
   "Gateway real L0 ipab-kernel integration (GW-08, GW-14)",
   { tags: ["release-e2e"] },
@@ -330,7 +599,19 @@ describe(
         await writeFile(rootPath, JSON.stringify(root.publicJwk), "utf8");
         await chmod(rootPath, 0o400);
 
-        const memberBId = randomUUID();
+        const peer = new L1Host({
+          stateDir: path.join(workDir, "state-b"),
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          env,
+        });
+        onTestFinished(() => peer.stop());
+        const peerStatus = await peer.start();
+        const peerIpc = new L1IpcClient({ endpoint: peerStatus.endpoint });
+        const memberBId = (await peerIpc.hostStatus()).deviceId;
+        const unknown = await peerIpc.uploadFile(
+          Buffer.from("synthetic B-only block"),
+        );
         const memberCId = randomUUID();
         const localCtx = {
           source: "local" as const,
@@ -451,6 +732,15 @@ describe(
           const clientB = connB.client;
           const clientC = connC.client;
           let nextGen = 4;
+          let privatePid: number | null = null;
+          const sharedPid = host.getStatus().watchdog.pid;
+          let privateHistory: {
+            headCid: string;
+            cid: string;
+            sharedCid: string;
+            sharedHead: string;
+            blocks: string[];
+          };
 
           try {
             // Both B and C succeed over real mTLS against real L0/L1.
@@ -462,6 +752,7 @@ describe(
 
             const bStatus = await clientB.hostStatus();
             expect(bStatus.deviceId).toBe(hostDeviceId);
+            expect(memberBId).not.toBe(hostDeviceId);
             expect(bStatus.stateDir).toBe("");
             expect(bStatus.endpoint).toBe("");
             expect(bStatus.gateway.endpoint).toBe(origin);
@@ -469,6 +760,109 @@ describe(
             expect(cAuth1.generation).toBe("1");
             await verifyContentPaths(host, port, hostLeaf, memberBLeaf);
 
+            const project = "/project-private-test";
+            const local = new L1IpcClient({ endpoint: localStatus.endpoint });
+            const privateSpace = local.localContent.private;
+            const { cid: sharedCid } = await clientB.uploadFile(
+              Buffer.from("synthetic shared block"),
+            );
+            const started = vi.spyOn(L1KernelWatchdog.prototype, "start");
+            started.mockImplementationOnce(async function (
+              this: L1KernelWatchdog,
+              signal,
+            ) {
+              started.mockRestore();
+              const info = await this.start(signal);
+              privatePid = this.getStatus().pid;
+              return info;
+            });
+            let x;
+            try {
+              x = await privateSpace.uploadFile(
+                Buffer.from("synthetic shared block"),
+              );
+            } finally {
+              started.mockRestore();
+            }
+            expect(x.cid).toBe(sharedCid);
+            for (const space of [local, privateSpace]) {
+              const file = await space.downloadFile({
+                target: { root: sharedCid, path: "/" },
+              });
+              expect((await buffer(file.stream)).toString()).toBe(
+                "synthetic shared block",
+              );
+            }
+            const beforeSeed = await clientB.content.snapshot();
+            await clientB.content.commit({
+              expectedHead: beforeSeed.headCid,
+              changes: [
+                {
+                  kind: "bind",
+                  path: `${project}/public`,
+                  cid: sharedCid,
+                  expect: { kind: "absent" },
+                },
+              ],
+            });
+            const publicState = await clientB.content.snapshot();
+            const { cid: privateCid } = await privateSpace.uploadFile(
+              Buffer.from("synthetic A-private block"),
+            );
+            const initialPrivate = await privateSpace.content.snapshot();
+            await assertOnlySharedEvent(
+              clientB,
+              sharedCid,
+              "/public-sse-control",
+              () =>
+                privateSpace.content.commit({
+                  expectedHead: initialPrivate.headCid,
+                  changes: [
+                    {
+                      kind: "bind",
+                      path: `${project}/private`,
+                      cid: privateCid,
+                      expect: { kind: "absent" },
+                    },
+                  ],
+                }),
+            );
+            const privateState = await privateSpace.content.snapshot();
+            console.log("Private fixture initial write", {
+              before: initialPrivate,
+              after: privateState,
+            });
+            const privateCar = await privateSpace.downloadCar({
+              target: { root: privateCid, path: "/" },
+            });
+            const privateArchive = await CarReader.fromIterable(
+              privateCar.stream,
+            );
+            const blocks: string[] = [];
+            for await (const block of privateArchive.blocks())
+              blocks.push(String(block.cid));
+            privateHistory = {
+              headCid: privateState.headCid,
+              cid: privateCid,
+              sharedCid,
+              sharedHead: publicState.headCid,
+              blocks,
+            };
+            const wire = gatewayWire(port, hostLeaf, memberBLeaf);
+            await assertPrivateAbsentOverGateway(
+              clientB,
+              privateHistory,
+              unknown.cid,
+              wire,
+              local,
+              peerIpc,
+            );
+            await assertPrivateRoutesAreLocal(wire);
+            await expect(
+              clientB.content.inspect({
+                target: { root: sharedCid, path: "/" },
+              }),
+            ).resolves.toMatchObject({ cid: sharedCid });
             // Open real SSE event streams for both B and C.
             const acB1 = new AbortController();
             const acC = new AbortController();
@@ -650,6 +1044,15 @@ describe(
           // verify B IS admitted, then C revokes B via remote trust.apply({ roster })
           // and verify post-install cleanup is AWAITED before reply returns.
           await host.stop();
+          for (const pid of [sharedPid, privatePid]) {
+            if (pid === null) throw new Error("Missing fixture kernel PID.");
+            expect(() => process.kill(pid, 0)).toThrow(
+              expect.objectContaining({ code: "ESRCH" }),
+            );
+          }
+          console.log(
+            "Private fixture restart: B disconnected; A Host and both kernels stopped",
+          );
 
           const rawDirectory2 = dirAuth.signDirectory({
             serial: 2,
@@ -706,6 +1109,43 @@ describe(
               // B is now admitted under serial=2!
               const bStatus2 = await connB2.client.hostStatus();
               expect(bStatus2.deviceId).toBe(hostDeviceId);
+              const restartedIpc = new L1IpcClient({
+                endpoint: liveStatus2.endpoint,
+              });
+              const restartedPrivate = restartedIpc.localContent.private;
+              const privatePath = "/project-private-test/private";
+              await expect(
+                restartedPrivate.content.inspect({
+                  target: { root: privateHistory.headCid, path: privatePath },
+                }),
+              ).resolves.toMatchObject({ cid: privateHistory.cid });
+              await assertOnlySharedEvent(
+                connB2.client,
+                privateHistory.sharedCid,
+                "/public-sse-reconnected",
+                () =>
+                  restartedIpc.localContent.move({
+                    from: { space: "private", root: null, path: privatePath },
+                    to: {
+                      space: "private",
+                      path: "/project-private-test/moved",
+                    },
+                    expectedHead: privateHistory.headCid,
+                    expect: { kind: "absent" },
+                  }),
+              );
+              const wire = gatewayWire(port, hostLeaf, memberBLeaf);
+              await assertPrivateAbsentOverGateway(
+                connB2.client,
+                privateHistory,
+                unknown.cid,
+                wire,
+                restartedIpc,
+              );
+              await assertPrivateRoutesAreLocal(wire);
+              console.log(
+                "Private fixture restart: A reused its state; B reauthenticated, resubscribed and repeated isolation checks",
+              );
 
               const acB2 = new AbortController();
               let bStream2Ended = false;
@@ -780,6 +1220,7 @@ describe(
           }
         } finally {
           await host.stop().catch(() => {});
+          await peer.stop();
           await rm(workDir, { recursive: true, force: true });
         }
       },

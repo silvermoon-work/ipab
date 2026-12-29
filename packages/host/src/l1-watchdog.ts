@@ -90,6 +90,8 @@ export interface L1WatchdogOptions extends KernelProcessArgsOptions {
   readonly supervised?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly expectedDeviceId?: string;
+  readonly beforeSpawn?: () => Promise<void>;
+  readonly validateIdentity?: (info: KernelInfo) => void;
   readonly persistedKernel?: PersistedKernelBinding | null;
   readonly startupTimeoutMs?: number;
   readonly pollIntervalMs?: number;
@@ -423,6 +425,7 @@ export class L1KernelWatchdog {
         `Kernel endpoint deviceId mismatch: expected "${this.options.expectedDeviceId}", got "${info.deviceId}".`,
       );
     }
+    this.options.validateIdentity?.(info);
     return info;
   }
 
@@ -565,6 +568,10 @@ export class L1KernelWatchdog {
   private async spawnAndWaitForReady(
     signal?: AbortSignal,
   ): Promise<KernelInfo> {
+    if (this.options.beforeSpawn) {
+      await this.options.beforeSpawn();
+      signal?.throwIfAborted();
+    }
     this.attachedPid = null;
     this.attachedIdentity = null;
     const client = this.client!;

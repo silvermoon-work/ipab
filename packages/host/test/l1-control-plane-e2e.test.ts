@@ -1,10 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { buffer } from "node:stream/consumers";
 import { SseFrameParser, type KernelSseEvent } from "@ipab/kernel-client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { L1Host, withL1HostClient } from "../src/l1-host.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
+import { L1KernelWatchdog } from "../src/l1-watchdog.js";
 
 const SAMPLE_APP_CID =
   "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
@@ -13,6 +15,722 @@ describe(
   "L1Host control plane E2E over real UDS/Named Pipe + real ipab-kernel",
   { tags: ["release-e2e"] },
   () => {
+    it(
+      "reopens private storage after a shutdown during first startup",
+      { timeout: 30_000 },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-private-stop-"),
+        );
+        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const client = new L1IpcClient({ stateDir });
+        try {
+          await host.start();
+          const emptyHead = (await client.content.snapshot()).headCid;
+          let notifyStarted!: () => void;
+          const started = new Promise<void>(
+            (resolve) => (notifyStarted = resolve),
+          );
+          const delayed = vi.spyOn(L1KernelWatchdog.prototype, "start");
+          delayed.mockImplementationOnce(async function (
+            this: L1KernelWatchdog,
+            signal,
+          ) {
+            delayed.mockRestore();
+            const info = await this.start(signal);
+            if (!signal)
+              throw new Error("Missing private startup cancellation signal");
+            const abort = new Promise<void>((resolve) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  resolve();
+                },
+                {
+                  once: true,
+                },
+              );
+            });
+            notifyStarted();
+            await abort;
+            return info;
+          });
+          try {
+            const opening = client.localContent.private.content.snapshot();
+            const rejected = expect(opening).rejects.toBeInstanceOf(Error);
+            await Promise.race([
+              started,
+              rejected.then(() => {
+                throw new Error("Private startup ended before shutdown");
+              }),
+            ]);
+            await host.stop();
+            await rejected;
+          } finally {
+            delayed.mockRestore();
+          }
+          await host.start();
+          await expect(
+            client.localContent.private.content.snapshot(),
+          ).resolves.toMatchObject({
+            headCid: emptyHead,
+          });
+        } finally {
+          await host.stop();
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
+      "resumes interrupted private initialization but refuses missing established identity",
+      { timeout: 60_000 },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-private-retry-"),
+        );
+        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const client = new L1IpcClient({ stateDir });
+        const privateClient = client.localContent.private;
+        try {
+          await host.start();
+          const shared = await client.content.snapshot();
+          const interrupted = vi.spyOn(L1KernelWatchdog.prototype, "start");
+          let injected = false;
+          interrupted.mockImplementationOnce(async function (
+            this: L1KernelWatchdog,
+            signal,
+          ) {
+            interrupted.mockRestore();
+            await this.start(signal);
+            injected = true;
+            throw new Error("Synthetic failure after private kernel startup");
+          });
+          try {
+            await expect(
+              privateClient.content.snapshot(),
+            ).rejects.toMatchObject({
+              code: "PRIVATE_UNAVAILABLE",
+            });
+            expect(injected).toBe(true);
+          } finally {
+            interrupted.mockRestore();
+          }
+          const initial = await privateClient.content.snapshot();
+          const { cid } = await privateClient.uploadFile(
+            Buffer.from("retry fixture"),
+          );
+          const committed = await privateClient.content.commit({
+            expectedHead: initial.headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: "/retained",
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          await host.stop();
+          await host.start();
+          const read = () =>
+            privateClient.content.inspect({
+              target: { root: committed.headCid, path: "/retained" },
+            });
+          await expect(read()).resolves.toMatchObject({ cid });
+          await host.stop();
+          const identity = path.join(
+            stateDir,
+            "private-v1",
+            "ipab-private-device",
+          );
+          const backup = `${identity}.fixture-backup`;
+          await rename(identity, backup);
+          await host.start();
+          const sharedAfterRestart = await client.content.snapshot();
+          expect(sharedAfterRestart.headCid).toBe(shared.headCid);
+          await expect(privateClient.content.snapshot()).rejects.toMatchObject({
+            code: "PRIVATE_UNAVAILABLE",
+          });
+          await expect(access(identity)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+          await expect(client.content.snapshot()).resolves.toEqual(
+            sharedAfterRestart,
+          );
+          await host.stop();
+          await rename(backup, identity);
+          await host.start();
+          await expect(read()).resolves.toMatchObject({ cid });
+        } finally {
+          await host.stop();
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
+      "keeps local private content out of the shared tree across restarts",
+      {
+        timeout: 60_000,
+      },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-private-e2e-"),
+        );
+        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const client = new L1IpcClient({ stateDir });
+        const target = { root: null, path: "/project/state" };
+        const request = <T>(route: string, body?: unknown) =>
+          client.requestJson<T>("POST", `/v1/local/${route}`, body ?? {});
+        try {
+          await host.start();
+          const shared = await client.content.snapshot();
+          for (const space of ["shared", "private"] as const) {
+            for (const path of ["/", "/missing/deep/descendant"]) {
+              await expect(
+                request("content/scope", { space, path }),
+              ).resolves.toEqual({
+                space,
+                path,
+                boundary: "/",
+                origin: path === "/" ? "direct" : "inherited",
+              });
+            }
+          }
+          await expect(
+            request("content/scope", { space: "private", path: target.path }),
+          ).resolves.toEqual({
+            space: "private",
+            path: target.path,
+            boundary: "/",
+            origin: "inherited",
+          });
+          await expect(
+            access(path.join(stateDir, "private-v1")),
+          ).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+          const starts = vi.spyOn(L1KernelWatchdog.prototype, "start");
+          const privateBefore = await (async () => {
+            try {
+              const [first, concurrentFirst] = await Promise.all([
+                client.localContent.private.content.snapshot(),
+                client.localContent.private.content.snapshot(),
+              ]);
+              expect(starts).toHaveBeenCalledTimes(1);
+              expect(concurrentFirst).toEqual(first);
+              return first;
+            } finally {
+              starts.mockRestore();
+            }
+          })();
+          const copy = {
+            from: { ...target, space: "private" },
+            to: { path: "/export", space: "shared" },
+            expect: { kind: "absent" },
+            expectedHead: null,
+          };
+          await expect(request("content/copy", copy)).rejects.toMatchObject({
+            code: "PRIVATE_COPY_CONFIRM_REQUIRED",
+          });
+          await expect(request("content/move", copy)).rejects.toMatchObject({
+            code: "PRIVATE_MOVE_FORBIDDEN",
+          });
+          await expect(
+            request("content/move", {
+              ...copy,
+              from: { ...copy.from, space: "shared" },
+              to: { ...copy.to, space: "private" },
+            }),
+          ).rejects.toMatchObject({ code: "PRIVATE_MOVE_FORBIDDEN" });
+          await expect(
+            request("content/copy", {
+              ...copy,
+              from: { ...copy.from, path: "/" },
+              expose: true,
+            }),
+          ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+          const seed = await client.uploadFile(
+            Buffer.from("synthetic transfer fixture"),
+          );
+          await client.content.commit({
+            expectedHead: shared.headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: target.path,
+                cid: seed.cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          const sharedAfterSeed = await client.content.snapshot();
+          const committed = await request<{ headCid: string }>("content/copy", {
+            from: { ...target, space: "shared" },
+            to: { path: target.path, space: "private" },
+            expect: { kind: "absent" },
+            expectedHead: privateBefore.headCid,
+          });
+          await request("content/move", {
+            from: { ...target, space: "private" },
+            to: { path: "/private-only", space: "private" },
+            expect: { kind: "absent" },
+            expectedHead: committed.headCid,
+          });
+          await expect(client.content.snapshot()).resolves.toEqual(
+            sharedAfterSeed,
+          );
+          await host.stop();
+          await host.start();
+          const sharedAfterRestart = await client.content.snapshot();
+          expect(sharedAfterRestart.headCid).toBe(sharedAfterSeed.headCid);
+          await expect(
+            request("private/content/inspect", {
+              target: { ...target, root: committed.headCid },
+            }),
+          ).resolves.toMatchObject({ cid: seed.cid });
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: "/private-only" },
+            }),
+          ).rejects.toMatchObject({
+            code: "content.notFound",
+          });
+
+          const privateClient = client.localContent.private;
+          const { cid } = await privateClient.uploadFile(
+            Buffer.from("synthetic copy-race fixture"),
+          );
+          const privateHead = await privateClient.content.snapshot();
+          const racePath = "/race-source";
+          const first = await privateClient.content.commit({
+            expectedHead: privateHead.headCid,
+            changes: [
+              { kind: "bind", path: racePath, cid, expect: { kind: "absent" } },
+            ],
+          });
+          const beforeCas = await privateClient.content.snapshot();
+          const update = (path: string, value: string) => ({
+            kind: "bind" as const,
+            path,
+            cid: value,
+            expect: { kind: "equal" as const, cid },
+          });
+          const bind = (path: string, value: string) => ({
+            kind: "bind" as const,
+            path,
+            cid: value,
+            expect: { kind: "absent" as const },
+          });
+          await privateClient.content.commit({
+            expectedHead: first.headCid,
+            changes: [bind(target.path, cid), bind("/side", seed.cid)],
+          });
+          expect((await client.content.inspect({ target })).cid).toBe(seed.cid);
+          expect((await privateClient.content.inspect({ target })).cid).toBe(
+            cid,
+          );
+          const baseline = await privateClient.content.snapshot();
+          expect(baseline.cursor).not.toBe(beforeCas.cursor);
+          await expect(
+            privateClient.content.commit({
+              expectedHead: null,
+              changes: [
+                bind("/no-partial-write", seed.cid),
+                {
+                  ...update(target.path, seed.cid),
+                  expect: { kind: "equal", cid: seed.cid },
+                },
+              ],
+            }),
+          ).rejects.toMatchObject({ code: "content.pathConflict" });
+          await expect(
+            privateClient.content.inspect({
+              target: { root: null, path: "/no-partial-write" },
+            }),
+          ).rejects.toMatchObject({ code: "content.notFound" });
+          await expect(privateClient.content.snapshot()).resolves.toEqual(
+            baseline,
+          );
+          await expect(
+            client.localContent.move({
+              from: { space: "private", root: null, path: racePath },
+              to: { space: "private", path: target.path },
+              expectedHead: baseline.headCid,
+              expect: { kind: "absent" },
+            }),
+          ).rejects.toMatchObject({ code: "content.pathConflict" });
+          await expect(
+            privateClient.content.inspect({
+              target: { root: null, path: racePath },
+            }),
+          ).resolves.toMatchObject({ cid });
+          await expect(privateClient.content.snapshot()).resolves.toEqual(
+            baseline,
+          );
+          const page = await privateClient.content.list({
+            target: { root: baseline.headCid, path: "/" },
+            after: null,
+            limit: 1,
+          });
+          const outcomes = await Promise.allSettled([
+            privateClient.content.commit({
+              expectedHead: baseline.headCid,
+              changes: [
+                update(target.path, seed.cid),
+                bind("/only-after", seed.cid),
+              ],
+            }),
+            privateClient.content.commit({
+              expectedHead: baseline.headCid,
+              changes: [
+                update(target.path, seed.cid),
+                bind("/only-after", seed.cid),
+              ],
+            }),
+          ]);
+          expect(
+            outcomes.filter((result) => result.status === "fulfilled"),
+          ).toHaveLength(1);
+          const rejection: unknown = outcomes.find(
+            (outcome) => outcome.status === "rejected",
+          )?.reason;
+          expect(rejection).toMatchObject({
+            code: "content.headConflict",
+          });
+          const tail = await privateClient.content.list({
+            target: { root: baseline.headCid, path: "/" },
+            after: page.entries[0]!.name,
+            limit: 20,
+          });
+          expect(
+            [...page.entries, ...tail.entries].map(({ name }) => name).sort(),
+          ).toEqual(["private-only", "project", "race-source", "side"]);
+          const historical = await privateClient.downloadFile({
+            target: { ...target, root: baseline.headCid },
+            range: "bytes=0-8",
+          });
+          expect(historical.nodeCid).toBe(cid);
+          expect((await buffer(historical.stream)).toString()).toBe(
+            "synthetic",
+          );
+          await expect(
+            privateClient.content.inspect({ target }),
+          ).resolves.toMatchObject({ cid: seed.cid });
+          await expect(client.content.snapshot()).resolves.toEqual(
+            sharedAfterRestart,
+          );
+
+          const sharedBeforeRace = await client.content.snapshot();
+          const transfer = {
+            from: { space: "private", root: null, path: racePath },
+            to: { space: "shared", path: target.path },
+            expect: { kind: "absent" },
+            expectedHead: sharedBeforeRace.headCid,
+            expose: true,
+          } as const;
+          await expect(
+            client.localContent.copy(transfer),
+          ).rejects.toMatchObject({
+            code: "content.pathConflict",
+          });
+          await expect(
+            client.content.probe({ cids: [cid] }),
+          ).resolves.toMatchObject({ states: ["missing"] });
+          for (const source of [cid, seed.cid]) {
+            await expect(
+              client.requestJson("POST", "/v1/content/commit", {
+                expectedHead: sharedBeforeRace.headCid,
+                changes: [
+                  { ...bind("/private-source", source), fromSpace: "private" },
+                ],
+              }),
+            ).rejects.toMatchObject({ code: "PRIVATE_BIND_FORBIDDEN" });
+          }
+          await expect(
+            client.content.probe({ cids: [cid] }),
+          ).resolves.toMatchObject({ states: ["missing"] });
+          await expect(client.content.snapshot()).resolves.toEqual(
+            sharedBeforeRace,
+          );
+          await expect(
+            client.requestJson("POST", "/v1/content/commit", {
+              expectedHead: sharedBeforeRace.headCid,
+              changes: [
+                {
+                  kind: "bind",
+                  path: "/would-be-bound",
+                  cid: seed.cid,
+                  expect: { kind: "absent" },
+                },
+                {
+                  kind: "bind",
+                  path: "/mixed",
+                  cid: seed.cid,
+                  expect: { kind: "absent" },
+                  space: "private",
+                },
+              ],
+            }),
+          ).rejects.toMatchObject({
+            code: "PRIVATE_SCOPE_OVERRIDE",
+          });
+          const sharedKernel = host.getKernelClient();
+          const uploadCar = sharedKernel.uploadCar.bind(sharedKernel);
+          const concurrent = vi
+            .spyOn(sharedKernel, "uploadCar")
+            .mockImplementationOnce(async (input, options) => {
+              const receipt = await uploadCar(input, options);
+              await client.content.commit({
+                expectedHead: sharedBeforeRace.headCid,
+                changes: [
+                  {
+                    kind: "bind",
+                    path: "/concurrent",
+                    cid: seed.cid,
+                    expect: { kind: "absent" },
+                  },
+                ],
+              });
+              return receipt;
+            });
+          try {
+            const racing = client.localContent.copy({
+              ...transfer,
+              to: { space: "shared", path: "/race-destination" },
+            });
+            await expect(racing).rejects.toMatchObject({
+              code: "content.headConflict",
+            });
+            await expect(racing).rejects.toThrow(
+              "may already be reachable by CID",
+            );
+          } finally {
+            concurrent.mockRestore();
+          }
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: "/race-destination" },
+            }),
+          ).rejects.toMatchObject({
+            code: "content.notFound",
+          });
+          await expect(
+            client.content.probe({ cids: [cid] }),
+          ).resolves.toMatchObject({ states: ["complete"] });
+
+          const privateOnly = await privateClient.uploadFile(
+            Buffer.from("synthetic historical sibling"),
+          );
+          const selected = await privateClient.uploadFile(
+            Buffer.from("synthetic selected historical value"),
+          );
+          const now = await privateClient.content.snapshot();
+          const snapshot = await privateClient.content.commit({
+            expectedHead: now.headCid,
+            changes: [bind("/historical-neighbor", privateOnly.cid)],
+          });
+          const overwrite = await privateClient.uploadFile(
+            Buffer.from("synthetic later version"),
+          );
+          const oldRoot = await privateClient.content.commit({
+            expectedHead: snapshot.headCid,
+            changes: [
+              {
+                ...update(racePath, selected.cid),
+                expect: { kind: "equal", cid },
+              },
+            ],
+          });
+          await privateClient.content.commit({
+            expectedHead: oldRoot.headCid,
+            changes: [
+              {
+                ...update(racePath, overwrite.cid),
+                expect: { kind: "any" },
+              },
+            ],
+          });
+          const privateCurrent = await privateClient.content.snapshot();
+          const historicalCopy = {
+            from: { ...transfer.from, root: oldRoot.headCid },
+            to: { space: "shared" as const, path: "/historical-export" },
+            expect: transfer.expect,
+            expectedHead: null,
+          };
+          const oldCopy = { ...historicalCopy, expose: true } as const;
+
+          const beforeInterruption = await client.content.snapshot();
+          await expect(
+            client.localContent.copy(historicalCopy),
+          ).rejects.toMatchObject({
+            code: "PRIVATE_COPY_CONFIRM_REQUIRED",
+          });
+          await expect(
+            client.content.probe({ cids: [selected.cid] }),
+          ).resolves.toMatchObject({ states: ["missing"] });
+          const interrupted = vi
+            .spyOn(sharedKernel, "uploadCar")
+            .mockImplementationOnce(async (input, options) => {
+              await uploadCar(input, options);
+              throw new Error(
+                "Synthetic transport interruption after CAR upload",
+              );
+            });
+          try {
+            const copy = client.localContent.copy(oldCopy);
+            await expect(copy).rejects.toThrow(
+              "may already be reachable by CID",
+            );
+            expect(interrupted).toHaveBeenCalledTimes(1);
+          } finally {
+            interrupted.mockRestore();
+          }
+          await expect(client.content.snapshot()).resolves.toEqual(
+            beforeInterruption,
+          );
+          await expect(
+            client.content.probe({ cids: [selected.cid] }),
+          ).resolves.toMatchObject({ states: ["complete"] });
+
+          await client.localContent.copy(oldCopy);
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: oldCopy.to.path },
+            }),
+          ).resolves.toMatchObject({ cid: selected.cid });
+          await expect(
+            client.content.probe({
+              cids: [privateOnly.cid, overwrite.cid, oldRoot.headCid],
+            }),
+          ).resolves.toMatchObject({
+            states: ["missing", "missing", "missing"],
+          });
+          await expect(privateClient.content.snapshot()).resolves.toEqual(
+            privateCurrent,
+          );
+
+          const commit = sharedKernel.content.commit.bind(sharedKernel.content);
+          const responseLost = vi
+            .spyOn(sharedKernel.content, "commit")
+            .mockImplementationOnce(async (input, options) => {
+              await commit(input, options);
+              throw new Error("Synthetic lost commit response");
+            });
+          const uncertainPath = "/response-lost";
+          try {
+            const copy = client.localContent.copy({
+              ...oldCopy,
+              to: { ...oldCopy.to, path: uncertainPath },
+            });
+            await expect(copy).rejects.toThrow(
+              "check the destination before retrying",
+            );
+            expect(responseLost).toHaveBeenCalledTimes(1);
+          } finally {
+            responseLost.mockRestore();
+          }
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: uncertainPath },
+            }),
+          ).resolves.toMatchObject({ cid: selected.cid });
+
+          let notifyUploadStarted!: () => void;
+          const inFlight = new Promise<void>(
+            (resolve) => (notifyUploadStarted = resolve),
+          );
+          const aborted = vi.fn();
+          const paused = vi
+            .spyOn(sharedKernel, "uploadCar")
+            .mockImplementationOnce(async (_, options) => {
+              const signal = options?.signal;
+              if (!signal)
+                throw new Error("Missing transfer cancellation signal");
+              const waitForAbort = new Promise<never>((_, reject) => {
+                signal.addEventListener(
+                  "abort",
+                  () => {
+                    aborted();
+                    reject(new Error("Fixture upload cancelled"));
+                  },
+                  { once: true },
+                );
+              });
+              notifyUploadStarted();
+              return await waitForAbort;
+            });
+          try {
+            const pending = client.localContent.copy({
+              ...oldCopy,
+              to: { ...oldCopy.to, path: "/shutdown-copy" },
+            });
+            const rejected = expect(pending).rejects.toBeInstanceOf(Error);
+            await Promise.race([
+              inFlight,
+              rejected.then(() => {
+                throw new Error("Copy ended before shutdown");
+              }),
+            ]);
+            await host.stop();
+            await rejected;
+            expect(aborted).toHaveBeenCalledTimes(1);
+            await expect(
+              privateClient.content.snapshot(),
+            ).rejects.toBeInstanceOf(Error);
+          } finally {
+            paused.mockRestore();
+          }
+          const privateState = path.join(stateDir, "private-v1");
+          const wrongHost = new L1Host({
+            stateDir: privateState,
+            verifyDirectory: false,
+          });
+          try {
+            await expect(wrongHost.start()).rejects.toMatchObject({
+              code: "PRIVATE_LOCAL_ONLY",
+            });
+          } finally {
+            await wrongHost.stop();
+          }
+          await rename(
+            privateState,
+            path.join(stateDir, "displaced-private-fixture"),
+          );
+          await host.start();
+          const stillShared = await client.content.snapshot();
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: "/shutdown-copy" },
+            }),
+          ).rejects.toMatchObject({ code: "content.notFound" });
+          await expect(privateClient.content.snapshot()).rejects.toMatchObject({
+            code: "PRIVATE_UNAVAILABLE",
+          });
+          await expect(client.content.snapshot()).resolves.toEqual(stillShared);
+        } finally {
+          await host.stop();
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
     it(
       "serves service registry, handoff note CAS, trust evaluation, and orderly shutdown over real L1 IPC",
       { timeout: 60_000 },

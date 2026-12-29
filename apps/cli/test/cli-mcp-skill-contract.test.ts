@@ -362,10 +362,10 @@ describe(
   "Tier 1B static contract: CLI spec, in-process MCP tools/list, and skills/ipab docs",
   { tags: ["unit"] },
   () => {
-    it("unconditionally exposes all 21 static tools via real in-process MCP tools/list", async () => {
+    it("unconditionally exposes the static tools via real in-process MCP tools/list", async () => {
       const tools = await listServerTools();
 
-      expect(tools).toHaveLength(21);
+      expect(tools).toHaveLength(25);
 
       const toolNames = new Set(tools.map((t) => t.name));
       expect(toolNames.has("host_status")).toBe(true);

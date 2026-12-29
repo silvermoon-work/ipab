@@ -1583,7 +1583,7 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       expect(requestLog).toHaveLength(0);
 
       const { tools } = await mcpClient.listTools();
-      expect(tools).toHaveLength(21);
+      expect(tools).toHaveLength(25);
       const { resources } = await mcpClient.listResources();
       expect(resources).toHaveLength(0);
     } finally {
@@ -1775,7 +1775,7 @@ describe("l1-mcp dynamic MCP App bridge & L0 tools", { tags: ["mock"] }, () => {
       expect(resourceListChangedCount).toBeGreaterThan(prevResNotifs);
 
       const afterTools = await mcpClient.listTools();
-      expect(afterTools.tools).toHaveLength(21);
+      expect(afterTools.tools).toHaveLength(25);
 
       // Calling stale bridged tool returns SESSION_UNAVAILABLE
       const staleCall = await mcpClient.callTool({

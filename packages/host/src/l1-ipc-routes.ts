@@ -1,7 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
-  Change,
-  ContentProbeRequest,
   TrustApplyRequest,
   TrustInstallRequest,
   TrustListRequest,
@@ -11,12 +9,21 @@ import {
   parseActivitiesNotifyBody,
   parseActivitiesRequestBody,
   parseActivitiesWaitBody,
+  assertContentPath,
+  parseContentCommitBody,
   parseContentInspectBody,
   parseContentListBody,
+  parseContentProbeBody,
+  parseTargetField,
+  rejectContentSelectors,
+  type Condition,
+  type ContentAddress,
+  type ContentTransfer,
   type HostApi,
   type HostCallContext,
 } from "@ipab/host-client";
 import type { OpenActivityInput } from "./l1-activity-manager.js";
+import type { LocalContentApi } from "./l1-private-content.js";
 import { fail } from "./temporary-root-editor.js";
 import type { TemporaryRoots } from "./temporary-roots.js";
 import {
@@ -91,47 +98,6 @@ function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
   return out as Partial<T>;
 }
 
-function parseContentProbeBody(
-  body: Record<string, unknown>,
-): ContentProbeRequest {
-  if (
-    !Array.isArray(body.cids) ||
-    !body.cids.every((c) => typeof c === "string")
-  ) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "cids" must be an array of strings.',
-      400,
-    );
-  }
-  return { cids: body.cids };
-}
-
-function parseContentCommitBody(body: Record<string, unknown>): {
-  expectedHead: string | null;
-  changes: Change[];
-} {
-  const expectedHead = body.expectedHead;
-  if (expectedHead !== null && typeof expectedHead !== "string") {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "expectedHead" must be a CID string or null.',
-      400,
-    );
-  }
-  if (!Array.isArray(body.changes)) {
-    throw new L1IpcError(
-      "INVALID_INPUT",
-      'Field "changes" must be an array.',
-      400,
-    );
-  }
-  return {
-    expectedHead,
-    changes: body.changes as Change[],
-  };
-}
-
 function parseRawEventFilter(
   rawSearch: string,
   lastEventIdHeader: string | string[] | undefined,
@@ -169,6 +135,7 @@ type RouteExecutor = (
   rawSearch: string,
   hostApi: HostApi,
   ctx: HostCallContext,
+  localContent?: LocalContentApi,
   temporary?: TemporaryRoots,
 ) => Promise<void>;
 
@@ -185,13 +152,131 @@ function jsonPostRoute(
     hostApi: HostApi,
     ctx: HostCallContext,
   ) => Promise<unknown>,
+  content = false,
 ): RouteEntry {
   return {
-    run: async (req, res, _rawSearch, hostApi, ctx) => {
+    run: async (req, res, rawSearch, hostApi, ctx) => {
       assertMediaType(req, "json");
       const body = await readBoundedJsonBody(req, strict);
+      if (content) {
+        rejectContentSelectors(body);
+        rejectContentSelectors(
+          Object.fromEntries(new URLSearchParams(rawSearch)),
+        );
+      }
       const result = await fn(body, hostApi, ctx);
       sendJson(res, 200, result);
+    },
+  };
+}
+
+function contentPost(fn: Parameters<typeof jsonPostRoute>[1]): RouteEntry {
+  return jsonPostRoute(true, fn, true);
+}
+
+function objectFields(
+  value: unknown,
+  fields: readonly string[],
+): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new L1IpcError("INVALID_INPUT", "Expected a request object.", 400);
+  }
+  const record = value as Record<string, unknown>;
+  const extras = Object.fromEntries(
+    Object.entries(record).filter(([key]) => !fields.includes(key)),
+  );
+  rejectContentSelectors(extras);
+  if (Object.keys(extras).length)
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      "Unexpected content request field.",
+      400,
+    );
+  return record;
+}
+
+function parseAddress(body: Record<string, unknown>): ContentAddress {
+  const { space } = body;
+  const path = reqStr(body, "path");
+  assertContentPath(path);
+  if (space !== "shared" && space !== "private") {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      'Content space must be "shared" or "private".',
+      400,
+    );
+  }
+  return { space, path };
+}
+
+function parseTransfer(raw: Record<string, unknown>): ContentTransfer {
+  const body = objectFields(raw, [
+    "from",
+    "to",
+    "expect",
+    "expectedHead",
+    "expose",
+  ]);
+  const from = objectFields(body.from, ["space", "path", "root"]);
+  const condition = objectFields(body.expect, ["kind", "cid"]);
+  let expect: Condition;
+  if (condition.kind === "equal") {
+    expect = { kind: "equal", cid: reqStr(condition, "cid") };
+  } else if (
+    (condition.kind === "absent" || condition.kind === "any") &&
+    !Object.hasOwn(condition, "cid")
+  ) {
+    expect = { kind: condition.kind };
+  } else {
+    throw new L1IpcError("INVALID_INPUT", "Invalid target condition.", 400);
+  }
+  const expectedHead = body.expectedHead;
+  if (
+    (expectedHead !== null && typeof expectedHead !== "string") ||
+    (body.expose !== undefined && body.expose !== true)
+  ) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      "Invalid expectedHead or expose field.",
+      400,
+    );
+  }
+  return {
+    from: {
+      ...parseTargetField({ root: from.root, path: from.path }),
+      ...parseAddress(from),
+    },
+    to: parseAddress(objectFields(body.to, ["space", "path"])),
+    expect,
+    expectedHead,
+    ...(body.expose === true ? { expose: true } : {}),
+  };
+}
+
+function localPost(
+  operation: (
+    api: LocalContentApi,
+    body: Record<string, unknown>,
+    ctx: HostCallContext,
+  ) => unknown,
+): RouteEntry {
+  return {
+    run: async (req, res, rawSearch, _hostApi, ctx, localContent) => {
+      if (!localContent)
+        throw new L1IpcError(
+          "NOT_FOUND",
+          "Local content is not supported by this host.",
+          404,
+        );
+      assertMediaType(req, "json");
+      if (rawSearch)
+        throw new L1IpcError(
+          "INVALID_INPUT",
+          "Local control operations do not accept query parameters.",
+          400,
+        );
+      const body = await readBoundedJsonBody(req, true);
+      sendJson(res, 200, await operation(localContent, body, ctx));
     },
   };
 }
@@ -211,11 +296,15 @@ function lifecycle(
   operation: "create" | "derive" | "renew" | "release",
 ): RouteEntry {
   return {
-    run: async (req, res, _search, _api, ctx, temporary) => {
+    run: async (req, res, rawSearch, _api, ctx, _localContent, temporary) => {
       if (!temporary)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);
       assertMediaType(req, "json");
       const body = await readBoundedJsonBody(req, true);
+      rejectContentSelectors(body);
+      rejectContentSelectors(
+        Object.fromEntries(new URLSearchParams(rawSearch)),
+      );
       if (operation === "create") {
         if (req.headers[temporaryHeader] !== undefined)
           fail(
@@ -532,28 +621,37 @@ const ROUTE_TABLE: Readonly<
   "/v1/temporary-roots/derive": { POST: lifecycle("derive") },
   "/v1/temporary-roots/renew": { POST: lifecycle("renew") },
   "/v1/temporary-roots/release": { POST: lifecycle("release") },
-  "/v1/content/snapshot": {
-    POST: jsonPostRoute(true, (_body, hostApi, ctx) =>
-      hostApi.content.snapshot(ctx),
+  "/v1/local/content/scope": {
+    POST: localPost((api, body, ctx) =>
+      api.scope(parseAddress(objectFields(body, ["space", "path"])), ctx),
     ),
   },
+  "/v1/local/content/copy": {
+    POST: localPost((api, body, ctx) => api.copy(parseTransfer(body), ctx)),
+  },
+  "/v1/local/content/move": {
+    POST: localPost((api, body, ctx) => api.move(parseTransfer(body), ctx)),
+  },
+  "/v1/content/snapshot": {
+    POST: contentPost((_body, hostApi, ctx) => hostApi.content.snapshot(ctx)),
+  },
   "/v1/content/inspect": {
-    POST: jsonPostRoute(true, (body, hostApi, ctx) =>
+    POST: contentPost((body, hostApi, ctx) =>
       hostApi.content.inspect(parseContentInspectBody(body), ctx),
     ),
   },
   "/v1/content/list": {
-    POST: jsonPostRoute(true, (body, hostApi, ctx) =>
+    POST: contentPost((body, hostApi, ctx) =>
       hostApi.content.list(parseContentListBody(body), ctx),
     ),
   },
   "/v1/content/probe": {
-    POST: jsonPostRoute(true, (body, hostApi, ctx) =>
+    POST: contentPost((body, hostApi, ctx) =>
       hostApi.content.probe(parseContentProbeBody(body), ctx),
     ),
   },
   "/v1/content/commit": {
-    POST: jsonPostRoute(true, (body, hostApi, ctx) =>
+    POST: contentPost((body, hostApi, ctx) =>
       hostApi.content.commit(parseContentCommitBody(body), ctx),
     ),
   },
@@ -562,7 +660,10 @@ const ROUTE_TABLE: Readonly<
   "/v1/content/file": {
     POST: {
       isStreamingBody: true,
-      run: async (req, res, _rawSearch, hostApi, ctx) => {
+      run: async (req, res, rawSearch, hostApi, ctx) => {
+        rejectContentSelectors(
+          Object.fromEntries(new URLSearchParams(rawSearch)),
+        );
         assertMediaType(req, "octet-stream");
         const receipt = await hostApi.content.putFile(req, ctx);
         sendJson(res, 200, receipt);
@@ -598,7 +699,10 @@ const ROUTE_TABLE: Readonly<
   "/v1/content/car": {
     POST: {
       isStreamingBody: true,
-      run: async (req, res, _rawSearch, hostApi, ctx) => {
+      run: async (req, res, rawSearch, hostApi, ctx) => {
+        rejectContentSelectors(
+          Object.fromEntries(new URLSearchParams(rawSearch)),
+        );
         assertMediaType(req, "car");
         const receipt = await hostApi.content.putCar(req, ctx);
         sendJson(res, 200, receipt);
@@ -675,15 +779,21 @@ export async function dispatchHostApiRequest(
   hostApi: HostApi,
   registry: ActiveStreamRegistry,
   shutdownSignal: AbortSignal,
+  localContent?: LocalContentApi,
   temporary?: TemporaryRoots,
 ): Promise<void> {
   const method = String(req.method ?? "GET").toUpperCase();
   const { pathname, rawSearch } = parseRequestTarget(String(req.url ?? "/"));
 
+  const privateContent = pathname.startsWith("/v1/local/private/content/")
+    ? localContent?.private
+    : undefined;
   const scoped = pathname.startsWith(`${temporaryPrefix}content/`);
   const routePath = scoped
     ? `/v1/${pathname.slice(temporaryPrefix.length)}`
-    : pathname;
+    : privateContent
+      ? pathname.replace("/v1/local/private/", "/v1/")
+      : pathname;
   const methodMap = Object.hasOwn(ROUTE_TABLE, routePath)
     ? ROUTE_TABLE[routePath]
     : undefined;
@@ -765,7 +875,15 @@ export async function dispatchHostApiRequest(
           400,
         );
       }
-      await route.run(req, res, rawSearch, hostApi, ctx, temporary);
+      await route.run(
+        req,
+        res,
+        rawSearch,
+        privateContent ? { ...hostApi, content: privateContent } : hostApi,
+        ctx,
+        localContent,
+        temporary,
+      );
     }
   } catch (err) {
     sendHostError(

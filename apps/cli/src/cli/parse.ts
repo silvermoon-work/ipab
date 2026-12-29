@@ -13,6 +13,7 @@ import { help } from "./format.js";
 export const FS_CAT_MAX_BYTES = 64 * 1024 * 1024;
 const ROOT_USAGE =
   "Usage: ipab [--state-dir PATH | --remote NAME] [--json] COMMAND [ARGS...]";
+const SPACE_OPTIONS = ["private", "from-space", "to-space", "expose"];
 
 export interface Parsed {
   flags: GlobalOptions;
@@ -218,6 +219,10 @@ export function parse(argv: readonly string[]): Parsed {
         syntax(`Unknown option "${rawName}" for "${commandPath}".`);
       }
 
+      if (SPACE_OPTIONS.includes(optName) && Object.hasOwn(options, optName)) {
+        syntax(`Option --${optName} can only be specified once.`);
+      }
+
       if (spec.booleans.includes(optName)) {
         if (inlineValue !== undefined) {
           syntax(`Boolean option --${optName} does not take a value.`);
@@ -228,7 +233,12 @@ export function parse(argv: readonly string[]): Parsed {
 
       if (spec.values.includes(optName)) {
         const val = inlineValue ?? rest[idx + 1];
-        if (val === undefined) {
+        if (
+          val === undefined ||
+          (inlineValue === undefined &&
+            val.startsWith("--") &&
+            SPACE_OPTIONS.includes(splitOptionToken(val).rawName.slice(2)))
+        ) {
           syntax(`Option --${optName} requires a value.`);
         }
         options[optName] = val;

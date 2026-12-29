@@ -1,4 +1,10 @@
 import { HostError } from "@ipab/host-client";
+import {
+  rejectPrivateBinding,
+  requireLocalContent,
+  selectContent,
+  transferContent,
+} from "./private-content.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -109,11 +115,13 @@ const emptyInputSchema: Tool["inputSchema"] = {
 
 /**
  * Create the 0.3.0 MCP control shell backed exclusively by a single `WorkbenchClient`
- * (21 static L0/L1 tools unconditionally registered + dynamic MCP App tool/UI Resource
+ * (25 static L0/L1 tools unconditionally registered + dynamic MCP App tool/UI Resource
  * bridge for running interactive activities, zero raw KernelClient escape hatch).
  */
 export function createL1McpServer(options: CreateL1McpServerOptions): Server {
   const { client } = options;
+  const spaceDoc = { type: "string", enum: ["shared", "private"] };
+  const spaceSchema = z.enum(["shared", "private"]);
   const server = new Server(
     {
       name: "ipab-l1-host",
@@ -500,6 +508,7 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
           },
           all: { type: "boolean" },
           recursive: { type: "boolean" },
+          space: spaceDoc,
         },
         additionalProperties: false,
       },
@@ -509,14 +518,15 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
         target: z.string().optional(),
         all: z.boolean().optional(),
         recursive: z.boolean().optional(),
+        space: spaceSchema.optional(),
       })
       .strict(),
-    async ({ target, all, recursive }) => {
+    async ({ target, all, recursive, space }) => {
       const parsedTarget = parseKernelTarget(target, {
         allowRoot: true,
         allowEmpty: true,
       });
-      const entries = await fsLs(client, parsedTarget, {
+      const entries = await fsLs(selectContent(client, space), parsedTarget, {
         all: Boolean(all),
         recursive: Boolean(recursive),
       });
@@ -537,17 +547,20 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
             description:
               "Literal tree path or ipfs://<cid>[/<subpath>] with percent-encoded URI segments (default: /).",
           },
+          space: spaceDoc,
         },
         additionalProperties: false,
       },
     },
-    z.object({ target: z.string().optional() }).strict(),
-    async ({ target }) => {
+    z
+      .object({ target: z.string().optional(), space: spaceSchema.optional() })
+      .strict(),
+    async ({ target, space }) => {
       const parsedTarget = parseKernelTarget(target, {
         allowRoot: true,
         allowEmpty: true,
       });
-      const stat = await fsStat(client, parsedTarget);
+      const stat = await fsStat(selectContent(client, space), parsedTarget);
       return jsonToolResult(stat);
     },
   );
@@ -583,6 +596,9 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
             description:
               'When expect is omitted, true maps to expect="any" and false/omitted maps to expect="absent".',
           },
+          space: spaceDoc,
+          fromSpace: spaceDoc,
+          expectedHead: { type: "string", minLength: 1 },
         },
         required: ["path", "source"],
         additionalProperties: false,
@@ -594,10 +610,47 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
         source: z.string().min(1),
         expect: z.string().min(1).optional(),
         replace: z.boolean().optional(),
+        space: spaceSchema.optional(),
+        fromSpace: spaceSchema.optional(),
+        expectedHead: z.string().min(1).optional(),
       })
       .strict(),
     async (args) => {
-      const setOpts: { replace?: boolean; expect?: string } = {};
+      if (args.fromSpace !== undefined) {
+        const to = args.space ?? "shared";
+        if (args.fromSpace === "private" && to === "shared")
+          rejectPrivateBinding();
+        if (args.fromSpace !== to)
+          throw new HostError(
+            "Use fs_copy to copy between content spaces.",
+            2,
+            "INVALID_INPUT",
+          );
+        return jsonToolResult(
+          await transferContent(
+            client,
+            "copy",
+            args.source,
+            args.path,
+            args.fromSpace,
+            to,
+            {
+              ...(args.expectedHead !== undefined
+                ? { expectedHead: args.expectedHead }
+                : {}),
+              ...(args.expect !== undefined ? { expect: args.expect } : {}),
+              ...(args.replace !== undefined ? { replace: args.replace } : {}),
+            },
+          ),
+        );
+      }
+      const setOpts: {
+        replace?: boolean;
+        expect?: string;
+        expectedHead?: string;
+      } = {};
+      if (args.expectedHead !== undefined)
+        setOpts.expectedHead = args.expectedHead;
       if (args.expect !== undefined) {
         if (args.expect === "any") {
           setOpts.replace = true;
@@ -607,7 +660,12 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
       } else if (args.replace) {
         setOpts.replace = true;
       }
-      const result = await fsSet(client, args.path, args.source, setOpts);
+      const result = await fsSet(
+        selectContent(client, args.space),
+        args.path,
+        args.source,
+        setOpts,
+      );
       return jsonToolResult(result);
     },
   );
@@ -632,6 +690,8 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
             description:
               "Explicit new local destination file or directory path (fails with DESTINATION_EXISTS if already present).",
           },
+          space: spaceDoc,
+          car: { type: "boolean" },
         },
         required: ["target", "output"],
         additionalProperties: false,
@@ -641,17 +701,142 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
       .object({
         target: z.string().min(1),
         output: z.string().min(1),
+        space: spaceSchema.optional(),
+        car: z.boolean().optional(),
       })
       .strict(),
-    async ({ target, output }) => {
+    async ({ target, output, space, car }) => {
       const parsedTarget = parseKernelTarget(target, {
         allowRoot: true,
         allowEmpty: false,
       });
-      const result = await fsGet(client, parsedTarget, { output });
-      return jsonToolResult(result);
+      const result = await fsGet(selectContent(client, space), parsedTarget, {
+        output,
+        car: Boolean(car),
+      });
+      return jsonToolResult(
+        space === "private"
+          ? {
+              ...result,
+              warning:
+                "The exported copy is no longer protected by the private content space.",
+            }
+          : result,
+      );
     },
   );
+
+  defineStaticTool(
+    {
+      name: "fs_scope",
+      description:
+        "Query the effective space boundary of a local path without reading or creating it.",
+      inputSchema: {
+        type: "object",
+        properties: { path: { type: "string" }, space: spaceDoc },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+    z
+      .object({ path: z.string().min(1), space: spaceSchema.optional() })
+      .strict(),
+    async ({ path, space }) => {
+      const target = parseKernelTarget(path, {
+        allowRoot: true,
+        allowEmpty: false,
+      });
+      if (target.root !== null)
+        throw new HostError(
+          "Scope queries require a path, not a CID.",
+          2,
+          "INVALID_INPUT",
+        );
+      return jsonToolResult(
+        await requireLocalContent(client).scope({
+          path: target.path,
+          space: space ?? "shared",
+        }),
+      );
+    },
+  );
+  defineStaticTool(
+    {
+      name: "fs_snapshot",
+      description:
+        "Read a content tree head and cursor; select private only over local IPC.",
+      inputSchema: {
+        type: "object",
+        properties: { space: spaceDoc },
+        additionalProperties: false,
+      },
+    },
+    z.object({ space: spaceSchema.optional() }).strict(),
+    async ({ space }) =>
+      jsonToolResult(await selectContent(client, space).content.snapshot()),
+  );
+
+  for (const verb of ["copy", "move"] as const) {
+    defineStaticTool(
+      {
+        name: `fs_${verb}`,
+        description:
+          verb === "copy"
+            ? "Copy local content; private-to-shared copy requires expose=true and may make the CID readable before commit."
+            : "Atomically move a current path within a local content space; never crosses spaces.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            source: { type: "string" },
+            destination: { type: "string" },
+            fromSpace: spaceDoc,
+            toSpace: spaceDoc,
+            expect: { type: "string" },
+            expectedHead: { type: "string" },
+            ...(verb === "copy" ? { expose: { type: "boolean" } } : {}),
+          },
+          required: ["source", "destination", "fromSpace", "toSpace"],
+          additionalProperties: false,
+        },
+      },
+      z
+        .object({
+          source: z.string().min(1),
+          destination: z.string().min(1),
+          fromSpace: spaceSchema,
+          toSpace: spaceSchema,
+          expect: z.string().optional(),
+          expectedHead: z.string().optional(),
+          expose:
+            verb === "copy" ? z.boolean().optional() : z.never().optional(),
+        })
+        .strict(),
+      async ({
+        source,
+        destination,
+        fromSpace,
+        toSpace,
+        expect,
+        expectedHead,
+        expose,
+      }) =>
+        jsonToolResult(
+          await transferContent(
+            client,
+            verb,
+            source,
+            destination,
+            fromSpace,
+            toSpace,
+            {
+              ...(expect !== undefined ? { expect } : {}),
+              ...(expectedHead !== undefined ? { expectedHead } : {}),
+              ...(expose !== undefined ? { expose } : {}),
+            },
+          ),
+        ),
+    );
+  }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     await bridge.ensureInitialSync();

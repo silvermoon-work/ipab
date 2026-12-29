@@ -511,7 +511,7 @@ describe(
             wbA.openEvents({ topics: "", sessions: "*" }),
           ).rejects.toMatchObject({ httpStatus: 400 });
 
-          // 6. MCP server exposes all 21 static tools on a single WorkbenchClient
+          // 6. MCP server exposes the static tools on a single WorkbenchClient
           const mcpServer = createL1McpServer({ client: wbA });
           const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
           const mcpClient = new Client({ name: "e2e-mcp", version: "1.0.0" });
@@ -521,7 +521,7 @@ describe(
           ]);
           try {
             const { tools } = await mcpClient.listTools();
-            expect(tools).toHaveLength(21);
+            expect(tools).toHaveLength(25);
             const stRes = await mcpClient.callTool({
               name: "host_status",
               arguments: {},

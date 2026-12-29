@@ -4,6 +4,7 @@ import { link, lstat, mkdir, readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join, parse, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { Readable } from "node:stream";
+import { assertNotPrivateSource } from "./private-source.js";
 import {
   blockLength,
   createWriter,
@@ -1183,14 +1184,17 @@ async function commitExclusiveTempFile(
 export async function fsGet(
   client: ContentClient,
   target: Target,
-  options: KernelContentOptions & { readonly output?: string } = {},
+  options: KernelContentOptions & {
+    readonly output?: string;
+    readonly car?: boolean;
+  } = {},
 ): Promise<KernelFsGetResult> {
   const callOpts = options.signal ? { signal: options.signal } : undefined;
   try {
     const inspection = await client.content.inspect({ target }, callOpts);
     const kind = inspection.node.kind;
 
-    if (kind === "file" || kind === "block") {
+    if (options.car || kind === "file" || kind === "block") {
       const destination = resolveDownloadDestination(
         options.output ?? deriveSingleFileName(target.path, inspection.cid),
       );
@@ -1214,10 +1218,13 @@ export async function fsGet(
         `.ipab-get-${String(process.pid)}-${randomBytes(6).toString("hex")}.part`,
       );
 
-      const download = await client.downloadFile({
+      const request = {
         target: { root: inspection.cid, path: "/" },
         ...(options.signal ? { signal: options.signal } : {}),
-      });
+      };
+      const download = options.car
+        ? await client.downloadCar(request)
+        : await client.downloadFile(request);
 
       let bytesWritten = 0;
       const writer = createWriteStream(tempPath, { flags: "wx" });
@@ -1237,7 +1244,10 @@ export async function fsGet(
           writer,
           ...(options.signal ? [{ signal: options.signal }] : []),
         );
-        if (bytesWritten !== download.contentLength) {
+        if (
+          "contentLength" in download &&
+          bytesWritten !== download.contentLength
+        ) {
           throw new HostError(
             `Incomplete file download: expected ${String(download.contentLength)} bytes, received ${String(bytesWritten)}.`,
             1,
@@ -1346,6 +1356,8 @@ async function resolveAndUploadSource(
       "PATH_INVALID",
     );
   }
+
+  await assertNotPrivateSource(absPath, stat.isDirectory(), options.signal);
 
   if (stat.isDirectory()) {
     const built = await buildDirectoryBlocks(absPath, options);
@@ -1577,6 +1589,7 @@ export async function bundleImportKernel(
       );
     }
 
+    await assertNotPrivateSource(absPath, false, options.signal);
     const car = await readCar(absPath, options);
     const bundle = await openBundle(car.root, {
       resolveCid: car.resolveCid,

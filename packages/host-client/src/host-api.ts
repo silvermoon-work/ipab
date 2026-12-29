@@ -114,8 +114,9 @@ export class HostApiError extends Error {
     message: string,
     statusCode = 500,
     details?: Record<string, unknown>,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "HostApiError";
     this.code = code;
     this.statusCode = statusCode;

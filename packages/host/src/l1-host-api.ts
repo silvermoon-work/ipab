@@ -10,6 +10,7 @@ import {
   HostApiError,
   isHostFailureError,
   type CarRead,
+  type ContentApi,
   type EventFilter,
   type HostApi,
   type HostCallContext,
@@ -159,7 +160,6 @@ function toReadable(source: AsyncIterable<Uint8Array>): Readable {
  */
 export function createL1HostApi(deps: L1HostApiDeps): HostApi {
   const openEventsFn = deps.openEventStream ?? openKernelEventStream;
-  const openCarRangeFn = deps.openCarWithRange ?? openKernelCarWithRange;
 
   let trustMutationTail: Promise<void> = Promise.resolve();
   const enqueueTrustMutation = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -531,112 +531,131 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
         }),
     },
 
-    content: {
-      snapshot: (ctx) =>
-        guardWork(async () => {
-          const info = await deps
-            .getKernelClient()
-            .kernel.inspect({ signal: ctx.signal });
-          return { headCid: info.headCid, cursor: info.cursor };
-        }),
-      inspect: (req, ctx) =>
-        guardWork(async () => {
-          validateContentTarget(req.target);
-          const client = deps.getKernelClient();
-          const inspection = await client.content.inspect(req, {
-            signal: ctx.signal,
-          });
-          return reconcileRawLeafBundleInspection(
-            client,
-            inspection,
-            ctx.signal,
-          );
-        }),
-      list: (req, ctx) =>
-        guardWork(async () => {
-          validateContentTarget(req.target);
-          const client = deps.getKernelClient();
-          const page = await client.content.list(req, { signal: ctx.signal });
-          return reconcileRawLeafBundleList(client, page, ctx.signal);
-        }),
-      probe: (req, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().content.probe(req, { signal: ctx.signal }),
-        ),
-      commit: (req, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().content.commit(req, { signal: ctx.signal }),
-        ),
-      putFile: (source, ctx) =>
-        guardWork(() =>
-          deps
-            .getKernelClient()
-            .uploadFile(toReadable(source), { signal: ctx.signal }),
-        ),
-      putCar: (source, ctx) =>
-        guardWork(() =>
-          deps
-            .getKernelClient()
-            .uploadCar(toReadable(source), { signal: ctx.signal }),
-        ),
-      getFile: (target, range, ctx) =>
-        guardWork(async () => {
-          validateContentTarget(target);
-          const download = await deps.getKernelClient().downloadFile({
-            target,
-            ...(range !== undefined ? { range } : {}),
-            signal: ctx.signal,
-          });
-          let cancelled = false;
-          return {
-            status: download.status,
-            rootCid: download.rootCid,
-            nodeCid: download.nodeCid,
-            etag: download.etag,
-            acceptRanges: download.acceptRanges,
-            contentLength: download.contentLength,
-            contentRange: download.contentRange,
-            bytes: download.stream,
-            cancel: () => {
-              if (cancelled) return;
-              cancelled = true;
-              download.stream.destroy();
-            },
-          };
-        }),
-      getCar: (target, ctx, range) =>
-        guardWork(async () => {
-          validateContentTarget(target);
-          const client = deps.getKernelClient();
-          if (range !== undefined) {
-            return await openCarRangeFn(
-              client.endpoint,
-              target,
-              range,
-              ctx.signal,
-            );
-          }
-          const download = await client.downloadCar({
-            target,
-            signal: ctx.signal,
-          });
-          let cancelled = false;
-          return {
-            rootCid: download.rootCid,
-            nodeCid: download.nodeCid,
-            bytes: download.stream,
-            cancel: () => {
-              if (cancelled) return;
-              cancelled = true;
-              download.stream.destroy();
-            },
-          };
-        }),
-    },
+    content: createL1ContentApi(
+      deps.getKernelClient,
+      deps.isStopping,
+      deps.openCarWithRange,
+    ),
 
     openEvents: (filter: EventFilter, ctx: HostCallContext) =>
       guardWork(() =>
         openEventsFn(deps.getKernelClient().endpoint, filter, ctx.signal),
       ),
+  };
+}
+
+export function createL1ContentApi(
+  getClient: (ctx: HostCallContext) => KernelClient | Promise<KernelClient>,
+  isStopping: () => boolean,
+  openCarRangeFn = openKernelCarWithRange,
+): ContentApi {
+  const withClient = async <T>(
+    ctx: HostCallContext,
+    operation: (client: KernelClient) => Promise<T>,
+  ): Promise<T> => {
+    try {
+      ctx.signal.throwIfAborted();
+      if (isStopping()) {
+        throw new HostApiError(
+          "HOST_STOPPING",
+          "L1 host is shutting down.",
+          503,
+        );
+      }
+      const client = await getClient(ctx);
+      ctx.signal.throwIfAborted();
+      return await operation(client);
+    } catch (error) {
+      mapDomainError(error);
+    }
+  };
+  return {
+    snapshot: (ctx) =>
+      withClient(ctx, async (client) => {
+        const info = await client.kernel.inspect({ signal: ctx.signal });
+        return { headCid: info.headCid, cursor: info.cursor };
+      }),
+    inspect: (req, ctx) =>
+      withClient(ctx, async (client) => {
+        validateContentTarget(req.target);
+        const inspection = await client.content.inspect(req, {
+          signal: ctx.signal,
+        });
+        return reconcileRawLeafBundleInspection(client, inspection, ctx.signal);
+      }),
+    list: (req, ctx) =>
+      withClient(ctx, async (client) => {
+        validateContentTarget(req.target);
+        const page = await client.content.list(req, { signal: ctx.signal });
+        return reconcileRawLeafBundleList(client, page, ctx.signal);
+      }),
+    probe: (req, ctx) =>
+      withClient(ctx, (client) =>
+        client.content.probe(req, { signal: ctx.signal }),
+      ),
+    commit: (req, ctx) =>
+      withClient(ctx, (client) =>
+        client.content.commit(req, { signal: ctx.signal }),
+      ),
+    putFile: (source, ctx) =>
+      withClient(ctx, (client) =>
+        client.uploadFile(toReadable(source), { signal: ctx.signal }),
+      ),
+    putCar: (source, ctx) =>
+      withClient(ctx, (client) =>
+        client.uploadCar(toReadable(source), { signal: ctx.signal }),
+      ),
+    getFile: (target, range, ctx) =>
+      withClient(ctx, async (client) => {
+        validateContentTarget(target);
+        const download = await client.downloadFile({
+          target,
+          ...(range !== undefined ? { range } : {}),
+          signal: ctx.signal,
+        });
+        let cancelled = false;
+        return {
+          status: download.status,
+          rootCid: download.rootCid,
+          nodeCid: download.nodeCid,
+          etag: download.etag,
+          acceptRanges: download.acceptRanges,
+          contentLength: download.contentLength,
+          contentRange: download.contentRange,
+          bytes: download.stream,
+          cancel: () => {
+            if (cancelled) return;
+            cancelled = true;
+            download.stream.destroy();
+          },
+        };
+      }),
+    getCar: (target, ctx, range) =>
+      withClient(ctx, async (client) => {
+        validateContentTarget(target);
+        if (range !== undefined) {
+          return await openCarRangeFn(
+            client.endpoint,
+            target,
+            range,
+            ctx.signal,
+          );
+        }
+        const download = await client.downloadCar({
+          target,
+          signal: ctx.signal,
+        });
+        let cancelled = false;
+        return {
+          rootCid: download.rootCid,
+          nodeCid: download.nodeCid,
+          bytes: download.stream,
+          cancel: () => {
+            if (cancelled) return;
+            cancelled = true;
+            download.stream.destroy();
+          },
+        };
+      }),
   };
 }

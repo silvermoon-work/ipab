@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { requireLocalContent } from "./private-content.js";
 import {
   createL1WorkbenchClient,
   HostError,
@@ -178,9 +179,39 @@ function wrapWorkbenchClient(
   invoke: <T>(call: (client: WorkbenchClient) => Promise<T>) => Promise<T>,
   local = true,
 ): WorkbenchClient {
+  const invokeLocal = <T>(
+    call: (client: NonNullable<WorkbenchClient["localContent"]>) => Promise<T>,
+  ) => invoke((client) => call(requireLocalContent(client)));
   return {
     ...(local
       ? ({
+          localContent: {
+            scope: (input, opts) => invokeLocal((c) => c.scope(input, opts)),
+            copy: (input, opts) => invokeLocal((c) => c.copy(input, opts)),
+            move: (input, opts) => invokeLocal((c) => c.move(input, opts)),
+            private: {
+              content: {
+                snapshot: (opts) =>
+                  invokeLocal((c) => c.private.content.snapshot(opts)),
+                inspect: (req, opts) =>
+                  invokeLocal((c) => c.private.content.inspect(req, opts)),
+                list: (req, opts) =>
+                  invokeLocal((c) => c.private.content.list(req, opts)),
+                probe: (req, opts) =>
+                  invokeLocal((c) => c.private.content.probe(req, opts)),
+                commit: (req, opts) =>
+                  invokeLocal((c) => c.private.content.commit(req, opts)),
+              },
+              uploadFile: (source, opts) =>
+                invokeLocal((c) => c.private.uploadFile(source, opts)),
+              uploadCar: (source, opts) =>
+                invokeLocal((c) => c.private.uploadCar(source, opts)),
+              downloadFile: (opts) =>
+                invokeLocal((c) => c.private.downloadFile(opts)),
+              downloadCar: (opts) =>
+                invokeLocal((c) => c.private.downloadCar(opts)),
+            },
+          },
           createTemporaryRoot: (input, opts) =>
             invoke((c) => {
               if (!c.createTemporaryRoot) {
@@ -193,7 +224,10 @@ function wrapWorkbenchClient(
               }
               return c.createTemporaryRoot(input, opts);
             }),
-        } satisfies Pick<WorkbenchClient, "createTemporaryRoot">)
+        } satisfies Pick<
+          WorkbenchClient,
+          "localContent" | "createTemporaryRoot"
+        >)
       : {}),
     hostStatus: (opts) => invoke((c) => c.hostStatus(opts)),
     hostShutdown: (opts) => invoke((c) => c.hostShutdown(opts)),
@@ -325,7 +359,7 @@ export function createDeferredLocalWorkbenchClient(
       }
       throw err;
     }
-  });
+  }, true);
 }
 
 /**

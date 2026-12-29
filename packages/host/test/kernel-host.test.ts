@@ -16,7 +16,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
+import { CarReader } from "@ipld/car";
 import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -780,10 +781,83 @@ describe(
 
           expect(handleA.info.abiVersion).toBe("1.0.0");
           expect(handleB.info.abiVersion).toBe("1.0.0");
+          expect(handleA.info.implementation.version).toBe("0.3.1-rc.1");
+          expect(handleB.info.implementation.version).toBe(
+            handleA.info.implementation.version,
+          );
           expect(handleA.info.deviceId).not.toBe(handleB.info.deviceId);
 
           await expect(handleA.client.kernel.ping()).resolves.toEqual({});
           await expect(handleB.client.kernel.ping()).resolves.toEqual({});
+
+          const clientA = handleA.client;
+          const upload = (value: string) =>
+            clientA.uploadFile(
+              Readable.from([Buffer.from(value)], { objectMode: false }),
+            );
+          const { cid } = await upload("private preflight leaf");
+          const { cid: siblingCid } = await upload("unrelated sibling");
+          const bind = {
+            kind: "bind",
+            path: "/dir/leaf",
+            cid,
+            expect: { kind: "absent" },
+          } as const;
+          await expect(
+            handleB.client.content.probe({ cids: [cid] }),
+          ).resolves.toMatchObject({ states: ["missing"] });
+          await expect(
+            handleB.client.content.commit({
+              expectedHead: handleB.info.headCid,
+              changes: [bind],
+            }),
+          ).rejects.toThrow(/^content\./);
+          const initial = await handleA.client.content.commit({
+            expectedHead: handleA.info.headCid,
+            changes: [bind, { ...bind, path: "/sibling", cid: siblingCid }],
+          });
+          const directory = await handleA.client.content.inspect({
+            target: { root: initial.headCid, path: "/dir" },
+          });
+          const car = await handleA.client.downloadCar({
+            target: { root: directory.cid, path: "/" },
+          });
+          const archive = await CarReader.fromIterable(car.stream);
+          expect((await archive.getRoots()).map(String)).toEqual([
+            directory.cid,
+          ]);
+          const dagNodes: string[] = [];
+          const rawBodies: string[] = [];
+          for await (const block of archive.blocks()) {
+            if (block.cid.code === 0x55) {
+              rawBodies.push(Buffer.from(block.bytes).toString("utf8"));
+            } else {
+              dagNodes.push(String(block.cid));
+            }
+          }
+          expect(dagNodes.sort()).toEqual([directory.cid, cid].sort());
+          expect(rawBodies).toEqual(["private preflight leaf"]);
+          await handleA.client.content.commit({
+            expectedHead: initial.headCid,
+            changes: [
+              {
+                kind: "remove",
+                path: bind.path,
+                expect: { kind: "equal", cid },
+              },
+              { ...bind, path: "/moved" },
+            ],
+          });
+          await expect(
+            handleA.client.content.inspect({
+              target: { root: null, path: "/moved" },
+            }),
+          ).resolves.toMatchObject({ cid });
+          await expect(
+            handleA.client.content.inspect({
+              target: { root: null, path: bind.path },
+            }),
+          ).rejects.toMatchObject({ code: "content.notFound" });
 
           // Re-entering ensureKernel on stateDirA attaches to the live instance
           const attachedA = await ensureKernel({ stateDir: stateDirA });
@@ -806,6 +880,11 @@ describe(
           });
           expect(handleARestarted.started).toBe(true);
           expect(handleARestarted.info.deviceId).toBe(handleA.info.deviceId);
+          await expect(
+            handleARestarted.client.content.inspect({
+              target: { root: initial.headCid, path: bind.path },
+            }),
+          ).resolves.toMatchObject({ cid });
         } finally {
           await handleARestarted?.stop();
           await handleA?.stop();

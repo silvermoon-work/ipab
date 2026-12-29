@@ -30,6 +30,11 @@ import {
 } from "./l1-endpoint.js";
 import { L1HandoffNoteService } from "./l1-handoff-note.js";
 import { createL1HostApi } from "./l1-host-api.js";
+import {
+  assertSharedStateDirectory,
+  createLocalContentApi,
+  PrivateKernelSlot,
+} from "./l1-private-content.js";
 import { L1IpcClient, L1IpcServer } from "./l1-ipc.js";
 import { L1Reconciler, parseCursor } from "./l1-reconciler.js";
 import { L1ServiceManager } from "./l1-service-manager.js";
@@ -186,6 +191,7 @@ export class L1Host {
   private store: L1Store | null = null;
   private endpointInfo: L1EndpointInfo | null = null;
   private watchdog: L1KernelWatchdog | null = null;
+  private privateKernel: PrivateKernelSlot | null = null;
   private reconciler: L1Reconciler | null = null;
   private trustMonitor: L1TrustMonitor | null = null;
   private serviceManager: L1ServiceManager | null = null;
@@ -265,6 +271,7 @@ export class L1Host {
     }
 
     const verifyDirectory = this.options.verifyDirectory ?? true;
+    await assertSharedStateDirectory(this.stateDir);
     const lock = await acquireWorkbenchLock(this.stateDir, {
       verifyDirectory,
       ...(this.options.managedStart
@@ -275,6 +282,7 @@ export class L1Host {
 
     try {
       await this.options.managedStart?.afterLock();
+      await assertSharedStateDirectory(this.stateDir);
       if (verifyDirectory) {
         // Pre-create and harden `<stateDir>/runtime` before spawning ipab-kernel.
         // On elevated Windows accounts (e.g. GitHub Actions windows-latest),
@@ -538,6 +546,15 @@ export class L1Host {
         },
       });
       this.hostApi = hostApi;
+      const privateKernel = new PrivateKernelSlot(
+        this.stateDir,
+        compact({
+          env: this.options.env,
+          nodeBin: this.options.nodeBin,
+          binaryPath: this.options.binaryPath,
+        }),
+      );
+      this.privateKernel = privateKernel;
 
       const gatewayLifecycle = new GatewayLifecycle({
         ...this.options.gatewayOptions,
@@ -559,6 +576,10 @@ export class L1Host {
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
         hostApi,
+        localContent: createLocalContentApi(
+          hostApi.content,
+          privateKernel.content,
+        ),
         temporaryRootStateDir: this.stateDir,
       });
       await ipcServer.start();
@@ -914,6 +935,11 @@ export class L1Host {
         await safeRun(() => target.stop());
       }
       this.hostApi = null;
+      if (this.privateKernel) {
+        const target = this.privateKernel;
+        this.privateKernel = null;
+        await safeRun(() => target.stop());
+      }
       if (this.serviceManager) {
         const target = this.serviceManager;
         this.serviceManager = null;

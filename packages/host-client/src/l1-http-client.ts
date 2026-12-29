@@ -48,6 +48,7 @@ export type L1HttpRequestFactory = (
 ) => ClientRequest;
 
 export interface L1HttpClientConfig {
+  readonly contentPrefix?: "/v1/local/private/content";
   readonly createRequest: L1HttpRequestFactory;
   readonly defaultHostHeader?: string;
   readonly connectionHeader?: string;
@@ -223,6 +224,7 @@ export class L1HttpClient {
   private readonly connectionHeader: string | undefined;
   private readonly maxBodyBytes: number;
   private readonly label: string;
+  private readonly contentPrefix: string;
 
   constructor(config: L1HttpClientConfig) {
     this.createRequest = config.createRequest;
@@ -230,6 +232,7 @@ export class L1HttpClient {
     this.connectionHeader = config.connectionHeader;
     this.maxBodyBytes = config.maxBodyBytes ?? MAX_IPC_BODY_BYTES;
     this.label = config.transportLabel ?? "L1 IPC";
+    this.contentPrefix = config.contentPrefix ?? "/v1/content";
   }
 
   private baseHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -494,7 +497,7 @@ export class L1HttpClient {
     options?: L1HttpCallOptions,
   ): Promise<Receipt> {
     return this.uploadStream(
-      "/v1/content/file",
+      `${this.contentPrefix}/file`,
       MEDIA_TYPE_OCTET_STREAM,
       source,
       options,
@@ -506,7 +509,7 @@ export class L1HttpClient {
     options?: L1HttpCallOptions,
   ): Promise<Receipt> {
     return this.uploadStream(
-      "/v1/content/car",
+      `${this.contentPrefix}/car`,
       MEDIA_TYPE_CAR_V1,
       source,
       options,
@@ -525,7 +528,7 @@ export class L1HttpClient {
       const settler = createClientSettler(resolve, reject);
       const req = this.createRequest({
         method: "GET",
-        path: `/v1/content/file?${query}`,
+        path: `${this.contentPrefix}/file?${query}`,
         headers,
         ...(options.signal ? { signal: options.signal } : {}),
       });
@@ -593,7 +596,7 @@ export class L1HttpClient {
       const settler = createClientSettler(resolve, reject);
       const req = this.createRequest({
         method: "GET",
-        path: `/v1/content/car?${query}`,
+        path: `${this.contentPrefix}/car?${query}`,
         headers: this.baseHeaders(),
         ...(options.signal ? { signal: options.signal } : {}),
       });

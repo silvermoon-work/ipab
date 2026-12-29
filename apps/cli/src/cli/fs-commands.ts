@@ -9,6 +9,13 @@ import {
   parseKernelTarget,
 } from "../kernel-content.js";
 import { isBinaryBuffer } from "../path-tools.js";
+import {
+  parseContentSpace,
+  rejectPrivateBinding,
+  requireLocalContent,
+  selectContent,
+  transferContent,
+} from "../private-content.js";
 import type { CliCommandContext } from "./context.js";
 import { storageBytes } from "./format.js";
 
@@ -16,15 +23,73 @@ export async function runFsCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
   const { parsed, io, emit, withWorkbench, first, second } = ctx;
+  const space = parsed.options.private ? "private" : "shared";
+  const conditionOptions = {
+    ...(typeof parsed.options.expect === "string"
+      ? { expect: parsed.options.expect }
+      : {}),
+    ...(typeof parsed.options["expected-head"] === "string"
+      ? { expectedHead: parsed.options["expected-head"] }
+      : {}),
+    replace: Boolean(parsed.options.replace),
+  };
 
   switch (parsed.path) {
+    case "fs scope": {
+      const { path, root } = parseKernelTarget(first, {
+        allowRoot: true,
+        allowEmpty: false,
+      });
+      if (root !== null)
+        throw new HostError(
+          "Scope queries require a path, not a CID.",
+          2,
+          "INVALID_INPUT",
+        );
+      const scope = await withWorkbench((client) =>
+        requireLocalContent(client).scope({ path, space }),
+      );
+      emit(
+        scope,
+        `${scope.path}: ${scope.space} (${scope.origin} from ${scope.boundary})`,
+      );
+      return 0;
+    }
+    case "fs snapshot": {
+      const snapshot = await withWorkbench((client) =>
+        selectContent(client, space).content.snapshot(),
+      );
+      emit(snapshot, `${snapshot.headCid} (cursor: ${snapshot.cursor})`);
+      return 0;
+    }
+    case "fs cp":
+    case "fs mv": {
+      const from = parseContentSpace(
+        parsed.options["from-space"],
+        "--from-space",
+      );
+      const to = parseContentSpace(parsed.options["to-space"], "--to-space");
+      const result = await withWorkbench((client) =>
+        transferContent(
+          client,
+          parsed.path === "fs cp" ? "copy" : "move",
+          first!,
+          second!,
+          from,
+          to,
+          { ...conditionOptions, expose: Boolean(parsed.options.expose) },
+        ),
+      );
+      emit(result, `${to}:${second} (head: ${result.headCid})`);
+      return 0;
+    }
     case "fs ls": {
       const target = parseKernelTarget(first, {
         allowRoot: true,
         allowEmpty: true,
       });
       const result = await withWorkbench((client) =>
-        fsLs(client, target, {
+        fsLs(selectContent(client, space), target, {
           all: Boolean(parsed.options.all),
           recursive: Boolean(parsed.options.recursive),
         }),
@@ -46,7 +111,9 @@ export async function runFsCommand(
         allowRoot: true,
         allowEmpty: true,
       });
-      const result = await withWorkbench((client) => fsStat(client, target));
+      const result = await withWorkbench((client) =>
+        fsStat(selectContent(client, space), target),
+      );
       const lines = [
         `Path: ${result.path}`,
         `CID: ${result.cid}`,
@@ -83,7 +150,7 @@ export async function runFsCommand(
           ? Number(parsed.options.bytes)
           : undefined;
       const result = await withWorkbench((client) =>
-        fsCat(client, target, {
+        fsCat(selectContent(client, space), target, {
           entry,
           ...(offset !== undefined ? { offset } : {}),
           ...(bytes !== undefined ? { bytes } : {}),
@@ -113,9 +180,21 @@ export async function runFsCommand(
         typeof parsed.options.output === "string"
           ? parsed.options.output
           : undefined;
+      if ((space === "private" || parsed.options.car) && output === undefined) {
+        throw new HostError(
+          "Private and CAR exports require an explicit --output path.",
+          2,
+          "INVALID_INPUT",
+        );
+      }
+      if (space === "private")
+        io.err(
+          "Exported data will no longer be protected by the private content space.",
+        );
       const result = await withWorkbench((client) =>
-        fsGet(client, target, {
+        fsGet(selectContent(client, space), target, {
           ...(output !== undefined ? { output } : {}),
+          car: Boolean(parsed.options.car),
         }),
       );
       emit(
@@ -126,20 +205,34 @@ export async function runFsCommand(
     }
 
     case "fs set": {
-      const expect =
-        typeof parsed.options.expect === "string"
-          ? parsed.options.expect
-          : undefined;
-      const expectedHead =
-        typeof parsed.options["expected-head"] === "string"
-          ? parsed.options["expected-head"]
-          : undefined;
+      if (parsed.options["from-space"] !== undefined) {
+        const from = parseContentSpace(
+          parsed.options["from-space"],
+          "--from-space",
+        );
+        if (from === "private" && space === "shared") rejectPrivateBinding();
+        if (from !== space)
+          throw new HostError(
+            "Use fs cp to copy between content spaces.",
+            2,
+            "INVALID_INPUT",
+          );
+        const result = await withWorkbench((client) =>
+          transferContent(
+            client,
+            "copy",
+            second!,
+            first!,
+            from,
+            space,
+            conditionOptions,
+          ),
+        );
+        emit(result, `${space}:${first} (head: ${result.headCid})`);
+        return 0;
+      }
       const result = await withWorkbench((client) =>
-        fsSet(client, first!, second!, {
-          replace: Boolean(parsed.options.replace),
-          ...(expect !== undefined ? { expect } : {}),
-          ...(expectedHead !== undefined ? { expectedHead } : {}),
-        }),
+        fsSet(selectContent(client, space), first!, second!, conditionOptions),
       );
       emit(result, `${result.path} → ${result.cid} (head: ${result.headCid})`);
       return 0;
@@ -155,7 +248,7 @@ export async function runFsCommand(
           ? parsed.options["expected-head"]
           : undefined;
       const result = await withWorkbench((client) =>
-        fsRm(client, first!, {
+        fsRm(selectContent(client, space), first!, {
           ...(expect !== undefined ? { expect } : {}),
           ...(expectedHead !== undefined ? { expectedHead } : {}),
         }),

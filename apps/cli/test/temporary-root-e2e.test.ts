@@ -132,6 +132,46 @@ async function edit(client: RootClient, text: string, path: string) {
 }
 
 it(
+  "keeps temporary roots on shared storage when private content is available",
+  { tags: ["release-e2e"], timeout: 30_000 },
+  () =>
+    fixture(async (host, connect) => {
+      const wb = connect();
+      const privateClient = wb.localContent?.private;
+      if (!privateClient) throw new Error("Missing local private content");
+      const initial = await wb.content.snapshot();
+      const { data } = await edit(privateClient, "private only", "/same");
+      const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+      await expect(
+        ipc.requestJson("POST", "/v1/temporary-roots/create", {
+          cid: initial.headCid,
+          space: "private",
+        }),
+      ).rejects.toMatchObject({ code: "PRIVATE_SCOPE_OVERRIDE" });
+
+      const temporary = await wb.createTemporaryRoot({ cid: initial.headCid });
+      try {
+        await expect(
+          wb.content.probe({ cids: [data.cid] }),
+        ).resolves.toMatchObject({ states: ["missing"] });
+        await expect(
+          temporary.client.content.probe({ cids: [data.cid] }),
+        ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+        const { data: temporaryData } = await edit(
+          temporary.client,
+          "temporary only",
+          "/same",
+        );
+        expect(await entry(temporary.client, "/same")).toBe(temporaryData.cid);
+        expect(await entry(privateClient, "/same")).toBe(data.cid);
+        expect(await wb.content.snapshot()).toEqual(initial);
+      } finally {
+        await temporary.release();
+      }
+    }),
+);
+
+it(
   "runs the same RootClient workflow on the main and temporary root",
   { tags: ["release-e2e"], timeout: 30_000 },
   () =>

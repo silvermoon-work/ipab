@@ -248,7 +248,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
       entries.find((entry) => entry.name === "second.txt")!.name =
         "caf\u00e9#1.txt";
       enumerate.mockClear();
-      enumerate.mockImplementationOnce(() => Promise.resolve(entries));
+      enumerate.mockResolvedValueOnce(entries).mockResolvedValueOnce(entries);
       importer.mockClear();
       const uploadFile = vi.fn<ContentClient["uploadFile"]>();
       const uploadCar = vi.fn<ContentClient["uploadCar"]>();
@@ -265,7 +265,7 @@ describe("kernel-content mock client behavior", { tags: ["mock"] }, () => {
         code: "PATH_INVALID",
         message: "Directory contains NFC-colliding names: caf\u00e9#1.txt",
       });
-      expect(enumerate).toHaveBeenCalledExactlyOnceWith(root, {
+      expect(enumerate).toHaveBeenLastCalledWith(root, {
         withFileTypes: true,
       });
       for (const call of [importer, uploadFile, uploadCar, probe, commit]) {

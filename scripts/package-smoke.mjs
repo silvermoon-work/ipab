@@ -14,6 +14,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -27,20 +28,50 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 
 const traceHook = `
+  import fs from "node:fs";
+  import fsPromises from "node:fs/promises";
+  import children from "node:child_process";
   import { appendFileSync, realpathSync } from "node:fs";
-  import { registerHooks } from "node:module";
-  import { Socket } from "node:net";
+  import { registerHooks, syncBuiltinESMExports } from "node:module";
+  import { Server, Socket } from "node:net";
+  import { resolve, sep } from "node:path";
   import { fileURLToPath } from "node:url";
   const record = (event) => appendFileSync(
     process.env.IPAB_SMOKE_LOAD_TRACE, JSON.stringify(event) + "\\n",
   );
+  const nativeRealpath = realpathSync.native;
   const connect = Socket.prototype.connect;
   Socket.prototype.connect = function (...args) {
     const raw = Array.isArray(args[0]) ? args[0][0] : args[0];
     const ipcPath = typeof raw === "string" ? raw : raw?.path;
     if (ipcPath) record({ ipcPath });
+    else record({ tcpConnect: true });
     return Reflect.apply(connect, this, args);
   };
+  const watch = (object, key, inspect) => {
+    const original = object[key];
+    object[key] = Object.assign(function (...args) {
+      inspect(args);
+      return Reflect.apply(original, this, args);
+    }, original);
+  };
+  watch(Server.prototype, "listen", () => record({ listen: true }));
+  for (const key of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+    watch(children, key, () => record({ child: true }));
+  }
+  const credentials = resolve(process.env.IPAB_GATEWAY_CREDENTIALS_DIR);
+  const inspectPath = ([input]) => {
+    if (typeof input !== "string" && !(input instanceof URL)) return;
+    const path = resolve(input instanceof URL ? fileURLToPath(input) : input);
+    if (path === credentials || path.startsWith(credentials + sep)) record({ credentials: true });
+  };
+  for (const key of ["access", "lstat", "open", "readFile", "readdir", "readlink", "realpath", "stat"]) {
+    watch(fs, key, inspectPath);
+    watch(fs, key + "Sync", inspectPath);
+    watch(fsPromises, key, inspectPath);
+  }
+  for (const key of ["existsSync", "createReadStream"]) watch(fs, key, inspectPath);
+  syncBuiltinESMExports();
   registerHooks({
     resolve(specifier, context, next) {
       const { parentURL } = context;
@@ -50,7 +81,7 @@ const traceHook = `
     },
     load(url, context, next) {
       const result = next(url, context);
-      record({ loaded: url.startsWith("file:") ? realpathSync(fileURLToPath(url)) : url });
+      record({ loaded: url.startsWith("file:") ? nativeRealpath(fileURLToPath(url)) : url });
       return result;
     },
   });
@@ -121,7 +152,10 @@ assert.equal(
   hostClientManifestUrl.href,
 );
 
-async function assertLoadTrace(log, { cli = false, surface, localEndpoint }) {
+async function assertLoadTrace(
+  log,
+  { cli = false, surface, localEndpoint, localIpc = false, pure = false } = {},
+) {
   const events = (await readFile(log, "utf8"))
     .trim()
     .split("\n")
@@ -131,23 +165,35 @@ async function assertLoadTrace(log, { cli = false, surface, localEndpoint }) {
   );
   const within = (dir, path) => path.startsWith(`${dir}${sep}`);
   const hostFiles = loaded.filter((path) => within(hostPackageDir, path));
-  assert.ok(loaded.some((path) => within(hostClientPackageDir, path)));
   if (cli) assert.ok(loaded.includes(join(cliPackageDir, "dist", "main.js")));
+  const ipc = events.flatMap(({ ipcPath }) => (ipcPath ? [ipcPath] : []));
+  if (localIpc) {
+    assert.ok(loaded.some((path) => within(hostClientPackageDir, path)));
+    assert.ok(ipc.includes(localEndpoint), "Expected local IPC was not used");
+  } else {
+    assert.deepEqual(ipc, [], "Command attempted local IPC");
+  }
+  if (pure) {
+    assert.ok(
+      !events.some(
+        ({ credentials, child, listen, tcpConnect }) =>
+          credentials || child || listen || tcpConnect,
+      ),
+      "Import performed credential I/O, started a process, or used a socket",
+    );
+  }
   if (!surface) {
     assert.deepEqual(hostFiles, [], "Local client must not load any Host file");
-    if (localEndpoint) {
-      assert.ok(
-        events.some(({ ipcPath }) => ipcPath === localEndpoint),
-        "Local client did not contact the expected IPC endpoint",
-      );
-    }
     return;
   }
-  if (localEndpoint) {
+  if (surface === "managed") {
     assert.ok(
-      !events.some(({ ipcPath }) => ipcPath === localEndpoint),
-      "Remote access attempted local IPC",
+      hostFiles.includes(
+        join(hostPackageDir, "dist", "l1-os-service-manager.js"),
+      ),
+      "Management probe did not observe the Host manager",
     );
+    return;
   }
   const entry = join(hostPackageDir, "dist", `gateway-${surface}.js`);
   assert.ok(hostFiles.includes(entry), `Missing Gateway ${surface} load`);
@@ -189,6 +235,74 @@ async function assertLoadTrace(log, { cli = false, surface, localEndpoint }) {
         /[/\\]@ipab[/\\]kernel(?:[-/\\]|$)/.test(path ?? ""),
     ),
     "Gateway client or identity resolved a forbidden runtime",
+  );
+}
+
+async function assertGatewayMaps() {
+  const dist = join(hostPackageDir, "dist");
+  const embedded = join(dist, "internal", "gateway");
+  const queue = [
+    join(dist, "gateway-client.js"),
+    join(dist, "gateway-identity.js"),
+    ...["index.js", "client.js", "identity.js"].map((file) =>
+      join(embedded, file),
+    ),
+    ...(await readdir(embedded))
+      .filter((file) => /\.(?:js|d\.ts)(?:\.map)?$/.test(file))
+      .map((file) =>
+        join(embedded, file.replace(/\.(?:js|d\.ts)(?:\.map)?$/, ".js")),
+      ),
+  ];
+  const checked = new Set();
+  for (const js of queue) {
+    if (checked.has(js)) continue;
+    checked.add(js);
+    for (const file of [js, js.replace(/\.js$/, ".d.ts")]) {
+      const code = await readFile(file, "utf8");
+      const mapName = `${file.split(sep).at(-1)}.map`;
+      assert.equal(
+        code.trimEnd().split("\n").at(-1),
+        `//# sourceMappingURL=${mapName}`,
+      );
+      const map = JSON.parse(await readFile(`${file}.map`, "utf8"));
+      assert.equal(map.file, file.split(sep).at(-1));
+      assert.equal(map.sources?.length, 1, file);
+      const sourceFile = js.startsWith(`${embedded}${sep}`)
+        ? join(
+            dist,
+            "internal",
+            "src",
+            relative(embedded, js).replace(/\.js$/, ".ts"),
+          )
+        : join(
+            hostPackageDir,
+            "src",
+            relative(dist, js).replace(/\.js$/, ".ts"),
+          );
+      if (file.endsWith(".js")) {
+        assert.equal(map.sourcesContent?.length, map.sources.length, file);
+      }
+      for (const [i, source] of map.sources.entries()) {
+        const path = await realpath(
+          join(dirname(file), map.sourceRoot ?? "", source),
+        );
+        assert.ok(path.startsWith(`${hostPackageDir}${sep}`), path);
+        assert.equal(path, await realpath(sourceFile));
+        const text = await readFile(path, "utf8");
+        if (file.endsWith(".js"))
+          assert.equal(map.sourcesContent[i], text, path);
+      }
+      if (js.startsWith(`${embedded}${sep}`)) {
+        for (const [, specifier] of code.matchAll(
+          /(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.[^"']+\.js)["']/g,
+        )) {
+          queue.push(join(dirname(file), specifier));
+        }
+      }
+    }
+  }
+  console.log(
+    `Gateway maps: ${checked.size} runtime/declaration pairs verified`,
   );
 }
 assert.equal(cliManifest.dependencies["@ipab/app-sdk"], undefined);
@@ -599,52 +713,65 @@ for (const name of names) {
             ),
           ),
           IPAB_GATEWAY_CONFIG_DIR: join(cliSmokeDir, "gw-cfg"),
+          IPAB_GATEWAY_CREDENTIALS_DIR: join(cliSmokeDir, "creds-unused"),
           XDG_CONFIG_HOME: join(cliSmokeDir, "gw-cfg"),
           APPDATA: join(cliSmokeDir, "gw-cfg"),
           HOME: join(cliSmokeDir, "gw-cfg"),
           USERPROFILE: join(cliSmokeDir, "gw-cfg"),
         };
         const cliBin = join("node_modules", name, entry);
+        const traceFile = join(cliSmokeDir, "load-trace.mjs");
+        await writeFile(traceFile, traceHook);
+        const tracePreload = pathToFileURL(traceFile).href;
+        const traceEnv = (log, env) => ({
+          ...env,
+          IPAB_SMOKE_LOAD_TRACE: log,
+        });
+        const runTraced = async (
+          args,
+          { env = isolatedEnv, surface, input } = {},
+        ) => {
+          const log = join(cliSmokeDir, `${randomUUID()}.jsonl`);
+          const result = spawnSync(
+            process.execPath,
+            ["--import", tracePreload, cliBin, ...args],
+            {
+              encoding: "utf8",
+              shell: false,
+              timeout: 30_000,
+              env: traceEnv(log, env),
+              input,
+            },
+          );
+          if (result.error) throw result.error;
+          await assertLoadTrace(log, { cli: true, surface });
+          return result;
+        };
         const serviceEnv = {
           ...isolatedEnv,
           LOCALAPPDATA: join(cliSmokeDir, "local-app-data"),
           XDG_STATE_HOME: join(cliSmokeDir, "user-state"),
         };
-        const serviceStatus = spawnSync(
-          process.execPath,
+        const serviceStatus = await runTraced(
           [
-            cliBin,
             "host",
             "service-status",
             "--state-dir",
             join(cliSmokeDir, "uninitialized-workbench"),
             "--json",
           ],
-          {
-            env: serviceEnv,
-            encoding: "utf8",
-            windowsHide: true,
-            timeout: 30_000,
-          },
+          { env: serviceEnv, surface: "managed" },
         );
         if (serviceStatus.error) throw serviceStatus.error;
         assert.equal(serviceStatus.status, 0, serviceStatus.stderr);
         assert.equal(JSON.parse(serviceStatus.stdout).registration, "absent");
 
-        const gwHelp = spawnSync(
-          process.execPath,
-          [cliBin, "gateway", "--help"],
-          { encoding: "utf8", shell: false, timeout: 30_000, env: isolatedEnv },
-        );
+        const gwHelp = await runTraced(["gateway", "--help"]);
         if (gwHelp.error) throw gwHelp.error;
         assert.equal(gwHelp.status, 0, gwHelp.stderr);
         assert.match(gwHelp.stdout, /\bstatus\b/);
 
-        const remoteHelp = spawnSync(
-          process.execPath,
-          [cliBin, "remote", "--help"],
-          { encoding: "utf8", shell: false, timeout: 30_000, env: isolatedEnv },
-        );
+        const remoteHelp = await runTraced(["remote", "--help"]);
         if (remoteHelp.error) throw remoteHelp.error;
         assert.equal(remoteHelp.status, 0, remoteHelp.stderr);
         assert.match(remoteHelp.stdout, /\btest\b/);
@@ -660,27 +787,9 @@ for (const name of names) {
         const remoteListJson = JSON.parse(remoteListRes.stdout);
         assert.deepEqual(remoteListJson.remotes, []);
 
-        const unusedStateDir = join(cliSmokeDir, "never-spawned-state");
-        const remoteFailRes = spawnSync(
-          process.execPath,
-          [
-            cliBin,
-            "--remote",
-            "missing-alias",
-            "--state-dir",
-            unusedStateDir,
-            "host",
-            "status",
-            "--json",
-          ],
-          { encoding: "utf8", shell: false, timeout: 30_000, env: isolatedEnv },
-        );
-        if (remoteFailRes.error) throw remoteFailRes.error;
-        assert.notEqual(
-          remoteFailRes.status,
-          0,
-          "Packaged CLI --remote must fail closed without local fallback",
-        );
+        const syntax = await runTraced(["remote", "test"]);
+        assert.equal(syntax.status, 2);
+        assert.match(syntax.stderr, /Invalid argument count for "remote test"/);
 
         // GW-30: Packaged stdio MCP surface & remote fail-closed check
         const mcpInitMsg =
@@ -707,31 +816,6 @@ for (const name of names) {
             params: {},
           }) +
           "\n";
-
-        const mcpFailRes = spawnSync(
-          process.execPath,
-          [
-            cliBin,
-            "--remote",
-            "missing-alias",
-            "--state-dir",
-            unusedStateDir,
-            "mcp",
-          ],
-          {
-            input: mcpInitMsg,
-            encoding: "utf8",
-            shell: false,
-            timeout: 30_000,
-            env: isolatedEnv,
-          },
-        );
-        if (mcpFailRes.error) throw mcpFailRes.error;
-        assert.notEqual(
-          mcpFailRes.status,
-          0,
-          "Packaged MCP --remote must fail closed without local fallback",
-        );
 
         // Only Host ships the Gateway closure; neither package installs Gateway.
         for (const field of [
@@ -788,13 +872,7 @@ for (const name of names) {
           () => access(join(cliPackageDir, "dist", "internal", "gateway")),
           { code: "ENOENT" },
         );
-        const traceFile = join(cliSmokeDir, "load-trace.mjs");
-        await writeFile(traceFile, traceHook);
-        const tracePreload = pathToFileURL(traceFile).href;
-        const traceEnv = (log, env) => ({
-          ...env,
-          IPAB_SMOKE_LOAD_TRACE: log,
-        });
+        await assertGatewayMaps();
         for (const [surface, keys] of [
           [
             "client",
@@ -837,7 +915,7 @@ for (const name of names) {
             },
           );
           assert.deepEqual(JSON.parse(stdout), keys);
-          await assertLoadTrace(log, { surface });
+          await assertLoadTrace(log, { surface, pure: true });
         }
         await exec(
           process.execPath,
@@ -995,6 +1073,7 @@ for (const name of names) {
         };
         const remoteEnv = {
           ...gwEnv,
+          IPAB_STATE_DIR: join(cliSmokeDir, "local-sentinel-state"),
           IPAB_GATEWAY_CREDENTIALS_DIR: join(cliSmokeDir, "client-creds"),
         };
         const rootEd = makeEd25519();
@@ -1020,12 +1099,32 @@ for (const name of names) {
           maintenanceIntervalMs: 0,
           env: gwEnv,
         });
+        const listen = net.Server.prototype.listen;
+        const observedListeners = [];
+        net.Server.prototype.listen = function (...args) {
+          observedListeners.push(this);
+          return Reflect.apply(listen, this, args);
+        };
         try {
-          const s = await bootHost.start();
+          const s = await bootHost.start().finally(() => {
+            net.Server.prototype.listen = listen;
+          });
           hostDeviceId = s.deviceId;
           assert.equal(s.gateway.state, "disabled");
           assert.equal(s.gateway.listening, false);
           assert.equal(s.gateway.endpoint, undefined);
+          const addresses = observedListeners.map((server) => server.address());
+          assert.ok(
+            addresses.includes(s.endpoint),
+            "Listener probe missed local IPC",
+          );
+          assert.ok(
+            addresses.every((address) => typeof address === "string"),
+            "Default Host unexpectedly created a TCP listener",
+          );
+          console.log(
+            "Default Host listener probe: IPC observed; zero TCP listeners",
+          );
           const members = [
             { deviceId: hostDeviceId, key: hostHot.publicJwk },
             { deviceId: clientDeviceId, key: clientHot.publicJwk },
@@ -1202,10 +1301,8 @@ for (const name of names) {
             ],
           ],
         ]) {
-          const impRes = spawnSync(
-            process.execPath,
+          const impRes = await runTraced(
             [
-              cliBin,
               "gateway",
               "identity",
               "import",
@@ -1227,11 +1324,69 @@ for (const name of names) {
               dirKeyFp,
               "--json",
             ],
-            { encoding: "utf8", shell: false, timeout: 30_000, env },
+            { env, surface: "identity" },
           );
           if (impRes.error) throw impRes.error;
           assert.equal(impRes.status, 0, impRes.stderr);
+          const summary = JSON.parse(impRes.stdout);
+          assert.equal(summary.alias, alias);
+          assert.equal(summary.deviceId, devId);
+          assert.equal(summary.hasDirectory, true);
+          assert.equal(
+            summary.certSha256,
+            createHash("sha256")
+              .update(await readFile(certF))
+              .digest("hex"),
+          );
         }
+
+        let openssl = "openssl";
+        if (
+          process.platform === "win32" &&
+          spawnSync(openssl, ["version"], { env: isolatedEnv }).error?.code ===
+            "ENOENT"
+        ) {
+          const { stdout } = await exec("git", ["--exec-path"], {
+            env: isolatedEnv,
+          });
+          openssl = join(
+            stdout.trim(),
+            "..",
+            "..",
+            "..",
+            "usr",
+            "bin",
+            "openssl.exe",
+          );
+        }
+        const identitySummary = async (action, args) => {
+          const result = await runTraced(
+            ["gateway", "identity", action, "generated", ...args, "--json"],
+            { env: remoteEnv, surface: "identity" },
+          );
+          assert.equal(result.status, 0, result.stderr || result.stdout);
+          const summary = JSON.parse(result.stdout);
+          assert.equal(summary.alias, "generated");
+          assert.equal(summary.deviceId, clientDeviceId);
+          return summary;
+        };
+        const generateArgs = [
+          "--device-id",
+          clientDeviceId,
+          "--openssl",
+          openssl,
+        ];
+        const generated = await identitySummary("init", generateArgs);
+        const rotated = await identitySummary("rotate", generateArgs);
+        assert.ok(generated.version);
+        assert.match(generated.certSha256, /^[0-9a-f]{64}$/);
+        assert.equal(rotated.sanDns, generated.sanDns);
+        assert.notEqual(rotated.version, generated.version);
+        assert.notEqual(rotated.certSha256, generated.certSha256);
+        assert.deepEqual(await identitySummary("show", []), rotated);
+        console.log(
+          "Packaged identity init/import/show/rotate: summaries and isolated loads verified",
+        );
 
         const gwPort = await new Promise((resolve, reject) => {
           const s = net.createServer();
@@ -1259,10 +1414,91 @@ for (const name of names) {
           maintenanceIntervalMs: 0,
           env: gwEnv,
         });
+        const sentinel = new L1Host({
+          stateDir: remoteEnv.IPAB_STATE_DIR,
+          trustRoot: rootJwkPath,
+          initTrust: true,
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          env: isolatedEnv,
+        });
         try {
           const liveStatus = await liveHost.start();
           assert.equal(liveStatus.gateway.state, "listening");
           assert.equal(liveStatus.gateway.listening, true);
+          const localStatusInfo = await sentinel.start();
+          assert.notEqual(localStatusInfo.deviceId, hostDeviceId);
+          const sentinelApi = sentinel.getHostApi();
+          const sentinelContent = "local-sentinel-not-the-remote\n";
+          const sentinelFile = await sentinelApi.content.putFile(
+            [Buffer.from(sentinelContent)],
+            localCtx,
+          );
+          const localStart = await sentinelApi.content.snapshot(localCtx);
+          await sentinelApi.content.commit(
+            {
+              expectedHead: localStart.headCid,
+              changes: [
+                {
+                  kind: "bind",
+                  path: "/sentinel.txt",
+                  cid: sentinelFile.cid,
+                  expect: { kind: "absent" },
+                },
+              ],
+            },
+            localCtx,
+          );
+          const sentinelSnapshot = await sentinelApi.content.snapshot(localCtx);
+          const failOptions = { env: remoteEnv, surface: "client" };
+          const missing = await runTraced(
+            ["--remote", "missing-alias", "host", "status", "--json"],
+            failOptions,
+          );
+          assert.equal(missing.status, 1);
+          assert.equal(JSON.parse(missing.stdout).error.code, "REMOTE_UNKNOWN");
+          const missingMcp = await runTraced(
+            ["--remote", "missing-alias", "mcp"],
+            { ...failOptions, input: mcpInitMsg },
+          );
+          assert.equal(missingMcp.status, 1);
+          assert.equal(missingMcp.stdout, "");
+          assert.match(missingMcp.stderr, /Unknown remote workbench/);
+          const localOnly = await runTraced(
+            [
+              "--remote",
+              "missing-alias",
+              "host",
+              "service-spec",
+              "--platform",
+              "linux",
+              "--json",
+            ],
+            { env: remoteEnv },
+          );
+          assert.equal(localOnly.status, 1);
+          assert.equal(JSON.parse(localOnly.stdout).error.code, "LOCAL_ONLY");
+
+          const manifestPath = join(hostPackageDir, "package.json");
+          const oldHost = JSON.parse(await readFile(manifestPath, "utf8"));
+          delete oldHost.exports["./gateway-client"];
+          await rename(manifestPath, `${manifestPath}.original`);
+          try {
+            await writeFile(manifestPath, JSON.stringify(oldHost), {
+              flag: "wx",
+            });
+            const missingEntry = await runTraced(
+              ["--remote", "missing-alias", "host", "status", "--json"],
+              { env: remoteEnv },
+            );
+            assert.equal(missingEntry.status, 1);
+            const { error } = JSON.parse(missingEntry.stdout);
+            assert.equal(error.code, "REMOTE_HOST_INSTALLATION");
+            assert.match(error.message, /Reinstall a matching CLI and Host/);
+          } finally {
+            await rm(manifestPath, { force: true });
+            await rename(`${manifestPath}.original`, manifestPath);
+          }
 
           const runCliAsync = async (args, env, surface) => {
             const log = join(cliSmokeDir, `${randomUUID()}.jsonl`);
@@ -1304,7 +1540,12 @@ for (const name of names) {
             await assertLoadTrace(log, {
               cli: true,
               surface,
-              localEndpoint: liveStatus.endpoint,
+              localEndpoint: surface
+                ? undefined
+                : env.IPAB_STATE_DIR
+                  ? localStatusInfo.endpoint
+                  : liveStatus.endpoint,
+              localIpc: !surface,
             });
             return result;
           };
@@ -1328,6 +1569,12 @@ for (const name of names) {
           );
           assert.equal(localRead.status, 0, localRead.stderr);
           assert.equal(localRead.stdout, "hello-from-packaged-gateway\n");
+          const sentinelRead = await runCliAsync(
+            ["fs", "cat", "/sentinel.txt"],
+            remoteEnv,
+          );
+          assert.equal(sentinelRead.status, 0, sentinelRead.stderr);
+          assert.equal(sentinelRead.stdout, sentinelContent);
           const shown = await runCliAsync(
             ["gateway", "identity", "show", "client-b", "--json"],
             remoteEnv,
@@ -1394,7 +1641,7 @@ for (const name of names) {
           assert.equal(rCat.stdout, "hello-from-packaged-gateway\n");
 
           // 4. Real mTLS packaged stdio MCP: initialize -> tools/list -> tools/call (host_status)
-          const runMcp = async (target, env, surface) => {
+          const runMcp = async (target, env, surface, tool = "host_status") => {
             const log = join(cliSmokeDir, `${randomUUID()}.jsonl`);
             const result = await new Promise((resolve, reject) => {
               const child = spawn(
@@ -1483,7 +1730,7 @@ for (const name of names) {
                     jsonrpc: "2.0",
                     id: 3,
                     method: "tools/call",
-                    params: { name: "host_status", arguments: {} },
+                    params: { name: tool, arguments: {} },
                   }) +
                   "\n",
               );
@@ -1492,6 +1739,7 @@ for (const name of names) {
               cli: true,
               surface,
               localEndpoint: liveStatus.endpoint,
+              localIpc: !surface,
             });
             return result;
           };
@@ -1540,7 +1788,7 @@ for (const name of names) {
             ]) {
               const invalid = await runCliAsync(
                 [...argv, "--json"],
-                { ...remoteEnv, IPAB_STATE_DIR: gwStateDir },
+                remoteEnv,
                 "client",
               );
               assert.notEqual(invalid.status, 0);
@@ -1554,7 +1802,7 @@ for (const name of names) {
           });
           try {
             const selectedRemote = ["--remote", "unreachable"];
-            const negativeEnv = { ...remoteEnv, IPAB_STATE_DIR: gwStateDir };
+            const negativeEnv = remoteEnv;
             await addRemote(
               {
                 alias: "unreachable",
@@ -1564,16 +1812,21 @@ for (const name of names) {
               },
               { env: negativeEnv },
             );
-            const negative = await runCliAsync(
-              [...selectedRemote, "host", "status", "--json"],
-              negativeEnv,
-              "client",
-            );
-            assert.notEqual(negative.status, 0);
-            assert.equal(
-              JSON.parse(negative.stdout).error.code,
-              "REMOTE_TRANSPORT_ERROR",
-            );
+            for (const command of [
+              [...selectedRemote, "host", "status"],
+              ["remote", "test", "unreachable"],
+            ]) {
+              const negative = await runCliAsync(
+                [...command, "--json"],
+                negativeEnv,
+                "client",
+              );
+              assert.equal(negative.status, 1);
+              assert.equal(
+                JSON.parse(negative.stdout).error.code,
+                "REMOTE_TRANSPORT_ERROR",
+              );
+            }
             const negativeMcp = await runMcp(
               selectedRemote,
               negativeEnv,
@@ -1587,53 +1840,74 @@ for (const name of names) {
           } finally {
             await new Promise((resolve) => unreachable.close(resolve));
           }
-          console.log(
-            `Gateway smoke: target ${hostDeviceId}; local IPC and remote CLI/MCP selected the expected device`,
-          );
-
-          // 5. GW-30: Verify embedded Gateway source maps resolve to existing packaged sources.
-          {
-            const gwDistDir = join(
-              hostPackageDir,
-              "dist",
-              "internal",
-              "gateway",
+          const api = liveHost.getHostApi();
+          const status = api.host.status;
+          api.host.status = async (...args) => ({
+            ...(await status(...args)),
+            deviceId: localStatusInfo.deviceId,
+          });
+          try {
+            const wrong = await runCliAsync(
+              ["remote", "test", "desk", "--json"],
+              remoteEnv,
+              "client",
             );
-            const mapEntries = (await readdir(gwDistDir)).filter((f) =>
-              f.endsWith(".map"),
+            assert.equal(wrong.status, 1);
+            assert.equal(
+              JSON.parse(wrong.stdout).error.code,
+              "REMOTE_IDENTITY_MISMATCH",
             );
-            assert.ok(
-              mapEntries.length > 0,
-              "Expected embedded gateway source maps in @ipab/host",
-            );
-            for (const mapFile of mapEntries) {
-              const mapPath = join(gwDistDir, mapFile);
-              const parsed = JSON.parse(await readFile(mapPath, "utf8"));
-              assert.ok(
-                Array.isArray(parsed.sources) && parsed.sources.length > 0,
-                `Empty sources array in ${mapPath}`,
-              );
-              for (const [index, srcRel] of parsed.sources.entries()) {
-                const source = await realpath(join(gwDistDir, srcRel));
-                assert.ok(source.startsWith(`${hostPackageDir}${sep}`));
-                if (mapFile.endsWith(".js.map")) {
-                  assert.equal(
-                    parsed.sourcesContent?.[index],
-                    await readFile(source, "utf8"),
-                  );
-                }
-              }
-              if (mapFile.endsWith(".js.map")) {
-                assert.ok(
-                  Array.isArray(parsed.sourcesContent) &&
-                    parsed.sourcesContent.length === parsed.sources.length,
-                  `Missing sourcesContent in ${mapPath}`,
-                );
-              }
-            }
+          } finally {
+            api.host.status = status;
           }
+          const { HostApiError } = await import(
+            (await resolveFrom(hostPackageDir, "@ipab/host-client")).href
+          );
+          const list = api.services.list;
+          let capabilityCalls = 0;
+          api.services.list = async () => {
+            capabilityCalls++;
+            throw new HostApiError(
+              "NOT_IMPLEMENTED",
+              "Remote does not support service listing.",
+              501,
+            );
+          };
+          try {
+            const unsupported = await runCliAsync(
+              ["--remote", "desk", "service", "list", "--json"],
+              remoteEnv,
+              "client",
+            );
+            assert.equal(unsupported.status, 1);
+            assert.match(
+              unsupported.stdout,
+              /Remote does not support service listing/,
+            );
+            const unsupportedMcp = await runMcp(
+              ["--remote", "desk"],
+              remoteEnv,
+              "client",
+              "service_list",
+            );
+            assert.equal(unsupportedMcp.get(3)?.result?.isError, true);
+            assert.match(
+              unsupportedMcp.get(3).result.content[0].text,
+              /Remote does not support service listing/,
+            );
+            assert.equal(capabilityCalls, 2);
+          } finally {
+            api.services.list = list;
+          }
+          assert.deepEqual(
+            await sentinelApi.content.snapshot(localCtx),
+            sentinelSnapshot,
+          );
+          console.log(
+            `Gateway smoke: remote ${hostDeviceId}, local sentinel ${localStatusInfo.deviceId}; distinct content, error semantics and zero fallback verified`,
+          );
         } finally {
-          await liveHost.stop();
+          await Promise.all([liveHost.stop(), sentinel.stop()]);
         }
       } finally {
         await rm(cliSmokeDir, {

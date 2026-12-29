@@ -4,7 +4,8 @@
     ".node-version",
     "tsconfig.json",
     "vitest.config.ts",
-    "vitest.setup.ts"
+    "vitest.setup.ts",
+    "test-support/gateway-pki.ts"
   ],
   "tasks": {
     "//#lint-workspace": {
@@ -43,6 +44,21 @@
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/skills/ipab/**"],
       "env": ["VITEST_MAX_WORKERS"],
       "outputs": []
+    },
+    "@ipab/tray#test": {
+      "dependsOn": ["build"],
+      "env": ["VITEST_MAX_WORKERS"],
+      "outputs": []
+    },
+    "@ipab/gateway#test": {
+      "dependsOn": ["build"],
+      "env": ["VITEST_MAX_WORKERS"],
+      "outputs": []
+    },
+    "@ipab/gateway#test-coverage": {
+      "dependsOn": ["build"],
+      "env": ["VITEST_MAX_WORKERS"],
+      "outputs": ["coverage/**"]
     },
     "@ipab/cli#test-ci": {
       "dependsOn": ["build"],

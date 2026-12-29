@@ -515,7 +515,8 @@ async function generateLeafWithOpenSsl3(options: {
       "-days",
       "365",
       "-subj",
-      `/CN=${sanDns}`,
+      // The full device SAN exceeds the X.509 common-name length limit.
+      "/CN=IPAB Gateway",
       "-addext",
       "basicConstraints=critical,CA:FALSE",
       "-addext",

@@ -18,20 +18,34 @@ import {
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import {
-  copyInstallRuntime,
-  verifyInstallRuntime,
-} from "../../apps/tray/scripts/lib/runtime.mjs";
+import { parseAllDocuments } from "yaml";
+import { copyInstallRuntime } from "../../apps/tray/scripts/lib/runtime.mjs";
 
 const exec = promisify(execFile);
 const workspace = fileURLToPath(new URL("../../", import.meta.url));
 
 async function manifest(path) {
   return JSON.parse(await readFile(join(path, "package.json"), "utf8"));
+}
+
+async function lockForImporter(root, importer) {
+  const documents = parseAllDocuments(
+    await readFile(join(root, "pnpm-lock.yaml"), "utf8"),
+  ).map((document) => {
+    assert.deepEqual(document.errors, []);
+    return document.toJS();
+  });
+  const matches = documents.filter((lock) => lock.importers?.[importer]);
+  assert.equal(
+    matches.length,
+    1,
+    `Expected one lockfile document for ${importer}`,
+  );
+  return matches[0];
 }
 
 async function withHidden(path, run) {
@@ -45,6 +59,103 @@ async function withHidden(path, run) {
 }
 
 test(
+  "Windows workspace preview rejects a missing Host supervisor before writing a manifest",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "ipab-tray-missing-source-"));
+    try {
+      const cli = join(root, "apps", "cli");
+      const tray = join(root, "apps", "tray");
+      const host = join(root, "packages", "host");
+      const kernel = join(root, "packages", "kernel");
+      const native = join(
+        root,
+        "node_modules",
+        "@ipab",
+        "kernel-win32-fixture",
+      );
+      const mkPackage = async (path, name, extra) => {
+        await mkdir(join(path, "dist"), { recursive: true });
+        await writeFile(
+          join(path, "package.json"),
+          JSON.stringify({
+            name,
+            version: "0.0.0",
+            type: "module",
+            ...extra,
+          }),
+        );
+      };
+      for (const [path, name] of [
+        [cli, "@ipab/cli"],
+        [tray, "@ipab/tray"],
+      ]) {
+        await mkPackage(path, name, {
+          dependencies: { "@ipab/host": "workspace:*" },
+        });
+      }
+      await mkPackage(host, "@ipab/host", {
+        dependencies: { "@ipab/kernel": "0.0.0" },
+        exports: { "./managed-service": "./dist/l1-os-service-manager.js" },
+      });
+      await mkPackage(kernel, "@ipab/kernel", {
+        exports: { ".": { import: "./dist/index.js" } },
+        optionalDependencies: { "@ipab/kernel-win32-fixture": "0.0.0" },
+      });
+      await mkPackage(native, "@ipab/kernel-win32-fixture");
+      const link = async (from, name, to) => {
+        const path = join(from, "node_modules", name);
+        await mkdir(dirname(path), { recursive: true });
+        await symlink(to, path, "junction");
+      };
+      await Promise.all([
+        link(cli, "@ipab/host", host),
+        link(tray, "@ipab/host", host),
+        link(host, "@ipab/kernel", kernel),
+        link(kernel, "@ipab/kernel-win32-fixture", native),
+        writeFile(join(cli, "dist", "main.js"), ""),
+        writeFile(join(host, "dist", "l1-os-service-manager.js"), ""),
+        writeFile(
+          join(kernel, "dist", "index.js"),
+          'export const resolvePlatformPackageName = () => "@ipab/kernel-win32-fixture";',
+        ),
+      ]);
+      await mkdir(join(native, "bin"));
+      await writeFile(join(native, "bin", "ipab-kernel.exe"), "not executed");
+      const output = join(root, "preview");
+      await assert.rejects(copyInstallRuntime(tray, output), {
+        message: `Missing required Tray runtime asset: ${join(host, "src", "windows-host-supervisor.cs")}`,
+      });
+      await assert.rejects(access(join(output, "runtime-manifest.json")), {
+        code: "ENOENT",
+      });
+      await mkdir(join(host, "src"));
+      await writeFile(
+        join(host, "src", "windows-host-supervisor.cs"),
+        "// fixture\n",
+      );
+      await copyInstallRuntime(tray, output);
+      assert.equal(
+        await readFile(
+          join(
+            output,
+            "node_modules",
+            "@ipab",
+            "host",
+            "src",
+            "windows-host-supervisor.cs",
+          ),
+          "utf8",
+        ),
+        "// fixture\n",
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
   "Tray runtime uses one Host from a real isolated registry installation",
   {
     timeout: 240_000,
@@ -56,6 +167,7 @@ test(
     const cli = join(install, "cli");
     const tray = join(install, "tray");
     const archives = join(root, "archives");
+    const home = join(root, "home");
     const entries = new Map();
     const downloads = new Set();
     const registry = createServer((request, response) => {
@@ -85,17 +197,26 @@ test(
     });
     try {
       await Promise.all(
-        [archives, cli, tray].map((dir) => mkdir(dir, { recursive: true })),
+        [archives, cli, tray, home].map((dir) =>
+          mkdir(dir, { recursive: true }),
+        ),
       );
       const env = {
         ...Object.fromEntries(
           Object.entries(process.env).filter(([name]) =>
-            /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|HOME|USERPROFILE|APPDATA|LOCALAPPDATA)$/i.test(
-              name,
-            ),
+            /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC)$/i.test(name),
           ),
         ),
         CI: "true",
+        HOME: home,
+        USERPROFILE: home,
+        APPDATA: join(home, "app-data"),
+        LOCALAPPDATA: join(home, "local-app-data"),
+        XDG_CONFIG_HOME: join(home, "config"),
+        XDG_STATE_HOME: join(home, "state"),
+        TEMP: root,
+        TMP: root,
+        TMPDIR: root,
         npm_config_userconfig: join(root, "npmrc"),
         npm_config_globalconfig: join(root, "npmrc"),
       };
@@ -266,19 +387,117 @@ test(
         join(cliHost, "dist", "gateway-client.js"),
       );
 
-      const probe = join(tray, "consumer.mts");
+      const installLock = await lockForImporter(install, "consumer");
+      const repoLock = await lockForImporter(workspace, "packages/host");
+      const virtualStore = await realpath(
+        join(install, "node_modules", ".pnpm"),
+      );
+      assert.deepEqual(
+        Object.keys(installLock.importers.consumer.dependencies),
+        ["@ipab/cli"],
+      );
+      const proveRegistryEdge = async (parent, name, expected) => {
+        const parentName = (await manifest(parent)).name;
+        const parentModules = dirname(dirname(parent));
+        assert.equal(parentModules.split(sep).at(-1), "node_modules");
+        const installed = await realpath(join(parentModules, name));
+        const installedPath = relative(virtualStore, installed);
+        assert.ok(
+          installedPath &&
+            !isAbsolute(installedPath) &&
+            installedPath !== ".." &&
+            !installedPath.startsWith(`..${sep}`),
+        );
+        const { name: actualName, version } = await manifest(installed);
+        assert.equal(actualName, name);
+        assert.equal(version, expected);
+        const key = `${name}@${version}`;
+        const resolution = installLock.packages[key].resolution;
+        const candidate = entries.get(`/${name}`)?.metadata?.versions[version]
+          ?.dist;
+        const source = candidate
+          ? candidate.tarball
+          : `https://registry.npmjs.org/${name}/-/${name.split("/").at(-1)}-${version}.tgz`;
+        assert.equal(
+          resolution.integrity,
+          candidate?.integrity ?? repoLock.packages[key]?.resolution.integrity,
+        );
+        assert.match(resolution.integrity, /^sha512-/);
+        if (candidate) {
+          assert.equal(resolution.tarball, source);
+          assert.ok(downloads.has(new URL(source).pathname));
+        } else if (resolution.tarball !== undefined) {
+          assert.equal(resolution.tarball, source);
+        }
+        console.log(
+          `${parentName} → ${key} | ${installedPath} | ${source} | ${resolution.integrity}`,
+        );
+        return installed;
+      };
+      const cliDeps = (await manifest(installedCli)).dependencies;
+      const resolvedCliHost = await proveRegistryEdge(
+        installedCli,
+        "@ipab/host",
+        cliDeps["@ipab/host"],
+      );
+      assert.equal(resolvedCliHost, cliHost);
+      const cliHostClient = await proveRegistryEdge(
+        installedCli,
+        "@ipab/host-client",
+        cliDeps["@ipab/host-client"],
+      );
+      const hostDeps = (await manifest(resolvedCliHost)).dependencies;
+      assert.equal(
+        await proveRegistryEdge(
+          resolvedCliHost,
+          "@ipab/host-client",
+          hostDeps["@ipab/host-client"],
+        ),
+        cliHostClient,
+      );
+      const kernel = await proveRegistryEdge(
+        resolvedCliHost,
+        "@ipab/kernel",
+        hostDeps["@ipab/kernel"],
+      );
+      await proveRegistryEdge(
+        resolvedCliHost,
+        "@ipab/kernel-client",
+        hostDeps["@ipab/kernel-client"],
+      );
+      const kernelPackage = await manifest(kernel);
+      const { stdout: platformName } = await runNode(
+        [
+          "--input-type=module",
+          "--eval",
+          'import { resolvePlatformPackageName } from "@ipab/kernel"; console.log(resolvePlatformPackageName());',
+        ],
+        resolvedCliHost,
+      );
+      const packageName = platformName.trim();
+      const native = await proveRegistryEdge(
+        kernel,
+        packageName,
+        kernelPackage.optionalDependencies[packageName],
+      );
+
+      const probe = join(installedCli, "consumer.mts");
       await writeFile(
         probe,
         `
-        import { getRemote, type RemoteAliasEntry, type ResolveRemoteOptions }
+        import { addRemote, createRemoteWorkbenchConnector, getRemote, listRemotes,
+          probeRemoteHost, removeRemote, type RemoteAliasEntry, type ResolveRemoteOptions }
           from "@ipab/host/gateway-client";
-        import { showGatewayIdentity, type GatewayIdentitySummary }
+        import { importGatewayIdentity, initGatewayIdentity, rotateGatewayIdentity, sanitizeEd25519PublicJwk,
+          showGatewayIdentity, validateLocalVerifiedProjection, type GatewayIdentitySummary,
+          type ImportGatewayIdentityOptions, type InitGatewayIdentityOptions, type LocalVerifiedProjection }
           from "@ipab/host/gateway-identity";
-        export async function check(options: ResolveRemoteOptions): Promise<
-          [RemoteAliasEntry | null, GatewayIdentitySummary]
-        > {
-          return [await getRemote("lab"), await showGatewayIdentity({ alias: options.descriptor.name })];
-        }
+        export const client = { addRemote, createRemoteWorkbenchConnector, getRemote,
+          listRemotes, probeRemoteHost, removeRemote };
+        export const identity = { importGatewayIdentity, initGatewayIdentity, rotateGatewayIdentity,
+          sanitizeEd25519PublicJwk, showGatewayIdentity, validateLocalVerifiedProjection };
+        export type Contracts = [RemoteAliasEntry, ResolveRemoteOptions, GatewayIdentitySummary,
+          ImportGatewayIdentityOptions, InitGatewayIdentityOptions, LocalVerifiedProjection];
       `,
       );
       const toolRequire = createRequire(join(workspace, "package.json"));
@@ -299,7 +518,7 @@ test(
           "node",
           probe,
         ],
-        tray,
+        consumer,
       );
 
       await copyInstallRuntime(tray, output);
@@ -325,12 +544,9 @@ test(
           /Missing required Tray runtime asset/,
         );
       }
-      const packageName = inventory.kernel.split("/").slice(1, 3).join("/");
-      const kernel = await realpath(
-        join(dirname(dirname(cliHost)), "@ipab", "kernel"),
-      );
-      const native = await realpath(
-        join(dirname(dirname(kernel)), packageName),
+      assert.equal(
+        inventory.kernel.split("/").slice(1, 3).join("/"),
+        packageName,
       );
       await checkMissing(
         join(native, ...inventory.kernel.split("/").slice(3)),
@@ -376,7 +592,27 @@ test(
       );
       await writeFile(join(output, "node-version.txt"), `${process.version}\n`);
       await withHidden(install, async () => {
-        verifyInstallRuntime(output);
+        const runtimeModule = new URL(
+          "../../apps/tray/scripts/lib/runtime.mjs",
+          import.meta.url,
+        ).href;
+        const verify = () =>
+          runNode(
+            [
+              "--input-type=module",
+              "--eval",
+              `import { verifyInstallRuntime } from ${JSON.stringify(runtimeModule)}; verifyInstallRuntime(process.cwd());`,
+            ],
+            output,
+          );
+        const verified = await verify();
+        if (process.platform === "win32") {
+          assert.match(
+            verified.stdout,
+            /Windows Host supervisor compiled from isolated preview/,
+          );
+          console.log(verified.stdout.trim());
+        }
         const stateDir = join(root, "unregistered-state");
         const registrationDir = join(root, "unregistered-service");
         await runNode(
@@ -406,10 +642,7 @@ test(
         );
         await assert.rejects(access(stateDir), { code: "ENOENT" });
         await writeFile(join(output, "cli", "dist", "main.js"), "modified");
-        assert.throws(
-          () => verifyInstallRuntime(output),
-          /Modified runtime file/,
-        );
+        await assert.rejects(verify(), { stderr: /Modified runtime file/ });
       });
     } finally {
       registry.closeAllConnections();

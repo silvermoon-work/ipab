@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { L1Host } from "@ipab/host";
 import {
   createL1WorkbenchClient,
+  ensureSecureDirectory,
   HostProtocolError,
   L1IpcClient,
   type RootClient,
@@ -55,6 +56,8 @@ async function fixture(
     maintenanceIntervalMs: 0,
   });
   try {
+    await ensureSecureDirectory(stateDir);
+    await ensureSecureDirectory(join(stateDir, "runtime"));
     expect((await host.start()).kernel?.implementation.version).toBe(
       "0.3.1-rc.1",
     );
@@ -169,6 +172,252 @@ it(
       } finally {
         await temporary.release();
       }
+    }),
+);
+
+it(
+  "publishes private temporary roots by CAS without exposing them to the shared kernel",
+  { tags: ["release-e2e"], timeout: 90_000 },
+  () =>
+    fixture(async (host, connect) => {
+      const wb = connect();
+      const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+      const local = wb.localContent?.private;
+      if (!local) throw new Error("Missing local private content");
+      const { headCid: empty } = await local.content.snapshot();
+      const a = (await edit(local, "private baseline", "/original")).result
+        .headCid;
+      await local.content.commit(changeSet([bind("/project", a, null)]));
+      const sharedCid = (await edit(wb, "shared baseline", "/shared")).result
+        .headCid;
+      const sharedBefore = await wb.content.snapshot();
+      const events = await wb.openEvents({
+        topics: ["content.headChanged"],
+        sessions: "*",
+        lastEventId: sharedBefore.cursor,
+        signal: AbortSignal.timeout(45_000),
+      });
+      const sharedRoute = "/v1/temporary-roots";
+      const privateRoute = "/v1/local/private/temporary-roots";
+      const forbidden = { code: "temporaryRoot.forbidden", httpStatus: 403 };
+      const gone = { code: "temporaryRoot.gone", httpStatus: 410 };
+      let b: string;
+      let unpublished: string;
+      let liveHandle: string;
+      try {
+        expect(local.createTemporaryRoot).toBeTypeOf("function");
+        await expect(wb.createTemporaryRoot({ cid: a })).rejects.toMatchObject({
+          code: "content.incomplete",
+        });
+        await expect(
+          local.createTemporaryRoot({ cid: sharedCid }),
+        ).rejects.toMatchObject({ code: "content.incomplete" });
+        const draft = await local.createTemporaryRoot({ cid: a });
+        const fresh = await local.createTemporaryRoot({ cid: empty });
+        const shared = await wb.createTemporaryRoot({ cid: sharedCid });
+        const privateReceipt = await ipc.requestJson<{ handle: string }>(
+          "POST",
+          `${privateRoute}/create`,
+          { cid: a },
+        );
+        liveHandle = privateReceipt.handle;
+        const sharedReceipt = await ipc.requestJson<{ handle: string }>(
+          "POST",
+          `${sharedRoute}/create`,
+          { cid: sharedCid },
+        );
+        for (const [route, handle, cid] of [
+          [sharedRoute, liveHandle, a],
+          [privateRoute, sharedReceipt.handle, sharedCid],
+        ] as const) {
+          const scoped = new L1IpcClient(
+            { endpoint: host.getEndpoint() },
+            handle,
+          );
+          for (const [operation, body] of [
+            ["content/snapshot", {}],
+            ["derive", { cid }],
+            ["renew", {}],
+            ["release", {}],
+          ] as const) {
+            await expect(
+              scoped.requestJson("POST", `${route}/${operation}`, body),
+            ).rejects.toMatchObject(forbidden);
+          }
+        }
+        for (const [client, outside] of [
+          [draft.client, sharedCid],
+          [shared.client, a],
+          [fresh.client, a],
+        ] as const) {
+          await expect(
+            client.content.probe({ cids: [outside] }),
+          ).rejects.toMatchObject(forbidden);
+          await expect(
+            client.content.commit(changeSet([bind("/outside", outside)])),
+          ).rejects.toMatchObject(forbidden);
+        }
+
+        expect(await draft.client.content.snapshot()).toMatchObject({
+          headCid: a,
+        });
+        const car = await draft.client.downloadCar({
+          target: target("/original"),
+        });
+        const original = await fresh.client.uploadCar(await buffer(car.stream));
+        expect(original.cid).toBe(await entry(draft.client, "/original", a));
+        const first = await fresh.client.content.commit(
+          changeSet([bind("/copied", original.cid, null)], empty),
+        );
+        const { result, data } = await edit(
+          draft.client,
+          "private candidate",
+          "/next",
+        );
+        b = result.headCid;
+        const child = await draft.derive(b);
+        unpublished = (await edit(child.client, "unpublished", "/child")).result
+          .headCid;
+        expect(await draft.client.content.snapshot()).toMatchObject({
+          headCid: b,
+        });
+        expect(
+          await draft.client.content.probe({ cids: [b, data.cid] }),
+        ).toMatchObject({ states: ["complete", "complete"] });
+        expect(
+          (
+            await draft.client.content.list({
+              target: target("/", b),
+              after: null,
+              limit: 10,
+            })
+          ).entries.map(({ name }) => name),
+        ).toEqual(["next", "original"]);
+        expect(await entry(local, "/project")).toBe(a);
+        await expect(entry(local, "/new")).rejects.toMatchObject({
+          code: "content.notFound",
+        });
+        await local.content.commit(
+          changeSet([
+            bind("/project", b, a),
+            bind("/new", first.headCid, null),
+          ]),
+        );
+        for (const stale of [bind("/project", a, a), bind("/new", a, null)]) {
+          await expect(
+            local.content.commit(changeSet([stale])),
+          ).rejects.toMatchObject({ code: "content.pathConflict" });
+        }
+        expect(await entry(local, "/project")).toBe(b);
+        expect(await entry(local, "/new/copied")).toBe(original.cid);
+        expect(
+          await buffer(
+            (await draft.client.downloadFile({ target: target("/next", b) }))
+              .stream,
+          ),
+        ).toEqual(Buffer.from("private candidate"));
+        expect(
+          await buffer(
+            (
+              await local.downloadFile({
+                target: target("/project/next"),
+              })
+            ).stream,
+          ),
+        ).toEqual(Buffer.from("private candidate"));
+
+        const expiring = await local.createTemporaryRoot({
+          cid: empty,
+          ttlMs: 1000,
+        });
+        const lease = expiring.lease;
+        const renewed = await expiring.renew(2000);
+        expect(Date.parse(renewed.expiresAt)).toBeGreaterThan(
+          Date.parse(lease.expiresAt),
+        );
+        expect(
+          Date.parse(renewed.protectedUntil) - Date.parse(renewed.expiresAt),
+        ).toBeGreaterThanOrEqual(30_000);
+        await expect(expiring.client.content.snapshot()).resolves.toMatchObject(
+          { headCid: empty },
+        );
+        await vi.waitFor(
+          () =>
+            expect(expiring.client.content.snapshot()).rejects.toMatchObject(
+              gone,
+            ),
+          { timeout: 5000 },
+        );
+        await child.release();
+        await draft.release();
+        await draft.release();
+        for (const dead of [draft, expiring]) {
+          await expect(dead.client.content.snapshot()).rejects.toMatchObject(
+            gone,
+          );
+          await expect(
+            dead.client.content.commit(changeSet([bind("/late", b)])),
+          ).rejects.toMatchObject(gone);
+          await expect(dead.renew()).rejects.toMatchObject(gone);
+          await expect(dead.derive(empty)).rejects.toMatchObject(gone);
+        }
+        await fresh.release();
+        await shared.release();
+        expect(await wb.content.snapshot()).toEqual(sharedBefore);
+        expect(
+          await wb.content.probe({ cids: [a, b, unpublished] }),
+        ).toMatchObject({ states: ["missing", "missing", "missing"] });
+        for (const cid of [a, b]) {
+          await expect(entry(wb, "/", cid)).rejects.toMatchObject({
+            code: "content.notFound",
+          });
+        }
+        const marker = await edit(wb, "shared event marker", "/marker");
+        let received = "";
+        for await (const chunk of events.bytes) {
+          received += Buffer.from(chunk).toString();
+          if (
+            received.includes(`id: ${marker.result.cursor}`) &&
+            /\r?\n\r?\n$/.test(received)
+          )
+            break;
+        }
+        expect(received).toContain(`id: ${marker.result.cursor}`);
+        expect(received.match(/event: content\.headChanged/g)).toHaveLength(1);
+      } finally {
+        events.cancel();
+      }
+
+      await host.stop();
+      await host.start();
+      const restarted = connect();
+      const privateClient = restarted.localContent?.private;
+      if (!privateClient) throw new Error("Missing local private content");
+      const stale = new L1IpcClient(
+        { endpoint: host.getEndpoint() },
+        liveHandle,
+      );
+      await expect(
+        stale.requestJson("POST", `${privateRoute}/content/snapshot`, {}),
+      ).rejects.toMatchObject(gone);
+      expect(await entry(privateClient, "/project")).toBe(b);
+      expect(
+        await buffer(
+          (
+            await privateClient.downloadFile({
+              target: target("/project/next"),
+            })
+          ).stream,
+        ),
+      ).toEqual(Buffer.from("private candidate"));
+      const recovery = await privateClient.content.probe({
+        cids: [b, unpublished],
+      });
+      expect(recovery.states).toEqual(["complete", "complete"]);
+      expect(Date.parse(recovery.protectedUntil)).toBeGreaterThan(Date.now());
+      await expect(
+        restarted.content.probe({ cids: [b, unpublished] }),
+      ).resolves.toMatchObject({ states: ["missing", "missing"] });
     }),
 );
 
@@ -1070,15 +1319,18 @@ it(
     }),
 );
 
-it(
-  "matches the real kernel across native HAMT collisions and shard-to-flat conversion",
+it.each(["shared", "private"] as const)(
+  "matches the %s kernel across native HAMT collisions and shard-to-flat conversion",
   {
     tags: ["release-e2e"],
     timeout: 90_000,
   },
-  () =>
+  (space) =>
     fixture(async (_host, connect) => {
-      const wb = connect();
+      const workbench = connect();
+      const wb =
+        space === "shared" ? workbench : workbench.localContent?.private;
+      if (!wb) throw new Error("Missing local private content");
       const old = await wb.content.snapshot();
       const { cid } = await wb.uploadFile(Buffer.from("foo"));
       const { headCid } = await wb.content.commit({

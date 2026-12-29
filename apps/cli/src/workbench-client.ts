@@ -210,6 +210,8 @@ function wrapWorkbenchClient(
                 invokeLocal((c) => c.private.downloadFile(opts)),
               downloadCar: (opts) =>
                 invokeLocal((c) => c.private.downloadCar(opts)),
+              createTemporaryRoot: (input, opts) =>
+                invokeLocal((c) => c.private.createTemporaryRoot(input, opts)),
             },
           },
           createTemporaryRoot: (input, opts) =>

@@ -6,6 +6,7 @@ import {
   contentPathError,
   type Availability,
   type ContentApi,
+  type ContentSpace,
   type HostCallContext,
   type Target,
   type TemporaryRootLease,
@@ -107,8 +108,14 @@ export class TemporaryRoots {
   constructor(
     private readonly io: ContentApi,
     stateDir: string,
+    private readonly space: ContentSpace = "shared",
   ) {
-    this.scratch = join(stateDir, "temporary-root-staging");
+    this.scratch = join(
+      stateDir,
+      space === "private"
+        ? "private-temporary-root-staging"
+        : "temporary-root-staging",
+    );
   }
 
   async start() {
@@ -143,10 +150,20 @@ export class TemporaryRoots {
   }
 
   private alive(handle: string): Instance {
+    this.assertHandleSpace(handle);
     const state = this.instances.get(handle);
     if (state && performance.now() < state.deadline) return state;
     this.drop(handle);
     return fail("temporaryRoot.gone", "Temporary root is no longer live.", 410);
+  }
+
+  private assertHandleSpace(handle: string) {
+    if (handle.startsWith("private.") !== (this.space === "private"))
+      fail(
+        "temporaryRoot.forbidden",
+        "Temporary root belongs to another content space.",
+        403,
+      );
   }
 
   private arm(handle: string, state: Instance) {
@@ -247,7 +264,8 @@ export class TemporaryRoots {
       if (parent !== undefined) this.alive(parent);
       const end = Date.now() + period;
       assertWindow(protectedUntil, end);
-      const handle = randomBytes(32).toString("base64url");
+      const token = randomBytes(32).toString("base64url");
+      const handle = this.space === "private" ? `private.${token}` : token;
       const lease = { expiresAt: new Date(end).toISOString(), protectedUntil };
       const state: Instance = {
         head: cid,
@@ -314,6 +332,7 @@ export class TemporaryRoots {
 
   release(handle: string, ctx: HostCallContext) {
     local(ctx);
+    this.assertHandleSpace(handle);
     this.drop(handle);
   }
 

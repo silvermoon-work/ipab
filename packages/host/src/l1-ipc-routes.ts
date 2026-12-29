@@ -282,11 +282,15 @@ function localPost(
 }
 
 const temporaryPrefix = "/v1/temporary-roots/";
+const privateTemporaryPrefix = "/v1/local/private/temporary-roots/";
 const temporaryHeader = "ipab-temporary-root";
 
 function temporaryHandle(req: IncomingMessage): string {
   const values = req.headersDistinct[temporaryHeader];
-  if (values?.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(values[0]!)) {
+  if (
+    values?.length !== 1 ||
+    !/^(?:private\.)?[A-Za-z0-9_-]{43}$/.test(values[0]!)
+  ) {
     fail("protocol.invalidRequest", "Expected one temporary root handle.", 400);
   }
   return values[0]!;
@@ -781,6 +785,7 @@ export async function dispatchHostApiRequest(
   shutdownSignal: AbortSignal,
   localContent?: LocalContentApi,
   temporary?: TemporaryRoots,
+  privateTemporary?: TemporaryRoots,
 ): Promise<void> {
   const method = String(req.method ?? "GET").toUpperCase();
   const { pathname, rawSearch } = parseRequestTarget(String(req.url ?? "/"));
@@ -788,12 +793,17 @@ export async function dispatchHostApiRequest(
   const privateContent = pathname.startsWith("/v1/local/private/content/")
     ? localContent?.private
     : undefined;
-  const scoped = pathname.startsWith(`${temporaryPrefix}content/`);
+  const isPrivateTemporary = pathname.startsWith(privateTemporaryPrefix);
+  const temporaryPath = isPrivateTemporary
+    ? `${temporaryPrefix}${pathname.slice(privateTemporaryPrefix.length)}`
+    : pathname;
+  const roots = isPrivateTemporary ? privateTemporary : temporary;
+  const scoped = temporaryPath.startsWith(`${temporaryPrefix}content/`);
   const routePath = scoped
-    ? `/v1/${pathname.slice(temporaryPrefix.length)}`
+    ? `/v1/${temporaryPath.slice(temporaryPrefix.length)}`
     : privateContent
       ? pathname.replace("/v1/local/private/", "/v1/")
-      : pathname;
+      : temporaryPath;
   const methodMap = Object.hasOwn(ROUTE_TABLE, routePath)
     ? ROUTE_TABLE[routePath]
     : undefined;
@@ -860,13 +870,13 @@ export async function dispatchHostApiRequest(
 
   try {
     if (scoped) {
-      if (!temporary)
+      if (!roots)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);
-      const content = temporary.content(temporaryHandle(req), ctx);
+      const content = roots.content(temporaryHandle(req), ctx);
       await route.run(req, res, rawSearch, { ...hostApi, content }, ctx);
     } else {
       if (
-        !pathname.startsWith(temporaryPrefix) &&
+        !temporaryPath.startsWith(temporaryPrefix) &&
         req.headers[temporaryHeader] !== undefined
       ) {
         fail(
@@ -882,7 +892,7 @@ export async function dispatchHostApiRequest(
         privateContent ? { ...hostApi, content: privateContent } : hostApi,
         ctx,
         localContent,
-        temporary,
+        roots,
       );
     }
   } catch (err) {

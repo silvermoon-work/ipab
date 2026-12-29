@@ -47,11 +47,11 @@ async function fixture(
     connect: () => ReturnType<typeof createL1WorkbenchClient>,
   ) => Promise<void>,
 ) {
-  const stateDir = await mkdtemp(join(tmpdir(), "ipab-temporary-root-"));
+  const workDir = await mkdtemp(join(tmpdir(), "ipab-temporary-root-"));
+  const stateDir = join(workDir, "state");
   const host = new L1Host({
     stateDir,
     initTrust: true,
-    verifyDirectory: false,
     maintenanceIntervalMs: 0,
   });
   try {
@@ -65,7 +65,7 @@ async function fixture(
     );
   } finally {
     await host.stop();
-    await rm(stateDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
   }
 }
 
@@ -1076,21 +1076,9 @@ it(
     tags: ["release-e2e"],
     timeout: 90_000,
   },
-  async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "ipab-temporary-root-"));
-    const host = new L1Host({
-      stateDir,
-      initTrust: true,
-      verifyDirectory: false,
-      maintenanceIntervalMs: 0,
-    });
-    try {
-      expect((await host.start()).kernel?.implementation.version).toBe(
-        "0.3.1-rc.1",
-      );
-      const wb = createL1WorkbenchClient(
-        new L1IpcClient({ endpoint: host.getEndpoint() }),
-      );
+  () =>
+    fixture(async (_host, connect) => {
+      const wb = connect();
       const old = await wb.content.snapshot();
       const { cid } = await wb.uploadFile(Buffer.from("foo"));
       const { headCid } = await wb.content.commit({
@@ -1292,9 +1280,5 @@ it(
         code: "temporaryRoot.gone",
       });
       await sibling.release();
-    } finally {
-      await host.stop();
-      await rm(stateDir, { recursive: true, force: true });
-    }
-  },
+    }),
 );

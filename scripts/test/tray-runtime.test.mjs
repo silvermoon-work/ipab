@@ -378,6 +378,16 @@ test(
       await withHidden(install, async () => {
         verifyInstallRuntime(output);
         const stateDir = join(root, "unregistered-state");
+        const registrationDir = join(root, "unregistered-service");
+        await runNode(
+          [
+            "--input-type=module",
+            "--eval",
+            'import { ensureSecureDirectory } from "@ipab/host-client"; await ensureSecureDirectory(process.argv[1]);',
+            registrationDir,
+          ],
+          output,
+        );
         await assert.rejects(
           runNode(
             [
@@ -390,7 +400,7 @@ test(
               stateDir,
               "--json",
             ],
-            output,
+            registrationDir,
           ),
           { code: 1, stdout: /"code":"CONFLICT"/ },
         );

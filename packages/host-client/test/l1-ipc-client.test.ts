@@ -165,7 +165,13 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
           return;
         }
         res.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
-        res.end(JSON.stringify({ ok: true, url }));
+        res.end(
+          JSON.stringify(
+            url === "/v1/content/probe"
+              ? { states: ["complete"], protectedUntil: "2030-01-01T01:00:00Z" }
+              : { ok: true, url },
+          ),
+        );
       },
       async (endpoint) => {
         const client = new L1IpcClient({ endpoint });
@@ -278,7 +284,15 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
           after: null,
           limit: 10,
         });
-        await client.content.probe({ cids: ["bafy1"] });
+        await expect(
+          client.content.probe({ cids: ["bafy1"] }),
+        ).resolves.toEqual({
+          states: ["complete"],
+          protectedUntil: "2030-01-01T01:00:00Z",
+        });
+        await expect(
+          client.content.probe({ cids: ["bafy1", "bafy2"] }),
+        ).rejects.toBeInstanceOf(HostProtocolError);
         await client.content.commit({ expectedHead: null, changes: [] });
 
         expect(seen.some((s) => s.url === "/v1/host/status")).toBe(true);

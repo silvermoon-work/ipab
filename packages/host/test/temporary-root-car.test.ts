@@ -23,7 +23,11 @@ it(
     const first = await buffer(sparseCar(cid, [{ cid, bytes }]));
     const cancel = vi.fn();
     const finalizer = vi.fn();
-    const rest = Buffer.concat([first.subarray(5), Buffer.alloc(1000, 0xff)]);
+    const split = first.length - 3;
+    const rest = Buffer.concat([
+      first.subarray(split),
+      Buffer.alloc(1000, 0xff),
+    ]);
     const result = await readRootBlock(
       {
         rootCid: cid.toString(),
@@ -31,7 +35,7 @@ it(
         cancel,
         bytes: (async function* () {
           try {
-            yield await Promise.resolve(first.subarray(0, 5));
+            yield await Promise.resolve(first.subarray(0, split));
             yield rest;
             throw new Error("Do not read past the first record");
           } finally {

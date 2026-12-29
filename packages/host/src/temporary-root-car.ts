@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { Readable } from "node:stream";
 import { HostFailureError, type CarRead } from "@ipab/host-client";
 import * as cbor from "@ipld/dag-cbor";
@@ -7,6 +8,7 @@ import { base32 } from "multiformats/bases/base32";
 
 export const MAX_BLOCK = 2 * 1024 * 1024;
 export type CarBlock = { cid: CID; bytes: Uint8Array };
+const rootRead = channel("ipab.temporary-root.car");
 
 export function graphError(message: string): never {
   throw new HostFailureError({
@@ -51,6 +53,11 @@ export class CarInput {
   private readonly iterator: AsyncIterator<Uint8Array>;
   private chunk = new Uint8Array(0) as Uint8Array<ArrayBufferLike>;
   private offset = 0;
+  private priorBytes = 0;
+
+  get consumedBytes() {
+    return this.priorBytes + this.offset;
+  }
 
   constructor(source: AsyncIterable<Uint8Array>) {
     this.iterator = source[Symbol.asyncIterator]();
@@ -65,6 +72,7 @@ export class CarInput {
     while (this.offset === this.chunk.length) {
       const next = await this.iterator.next();
       if (next.done) return false;
+      this.priorBytes += this.offset;
       this.chunk = next.value;
       this.offset = 0;
     }
@@ -163,9 +171,17 @@ export async function readRootBlock(
     const block = (await input.block(false))!;
     if (!block.cid.equals(expected))
       graphError("Target CAR record must come first.");
+    if (rootRead.hasSubscribers)
+      rootRead.publish({
+        phase: "parsed",
+        cid: expected.toString(),
+        consumedBytes: input.consumedBytes,
+      });
     return block;
   } finally {
     car.cancel();
+    if (rootRead.hasSubscribers)
+      rootRead.publish({ phase: "cancelled", cid: expected.toString() });
     await input.close();
   }
 }

@@ -81,6 +81,26 @@ function validateTemporaryLease(lease: unknown) {
   }
 }
 
+function validateAvailability(value: unknown, count: number): Availability {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("states" in value) ||
+    !Array.isArray(value.states) ||
+    value.states.length !== count ||
+    !value.states.every(
+      (state: unknown) =>
+        state === "complete" || state === "partial" || state === "missing",
+    ) ||
+    !("protectedUntil" in value) ||
+    typeof value.protectedUntil !== "string" ||
+    !Number.isFinite(Date.parse(value.protectedUntil))
+  ) {
+    throw new HostProtocolError("Host returned invalid content availability.");
+  }
+  return { states: value.states, protectedUntil: value.protectedUntil };
+}
+
 /**
  * Local HTTP/1.1 IPC client communicating with L1 host over UDS / Windows Named Pipe.
  * Supports bounded JSON control calls, streaming File/CAR uploads & downloads, and independent SSE.
@@ -153,7 +173,9 @@ export class L1IpcClient {
       list: (req, opts) =>
         this.requestJson("POST", "/v1/content/list", req, opts),
       probe: (req, opts) =>
-        this.requestJson("POST", "/v1/content/probe", req, opts),
+        this.requestJson<unknown>("POST", "/v1/content/probe", req, opts).then(
+          (value) => validateAvailability(value, req.cids.length),
+        ),
       commit: (req, opts) =>
         this.requestJson("POST", "/v1/content/commit", req, opts),
     };

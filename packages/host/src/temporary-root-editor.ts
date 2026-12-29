@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import {
   HostFailureError,
   contentPathError,
@@ -28,6 +29,8 @@ import {
 } from "./temporary-root-dag-pb.js";
 
 const THRESHOLD = 256 * 1024;
+const rootRead = channel("ipab.temporary-root.car");
+const directoryBuild = channel("ipab.temporary-root.directory");
 type Dir = { sharded: boolean; links: Link[] };
 type Edit = { link: Link | null; segments: Map<string, Edit> };
 
@@ -124,6 +127,12 @@ export class TemporaryRootEditor {
         .then((car) => readRootBlock(car, cid))
         .then((block) => {
           this.account(block.bytes.length);
+          if (rootRead.hasSubscribers)
+            rootRead.publish({
+              phase: "cached",
+              cid: key,
+              bufferBytes: block.bytes.buffer.byteLength,
+            });
           return block;
         });
       this.cache.set(key, task);
@@ -165,6 +174,8 @@ export class TemporaryRootEditor {
   private async store(bytes: Uint8Array, links: Link[]): Promise<Link> {
     if (bytes.length > MAX_BLOCK) graphError("Directory block is too large.");
     const cid = CID.createV1(pb.code, await sha256.digest(bytes));
+    if (directoryBuild.hasSubscribers)
+      directoryBuild.publish({ cid: cid.toString() });
     if (!this.cache.has(cid.toString()) && !this.blocks.has(cid.toString())) {
       this.account(bytes.length);
       this.blocks.set(cid.toString(), { cid, bytes });
@@ -292,7 +303,10 @@ export class TemporaryRootEditor {
     return this.storeShard(await this.shard(dir, edits, 0));
   }
 
-  private async update(cid: CID | undefined, edit: Edit): Promise<Link | null> {
+  private async update(
+    cid: CID | undefined,
+    edit: Edit,
+  ): Promise<Link | undefined> {
     const dir = cid ? await this.dir(cid) : { sharded: false, links: [] };
     const edits = new Map<string, Link | null>();
     for (const [name, child] of edit.segments) {
@@ -300,11 +314,12 @@ export class TemporaryRootEditor {
       const next = child.segments.size
         ? await this.update(old?.Hash, child)
         : child.link;
+      if (next === undefined) continue;
       if ((old?.Hash.toString() ?? null) !== (next?.Hash.toString() ?? null)) {
         edits.set(name, next ? named(next, name) : null);
       }
     }
-    return edits.size ? this.rewrite(dir, edits) : null;
+    return edits.size ? this.rewrite(dir, edits) : undefined;
   }
 
   async apply(head: string, changes: readonly Change[]): Promise<CID> {

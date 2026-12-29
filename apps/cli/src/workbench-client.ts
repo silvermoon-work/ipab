@@ -176,8 +176,25 @@ export async function withWorkbench<T>(
 
 function wrapWorkbenchClient(
   invoke: <T>(call: (client: WorkbenchClient) => Promise<T>) => Promise<T>,
+  local = true,
 ): WorkbenchClient {
   return {
+    ...(local
+      ? ({
+          createTemporaryRoot: (input, opts) =>
+            invoke((c) => {
+              if (!c.createTemporaryRoot) {
+                throw new HostError(
+                  "This workbench does not support temporary roots.",
+                  1,
+                  "NOT_FOUND",
+                  "state",
+                );
+              }
+              return c.createTemporaryRoot(input, opts);
+            }),
+        } satisfies Pick<WorkbenchClient, "createTemporaryRoot">)
+      : {}),
     hostStatus: (opts) => invoke((c) => c.hostStatus(opts)),
     hostShutdown: (opts) => invoke((c) => c.hostShutdown(opts)),
     serviceRegister: (input, opts) =>
@@ -320,5 +337,8 @@ export function createDeferredScopedWorkbenchClient(
   openScope: typeof withWorkbench,
   options: WorkbenchConnectionOptions = {},
 ): WorkbenchClient {
-  return wrapWorkbenchClient((call) => openScope(target, call, options));
+  return wrapWorkbenchClient(
+    (call) => openScope(target, call, options),
+    target.kind === "local",
+  );
 }

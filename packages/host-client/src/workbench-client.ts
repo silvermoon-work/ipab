@@ -68,6 +68,10 @@ export function validateRemoteName(raw: string): string {
  * Contains no raw KernelClient and no arbitrary route/path escape hatch.
  */
 export interface WorkbenchClient {
+  createTemporaryRoot?(
+    input: { cid: string; ttlMs?: number },
+    opts?: L1IpcCallOptions,
+  ): Promise<TemporaryRoot>;
   // ── Host ──
   hostStatus(opts?: L1IpcCallOptions): Promise<L1HostStatusResponse>;
   hostShutdown(opts?: L1IpcCallOptions): Promise<{ stopping: true }>;
@@ -251,11 +255,36 @@ export interface WorkbenchClient {
   openEvents(options: OpenEventsClientOptions): Promise<OpenBytes>;
 }
 
+export type RootClient = Pick<
+  WorkbenchClient,
+  "content" | "uploadFile" | "downloadFile" | "uploadCar" | "downloadCar"
+>;
+
+export interface TemporaryRootLease {
+  readonly expiresAt: string;
+  readonly protectedUntil: string;
+}
+
+export interface TemporaryRoot {
+  readonly client: RootClient;
+  readonly lease: TemporaryRootLease;
+  renew(ttlMs?: number, opts?: L1IpcCallOptions): Promise<TemporaryRootLease>;
+  release(opts?: L1IpcCallOptions): Promise<void>;
+  derive(
+    cid: string,
+    ttlMs?: number,
+    opts?: L1IpcCallOptions,
+  ): Promise<TemporaryRoot>;
+}
+
 /**
  * Narrow an `L1IpcClient` to `WorkbenchClient` without exposing arbitrary `request()`.
  */
-export function createL1WorkbenchClient(ipc: L1IpcClient): WorkbenchClient {
+export function createL1WorkbenchClient(ipc: L1IpcClient): WorkbenchClient & {
+  createTemporaryRoot: NonNullable<WorkbenchClient["createTemporaryRoot"]>;
+} {
   return {
+    createTemporaryRoot: (input, opts) => ipc.createTemporaryRoot(input, opts),
     hostStatus: (opts) => ipc.hostStatus(opts),
     hostShutdown: (opts) => ipc.hostShutdown(opts),
     serviceRegister: (input, opts) => ipc.serviceRegister(input, opts),

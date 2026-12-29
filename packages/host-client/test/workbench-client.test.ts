@@ -87,7 +87,13 @@ describe(
       const ipc = new L1IpcClient({ endpoint: "/tmp/unused.sock" });
       const reqSpy = vi
         .spyOn(ipc, "requestJson")
-        .mockResolvedValue({ ok: true });
+        .mockImplementation((_method, path) =>
+          Promise.resolve(
+            path === "/v1/content/probe"
+              ? { states: ["complete"], protectedUntil: "2030-01-01T01:00:00Z" }
+              : { ok: true },
+          ),
+        );
       const upFile = vi
         .spyOn(ipc, "uploadFile")
         .mockResolvedValue({ cid: "bafy", protectedUntil: "" });
@@ -154,7 +160,7 @@ describe(
         after: null,
         limit: 1,
       });
-      await wb.content.probe({ cids: [] });
+      await wb.content.probe({ cids: ["bafy"] });
       await wb.content.commit({ expectedHead: null, changes: [] });
       await wb.uploadFile(Buffer.from("a"));
       await wb.uploadCar(Buffer.from("a"));

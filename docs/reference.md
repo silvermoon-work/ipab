@@ -150,6 +150,49 @@ ipab fs set /notes/readme.md ./readme.md --replace
 ipab fs rm /notes/readme.md --expect bafy...
 ```
 
+#### 本机私有路径
+
+默认空间 `shared` 可被共享；`--private` 显式选择同一工作台的另一棵树。
+两者可有同名地址，互不覆盖。`fs scope PATH` 查询策略，不检查内容是否存在或
+启动私有内核。每个空间的 `/` 是直接边界，后代均继承，不能就地改域。
+`fs ls/stat/cat/get/set/rm` 和在线 `bundle inspect/import` 均可选 `--private`。
+
+```sh
+ipab fs scope /project/state --private --json
+ipab fs set /project/state ./state.json --private
+ipab fs snapshot --private --json
+ipab fs stat ipfs://<private-head>/project/state --private
+ipab fs cp /reference /project/reference --from-space shared --to-space private
+ipab fs cp /project/report /published/report --from-space private --to-space shared --expose
+ipab fs get /project/state --private --car --output ./backup.car
+```
+
+- `fs snapshot` 返回所选树的头与游标；用已记录的头读取尚保留的历史。
+  `--expected-head` 与路径条件用所选树做 CAS，冲突不会自动覆盖或重试。
+- `fs cp`
+  的源可为固定版本；只复制选中节点的可达内容，不复制父链、旁支或其他历史。
+  默认要求目标不存在；可用 `--expect CID` 或 `--expected-head CID`。
+  私有到共享需要 `--expose`，且不得复制整个私有根。共享上传开始后，哪怕最终 CAS
+  失败，副本仍可能按 CID 可达；遇到结果未知，先检查目标再决定是否重试。
+  `fs mv` 只接受同域当前路径，使用一次提交；跨域请显式复制并核对，再另行删除。
+- `fs set ... --from-space private` 不可直接绑定到共享路径，`app set` 和
+  `binding set`
+  也拒绝私有来源。没有空间选项的裸 CID 仅访问普通块库，不会在私有库补块。
+- 本机私有导出必须指定 `--output`；`--car` 保留 CAR，不加则物化文件或目录。
+  导出副本脱离保护。受管目录打包和上传拒绝包含私有内核状态的来源。
+
+本机客户端使用
+`L1IpcClient.localContent`（`scope`、`private`、`copy`、`move`），
+MCP 的 `fs_ls`、`fs_stat`、`fs_set`、`fs_get` 可传 `space: "private"`；
+`fs_scope`、`fs_snapshot`、`fs_copy`、`fs_move` 使用同一空间及 CAS 规则。
+显式私有能力不支持 `--remote`。旧客户端继续访问共享树。
+
+私有数据不进入共享根、祖先 CAR、共享历史或事件，双内核分别存储块。
+相同 CID 若已通过其他来源公开，仍可访问公开的副本；这不意味着私有路径存在。
+本功能不撤回公开内容，不加密磁盘，也不阻止拥有本机读权限的进程自行复制内容。
+私有库损坏或校验失败时不回退共享树；回退软件版本应先停止宿主并保留私有状态，
+不要用其目录启动普通工作台。
+
 ### `bundle` — Content Bundle 构建与检查
 
 | 命令                                                                                             | JSON | 说明                                                                                         |
@@ -411,12 +454,12 @@ ipab --remote lab mcp
 
 `ipab mcp` 通过 stdio 暴露 L1 MCP 服务端（不支持
 `--json`），默认连接本地运行中的 L1 宿主壳，也可配合 `--remote NAME`
-代理到远端 mTLS Gateway 工作台。当前暴露的 21 个 MCP 工具：
+代理到远端 mTLS Gateway 工作台。当前暴露的 25 个 MCP 工具：
 
 - **宿主与服务（6）**：`host_status`、`service_list`、`service_inspect`、`service_authorize`、`service_start`、`service_stop`
 - **会话与交接笔记（8）**：`session_list`、`session_inspect`、`session_open`、`session_suspend`、`session_kill`、`session_note_get`、`session_note_set`、`session_note_history`
 - **信任权威（2）**：`trust_inspect`、`trust_evaluate`
-- **App 与内容树（5）**：`app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`
+- **App 与内容树（9）**：`app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`、`fs_scope`、`fs_snapshot`、`fs_copy`、`fs_move`
 
 ### `config` — 宿主配置
 

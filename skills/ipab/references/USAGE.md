@@ -320,8 +320,9 @@ ipab trust apply ./approve-app.jws --json
 ## MCP 控制桥（`ipab mcp`）
 
 运行 `ipab mcp` 启动基于本地 L1 IPC 的 stdio MCP 控制壳（不支持 `--json`）。
-`ipab mcp` 默认暴露全部 **21 个静态工具**（16 个 L1 控制工具 + 5 个 L0
-内容/应用工具 `app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`），并在运行中
+`ipab mcp` 默认暴露全部 **25 个静态工具**（16 个 L1 控制工具 + 9 个
+内容/应用工具
+`app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`、`fs_scope`、`fs_snapshot`、`fs_copy`、`fs_move`），并在运行中
 的 Host 声明 `capabilities.activityExpectedSessionId: true` 时自动发现并桥接活跃
 MCP App 会话的工具与 `ui://` Resource：
 
@@ -349,29 +350,33 @@ MCP App 会话的工具与 `ui://` Resource：
     `SESSION_UNAVAILABLE`。若连接的旧版 Host/Gateway 未声明
     `activityExpectedSessionId`，动态桥接优雅降级为跳过并保留静态工具正常可用。
 
-| 工具名                 | 作用域 | 关键参数                                                                           | 说明                                                             |
-| ---------------------- | ------ | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `host_status`          | L1     | 无                                                                                 | 查询 L1 宿主壳、能力声明与 L0 Watchdog 状态                      |
-| `service_list`         | L1     | 无                                                                                 | 列出已注册常驻服务及运行态                                       |
-| `service_inspect`      | L1     | `serviceId`                                                                        | 查看单个常驻服务详情与 grant                                     |
-| `service_authorize`    | L1     | `serviceId`                                                                        | 为服务签发绑定当前 Trust 的新 grant                              |
-| `service_start`        | L1     | `serviceId`                                                                        | 启动常驻服务（强制 Trust 双重校验）                              |
-| `service_stop`         | L1     | `serviceId`                                                                        | 通过 5s `session.stop` 停止服务                                  |
-| `session_list`         | L1     | 无                                                                                 | 列出交互式活动与活跃租约                                         |
-| `session_inspect`      | L1     | `activityId`                                                                       | 查看单个活动详情                                                 |
-| `session_open`         | L1     | `appCid`, 可选 `targetId`/`singleton`/`forceNew`/`participantId`/`argv`            | 打开或复用交互式活动会话，并返回 `bridge` 发现摘要               |
-| `session_suspend`      | L1     | `activityId`                                                                       | 通过 L0 `session.stop` 挂起活动并立即撤下动态桥接                |
-| `session_kill`         | L1     | `activityId`                                                                       | 通过 L0 `session.kill` 强杀活动并立即撤下动态桥接                |
-| `session_note_get`     | L1     | `activityId`                                                                       | 读取活动当前版本 Handoff Note                                    |
-| `session_note_set`     | L1     | `activityId`, `expectedVersion`, `text`（可 `null`）, `operationId`, 可选 `author` | 版本 CAS 原子更新或清空 Handoff Note                             |
-| `session_note_history` | L1     | `activityId`                                                                       | 读取追加式 Handoff Note 历史                                     |
-| `trust_inspect`        | L1     | 无                                                                                 | 查看 L0 Trust 权威状态                                           |
-| `trust_evaluate`       | L1     | `appCid`, 可选 `deviceId`                                                          | 评估本机对 `appCid` 的 L0 Trust 裁决                             |
-| `app_list`             | L0     | 无                                                                                 | 列出 `/ipab/apps` 下已注册的应用及 CID                           |
-| `fs_ls`                | L0     | 可选 `target`（目录路径）/`all`/`recursive`                                        | 列出内容树目录条目（须传目录路径；单文件或 Bundle 用 `fs_stat`） |
-| `fs_stat`              | L0     | 可选 `target`                                                                      | 查看单个文件、目录、Bundle 或 CID 元数据                         |
-| `fs_set`               | L0     | `path`, `source`（本地路径或已有 CID）, 可选 `expect`/`replace`                    | 将本地文件/目录/`.car` 或 CID 绑定到内容树路径（支持 CAS）       |
-| `fs_get`               | L0     | `target`, `output`                                                                 | 将内容树路径或 CID 导出到本地文件或目录                          |
+| 工具名                 | 作用域 | 关键参数                                                                               | 说明                                                           |
+| ---------------------- | ------ | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `host_status`          | L1     | 无                                                                                     | 查询 L1 宿主壳、能力声明与 L0 Watchdog 状态                    |
+| `service_list`         | L1     | 无                                                                                     | 列出已注册常驻服务及运行态                                     |
+| `service_inspect`      | L1     | `serviceId`                                                                            | 查看单个常驻服务详情与 grant                                   |
+| `service_authorize`    | L1     | `serviceId`                                                                            | 为服务签发绑定当前 Trust 的新 grant                            |
+| `service_start`        | L1     | `serviceId`                                                                            | 启动常驻服务（强制 Trust 双重校验）                            |
+| `service_stop`         | L1     | `serviceId`                                                                            | 通过 5s `session.stop` 停止服务                                |
+| `session_list`         | L1     | 无                                                                                     | 列出交互式活动与活跃租约                                       |
+| `session_inspect`      | L1     | `activityId`                                                                           | 查看单个活动详情                                               |
+| `session_open`         | L1     | `appCid`, 可选 `targetId`/`singleton`/`forceNew`/`participantId`/`argv`                | 打开或复用交互式活动会话，并返回 `bridge` 发现摘要             |
+| `session_suspend`      | L1     | `activityId`                                                                           | 通过 L0 `session.stop` 挂起活动并立即撤下动态桥接              |
+| `session_kill`         | L1     | `activityId`                                                                           | 通过 L0 `session.kill` 强杀活动并立即撤下动态桥接              |
+| `session_note_get`     | L1     | `activityId`                                                                           | 读取活动当前版本 Handoff Note                                  |
+| `session_note_set`     | L1     | `activityId`, `expectedVersion`, `text`（可 `null`）, `operationId`, 可选 `author`     | 版本 CAS 原子更新或清空 Handoff Note                           |
+| `session_note_history` | L1     | `activityId`                                                                           | 读取追加式 Handoff Note 历史                                   |
+| `trust_inspect`        | L1     | 无                                                                                     | 查看 L0 Trust 权威状态                                         |
+| `trust_evaluate`       | L1     | `appCid`, 可选 `deviceId`                                                              | 评估本机对 `appCid` 的 L0 Trust 裁决                           |
+| `app_list`             | L0     | 无                                                                                     | 列出 `/ipab/apps` 下已注册的应用及 CID                         |
+| `fs_ls`                | L0     | 可选 `target`/`all`/`recursive`/`space`                                                | 列出内容树目录条目                                             |
+| `fs_stat`              | L0     | 可选 `target`/`space`                                                                  | 查看单个文件、目录、Bundle 或 CID 元数据                       |
+| `fs_set`               | L0     | `path`, `source`, 可选 `expect`/`replace`/`space`/`fromSpace`/`expectedHead`           | 将内容绑定到树路径（支持 CAS）；禁止私有来源直接绑定到共享空间 |
+| `fs_get`               | L0     | `target`, `output`, 可选 `space`/`car`                                                 | 导出到本地；私有导出副本脱离保护                               |
+| `fs_scope`             | L1     | `path`, 可选 `space`                                                                   | 本机查询路径空间及继承边界，不检查存在性                       |
+| `fs_snapshot`          | L0     | 可选 `space`                                                                           | 读取所选树头与游标                                             |
+| `fs_copy`              | L1     | `source`, `destination`, `fromSpace`, `toSpace`, 可选 `expect`/`expectedHead`/`expose` | 本机复制；私有到共享必须明确 `expose`                          |
+| `fs_move`              | L1     | `source`, `destination`, `fromSpace`, `toSpace`, 可选 `expect`/`expectedHead`          | 本机同域原子移动                                               |
 
 ## 常见错误码与恢复指引
 

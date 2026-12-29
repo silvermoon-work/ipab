@@ -78,9 +78,10 @@ L1 宿主壳** 双层架构：
   Bundle 根 CID、目录与 `.car`；不依赖运行中的 L1 Host，不修改输入或内容绑定。
   CID 仅从选定 `--state-dir` 读取，不联网或换库。比较完成（含无差异）退出 `0`，
   读取或校验失败退出 `1`，语法错误退出 `2`。
-- **MCP 控制壳（`ipab mcp`）**：默认暴露全部 **21 个静态工具**（16 个 L1 控制
+- **MCP 控制壳（`ipab mcp`）**：默认暴露全部 **25 个静态工具**（16 个 L1 控制
   工具 `host_status`、`service_*`、`session_*`、`trust_*` + 5 个 L0 内容/应用工
-  具 `app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`），并在 Host 具备
+  具
+  `app_list`、`fs_ls`、`fs_stat`、`fs_set`、`fs_get`、`fs_scope`、`fs_snapshot`、`fs_copy`、`fs_move`），并在 Host 具备
   `activityExpectedSessionId` 能力时自动桥接运行中 MCP App 的动态工具与
   `ui://` Resource（含 `list_changed` 变更通知）；客户端关闭 `stdin`（EOF）后自
   动清理并退出。

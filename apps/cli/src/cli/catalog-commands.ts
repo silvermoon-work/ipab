@@ -23,6 +23,7 @@ import {
   type SystemAppOperationResult,
 } from "../system-app-lifecycle.js";
 import type { CliCommandContext } from "./context.js";
+import { parseContentSpace, rejectPrivateBinding } from "../private-content.js";
 import { printable, shortCid, table } from "./format.js";
 
 function formatTrustLabel(verdict: {
@@ -115,6 +116,16 @@ export async function runCatalogCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
   const { parsed, emit, withWorkbench, first, second } = ctx;
+  if (
+    (parsed.path === "app set" || parsed.path === "binding set") &&
+    parsed.options["from-space"] !== undefined
+  ) {
+    if (
+      parseContentSpace(parsed.options["from-space"], "--from-space") ===
+      "private"
+    )
+      rejectPrivateBinding();
+  }
 
   if (parsed.path === "app list") {
     const apps = await withWorkbench((client) => appList(client));

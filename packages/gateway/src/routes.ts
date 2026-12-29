@@ -4,6 +4,7 @@ import {
   MEDIA_TYPE_CAR_V1,
   MEDIA_TYPE_OCTET_STREAM,
   MEDIA_TYPE_SSE,
+  L1IpcError,
   parseActivitiesAttachBody,
   parseActivitiesHeartbeatBody,
   parseActivitiesLogsBody,
@@ -24,6 +25,7 @@ import {
   parseTrustEvaluateBody,
   parseTrustListBody,
   reqStr,
+  rejectContentSelectors,
   type HostApi,
   type HostCallContext,
   type RemotePrincipal,
@@ -69,6 +71,13 @@ function wrapInputParse<T>(fn: () => T): T {
     return fn();
   } catch (err) {
     if (err instanceof GatewayHttpError) throw err;
+    if (err instanceof L1IpcError && err.code.startsWith("PRIVATE_")) {
+      throw new GatewayHttpError(
+        "PRIVATE_LOCAL_ONLY",
+        "Private content operations require local IPC.",
+        403,
+      );
+    }
     throw new GatewayHttpError(
       "INVALID_INPUT",
       err instanceof Error ? err.message : String(err),
@@ -113,6 +122,11 @@ function jsonPost(
         "Gateway membership fence rejected request after body read.",
         403,
       );
+    }
+    if (req.url?.startsWith("/v1/content/")) {
+      wrapInputParse(() => {
+        rejectContentSelectors(body);
+      });
     }
     const result = await fn(body, hostApi, ctx);
     sendGatewayJson(res, 200, result);
@@ -515,6 +529,20 @@ async function handleGatewayRequest(
   res.once("close", onResClose);
 
   try {
+    if (rawPath.startsWith("/v1/local/")) {
+      throw new GatewayHttpError(
+        "PRIVATE_LOCAL_ONLY",
+        "Private content operations require local IPC.",
+        403,
+      );
+    }
+    if (rawPath.startsWith("/v1/content/")) {
+      wrapInputParse(() => {
+        rejectContentSelectors(
+          Object.fromEntries(new URLSearchParams(rawSearch)),
+        );
+      });
+    }
     if (LOCAL_ONLY_ROUTES.has(routeKey)) {
       throw new GatewayHttpError(
         "LOCAL_ONLY_OPERATION",

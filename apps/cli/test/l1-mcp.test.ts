@@ -274,7 +274,7 @@ describe(
   "l1-mcp control shell tools and stdio runner",
   { tags: ["mock"] },
   () => {
-    it("unconditionally registers all 21 static tools on a single WorkbenchClient and executes every tool", async () => {
+    it("registers the static tools on a single WorkbenchClient and executes shared operations", async () => {
       const mockL1 = createMockWorkbenchClient();
 
       const server = createL1McpServer({
@@ -292,9 +292,13 @@ describe(
         const { tools } = await mcpClient.listTools();
         expect(tools.map((t) => t.name).sort()).toEqual([
           "app_list",
+          "fs_copy",
           "fs_get",
           "fs_ls",
+          "fs_move",
+          "fs_scope",
           "fs_set",
+          "fs_snapshot",
           "fs_stat",
           "host_status",
           "service_authorize",
@@ -645,7 +649,7 @@ describe(
         });
         await mcpClient2.connect(clientT2);
         const { tools } = await mcpClient2.listTools();
-        expect(tools).toHaveLength(21);
+        expect(tools).toHaveLength(25);
         await mcpClient2.close();
         await runPromise2;
         expect(prevCloseSpy).toHaveBeenCalled();
@@ -730,6 +734,10 @@ describe(
         "fs_stat",
         "fs_set",
         "fs_get",
+        "fs_scope",
+        "fs_snapshot",
+        "fs_copy",
+        "fs_move",
       ];
 
       try {
@@ -823,7 +831,7 @@ describe(
 
         await mcpClient.connect(clientTransport);
         const { tools } = await mcpClient.listTools();
-        expect(tools).toHaveLength(21);
+        expect(tools).toHaveLength(25);
 
         const offlineRes = await mcpClient.callTool({
           name: "host_status",
@@ -898,7 +906,7 @@ describe(
 
       await mcpClient.connect(clientTransport);
       const { tools } = await mcpClient.listTools();
-      expect(tools).toHaveLength(21);
+      expect(tools).toHaveLength(25);
 
       const res = await mcpClient.callTool({
         name: "host_status",

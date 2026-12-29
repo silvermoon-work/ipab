@@ -17,6 +17,7 @@ import {
   parseKernelTarget,
 } from "../kernel-content.js";
 import type { CliCommandContext } from "./context.js";
+import { selectContent } from "../private-content.js";
 import { printable, storageBytes, table } from "./format.js";
 
 function looksLikeLocalPath(target: string): boolean {
@@ -196,7 +197,7 @@ export async function runDirectCommand(
 
   if (parsed.path === "bundle inspect") {
     const inspectTarget = first!;
-    if (looksLikeLocalPath(inspectTarget)) {
+    if (!parsed.options.private && looksLikeLocalPath(inspectTarget)) {
       if (target.kind === "remote") {
         throw new HostError(
           `Inspecting local path "${inspectTarget}" is local-only and cannot be used with --remote "${target.name}".`,
@@ -231,7 +232,10 @@ export async function runDirectCommand(
       allowEmpty: false,
     });
     const result = await withWorkbench((client) =>
-      bundleInspectKernel(client, kernelTarget),
+      bundleInspectKernel(
+        selectContent(client, parsed.options.private ? "private" : "shared"),
+        kernelTarget,
+      ),
     );
     emit(
       result,
@@ -254,7 +258,10 @@ export async function runDirectCommand(
 
   if (parsed.path === "bundle import") {
     const result = await withWorkbench((client) =>
-      bundleImportKernel(client, first!),
+      bundleImportKernel(
+        selectContent(client, parsed.options.private ? "private" : "shared"),
+        first!,
+      ),
     );
     emit(
       result,

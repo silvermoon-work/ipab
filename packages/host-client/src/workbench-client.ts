@@ -219,6 +219,7 @@ export interface WorkbenchClient {
   ): Promise<TrustApplyResponse>;
 
   // ── Content & Events ──
+  readonly localContent?: L1IpcClient["localContent"];
   readonly content: {
     readonly snapshot: (opts?: L1IpcCallOptions) => Promise<Head>;
     readonly inspect: (
@@ -256,6 +257,7 @@ export interface WorkbenchClient {
  */
 export function createL1WorkbenchClient(ipc: L1IpcClient): WorkbenchClient {
   return {
+    localContent: ipc.localContent,
     hostStatus: (opts) => ipc.hostStatus(opts),
     hostShutdown: (opts) => ipc.hostShutdown(opts),
     serviceRegister: (input, opts) => ipc.serviceRegister(input, opts),

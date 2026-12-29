@@ -17,6 +17,7 @@ import {
   type OpenEventsClientOptions,
 } from "@ipab/host-client";
 import { dispatchHostApiRequest } from "./l1-ipc-routes.js";
+import type { LocalContentApi } from "./l1-private-content.js";
 import {
   ActiveStreamRegistry,
   isEarlyClosingSocket,
@@ -44,6 +45,7 @@ export type L1IpcServerOptions =
   | {
       readonly endpoint: string;
       readonly hostApi: HostApi;
+      readonly localContent?: LocalContentApi;
       readonly handler?: never;
       readonly verifyDirectory?: boolean;
       readonly shutdownDrainTimeoutMs?: number;
@@ -52,6 +54,7 @@ export type L1IpcServerOptions =
       readonly endpoint: string;
       readonly handler: L1IpcRouteHandler;
       readonly hostApi?: never;
+      readonly localContent?: never;
       readonly verifyDirectory?: boolean;
       readonly shutdownDrainTimeoutMs?: number;
     };
@@ -63,6 +66,7 @@ export type L1IpcServerOptions =
 export class L1IpcServer {
   readonly endpoint: string;
   private readonly hostApi: HostApi | undefined;
+  private readonly localContent: LocalContentApi | undefined;
   private readonly handler: L1IpcRouteHandler | undefined;
   private readonly verifyDirectory: boolean;
   private readonly shutdownDrainTimeoutMs: number;
@@ -75,6 +79,7 @@ export class L1IpcServer {
   constructor(options: L1IpcServerOptions) {
     this.endpoint = options.endpoint;
     this.hostApi = options.hostApi;
+    this.localContent = options.localContent;
     this.handler = options.handler;
     this.verifyDirectory = options.verifyDirectory ?? true;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 1_500;
@@ -186,6 +191,7 @@ export class L1IpcServer {
         this.hostApi,
         this.registry,
         this.shutdownAbort.signal,
+        this.localContent,
       );
       return;
     }

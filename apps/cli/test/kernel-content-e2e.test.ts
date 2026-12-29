@@ -130,6 +130,198 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     it(
+      "isolates selected private paths through the built CLI and stdio MCP",
+      { timeout: 60_000 },
+      async () => {
+        const root = await mkdtemp(
+          path.join(await realpath(tmpdir()), "ipab-private-cli-"),
+        );
+        const stateDir = path.join(root, "state");
+        const host = new L1Host({ stateDir, maintenanceIntervalMs: 0 });
+        const args = [cliMain, "--state-dir", stateDir];
+        const run = (...command: string[]) =>
+          execFileAsync(process.execPath, [...args, ...command], {
+            cwd: root,
+            timeout: 15_000,
+          });
+        const privatePath = "/test/C#/%20 state";
+        const transport = new StdioClientTransport({
+          command: process.execPath,
+          args: [...args, "mcp"],
+          cwd: root,
+        });
+        const mcp = new Client({ name: "private-path", version: "1.0.0" });
+        try {
+          const status = await host.start();
+          const ipc = new L1IpcClient({ endpoint: status.endpoint });
+          const shared = await ipc.content.snapshot();
+          await expect(
+            execFileAsync(
+              process.execPath,
+              [
+                cliMain,
+                "--remote",
+                "unregistered",
+                "fs",
+                "set",
+                "/remote",
+                "./missing",
+                "--private",
+              ],
+              { cwd: root, timeout: 15_000 },
+            ),
+          ).rejects.toThrow("PRIVATE_LOCAL_ONLY");
+          await writeFile(
+            path.join(root, "value"),
+            "synthetic local state",
+            "utf8",
+          );
+          await run("fs", "set", privatePath, "./value", "--private");
+          const privateSnapshot =
+            await ipc.localContent.private.content.snapshot();
+          const inspection = await ipc.localContent.private.content.inspect({
+            target: { root: null, path: privatePath },
+          });
+          await expect(
+            run(
+              "fs",
+              "cat",
+              `ipfs://${privateSnapshot.headCid}/test/C%23/%2520%20state`,
+              "--private",
+            ),
+          ).resolves.toMatchObject({ stdout: "synthetic local state" });
+          const stale = run(
+            "fs",
+            "set",
+            privatePath,
+            "./value",
+            "--private",
+            "--expected-head",
+            shared.headCid,
+            "--replace",
+          );
+          await expect(stale).rejects.toMatchObject({ code: 3 });
+          await expect(stale).rejects.toThrow("content.headConflict");
+          for (const invalid of [
+            "/test/../state",
+            "/test/./state",
+            "/test/state/",
+            "/test/e\u0301",
+          ]) {
+            await expect(
+              run("fs", "scope", invalid, "--private"),
+            ).rejects.toMatchObject({ code: 2 });
+          }
+          expect(
+            (await run("fs", "scope", "/test/\u00e9", "--private")).stdout,
+          ).toContain("inherited");
+          for (const [verb, name] of [
+            ["fs", "/published"],
+            ["app", "published"],
+            ["binding", "schema"],
+          ] as const) {
+            await expect(
+              run(verb, "set", name, privatePath, "--from-space", "private"),
+            ).rejects.toThrow("PRIVATE_BIND_FORBIDDEN");
+          }
+          await expect(run("fs", "set", "/archive", root)).rejects.toThrow(
+            "PRIVATE_BIND_FORBIDDEN",
+          );
+          const output = await run(
+            "fs",
+            "get",
+            privatePath,
+            "--private",
+            "--car",
+            "--output",
+            "private.car",
+          );
+          expect(output.stderr).toContain("no longer be protected");
+          const bundle = await CarReader.fromBytes(
+            await readFile(path.join(root, "private.car")),
+          );
+          expect((await bundle.getRoots()).map(String)).toEqual([
+            inspection.cid,
+          ]);
+          await mcp.connect(transport);
+          const scope = await mcp.callTool({
+            name: "fs_scope",
+            arguments: { path: privatePath, space: "private" },
+          });
+          expect(scope.isError).not.toBe(true);
+          expect(JSON.stringify(scope)).toContain('"private"');
+          const denied = await mcp.callTool({
+            name: "fs_set",
+            arguments: {
+              path: "/published",
+              source: privatePath,
+              fromSpace: "private",
+            },
+          });
+          expect(denied.isError).toBe(true);
+          expect(JSON.stringify(denied)).toContain("PRIVATE_BIND_FORBIDDEN");
+          await expect(ipc.content.snapshot()).resolves.toEqual(shared);
+          await run(
+            "fs",
+            "cp",
+            privatePath,
+            "/published",
+            "--from-space",
+            "private",
+            "--to-space",
+            "shared",
+            "--expose",
+          );
+          await expect(
+            ipc.content.inspect({ target: { root: null, path: "/published" } }),
+          ).resolves.toMatchObject({ cid: inspection.cid });
+          await expect(
+            ipc.localContent.private.content.snapshot(),
+          ).resolves.toEqual(privateSnapshot);
+          const bundleSource = path.join(root, "bundle");
+          await mkdir(bundleSource);
+          await writeFile(
+            path.join(bundleSource, ".bundle.yaml"),
+            'title: "Local State"\ndescription: "Synthetic fixture"\nentry: "state.md"\ntype: ".bundle-type.yaml"\n',
+          );
+          await writeFile(
+            path.join(bundleSource, ".bundle-type.yaml"),
+            'contentType: "text/markdown"\n',
+          );
+          await writeFile(
+            path.join(bundleSource, "state.md"),
+            "# Private Bundle\n",
+          );
+          await run("bundle", "import", "./bundle", "--private");
+          await run("fs", "set", "/bundle", "./bundle", "--private");
+          await expect(
+            run("fs", "cat", "/bundle", "--entry", "--private"),
+          ).resolves.toMatchObject({
+            stdout: "# Private Bundle\n",
+          });
+          expect(
+            (await run("bundle", "inspect", "/bundle", "--private")).stdout,
+          ).toContain("Local State");
+          const { cid } = await ipc.localContent.private.content.inspect({
+            target: { root: null, path: "/bundle" },
+          });
+          await expect(
+            ipc.content.probe({ cids: [cid] }),
+          ).resolves.toMatchObject({ states: ["missing"] });
+        } finally {
+          await mcp.close();
+          await host.stop();
+          await rm(root, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
       "round-trips literal hash/percent names through the built CLI, Host and stdio MCP",
       { timeout: 180_000 },
       async () => {

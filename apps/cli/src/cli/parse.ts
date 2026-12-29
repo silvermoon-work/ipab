@@ -218,6 +218,13 @@ export function parse(argv: readonly string[]): Parsed {
         syntax(`Unknown option "${rawName}" for "${commandPath}".`);
       }
 
+      if (
+        ["private", "from-space", "to-space", "expose"].includes(optName) &&
+        Object.hasOwn(options, optName)
+      ) {
+        syntax(`Option --${optName} can only be specified once.`);
+      }
+
       if (spec.booleans.includes(optName)) {
         if (inlineValue !== undefined) {
           syntax(`Boolean option --${optName} does not take a value.`);

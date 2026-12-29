@@ -34,7 +34,7 @@ export const TOP_LEVEL_LEAVES = new Set(["open", "exec", "mcp", "doctor"]);
 export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   fs: {
     path: "fs",
-    summary: "Read, write, export, and remove paths in the local IPAB tree",
+    summary: "Read, write, and transfer paths in IPAB content spaces",
   },
   bundle: {
     path: "bundle",
@@ -175,11 +175,64 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
 
 export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   // ---- fs ----
+  "fs scope": {
+    path: "fs scope",
+    usage: "ipab fs scope PATH [--private]",
+    summary: "Show the selected local content space and its inherited boundary",
+    booleans: ["private"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsJson: true,
+    examples: ["ipab fs scope /project/state --private --json"],
+  },
+  "fs snapshot": {
+    path: "fs snapshot",
+    usage: "ipab fs snapshot [--private]",
+    summary: "Show the current tree head and cursor",
+    booleans: ["private"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsJson: true,
+    examples: ["ipab fs snapshot --private --json"],
+  },
+  "fs cp": {
+    path: "fs cp",
+    usage:
+      "ipab fs cp SRC DST --from-space SPACE --to-space SPACE [--expose] [--expect CID] [--expected-head CID]",
+    summary:
+      "Copy a content path or snapshot locally; use --expose to publish private content",
+    booleans: ["expose"],
+    values: ["from-space", "to-space", "expect", "expected-head"],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    options: [
+      "--from-space, --to-space  shared or private",
+      "--expose  Allow the copied closure to become CID-readable before the path commit",
+    ],
+    examples: [
+      "ipab fs cp /report /published/report --from-space private --to-space shared --expose",
+    ],
+  },
+  "fs mv": {
+    path: "fs mv",
+    usage:
+      "ipab fs mv SRC DST --from-space SPACE --to-space SPACE [--expect CID] [--expected-head CID]",
+    summary: "Atomically move a current path within one content space",
+    booleans: [],
+    values: ["from-space", "to-space", "expect", "expected-head"],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsJson: true,
+    examples: ["ipab fs mv /old /new --from-space private --to-space private"],
+  },
   "fs ls": {
     path: "fs ls",
-    usage: "ipab fs ls [TARGET] [--all] [--recursive]",
+    usage: "ipab fs ls [TARGET] [--all] [--recursive] [--private]",
     summary: "List entries at a tree path or ipfs:// CID directory",
-    booleans: ["all", "recursive"],
+    booleans: ["all", "recursive", "private"],
     values: [],
     repeatableValues: [],
     positionalRange: [0, 1],
@@ -195,9 +248,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "fs stat": {
     path: "fs stat",
-    usage: "ipab fs stat [TARGET]",
+    usage: "ipab fs stat [TARGET] [--private]",
     summary: "Inspect metadata of a tree path or CID",
-    booleans: [],
+    booleans: ["private"],
     values: [],
     repeatableValues: [],
     positionalRange: [0, 1],
@@ -214,10 +267,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "fs cat": {
     path: "fs cat",
     usage:
-      "ipab fs cat TARGET [--entry] [--raw] [--offset BYTES] [--bytes COUNT]",
+      "ipab fs cat TARGET [--entry] [--raw] [--offset BYTES] [--bytes COUNT] [--private]",
     summary:
       "Print file contents to stdout (pass --entry to read a Bundle's entry file)",
-    booleans: ["entry", "raw"],
+    booleans: ["entry", "raw", "private"],
     values: ["offset", "bytes"],
     repeatableValues: [],
     positionalRange: [1, 1],
@@ -238,9 +291,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "fs get": {
     path: "fs get",
-    usage: "ipab fs get TARGET [-o|--output PATH]",
+    usage: "ipab fs get TARGET [-o|--output PATH] [--private] [--car]",
     summary: "Download a file, directory, or Bundle to the local filesystem",
-    booleans: [],
+    booleans: ["private", "car"],
     values: ["output"],
     shortAliases: { o: "output" },
     repeatableValues: [],
@@ -249,7 +302,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     arguments: [
       "TARGET  Literal tree path or ipfs://<cid>[/<percent-encoded subpath>]",
     ],
-    options: ["-o, --output PATH  Destination local file or directory path"],
+    options: [
+      "-o, --output PATH  Destination; required for private and CAR exports",
+      "--private          Export local-only data; the resulting file is no longer protected",
+      "--car              Save the raw CAR instead of materializing its files",
+    ],
     examples: [
       "ipab fs get /notes/readme.md -o ./readme.md",
       "ipab fs get /docs/guide -o ./guide",
@@ -258,11 +315,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "fs set": {
     path: "fs set",
     usage:
-      "ipab fs set PATH SOURCE_OR_CID [--expect OLD_CID | --replace] [--expected-head HEAD_CID]",
+      "ipab fs set PATH SOURCE_OR_CID [--private] [--from-space SPACE] [--expect OLD_CID | --replace] [--expected-head HEAD_CID]",
     summary:
       "Upload a local file, directory, or CAR (or bind an existing CID) at PATH",
-    booleans: ["replace"],
-    values: ["expect", "expected-head"],
+    booleans: ["replace", "private"],
+    values: ["expect", "expected-head", "from-space"],
     repeatableValues: [],
     positionalRange: [2, 2],
     acceptsJson: true,
@@ -273,6 +330,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     options: [
       "--expect CID         CAS: require PATH currently points to CID",
       "--replace            Allow overwriting an existing entry at PATH",
+      "--from-space SPACE   Treat SOURCE as a tree path within the selected space",
       "--expected-head CID  CAS: require tree HEAD equals CID before commit",
     ],
     examples: [
@@ -282,9 +340,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "fs rm": {
     path: "fs rm",
-    usage: "ipab fs rm PATH [--expect OLD_CID] [--expected-head HEAD_CID]",
+    usage:
+      "ipab fs rm PATH [--private] [--expect OLD_CID] [--expected-head HEAD_CID]",
     summary: "Remove an entry from the content tree",
-    booleans: [],
+    booleans: ["private"],
     values: ["expect", "expected-head"],
     repeatableValues: [],
     positionalRange: [1, 1],
@@ -341,10 +400,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "bundle inspect": {
     path: "bundle inspect",
-    usage: "ipab bundle inspect TARGET",
+    usage: "ipab bundle inspect TARGET [--private]",
     summary:
       "Inspect a local Bundle directory, .car, type file, or kernel tree path/CID",
-    booleans: [],
+    booleans: ["private"],
     values: [],
     repeatableValues: [],
     positionalRange: [1, 1],
@@ -381,10 +440,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "bundle import": {
     path: "bundle import",
-    usage: "ipab bundle import SOURCE",
+    usage: "ipab bundle import SOURCE [--private]",
     summary:
       "Validate and incrementally upload a local .car or Bundle directory to ipab-kernel",
-    booleans: [],
+    booleans: ["private"],
     values: [],
     repeatableValues: [],
     positionalRange: [1, 1],
@@ -423,7 +482,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "ipab app set NAME SOURCE_OR_CID [--expect OLD_CID | --replace] [--expected-head HEAD_CID]",
     summary: "Register or update an App at /ipab/apps/<NAME>",
     booleans: ["replace"],
-    values: ["expect", "expected-head"],
+    values: ["expect", "expected-head", "from-space"],
     repeatableValues: [],
     positionalRange: [2, 2],
     acceptsJson: true,
@@ -593,7 +652,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     summary:
       "Bind SCHEMA_CID to an App via a real DAG link at /ipab/bindings/<SCHEMA_CID>",
     booleans: ["replace"],
-    values: ["expect", "expected-head"],
+    values: ["expect", "expected-head", "from-space"],
     repeatableValues: [],
     positionalRange: [2, 2],
     acceptsJson: true,

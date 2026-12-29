@@ -37,6 +37,26 @@ export interface Target {
   path: Path;
 }
 
+export type ContentSpace = "shared" | "private";
+export const PRIVATE_STATE_DIRECTORY = "private-v1";
+export const PRIVATE_STATE_PAIR_MARKER = "private-v1.owner";
+export const PRIVATE_STATE_STORE_MARKER = "ipab-private-store";
+export interface ContentAddress {
+  readonly space: ContentSpace;
+  readonly path: string;
+}
+export interface ContentScope extends ContentAddress {
+  readonly boundary: "/";
+  readonly origin: "direct" | "inherited";
+}
+export interface ContentTransfer {
+  readonly from: ContentAddress & Target;
+  readonly to: ContentAddress;
+  readonly expect: Condition;
+  readonly expectedHead: string | null;
+  readonly expose?: true;
+}
+
 export interface Manifest {
   title: string;
   description: string;

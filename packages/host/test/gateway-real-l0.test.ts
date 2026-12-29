@@ -19,9 +19,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { CarReader } from "@ipld/car";
-import { describe, expect, it, vi } from "vitest";
+import { SseFrameParser } from "@ipab/kernel-client";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { connectRemoteHostDirect, importGatewayIdentity } from "@ipab/gateway";
-import { RemoteError } from "@ipab/host-client";
+import {
+  L1IpcClient,
+  RemoteError,
+  type WorkbenchClient,
+} from "@ipab/host-client";
 import { L1Host } from "../src/l1-host.js";
 import { invalidContentQueries } from "./helpers/content-query-fixtures.js";
 import {
@@ -300,6 +305,98 @@ async function verifyContentPaths(
   }
 }
 
+async function assertPrivateAbsentOverGateway(
+  remote: WorkbenchClient,
+  fixture: {
+    cid: string;
+    sharedCid: string;
+    sharedHead: string;
+    blocks: string[];
+  },
+  unknownCid: string,
+) {
+  const { headCid } = await remote.content.snapshot();
+  for (const root of new Set([headCid, fixture.sharedHead])) {
+    for (const path of ["/", "/project-private-test"]) {
+      const car = await remote.downloadCar({ target: { root, path } });
+      const archive = await CarReader.fromIterable(car.stream);
+      expect((await archive.getRoots()).map(String)).toEqual([car.nodeCid]);
+      const blocks: string[] = [];
+      for await (const block of archive.blocks())
+        blocks.push(String(block.cid));
+      expect(blocks).toContain(fixture.sharedCid);
+      expect(blocks.filter((cid) => fixture.blocks.includes(cid))).toEqual([]);
+    }
+  }
+  const privateCid = fixture.cid;
+  await expect(
+    remote.content.probe({ cids: [privateCid, unknownCid] }),
+  ).resolves.toMatchObject({
+    states: ["missing", "missing"],
+  });
+  const page = await remote.content.list({
+    target: { root: headCid, path: "/project-private-test" },
+    after: null,
+    limit: 10,
+  });
+  expect(page.entries.map(({ name }) => name)).toEqual(["public"]);
+  for (const root of [privateCid, unknownCid]) {
+    const target = { root, path: "/" };
+    await expect(remote.content.inspect({ target })).rejects.toMatchObject({
+      code: "content.notFound",
+    });
+    await expect(remote.downloadCar({ target })).rejects.toMatchObject({
+      code: "content.notFound",
+    });
+    await expect(
+      remote.downloadFile({ target, range: "bytes=0-0" }),
+    ).rejects.toMatchObject({ code: "content.notFound" });
+  }
+}
+
+async function assertPrivateRouteIsLocal(
+  port: number,
+  server: TestLeafIdentity,
+  member: TestLeafIdentity,
+) {
+  const result = await new Promise<{
+    status: number | undefined;
+    text: string;
+  }>((resolve, reject) => {
+    const request = https.request(
+      {
+        hostname: "127.0.0.1",
+        servername: server.sanDns,
+        port,
+        path: "/v1/local/private/content/car?root=head&path=%2F",
+        ca: server.certPem,
+        key: member.keyPem,
+        cert: member.certPem,
+      },
+      (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => {
+          text += chunk;
+        });
+        response.on("end", () => {
+          resolve({ status: response.statusCode, text });
+        });
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+  expect(result.status).toBe(403);
+  expect(JSON.parse(result.text)).toMatchObject({
+    error: {
+      code: "PRIVATE_LOCAL_ONLY",
+      message: "Private content operations require local IPC.",
+    },
+  });
+}
+
 describe(
   "Gateway real L0 ipab-kernel integration (GW-08, GW-14)",
   { tags: ["release-e2e"] },
@@ -330,7 +427,19 @@ describe(
         await writeFile(rootPath, JSON.stringify(root.publicJwk), "utf8");
         await chmod(rootPath, 0o400);
 
-        const memberBId = randomUUID();
+        const peer = new L1Host({
+          stateDir: path.join(workDir, "state-b"),
+          verifyDirectory: false,
+          maintenanceIntervalMs: 0,
+          env,
+        });
+        onTestFinished(() => peer.stop());
+        const peerStatus = await peer.start();
+        const peerIpc = new L1IpcClient({ endpoint: peerStatus.endpoint });
+        const memberBId = (await peerIpc.hostStatus()).deviceId;
+        const unknown = await peerIpc.uploadFile(
+          Buffer.from("synthetic B-only block"),
+        );
         const memberCId = randomUUID();
         const localCtx = {
           source: "local" as const,
@@ -451,6 +560,13 @@ describe(
           const clientB = connB.client;
           const clientC = connC.client;
           let nextGen = 4;
+          let privateHistory: {
+            headCid: string;
+            cid: string;
+            sharedCid: string;
+            sharedHead: string;
+            blocks: string[];
+          };
 
           try {
             // Both B and C succeed over real mTLS against real L0/L1.
@@ -462,12 +578,115 @@ describe(
 
             const bStatus = await clientB.hostStatus();
             expect(bStatus.deviceId).toBe(hostDeviceId);
+            expect(memberBId).not.toBe(hostDeviceId);
             expect(bStatus.stateDir).toBe("");
             expect(bStatus.endpoint).toBe("");
             expect(bStatus.gateway.endpoint).toBe(origin);
             const cAuth1 = await clientC.trustInspect();
             expect(cAuth1.generation).toBe("1");
             await verifyContentPaths(host, port, hostLeaf, memberBLeaf);
+
+            const project = "/project-private-test";
+            const local = new L1IpcClient({ endpoint: localStatus.endpoint });
+            const privateSpace = local.localContent.private;
+            const { cid: sharedCid } = await clientB.uploadFile(
+              Buffer.from("synthetic shared block"),
+            );
+            const beforeSeed = await clientB.content.snapshot();
+            await clientB.content.commit({
+              expectedHead: beforeSeed.headCid,
+              changes: [
+                {
+                  kind: "bind",
+                  path: `${project}/public`,
+                  cid: sharedCid,
+                  expect: { kind: "absent" },
+                },
+              ],
+            });
+            const publicState = await clientB.content.snapshot();
+            const { cid: privateCid } = await privateSpace.uploadFile(
+              Buffer.from("synthetic A-private block"),
+            );
+            const { headCid: privateHead } = await privateSpace.content.commit({
+              expectedHead: (await privateSpace.content.snapshot()).headCid,
+              changes: [
+                {
+                  kind: "bind",
+                  path: `${project}/private`,
+                  cid: privateCid,
+                  expect: { kind: "absent" },
+                },
+              ],
+            });
+            const privateCar = await privateSpace.downloadCar({
+              target: { root: privateCid, path: "/" },
+            });
+            const privateArchive = await CarReader.fromIterable(
+              privateCar.stream,
+            );
+            const blocks: string[] = [];
+            for await (const block of privateArchive.blocks())
+              blocks.push(String(block.cid));
+            privateHistory = {
+              headCid: privateHead,
+              cid: privateCid,
+              sharedCid,
+              sharedHead: publicState.headCid,
+              blocks,
+            };
+            await expect(clientB.content.snapshot()).resolves.toEqual(
+              publicState,
+            );
+            await assertPrivateAbsentOverGateway(
+              clientB,
+              privateHistory,
+              unknown.cid,
+            );
+            await assertPrivateRouteIsLocal(port, hostLeaf, memberBLeaf);
+            await expect(
+              clientB.content.inspect({
+                target: { root: sharedCid, path: "/" },
+              }),
+            ).resolves.toMatchObject({ cid: sharedCid });
+            const eventStream = await clientB.openEvents({
+              topics: "content.headChanged",
+              sessions: "*",
+              lastEventId: publicState.cursor,
+              signal: AbortSignal.timeout(8_000),
+            });
+            const reader = eventStream.bytes[Symbol.asyncIterator]();
+            try {
+              const { headCid } = await clientB.content.commit({
+                expectedHead: publicState.headCid,
+                changes: [
+                  {
+                    kind: "bind",
+                    path: "/public-sse-control",
+                    cid: sharedCid,
+                    expect: { kind: "absent" },
+                  },
+                ],
+              });
+              const parser = new SseFrameParser();
+              for (;;) {
+                const next = await reader.next();
+                if (next.done)
+                  throw new Error("Missing shared content head event.");
+                const event = parser
+                  .push(next.value)
+                  .find((event) => event.event === "content.headChanged");
+                if (!event) continue;
+                expect(event.data).toMatchObject({
+                  headCid,
+                  previousHead: publicState.headCid,
+                });
+                break;
+              }
+            } finally {
+              eventStream.cancel();
+              await reader.return?.();
+            }
 
             // Open real SSE event streams for both B and C.
             const acB1 = new AbortController();
@@ -706,6 +925,32 @@ describe(
               // B is now admitted under serial=2!
               const bStatus2 = await connB2.client.hostStatus();
               expect(bStatus2.deviceId).toBe(hostDeviceId);
+              const restartedIpc = new L1IpcClient({
+                endpoint: liveStatus2.endpoint,
+              });
+              const restartedPrivate = restartedIpc.localContent.private;
+              const privatePath = "/project-private-test/private";
+              await expect(
+                restartedPrivate.content.inspect({
+                  target: { root: privateHistory.headCid, path: privatePath },
+                }),
+              ).resolves.toMatchObject({ cid: privateHistory.cid });
+              const beforeMove = await connB2.client.content.snapshot();
+              await restartedIpc.localContent.move({
+                from: { space: "private", root: null, path: privatePath },
+                to: { space: "private", path: "/project-private-test/moved" },
+                expectedHead: privateHistory.headCid,
+                expect: { kind: "absent" },
+              });
+              await expect(connB2.client.content.snapshot()).resolves.toEqual(
+                beforeMove,
+              );
+              await assertPrivateAbsentOverGateway(
+                connB2.client,
+                privateHistory,
+                unknown.cid,
+              );
+              await assertPrivateRouteIsLocal(port, hostLeaf, memberBLeaf);
 
               const acB2 = new AbortController();
               let bStream2Ended = false;
@@ -780,6 +1025,7 @@ describe(
           }
         } finally {
           await host.stop().catch(() => {});
+          await peer.stop();
           await rm(workDir, { recursive: true, force: true });
         }
       },

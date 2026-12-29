@@ -151,6 +151,19 @@ async function performCli(
       assertLocalTarget(target, parsed.path);
     }
 
+    if (
+      target.kind === "remote" &&
+      (parsed.options.private === true ||
+        parsed.options["from-space"] === "private" ||
+        ["fs scope", "fs cp", "fs mv"].includes(parsed.path))
+    ) {
+      throw new HostError(
+        "Private content operations require local IPC; omit --remote.",
+        1,
+        "PRIVATE_LOCAL_ONLY",
+      );
+    }
+
     const resolveLocalStateDir = (): string => {
       assertLocalTarget(target, parsed.path);
       return target.stateDir;
@@ -267,7 +280,9 @@ async function performCli(
           }),
         );
       } else {
-        io.err(`Error: ${cause.message}`);
+        io.err(
+          `Error: ${cause.code.startsWith("PRIVATE_") ? `${cause.code}: ` : ""}${cause.message}`,
+        );
       }
       return 1;
     }
@@ -285,7 +300,10 @@ async function performCli(
           },
         }),
       );
-    } else if (hostError.code === "HOST_NOT_RUNNING") {
+    } else if (
+      hostError.code === "HOST_NOT_RUNNING" ||
+      hostError.code.startsWith("PRIVATE_")
+    ) {
       io.err(`Error: ${hostError.code}: ${hostError.message}`);
     } else {
       io.err(`Error: ${hostError.message}`);

@@ -51,6 +51,7 @@ import {
 import type { EncodedBundleCar } from "@ipab/bundle-builder";
 import { filesystemTree } from "@ipab/bundle-builder/node";
 import { HostError } from "./errors.js";
+import { assertNotPrivateSource } from "./private-source.js";
 import { CaseCollisionTracker, relativePath } from "./path-tools.js";
 import { builtinAppSchema, schemaAlias } from "./app-definition.js";
 
@@ -173,6 +174,7 @@ export async function selectedTree(
   outputDirectory: string | undefined,
   options: AuthoringOptions,
 ) {
+  await assertNotPrivateSource(root, true, options.signal);
   const original = await filesystemTree(root);
   const definition = parseBundleManifest(
     await readBytes(

@@ -1,0 +1,96 @@
+import { buffer } from "node:stream/consumers";
+import { Readable } from "node:stream";
+import { CID } from "multiformats/cid";
+import * as pb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
+import { sha256 } from "multiformats/hashes/sha2";
+import { expect, it, vi } from "vitest";
+import { readRootBlock, sparseCar } from "../src/temporary-root-car.js";
+import {
+  encodeDirectory,
+  exactLinks,
+  totalSize,
+} from "../src/temporary-root-dag-pb.js";
+
+it(
+  "copies just the first record and cancels without requesting another chunk",
+  {
+    tags: ["unit"],
+  },
+  async () => {
+    const bytes = Buffer.from("target");
+    const cid = CID.createV1(0x55, await sha256.digest(bytes));
+    const first = await buffer(sparseCar(cid, [{ cid, bytes }]));
+    const cancel = vi.fn();
+    const finalizer = vi.fn();
+    const rest = Buffer.concat([first.subarray(5), Buffer.alloc(1000, 0xff)]);
+    const result = await readRootBlock(
+      {
+        rootCid: cid.toString(),
+        nodeCid: cid.toString(),
+        cancel,
+        bytes: (async function* () {
+          try {
+            yield await Promise.resolve(first.subarray(0, 5));
+            yield rest;
+            throw new Error("Do not read past the first record");
+          } finally {
+            expect(cancel).toHaveBeenCalledOnce();
+            finalizer();
+          }
+        })(),
+      },
+      cid,
+    );
+
+    expect(result.bytes).toEqual(new Uint8Array(bytes));
+    expect(result.bytes.buffer).not.toBe(rest.buffer);
+    expect(result.bytes.buffer.byteLength).toBe(
+      cid.bytes.length + bytes.length,
+    );
+    expect(finalizer).toHaveBeenCalledOnce();
+  },
+);
+
+it(
+  "cancels a truncated CAR without accepting the incomplete root record",
+  {
+    tags: ["unit"],
+  },
+  async () => {
+    const bytes = Buffer.from("target");
+    const cid = CID.createV1(0x55, await sha256.digest(bytes));
+    const first = await buffer(sparseCar(cid, [{ cid, bytes }]));
+    const cancel = vi.fn();
+    await expect(
+      readRootBlock(
+        {
+          rootCid: cid.toString(),
+          nodeCid: cid.toString(),
+          cancel,
+          bytes: Readable.from([first.subarray(0, -1)]),
+        },
+        cid,
+      ),
+    ).rejects.toMatchObject({ code: "content.invalidGraph" });
+    expect(cancel).toHaveBeenCalledOnce();
+  },
+);
+
+it(
+  "preserves exact Tsize above the safe-number range and rejects an overflowing DAG sum",
+  { tags: ["unit"] },
+  async () => {
+    const cid = CID.createV1(0x55, await sha256.digest(new Uint8Array([1])));
+    const link = { Hash: cid, Name: "shared", Tsize: (1n << 54n) + 1n };
+    const data = new UnixFS({ type: "directory" }).marshal();
+    const bytes = encodeDirectory(data, [link]);
+    expect(exactLinks(bytes, pb.decode(bytes).Links)).toEqual([link]);
+    expect(totalSize(bytes, [link, link])).toBe(
+      BigInt(bytes.length) + 2n * link.Tsize,
+    );
+    expect(() =>
+      totalSize(bytes, [{ ...link, Tsize: (1n << 64n) - 1n }]),
+    ).toThrow(expect.objectContaining({ code: "content.invalidGraph" }));
+  },
+);

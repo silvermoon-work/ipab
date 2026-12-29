@@ -71,7 +71,12 @@
     "@ipab/bundle": "catalog:",
     "@ipab/host-client": "workspace:*",
     "@ipab/kernel": "catalog:",
-    "@ipab/kernel-client": "catalog:"
+    "@ipab/kernel-client": "catalog:",
+    "@ipld/dag-cbor": "catalog:",
+    "@ipld/dag-pb": "catalog:",
+    "@multiformats/murmur3": "catalog:",
+    "ipfs-unixfs": "catalog:",
+    "multiformats": "catalog:"
   },
   "devDependencies": {
     "@ipab/gateway": "workspace:*",

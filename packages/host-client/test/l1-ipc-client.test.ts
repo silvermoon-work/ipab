@@ -7,6 +7,7 @@ import { PassThrough, Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
   HostFailureError,
+  HostProtocolError,
   L1IpcClient,
   L1IpcError,
   MAX_IPC_BODY_BYTES,
@@ -47,6 +48,41 @@ async function withMockIpcServer(
 }
 
 describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
+  it("does not turn unsupported or malformed temporary root creation into a main root client", async () => {
+    const calls: string[] = [];
+    await withMockIpcServer(
+      (req, res) => {
+        calls.push(req.url ?? "");
+        res.writeHead(calls.length === 1 ? 404 : 200, {
+          "Content-Type": MEDIA_TYPE_JSON,
+        });
+        res.end(
+          calls.length === 1
+            ? JSON.stringify({
+                error: { code: "NOT_FOUND", message: "Unknown route" },
+              })
+            : JSON.stringify({
+                expiresAt: "2030-01-01T00:00:00Z",
+                protectedUntil: "2030-01-01T01:00:00Z",
+              }),
+        );
+      },
+      async (endpoint) => {
+        const client = new L1IpcClient({ endpoint });
+        await expect(
+          client.createTemporaryRoot({ cid: "base" }),
+        ).rejects.toMatchObject({ code: "NOT_FOUND" });
+        await expect(
+          client.createTemporaryRoot({ cid: "base" }),
+        ).rejects.toBeInstanceOf(HostProtocolError);
+      },
+    );
+    expect(calls).toEqual([
+      "/v1/temporary-roots/create",
+      "/v1/temporary-roots/create",
+    ]);
+  });
+
   it("covers requestJson, framing limits, error envelopes, and all semantic RPC routes", async () => {
     const seen: Array<{ method: string; url: string }> = [];
     await withMockIpcServer(

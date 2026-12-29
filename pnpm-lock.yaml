@@ -225,6 +225,9 @@ catalogs:
     '@modelcontextprotocol/sdk':
       specifier: 1.32.2
       version: 1.32.2
+    '@multiformats/murmur3':
+      specifier: 2.2.8
+      version: 2.2.8
     '@types/node':
       specifier: 26.6.6
       version: 26.6.6
@@ -494,6 +497,21 @@ importers:
       '@ipab/kernel-client':
         specifier: 'catalog:'
         version: 0.3.1-rc.1
+      '@ipld/dag-cbor':
+        specifier: 'catalog:'
+        version: 10.0.2
+      '@ipld/dag-pb':
+        specifier: 'catalog:'
+        version: 4.2.0
+      '@multiformats/murmur3':
+        specifier: 'catalog:'
+        version: 2.2.8
+      ipfs-unixfs:
+        specifier: 'catalog:'
+        version: 13.1.2
+      multiformats:
+        specifier: 'catalog:'
+        version: 14.0.5
     devDependencies:
       '@ipab/gateway':
         specifier: workspace:*

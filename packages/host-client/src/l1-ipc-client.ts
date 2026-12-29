@@ -1,6 +1,8 @@
 import http from "node:http";
 import type { Readable } from "node:stream";
+import type { TemporaryRoot, TemporaryRootLease } from "./workbench-client.js";
 import type { L1HostStatusResponse, OpenBytes } from "./host-api.js";
+import { HostProtocolError } from "./host-failure.js";
 import type {
   ActivityView,
   ActivityWaitInput,
@@ -53,6 +55,32 @@ export interface OpenEventsClientOptions {
   readonly signal?: AbortSignal;
 }
 
+function validateTemporaryLease(lease: unknown) {
+  const end =
+    lease &&
+    typeof lease === "object" &&
+    "expiresAt" in lease &&
+    typeof lease.expiresAt === "string"
+      ? Date.parse(lease.expiresAt)
+      : NaN;
+  const protection =
+    lease &&
+    typeof lease === "object" &&
+    "protectedUntil" in lease &&
+    typeof lease.protectedUntil === "string"
+      ? Date.parse(lease.protectedUntil)
+      : NaN;
+  if (
+    !Number.isFinite(end) ||
+    !Number.isFinite(protection) ||
+    protection < end
+  ) {
+    throw new HostProtocolError(
+      "Host returned an invalid temporary root lease.",
+    );
+  }
+}
+
 /**
  * Local HTTP/1.1 IPC client communicating with L1 host over UDS / Windows Named Pipe.
  * Supports bounded JSON control calls, streaming File/CAR uploads & downloads, and independent SSE.
@@ -85,6 +113,7 @@ export class L1IpcClient {
     options:
       | { stateDir: string; endpointDeps?: DeriveL1EndpointDeps }
       | { endpoint: string },
+    temporaryHandle?: string,
   ) {
     this.endpoint =
       "endpoint" in options
@@ -100,9 +129,16 @@ export class L1IpcClient {
           {
             socketPath: this.endpoint,
             method: params.method,
-            path: params.path,
+            path: temporaryHandle
+              ? params.path.replace(
+                  /^\/v1\/content\//,
+                  "/v1/temporary-roots/content/",
+                )
+              : params.path,
             agent: false,
-            headers: params.headers,
+            headers: temporaryHandle
+              ? { ...params.headers, "IPAB-Temporary-Root": temporaryHandle }
+              : params.headers,
             ...(params.signal ? { signal: params.signal } : {}),
           },
           onResponse,
@@ -120,6 +156,67 @@ export class L1IpcClient {
         this.requestJson("POST", "/v1/content/probe", req, opts),
       commit: (req, opts) =>
         this.requestJson("POST", "/v1/content/commit", req, opts),
+    };
+  }
+
+  async createTemporaryRoot(
+    input: { cid: string; ttlMs?: number },
+    opts?: L1IpcCallOptions,
+  ): Promise<TemporaryRoot> {
+    const receipt = await this.requestJson<
+      TemporaryRootLease & { handle: string }
+    >("POST", "/v1/temporary-roots/create", input, opts);
+    return this.temporaryRoot(receipt);
+  }
+
+  private temporaryRoot({
+    handle,
+    ...initial
+  }: TemporaryRootLease & { handle: string }): TemporaryRoot {
+    if (typeof handle !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(handle)) {
+      throw new HostProtocolError(
+        "Host returned an invalid temporary root handle.",
+      );
+    }
+    validateTemporaryLease(initial);
+    const ipc = new L1IpcClient({ endpoint: this.endpoint }, handle);
+    let lease = Object.freeze(initial);
+    return {
+      get lease() {
+        return lease;
+      },
+      client: {
+        content: ipc.content,
+        uploadFile: (source, opts) => ipc.uploadFile(source, opts),
+        uploadCar: (source, opts) => ipc.uploadCar(source, opts),
+        downloadFile: (opts) => ipc.downloadFile(opts),
+        downloadCar: (opts) => ipc.downloadCar(opts),
+      },
+      renew: async (ttlMs, opts) => {
+        const next = await ipc.requestJson<TemporaryRootLease>(
+          "POST",
+          "/v1/temporary-roots/renew",
+          { ttlMs },
+          opts,
+        );
+        validateTemporaryLease(next);
+        if (Date.parse(next.expiresAt) >= Date.parse(lease.expiresAt)) {
+          lease = Object.freeze(next);
+        }
+        return next;
+      },
+      release: async (opts) => {
+        await ipc.requestJson("POST", "/v1/temporary-roots/release", {}, opts);
+      },
+      derive: async (cid, ttlMs, opts) =>
+        this.temporaryRoot(
+          await ipc.requestJson<TemporaryRootLease & { handle: string }>(
+            "POST",
+            "/v1/temporary-roots/derive",
+            { cid, ttlMs },
+            opts,
+          ),
+        ),
     };
   }
 

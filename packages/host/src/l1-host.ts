@@ -559,6 +559,7 @@ export class L1Host {
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
         hostApi,
+        temporaryRootStateDir: this.stateDir,
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;

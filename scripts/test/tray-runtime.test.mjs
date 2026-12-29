@@ -392,9 +392,7 @@ test(
             ],
             output,
           ),
-          (error) =>
-            error.code === 3 &&
-            JSON.parse(error.stdout).error.code === "CONFLICT",
+          { code: 1, stdout: /"code":"CONFLICT"/ },
         );
         await assert.rejects(access(stateDir), { code: "ENOENT" });
         await writeFile(join(output, "cli", "dist", "main.js"), "modified");

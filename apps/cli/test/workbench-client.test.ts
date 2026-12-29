@@ -237,6 +237,51 @@ describe(
       expect(createLocalClient).not.toHaveBeenCalled();
     });
 
+    it("returns a connected remote's unsupported operation without invoking local IPC", async () => {
+      const { io, outLines } = createCapturedIO();
+      const { client } = makeFakeWorkbenchClient({
+        serviceList: vi
+          .fn()
+          .mockRejectedValue(
+            new HostError(
+              "Remote does not support service listing.",
+              1,
+              "NOT_FOUND",
+            ),
+          ),
+      });
+      const createLocalClient = vi.fn();
+      const connected = vi.fn();
+      const target = { name: "lab", deviceId: "dev-1" };
+      expect(
+        await runCli(
+          ["--remote", "lab", "service", "list", "--json"],
+          io,
+          {},
+          {
+            workbenchOptions: {
+              createLocalClient,
+              remoteResolver: { resolve: () => target },
+              remoteConnector: {
+                connect(descriptor, callback) {
+                  connected(descriptor);
+                  return callback(client);
+                },
+              },
+            },
+          },
+        ),
+      ).toBe(1);
+      expect(JSON.parse(outLines[0] ?? "")).toMatchObject({
+        error: {
+          code: "NOT_FOUND",
+          message: "Remote does not support service listing.",
+        },
+      });
+      expect(connected).toHaveBeenCalledExactlyOnceWith(target);
+      expect(createLocalClient).not.toHaveBeenCalled();
+    });
+
     it("enforces LOCAL_ONLY, REMOTE_UNKNOWN, MCP stderr-only failure, and single workbench scope for open/exec", async () => {
       const tmp = await mkdtemp(path.join(tmpdir(), "ipab-wb-cli-"));
       const localFile = path.join(tmp, "sample.txt");

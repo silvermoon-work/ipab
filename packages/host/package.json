@@ -41,6 +41,14 @@
       "types": "./dist/gateway-controller.d.ts",
       "import": "./dist/gateway-controller.js"
     },
+    "./gateway-client": {
+      "types": "./dist/gateway-client.d.ts",
+      "import": "./dist/gateway-client.js"
+    },
+    "./gateway-identity": {
+      "types": "./dist/gateway-identity.d.ts",
+      "import": "./dist/gateway-identity.js"
+    },
     "./managed-service": {
       "types": "./dist/l1-os-service-manager.d.ts",
       "import": "./dist/l1-os-service-manager.js"
@@ -51,6 +59,14 @@
     "#gateway": {
       "types": "./dist/internal/gateway/index.d.ts",
       "default": "./dist/internal/gateway/index.js"
+    },
+    "#embedded-client": {
+      "types": "./dist/internal/gateway/client.d.ts",
+      "default": "./dist/internal/gateway/client.js"
+    },
+    "#embedded-identity": {
+      "types": "./dist/internal/gateway/identity.d.ts",
+      "default": "./dist/internal/gateway/identity.js"
     }
   },
   "repository": {

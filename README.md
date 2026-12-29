@@ -44,8 +44,8 @@ Handoff Note 协同工作。
 - **清晰的内容与宿主边界**：保留 Rust `ipab-store`（L0 `ipab-kernel`）、Kernel
   ABI 与离线内容工具链（`@ipab/bundle` / `@ipab/bundle-builder`）；旧版
   TypeScript `@ipab/hub` / `@ipab/hub-protocol` / `@ipab/ipfs-store` 已退出主仓
-  交付。可选 mTLS Gateway（私有 workspace 包 `@ipab/gateway`，编译期嵌入
-  `@ipab/host` 与 `@ipab/cli`，默认关闭、零默认监听）已作为 Host 的可选远端访问
+  交付。可选 mTLS Gateway（私有 workspace 包 `@ipab/gateway`，仅构建时嵌入
+  `@ipab/host`，默认关闭、零默认监听）已作为 Host 的可选远端访问
   入口实现；后续跨设备同步仍规划为独立 Sync App（当前未实现）。历史部署与迁移
   注意事项见
   [旧自托管 Hub 退役与迁移说明](docs/self-hosted-hub.md)。
@@ -171,8 +171,8 @@ Gateway 工作台，永不静默回退本地）；完整命令帮助可通过
 
 - **边界说明**：主仓退出交付**不等同于**下游生态仓已完成脱离，也**不等同于**存量
   自托管 Hub 服务已下线。可选 mTLS Gateway（私有包 `@ipab/gateway`，默认关闭并
-  编译期嵌入 `@ipab/host` 与
-  `@ipab/cli`）已作为 Host 的可选远端入口实现；后续独立
+  仅构建时嵌入 `@ipab/host`）已作为 Host 的可选远端入口实现；CLI 按需加载
+  Host 的公开网关子路径。后续独立
   Sync App 尚未在此实现。
 - **存量部署迁移风险**：若仍有运行中的 `ipab-hub` 实例，停机前须另行授权并完成
   备份与恢复演练、隔离导入、路径与 CID 核对、历史保留策略确认、成员权限重新审批
@@ -204,7 +204,7 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 
 | 类别                                  | 包名                                           | 定位与边界                                                                                                                           |
 | ------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| **L1 宿主与访问层核心包（长期留仓）** | `@ipab/host`、`@ipab/host-client`、`@ipab/cli` | 本机 L1 宿主运行期（唯一托管 L0 `ipab-kernel`）、零运行期依赖 L1 本地 IPC 客户端与 Host API 契约、客户端 CLI 与内置 stdio MCP 控制桥 |
+| **L1 宿主与访问层核心包（当前同仓）** | `@ipab/host`、`@ipab/host-client`、`@ipab/cli` | 本机 L1 宿主运行期（唯一托管 L0 `ipab-kernel`）、零运行期依赖 L1 本地 IPC 客户端与 Host API 契约、客户端 CLI 与内置 stdio MCP 控制桥 |
 
 > 注：`@ipab/app-protocol`、`@ipab/bundle`、`@ipab/bundle-builder`
 > 由

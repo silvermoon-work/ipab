@@ -4,13 +4,11 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import {
-  computeCertSha256,
-  computePublicKeySpkiSha256,
-  deriveGatewaySanDns,
-  derToPem,
-  encodeBase64Url,
-} from "../../src/directory.js";
+const sha256 = (bytes: string | Buffer) =>
+  createHash("sha256").update(bytes).digest("hex");
+const encodeBase64Url = (bytes: Buffer) => bytes.toString("base64url");
+const memberKey = (deviceId: string) =>
+  createHash("sha256").update(`hot:${deviceId}`).digest("base64url");
 
 // ── Minimal ASN.1 DER encoder for RFC 5280 X.509 v3 certificates ──
 
@@ -133,6 +131,7 @@ export interface TestLeafIdentity {
   readonly certDer: Buffer;
   readonly certPem: string;
   readonly certSha256: string;
+  readonly memberX: string;
 }
 
 export function createTestLeafIdentity(
@@ -140,7 +139,7 @@ export function createTestLeafIdentity(
 ): TestLeafIdentity {
   const keyType = options.keyType ?? "p256";
   const sanDns =
-    options.sanDnsOverride ?? deriveGatewaySanDns(options.deviceId);
+    options.sanDnsOverride ?? `d-${sha256(options.deviceId)}.ipab.invalid`;
   const { publicKey, privateKey } =
     keyType === "p256"
       ? generateKeyPairSync("ec", { namedCurve: "prime256v1" })
@@ -211,7 +210,8 @@ export function createTestLeafIdentity(
       : sign(null, tbs, privateKey);
 
   const certDer = derSeq(tbs, sigAlg, derBitString(signature, 0));
-  const certPem = derToPem(certDer);
+  const lines = certDer.toString("base64").match(/.{1,64}/g) ?? [];
+  const certPem = `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n`;
   const keyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
   return {
@@ -220,7 +220,8 @@ export function createTestLeafIdentity(
     keyPem,
     certDer,
     certPem,
-    certSha256: computeCertSha256(certDer),
+    certSha256: sha256(certDer),
+    memberX: memberKey(options.deviceId),
   };
 }
 
@@ -240,8 +241,9 @@ export interface TestAuthorityFixture {
   signRoster(input: {
     readonly generation: number | bigint;
     readonly epoch: number | bigint;
-    readonly members: readonly string[];
+    readonly members: readonly (string | Readonly<Record<string, unknown>>)[];
     readonly memberKeys?: Readonly<Record<string, string>>;
+    readonly signingKey?: KeyObject;
   }): string;
   signDirectory(input: {
     readonly serial: number | bigint;
@@ -249,13 +251,14 @@ export interface TestAuthorityFixture {
     readonly members: readonly Pick<TestLeafIdentity, "deviceId" | "certDer">[];
     readonly memberKeys?: Readonly<Record<string, string>>;
     readonly expiresAt?: string;
-    readonly issuedAt?: string;
     readonly overrideSigningKey?: KeyObject;
     readonly overrideRoot?: string;
   }): Buffer;
 }
 
-export function createTestAuthorityFixture(): TestAuthorityFixture {
+export function createTestAuthorityFixture(
+  rootFormat: "thumbprint" | "raw" = "thumbprint",
+): TestAuthorityFixture {
   const root = generateKeyPairSync("ed25519");
   const dir = generateKeyPairSync("ed25519");
   const exportedJwk = root.publicKey.export({ format: "jwk" }) as {
@@ -268,16 +271,20 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
     crv: "Ed25519" as const,
     x: exportedJwk.x,
   };
-  const rootKeyId = createHash("sha256")
-    .update(
-      JSON.stringify({ crv: "Ed25519", kty: "OKP", x: rootPublicJwk.x }),
-      "utf8",
-    )
-    .digest("base64url");
+  const rootKeyId =
+    rootFormat === "raw"
+      ? rootPublicJwk.x
+      : createHash("sha256")
+          .update(
+            JSON.stringify({ crv: "Ed25519", kty: "OKP", x: rootPublicJwk.x }),
+          )
+          .digest("base64url");
   const directoryPublicKeyPem = dir.publicKey
     .export({ type: "spki", format: "pem" })
     .toString();
-  const directoryKeyFingerprint = computePublicKeySpkiSha256(dir.publicKey);
+  const directoryKeyFingerprint = sha256(
+    dir.publicKey.export({ type: "spki", format: "der" }),
+  );
 
   return {
     rootPublicKey: root.publicKey,
@@ -289,7 +296,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
     directoryPublicKeyPem,
     directoryKeyFingerprint,
 
-    signRoster({ generation, epoch, members, memberKeys }) {
+    signRoster({ generation, epoch, members, memberKeys, signingKey }) {
       const header = encodeBase64Url(
         Buffer.from(
           JSON.stringify({
@@ -312,11 +319,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
                     key: {
                       kty: "OKP",
                       crv: "Ed25519",
-                      x:
-                        memberKeys?.[item] ??
-                        encodeBase64Url(
-                          createHash("sha256").update(`hot:${item}`).digest(),
-                        ),
+                      x: memberKeys?.[item] ?? memberKey(item),
                     },
                   }
                 : item,
@@ -325,7 +328,9 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
         ),
       );
       const signingInput = Buffer.from(`${header}.${payload}`, "ascii");
-      const sig = encodeBase64Url(sign(null, signingInput, root.privateKey));
+      const sig = encodeBase64Url(
+        sign(null, signingInput, signingKey ?? root.privateKey),
+      );
       return `${header}.${payload}.${sig}`;
     },
 
@@ -352,11 +357,7 @@ export function createTestAuthorityFixture(): TestAuthorityFixture {
         expiresAt: expIso,
         members: members.map((m) => ({
           deviceId: m.deviceId,
-          memberX:
-            memberKeys?.[m.deviceId] ??
-            encodeBase64Url(
-              createHash("sha256").update(`hot:${m.deviceId}`).digest(),
-            ),
+          memberX: memberKeys?.[m.deviceId] ?? memberKey(m.deviceId),
           certDer: encodeBase64Url(m.certDer),
         })),
       };

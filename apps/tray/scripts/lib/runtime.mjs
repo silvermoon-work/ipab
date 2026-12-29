@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
+  constants,
   copyFileSync,
   cpSync,
   existsSync,
@@ -9,12 +11,18 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const hostName = "@ipab/host";
+const managedService = "dist/l1-os-service-manager.js";
+const supervisorSource = "src/windows-host-supervisor.cs";
 
 function sourcePackage(path) {
   path = realpathSync(path);
@@ -69,11 +77,11 @@ function copyWorkspace(pkg, destination) {
   for (const name of ["package.json", "dist"]) {
     cpSync(join(pkg.path, name), join(destination, name), { recursive: true });
   }
-  if (process.platform === "win32" && pkg.manifest.name === "@ipab/host") {
+  if (process.platform === "win32" && pkg.manifest.name === hostName) {
     mkdirSync(join(destination, "src"));
     copyFileSync(
-      join(pkg.path, "src", "windows-host-supervisor.cs"),
-      join(destination, "src", "windows-host-supervisor.cs"),
+      join(pkg.path, supervisorSource),
+      join(destination, supervisorSource),
     );
   }
 }
@@ -90,15 +98,22 @@ function copyRegistry(source, output) {
   }
 }
 
+function requireAsset(path) {
+  if (!existsSync(path) || !statSync(path).isFile()) {
+    throw new Error(`Missing required Tray runtime asset: ${path}`);
+  }
+}
+
 function copyProduction(roots, destination) {
   const sourceGraph = new Map();
   const hoisted = new Map();
-  for (const root of roots) {
-    for (const [name, dependency] of dependencies(root)) {
+  for (const [root, edges] of roots) {
+    for (const [name, dependency] of edges) {
       const previous = hoisted.get(name);
       if (previous !== undefined && previous.path !== dependency.path) {
         throw new Error(
-          `Tray and CLI have different direct dependencies: ${name}`,
+          `${root.manifest.name} and the other consumer resolve different ${name} instances: ` +
+            `${previous.manifest.version} at ${previous.path}; ${dependency.manifest.version} at ${dependency.path}`,
         );
       }
       hoisted.set(name, dependency);
@@ -175,29 +190,112 @@ export async function copyInstallRuntime(trayDirectory, resources) {
   if (!existsSync(join(cli.path, "dist", "main.js"))) {
     throw new Error("Build @ipab/cli before packaging the tray preview");
   }
-  copyWorkspace(cli, join(resources, "cli"));
-  const closure = copyProduction([cli, tray], join(resources, "node_modules"));
-  const kernel = closure.get("@ipab/kernel");
+  const roots = [cli, tray].map((root) => [root, dependencies(root)]);
+  for (const [root, edges] of roots) {
+    const expected = root.manifest.dependencies?.[hostName];
+    const installed = edges.get(hostName);
+    if (
+      installed === undefined ||
+      typeof installed.manifest.version !== "string" ||
+      (expected !== "workspace:*" && expected !== installed.manifest.version)
+    ) {
+      throw new Error(
+        `${root.manifest.name} requires ${hostName} ${expected}; installed ${installed?.manifest.version} at ${installed?.path}`,
+      );
+    }
+  }
+  const host = roots[0][1].get(hostName);
+  const trayHost = roots[1][1].get(hostName);
+  if (host.path !== trayHost.path) {
+    throw new Error(
+      `CLI and Tray resolve different ${hostName} instances: ` +
+        `CLI ${host.manifest.version} at ${host.path}; Tray ${trayHost.manifest.version} at ${trayHost.path}`,
+    );
+  }
+  const kernel = dependencies(host).get("@ipab/kernel");
+  if (!kernel) throw new Error(`${hostName} is missing @ipab/kernel`);
   const { resolvePlatformPackageName } = await import(
     pathToFileURL(join(kernel.path, kernel.manifest.exports["."].import)).href
   );
   const platformPackage = resolvePlatformPackageName();
-  if (!closure.has(platformPackage)) {
+  const platform = dependencies(kernel).get(platformPackage);
+  if (!platform) {
     throw new Error(
       `Missing required target kernel package: ${platformPackage}`,
     );
   }
   const binary =
     process.platform === "win32" ? "ipab-kernel.exe" : "ipab-kernel";
-  writeFileSync(
-    join(resources, "runtime-manifest.json"),
-    JSON.stringify({
-      platform: process.platform,
-      arch: process.arch,
-      kernel: `node_modules/${platformPackage}/bin/${binary}`,
-      files: fileHashes(resources, ["cli", "node_modules"]),
-    }) + "\n",
-  );
+  const kernelPath = `node_modules/${platformPackage}/bin/${binary}`;
+  requireAsset(join(host.path, managedService));
+  if (process.platform === "win32")
+    requireAsset(join(host.path, supervisorSource));
+  requireAsset(join(platform.path, "bin", binary));
+  mkdirSync(resources, { recursive: true });
+  const entries = ["cli", "node_modules", "runtime-manifest.json"];
+  for (const entry of entries) {
+    if (existsSync(join(resources, entry))) {
+      throw new Error(
+        `Tray runtime output already exists: ${join(resources, entry)}`,
+      );
+    }
+  }
+  const stage = mkdtempSync(join(resources, ".runtime-"));
+  try {
+    copyWorkspace(cli, join(stage, "cli"));
+    const closure = copyProduction(roots, join(stage, "node_modules"));
+    if (
+      closure.get("@ipab/kernel")?.path !== kernel.path ||
+      closure.get(platformPackage)?.path !== platform.path
+    ) {
+      throw new Error(
+        `Mismatched installed target kernel package: ${platformPackage}`,
+      );
+    }
+    const hostRoot = join(stage, "node_modules", hostName);
+    const manager = join(hostRoot, managedService);
+    for (const path of [
+      join(stage, "cli", "dist", "main.js"),
+      manager,
+      ...(process.platform === "win32"
+        ? [join(hostRoot, supervisorSource)]
+        : []),
+      join(stage, kernelPath),
+    ]) {
+      requireAsset(path);
+    }
+    accessSync(join(stage, kernelPath), constants.R_OK | constants.X_OK);
+    for (const cwd of [stage, join(stage, "cli")]) {
+      const url = execFileSync(
+        process.execPath,
+        [
+          "--no-global-search-paths",
+          "--input-type=module",
+          "--eval",
+          'process.stdout.write(import.meta.resolve("@ipab/host/managed-service"))',
+        ],
+        { cwd, encoding: "utf8", windowsHide: true },
+      );
+      if (realpathSync(new URL(url)) !== realpathSync(manager)) {
+        throw new Error(
+          `Unexpected Host managed-service resolution from ${cwd}: ${url}`,
+        );
+      }
+    }
+    writeFileSync(
+      join(stage, "runtime-manifest.json"),
+      JSON.stringify({
+        platform: process.platform,
+        arch: process.arch,
+        kernel: kernelPath,
+        files: fileHashes(stage, ["cli", "node_modules"]),
+      }) + "\n",
+    );
+    for (const entry of entries)
+      renameSync(join(stage, entry), join(resources, entry));
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 export function verifyInstallRuntime(resources) {

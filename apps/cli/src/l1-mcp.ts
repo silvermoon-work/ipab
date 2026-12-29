@@ -1034,7 +1034,10 @@ export async function runL1McpStdio(
     if (
       !scopeState.started &&
       err instanceof HostError &&
-      (err.code === "HOST_NOT_RUNNING" || err.code === "REMOTE_UNAVAILABLE")
+      (err.code === "HOST_NOT_RUNNING" ||
+        err.code === "REMOTE_UNAVAILABLE" ||
+        (options.target.kind === "remote" &&
+          err.code === "REMOTE_TRANSPORT_ERROR"))
     ) {
       const deferredClient = createDeferredScopedWorkbenchClient(
         options.target,

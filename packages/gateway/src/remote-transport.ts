@@ -6,7 +6,10 @@ import {
   type L1HttpRequestParams,
 } from "@ipab/host-client";
 import { normalizeGatewayOrigin } from "./remotes.js";
-import { createGatewayClientAgent, type GatewayTlsIdentity } from "./tls.js";
+import {
+  createGatewayClientAgent,
+  type GatewayTlsIdentity,
+} from "./tls-client.js";
 
 export interface RemoteHostTransportOptions {
   readonly origin: string;

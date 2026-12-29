@@ -20,6 +20,7 @@
   "include": [
     "vitest.config.ts",
     "vitest.setup.ts",
+    "test-support/**/*.ts",
     "scenarios/**/*.ts",
     "scenarios/**/*.d.mts"
   ]

@@ -417,9 +417,6 @@ importers:
       '@ipab/app-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.1
-      '@ipab/gateway':
-        specifier: workspace:*
-        version: link:../../packages/gateway
       '@ipab/mcp-apps-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.3(supports-color@10.2.2)

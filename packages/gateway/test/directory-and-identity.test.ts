@@ -27,7 +27,7 @@ import {
 import {
   createTestAuthorityFixture,
   createTestLeafIdentity,
-} from "./helpers/pki-fixture.js";
+} from "../../../test-support/gateway-pki.js";
 
 const tempDirs: string[] = [];
 

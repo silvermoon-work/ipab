@@ -5,7 +5,7 @@
 Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`）**，
 当前交付 **3 个公开 npm 包**（外加私有内嵌 `@ipab/gateway`）：
 
-- **L1 宿主与访问层核心包（长期留仓）**：`@ipab/host`、`@ipab/host-client`、`@ipab/cli`
+- **L1 宿主与访问层核心包（当前同仓）**：`@ipab/host`、`@ipab/host-client`、`@ipab/cli`
 - **已迁出并通过 npm catalog 消费的外部包**：`@ipab/app-protocol`（Kernel ABI
   1.0.0 §5.1–§5.2 子进程纯协议原语包）、`@ipab/bundle` 与
   `@ipab/bundle-builder`（离线 UnixFS Artifact Bundle 校验与 CAR 构建器）
@@ -43,8 +43,8 @@ ipab --version
 pnpm workspace 仅包含 `apps/*` 与 `packages/*`（根包保持 `private: true`）：
 
 - `packages/`：3 个库包——L1 宿主与访问层核心包（`@ipab/host`、`@ipab/host-client`）与私有可选 mTLS
-  Gateway 库（`@ipab/gateway`，`private: true`，编译期嵌入 `@ipab/host` 与
-  `@ipab/cli`、不独立发布到 npm）。`@ipab/app-protocol`、`@ipab/bundle` 与
+  Gateway 库（`@ipab/gateway`，`private: true`，仅构建时嵌入 `@ipab/host`，
+  不独立发布到 npm）。`@ipab/app-protocol`、`@ipab/bundle` 与
   `@ipab/bundle-builder` 由 `ipab-kernel` 维护，主仓通过 npm catalog 消费。
 - `apps/`：`@ipab/cli` 提供 CLI 与内置 stdio MCP 控制桥；
   私有 `@ipab/tray` 包含本机 IPC 观测、现有 System Console 打开逻辑及三平台

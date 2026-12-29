@@ -1,15 +1,10 @@
-import https, { type ServerOptions } from "node:https";
+import type { ServerOptions } from "node:https";
 import type { SecureContextOptions, TLSSocket } from "node:tls";
-import {
-  computeCertSha256,
-  deriveGatewaySanDns,
-  type DirectoryMemberEntry,
-} from "./directory.js";
+import { computeCertSha256, type DirectoryMemberEntry } from "./directory.js";
 
-export interface GatewayTlsIdentity {
-  readonly keyPem: string;
-  readonly certPem: string;
-}
+import type { GatewayTlsIdentity } from "./tls-client.js";
+export type { GatewayTlsIdentity } from "./tls-client.js";
+export { createGatewayClientAgent } from "./tls-client.js";
 
 /**
  * Build strict TLS 1.3 mTLS server options:
@@ -43,48 +38,6 @@ export function buildGatewayServerTlsOptions(
     requestCert: true,
     rejectUnauthorized: true,
   };
-}
-
-/**
- * Build strict TLS 1.3 mTLS client Agent pinned to ONE target leaf certificate.
- */
-export function createGatewayClientAgent(options: {
-  readonly clientIdentity: GatewayTlsIdentity;
-  readonly targetDeviceId: string;
-  readonly targetLeafPem: string;
-  readonly targetLeafSha256: string;
-}): https.Agent {
-  const expectedSan = deriveGatewaySanDns(options.targetDeviceId);
-  return new https.Agent({
-    key: options.clientIdentity.keyPem,
-    cert: options.clientIdentity.certPem,
-    ca: [options.targetLeafPem],
-    servername: expectedSan,
-    minVersion: "TLSv1.3",
-    maxVersion: "TLSv1.3",
-    ALPNProtocols: ["http/1.1"],
-    rejectUnauthorized: true,
-    maxCachedSessions: 0,
-    keepAlive: true,
-    checkServerIdentity: (_host, cert) => {
-      const raw = cert.raw as Buffer | undefined;
-      if (!raw || computeCertSha256(raw) !== options.targetLeafSha256) {
-        return new Error(
-          `Server leaf certificate fingerprint mismatch for target device "${options.targetDeviceId}".`,
-        );
-      }
-      const sanEntries = (cert.subjectaltname ?? "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (!sanEntries.includes(`DNS:${expectedSan}`)) {
-        return new Error(
-          `Server certificate SAN does not match expected ${expectedSan}.`,
-        );
-      }
-      return undefined;
-    },
-  });
 }
 
 /**

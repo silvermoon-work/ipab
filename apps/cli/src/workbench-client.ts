@@ -15,7 +15,7 @@ import {
   type WorkbenchConnectionOptions,
   type WorkbenchTarget,
 } from "@ipab/host-client";
-import { createRemoteWorkbenchConnector, getRemote } from "#gateway-client";
+import { loadGatewayClient } from "./gateway-entrypoints.js";
 import {
   formatHostRunCommand,
   formatNextHostRunCommand,
@@ -42,6 +42,7 @@ function createDefaultRemoteResolver(
 ): RemoteWorkbenchResolver {
   return {
     async resolve(name: string): Promise<RemoteWorkbenchDescriptor | null> {
+      const { getRemote } = await loadGatewayClient();
       const entry = await getRemote(name, env ? { env } : undefined);
       if (!entry) {
         return null;
@@ -157,11 +158,14 @@ export async function withWorkbench<T>(
       ...options,
       remoteResolver:
         options.remoteResolver ?? createDefaultRemoteResolver(options.env),
-      remoteConnector:
-        options.remoteConnector ??
-        createRemoteWorkbenchConnector(
-          options.env ? { env: options.env } : undefined,
-        ),
+      remoteConnector: options.remoteConnector ?? {
+        async connect(descriptor, callback) {
+          const { createRemoteWorkbenchConnector } = await loadGatewayClient();
+          return createRemoteWorkbenchConnector(
+            options.env ? { env: options.env } : undefined,
+          ).connect(descriptor, callback);
+        },
+      },
     });
   } catch (err) {
     if (

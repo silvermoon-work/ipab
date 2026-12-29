@@ -18,7 +18,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import net from "node:net";
-import { join, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -26,8 +26,38 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
-async function resolveCliEsmExport(
-  cliPackageDir,
+const traceHook = `
+  import { appendFileSync, realpathSync } from "node:fs";
+  import { registerHooks } from "node:module";
+  import { Socket } from "node:net";
+  import { fileURLToPath } from "node:url";
+  const record = (event) => appendFileSync(
+    process.env.IPAB_SMOKE_LOAD_TRACE, JSON.stringify(event) + "\\n",
+  );
+  const connect = Socket.prototype.connect;
+  Socket.prototype.connect = function (...args) {
+    const raw = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const ipcPath = typeof raw === "string" ? raw : raw?.path;
+    if (ipcPath) record({ ipcPath });
+    return Reflect.apply(connect, this, args);
+  };
+  registerHooks({
+    resolve(specifier, context, next) {
+      const { parentURL } = context;
+      const result = next(specifier, context);
+      record({ specifier, parentURL, url: result.url });
+      return result;
+    },
+    load(url, context, next) {
+      const result = next(url, context);
+      record({ loaded: url.startsWith("file:") ? realpathSync(fileURLToPath(url)) : url });
+      return result;
+    },
+  });
+`;
+
+async function resolveInstalledExport(
+  consumerDir,
   installedNodeModules,
   specifier,
 ) {
@@ -41,7 +71,7 @@ async function resolveCliEsmExport(
       specifier,
     ],
     {
-      cwd: cliPackageDir,
+      cwd: consumerDir,
       encoding: "utf8",
       shell: false,
       timeout: 30_000,
@@ -74,6 +104,93 @@ const cliManifest = JSON.parse(
   await readFile(join(cliPackageDir, "package.json"), "utf8"),
 );
 const cliRequire = createRequire(join(cliPackageDir, "package.json"));
+const resolveFrom = (consumer, specifier) =>
+  resolveInstalledExport(consumer, installedNodeModules, specifier);
+const hostManifestUrl = await resolveFrom(
+  cliPackageDir,
+  "@ipab/host/package.json",
+);
+const hostPackageDir = dirname(await realpath(hostManifestUrl));
+const hostClientManifestUrl = await resolveFrom(
+  cliPackageDir,
+  "@ipab/host-client/package.json",
+);
+const hostClientPackageDir = dirname(await realpath(hostClientManifestUrl));
+assert.equal(
+  (await resolveFrom(hostPackageDir, "@ipab/host-client/package.json")).href,
+  hostClientManifestUrl.href,
+);
+
+async function assertLoadTrace(log, { cli = false, surface, localEndpoint }) {
+  const events = (await readFile(log, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const loaded = events.flatMap((event) =>
+    event.loaded ? [event.loaded] : [],
+  );
+  const within = (dir, path) => path.startsWith(`${dir}${sep}`);
+  const hostFiles = loaded.filter((path) => within(hostPackageDir, path));
+  assert.ok(loaded.some((path) => within(hostClientPackageDir, path)));
+  if (cli) assert.ok(loaded.includes(join(cliPackageDir, "dist", "main.js")));
+  if (!surface) {
+    assert.deepEqual(hostFiles, [], "Local client must not load any Host file");
+    if (localEndpoint) {
+      assert.ok(
+        events.some(({ ipcPath }) => ipcPath === localEndpoint),
+        "Local client did not contact the expected IPC endpoint",
+      );
+    }
+    return;
+  }
+  if (localEndpoint) {
+    assert.ok(
+      !events.some(({ ipcPath }) => ipcPath === localEndpoint),
+      "Remote access attempted local IPC",
+    );
+  }
+  const entry = join(hostPackageDir, "dist", `gateway-${surface}.js`);
+  assert.ok(hostFiles.includes(entry), `Missing Gateway ${surface} load`);
+  const leaves = new Set(
+    (surface === "client"
+      ? [
+          "client",
+          "directory",
+          "identity",
+          "remote-transport",
+          "remotes",
+          "spawn-helper",
+          "tls-client",
+        ]
+      : ["identity", "directory", "spawn-helper"]
+    ).map((name) =>
+      join(hostPackageDir, "dist", "internal", "gateway", `${name}.js`),
+    ),
+  );
+  assert.ok(hostFiles.length > 1);
+  for (const path of hostFiles) {
+    assert.ok(
+      path === entry || leaves.has(path),
+      `Unexpected Host load: ${relative(hostPackageDir, path)}`,
+    );
+  }
+  assert.ok(
+    !events.some(
+      ({ specifier, loaded: path }) =>
+        [
+          "#gateway",
+          "@ipab/host",
+          "@ipab/host/gateway",
+          "node:sqlite",
+          "sqlite",
+        ].includes(specifier) ||
+        /^@ipab\/kernel(?:[-/]|$)/.test(specifier ?? "") ||
+        path === "node:sqlite" ||
+        /[/\\]@ipab[/\\]kernel(?:[-/\\]|$)/.test(path ?? ""),
+    ),
+    "Gateway client or identity resolved a forbidden runtime",
+  );
+}
 assert.equal(cliManifest.dependencies["@ipab/app-sdk"], undefined);
 assert.equal(
   cliManifest.dependencies["@ipab/kernel"],
@@ -95,10 +212,7 @@ assert.ok(
   "@ipab/cli @ipld/car dependency range must be non-empty",
 );
 const hostClientManifest = JSON.parse(
-  await readFile(
-    join("node_modules", "@ipab/host-client", "package.json"),
-    "utf8",
-  ),
+  await readFile(hostClientManifestUrl, "utf8"),
 );
 assert.equal(
   hostClientManifest.dependencies?.["@ipab/kernel"],
@@ -120,9 +234,7 @@ assert.equal(
   cliManifest.dependencies["@ipab/host-client"],
   "@ipab/cli must declare exact installed @ipab/host-client version",
 );
-const hostManifest = JSON.parse(
-  await readFile(join("node_modules", "@ipab/host", "package.json"), "utf8"),
-);
+const hostManifest = JSON.parse(await readFile(hostManifestUrl, "utf8"));
 assert.equal(
   hostManifest.version,
   cliManifest.dependencies["@ipab/host"],
@@ -143,6 +255,35 @@ assert.equal(
   "string",
   "@ipab/host must declare @ipab/kernel-client in dependencies",
 );
+for (const name of ["@ipab/kernel", "@ipab/kernel-client"]) {
+  const entryUrl = await resolveFrom(hostPackageDir, name);
+  const packageDir = dirname(dirname(await realpath(entryUrl)));
+  const installed = JSON.parse(
+    await readFile(join(packageDir, "package.json"), "utf8"),
+  );
+  assert.equal(installed.name, name);
+  assert.equal(installed.version, hostManifest.dependencies[name]);
+  if (name === "@ipab/kernel") {
+    const kernel = await import(entryUrl.href);
+    const platform = kernel.resolvePlatformPackageName();
+    const nativeManifest = await resolveFrom(
+      packageDir,
+      `${platform}/package.json`,
+    );
+    const native = JSON.parse(await readFile(nativeManifest, "utf8"));
+    assert.equal(native.name, platform);
+    assert.equal(native.version, installed.optionalDependencies[platform]);
+    const executable = await realpath(
+      kernel.resolveKernelBinaryPath({ env: {} }),
+    );
+    assert.ok(
+      executable.startsWith(`${dirname(await realpath(nativeManifest))}${sep}`),
+    );
+    console.log(
+      `Kernel smoke: ${name}@${installed.version} → ${native.name}@${native.version}`,
+    );
+  }
+}
 const protocolManifestUrl = pathToFileURL(
   cliRequire.resolve("@ipab/app-protocol/package.json"),
 );
@@ -299,7 +440,9 @@ for (const name of names) {
         assert.match(mixed.modified[0].patch, /-# Smoke\n\+# After\n/);
         await assert.rejects(access(coldState), { code: "ENOENT" });
 
-        const { L1Host } = await import("@ipab/host");
+        const { L1Host } = await import(
+          (await resolveFrom(cliPackageDir, "@ipab/host")).href
+        );
         const diffHost = new L1Host({
           stateDir: coldState,
           verifyDirectory: false,
@@ -353,13 +496,13 @@ for (const name of names) {
           /-# Smoke\n\+# After\n/,
         );
 
-        const carIteratorUrl = await resolveCliEsmExport(
+        const carIteratorUrl = await resolveInstalledExport(
           cliPackageDir,
           installedNodeModules,
           "@ipld/car/iterator",
         );
         const { CarBlockIterator } = await import(carIteratorUrl.href);
-        const bundleUrl = await resolveCliEsmExport(
+        const bundleUrl = await resolveInstalledExport(
           cliPackageDir,
           installedNodeModules,
           "@ipab/bundle",
@@ -448,7 +591,13 @@ for (const name of names) {
 
         // GW-29: Packaged CLI gateway/remote command surface & zero local fallback
         const isolatedEnv = {
-          ...process.env,
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(([name]) =>
+              /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|LANG|LC_ALL)$/i.test(
+                name,
+              ),
+            ),
+          ),
           IPAB_GATEWAY_CONFIG_DIR: join(cliSmokeDir, "gw-cfg"),
           XDG_CONFIG_HOME: join(cliSmokeDir, "gw-cfg"),
           APPDATA: join(cliSmokeDir, "gw-cfg"),
@@ -584,8 +733,7 @@ for (const name of names) {
           "Packaged MCP --remote must fail closed without local fallback",
         );
 
-        // GW-30: Verify private @ipab/gateway is NOT in isolated node_modules or published manifests,
-        // and embedded dist/internal/gateway closures match design (CLI does not bundle server.js).
+        // Only Host ships the Gateway closure; neither package installs Gateway.
         for (const field of [
           "dependencies",
           "optionalDependencies",
@@ -602,33 +750,105 @@ for (const name of names) {
             `@ipab/cli must not declare @ipab/gateway in ${field}`,
           );
         }
+        assert.equal(cliManifest.devDependencies?.["@ipab/gateway"], undefined);
+        assert.equal(cliManifest.imports?.["#gateway-client"], undefined);
+        assert.equal(cliManifest.imports?.["#gateway-identity"], undefined);
+        for (const dir of [cliPackageDir, hostPackageDir]) {
+          await exec(
+            process.execPath,
+            [
+              "--no-global-search-paths",
+              "--input-type=module",
+              "--eval",
+              `import assert from "node:assert/strict";
+             try {
+               assert.fail("Private Gateway resolved: " + import.meta.resolve("@ipab/gateway/package.json"));
+             } catch (error) {
+               if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
+             }`,
+            ],
+            { cwd: dir, env: isolatedEnv, timeout: 30_000 },
+          );
+        }
         await assert.rejects(
           () => access(join("node_modules", "@ipab", "gateway")),
           "Private @ipab/gateway must not exist in isolated consumer node_modules",
         );
-        await access(
-          join(
-            "node_modules",
-            "@ipab",
-            "host",
-            "dist",
-            "internal",
-            "gateway",
-            "index.js",
-          ),
-        );
-        await access(
-          join(cliPackageDir, "dist", "internal", "gateway", "client.js"),
-        );
-        await access(
-          join(cliPackageDir, "dist", "internal", "gateway", "identity.js"),
-        );
+        for (const file of [
+          "index.js",
+          "server.js",
+          "client.js",
+          "identity.js",
+        ]) {
+          await access(
+            join(hostPackageDir, "dist", "internal", "gateway", file),
+          );
+        }
         await assert.rejects(
-          () =>
-            access(
-              join(cliPackageDir, "dist", "internal", "gateway", "server.js"),
-            ),
-          "@ipab/cli embedded gateway closure must not include server.js",
+          () => access(join(cliPackageDir, "dist", "internal", "gateway")),
+          { code: "ENOENT" },
+        );
+        const traceFile = join(cliSmokeDir, "load-trace.mjs");
+        await writeFile(traceFile, traceHook);
+        const tracePreload = pathToFileURL(traceFile).href;
+        const traceEnv = (log, env) => ({
+          ...env,
+          IPAB_SMOKE_LOAD_TRACE: log,
+        });
+        for (const [surface, keys] of [
+          [
+            "client",
+            [
+              "addRemote",
+              "createRemoteWorkbenchConnector",
+              "getRemote",
+              "listRemotes",
+              "probeRemoteHost",
+              "removeRemote",
+            ],
+          ],
+          [
+            "identity",
+            [
+              "importGatewayIdentity",
+              "initGatewayIdentity",
+              "rotateGatewayIdentity",
+              "sanitizeEd25519PublicJwk",
+              "showGatewayIdentity",
+              "validateLocalVerifiedProjection",
+            ],
+          ],
+        ]) {
+          const log = join(cliSmokeDir, `entry-${surface}.jsonl`);
+          const { stdout } = await exec(
+            process.execPath,
+            [
+              "--import",
+              tracePreload,
+              "--input-type=module",
+              "--eval",
+              "console.log(JSON.stringify(Object.keys(await import(process.argv[1])).sort()))",
+              `@ipab/host/gateway-${surface}`,
+            ],
+            {
+              cwd: cliPackageDir,
+              env: traceEnv(log, isolatedEnv),
+              timeout: 30_000,
+            },
+          );
+          assert.deepEqual(JSON.parse(stdout), keys);
+          await assertLoadTrace(log, { surface });
+        }
+        await exec(
+          process.execPath,
+          [
+            "--input-type=module",
+            "--eval",
+            `import assert from "node:assert/strict";
+           await assert.rejects(import("@ipab/host/dist/internal/gateway/server.js"),
+             { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });`,
+          ],
+          { cwd: cliPackageDir, env: isolatedEnv, timeout: 30_000 },
         );
 
         // GW-29 + GW-30: Real mTLS packaged CLI & stdio MCP round-trip against installed @ipab/host + real L0 kernel
@@ -773,6 +993,10 @@ for (const name of names) {
           IPAB_GATEWAY_CREDENTIALS_DIR: gwCredsDir,
           IPAB_REMOTES_PATH: gwRemotesPath,
         };
+        const remoteEnv = {
+          ...gwEnv,
+          IPAB_GATEWAY_CREDENTIALS_DIR: join(cliSmokeDir, "client-creds"),
+        };
         const rootEd = makeEd25519();
         const dirEd = makeEd25519();
         const hostHot = makeEd25519();
@@ -799,6 +1023,9 @@ for (const name of names) {
         try {
           const s = await bootHost.start();
           hostDeviceId = s.deviceId;
+          assert.equal(s.gateway.state, "disabled");
+          assert.equal(s.gateway.listening, false);
+          assert.equal(s.gateway.endpoint, undefined);
           const members = [
             { deviceId: hostDeviceId, key: hostHot.publicJwk },
             { deviceId: clientDeviceId, key: clientHot.publicJwk },
@@ -905,9 +1132,75 @@ for (const name of names) {
         await writeFile(clientCertFile, clientLeaf.certDer);
         await writeFile(clientKeyFile, clientLeaf.keyPem);
 
-        for (const [alias, devId, certF, keyF] of [
-          ["host-a", hostDeviceId, hostCertFile, hostKeyFile],
-          ["client-b", clientDeviceId, clientCertFile, clientKeyFile],
+        const projection = {
+          root: rootEd.keyId,
+          generation: "1",
+          epoch: "1",
+          rosterDigest: createHash("sha256")
+            .update(installedRosterJws)
+            .digest("hex"),
+          members: {
+            [hostDeviceId]: hostHot.publicJwk.x,
+            [clientDeviceId]: clientHot.publicJwk.x,
+          },
+        };
+        const writeProjection = async (name, value) => {
+          const path = join(cliSmokeDir, `${name}.json`);
+          await writeFile(path, JSON.stringify(value));
+          return ["--local-projection", path];
+        };
+        for (const [alias, devId, certF, keyF, env, pins] of [
+          [
+            "host-a",
+            hostDeviceId,
+            hostCertFile,
+            hostKeyFile,
+            gwEnv,
+            ["--root-key", rootJwkPath],
+          ],
+          [
+            "client-b",
+            clientDeviceId,
+            clientCertFile,
+            clientKeyFile,
+            remoteEnv,
+            [
+              "--root-key",
+              rootJwkPath,
+              ...(await writeProjection("projection", projection)),
+            ],
+          ],
+          [
+            "unpinned",
+            clientDeviceId,
+            clientCertFile,
+            clientKeyFile,
+            remoteEnv,
+            [],
+          ],
+          [
+            "no-projection",
+            clientDeviceId,
+            clientCertFile,
+            clientKeyFile,
+            remoteEnv,
+            ["--root-key", rootJwkPath],
+          ],
+          [
+            "removed",
+            clientDeviceId,
+            clientCertFile,
+            clientKeyFile,
+            remoteEnv,
+            [
+              "--root-key",
+              rootJwkPath,
+              ...(await writeProjection("removed", {
+                ...projection,
+                members: { [clientDeviceId]: clientHot.publicJwk.x },
+              })),
+            ],
+          ],
         ]) {
           const impRes = spawnSync(
             process.execPath,
@@ -929,13 +1222,12 @@ for (const name of names) {
               dirKeyFile,
               "--root",
               rootEd.keyId,
-              "--root-key",
-              rootJwkPath,
+              ...pins,
               "--directory-key-fingerprint",
               dirKeyFp,
               "--json",
             ],
-            { encoding: "utf8", shell: false, timeout: 30_000, env: gwEnv },
+            { encoding: "utf8", shell: false, timeout: 30_000, env },
           );
           if (impRes.error) throw impRes.error;
           assert.equal(impRes.status, 0, impRes.stderr);
@@ -972,13 +1264,18 @@ for (const name of names) {
           assert.equal(liveStatus.gateway.state, "listening");
           assert.equal(liveStatus.gateway.listening, true);
 
-          const runCliAsync = (args, env) =>
-            new Promise((resolve, reject) => {
-              const child = spawn(process.execPath, [cliBin, ...args], {
-                stdio: ["ignore", "pipe", "pipe"],
-                shell: false,
-                env,
-              });
+          const runCliAsync = async (args, env, surface) => {
+            const log = join(cliSmokeDir, `${randomUUID()}.jsonl`);
+            const result = await new Promise((resolve, reject) => {
+              const child = spawn(
+                process.execPath,
+                ["--import", tracePreload, cliBin, ...args],
+                {
+                  stdio: ["ignore", "pipe", "pipe"],
+                  shell: false,
+                  env: traceEnv(log, env),
+                },
+              );
               let stdout = "";
               let stderr = "";
               const timer = setTimeout(() => {
@@ -1004,6 +1301,13 @@ for (const name of names) {
                 resolve({ status: status ?? 1, stdout, stderr });
               });
             });
+            await assertLoadTrace(log, {
+              cli: true,
+              surface,
+              localEndpoint: liveStatus.endpoint,
+            });
+            return result;
+          };
 
           // 1. Local existing-only `ipab gateway status --json`
           const localGwStatus = await runCliAsync(
@@ -1012,6 +1316,25 @@ for (const name of names) {
           );
           assert.equal(localGwStatus.status, 0, localGwStatus.stderr);
           assert.equal(JSON.parse(localGwStatus.stdout).state, "listening");
+          const localStatus = await runCliAsync(
+            ["--state-dir", gwStateDir, "host", "status", "--json"],
+            gwEnv,
+          );
+          assert.equal(localStatus.status, 0, localStatus.stderr);
+          assert.equal(JSON.parse(localStatus.stdout).deviceId, hostDeviceId);
+          const localRead = await runCliAsync(
+            ["--state-dir", gwStateDir, "fs", "cat", "/smoke.txt"],
+            gwEnv,
+          );
+          assert.equal(localRead.status, 0, localRead.stderr);
+          assert.equal(localRead.stdout, "hello-from-packaged-gateway\n");
+          const shown = await runCliAsync(
+            ["gateway", "identity", "show", "client-b", "--json"],
+            remoteEnv,
+            "identity",
+          );
+          assert.equal(shown.status, 0, shown.stderr);
+          assert.equal(JSON.parse(shown.stdout).deviceId, clientDeviceId);
 
           // 2. Register remote alias via `ipab remote add` & verify `ipab remote test`
           const addRes = await runCliAsync(
@@ -1026,13 +1349,15 @@ for (const name of names) {
               "client-b",
               "--json",
             ],
-            gwEnv,
+            remoteEnv,
+            "client",
           );
           assert.equal(addRes.status, 0, addRes.stderr);
 
           const testRes = await runCliAsync(
             ["remote", "test", "desk", "--json"],
-            gwEnv,
+            remoteEnv,
+            "client",
           );
           assert.equal(testRes.status, 0, testRes.stderr);
           const testJson = JSON.parse(testRes.stdout);
@@ -1042,14 +1367,16 @@ for (const name of names) {
           // 3. Real mTLS remote CLI commands: host status, fs ls, fs cat
           const rStatus = await runCliAsync(
             ["--remote", "desk", "host", "status", "--json"],
-            gwEnv,
+            remoteEnv,
+            "client",
           );
           assert.equal(rStatus.status, 0, rStatus.stderr);
           assert.equal(JSON.parse(rStatus.stdout).deviceId, hostDeviceId);
 
           const rLs = await runCliAsync(
             ["--remote", "desk", "fs", "ls", "/", "--json"],
-            gwEnv,
+            remoteEnv,
+            "client",
           );
           assert.equal(rLs.status, 0, rLs.stderr);
           const lsJson = JSON.parse(rLs.stdout);
@@ -1060,92 +1387,119 @@ for (const name of names) {
 
           const rCat = await runCliAsync(
             ["--remote", "desk", "fs", "cat", "/smoke.txt"],
-            gwEnv,
+            remoteEnv,
+            "client",
           );
           assert.equal(rCat.status, 0, rCat.stderr);
           assert.equal(rCat.stdout, "hello-from-packaged-gateway\n");
 
           // 4. Real mTLS packaged stdio MCP: initialize -> tools/list -> tools/call (host_status)
-          const mcpResult = await new Promise((resolve, reject) => {
-            const child = spawn(
-              process.execPath,
-              [cliBin, "--remote", "desk", "mcp"],
-              {
-                stdio: ["pipe", "pipe", "pipe"],
-                shell: false,
-                env: gwEnv,
-              },
-            );
-            let stdoutBuf = "";
-            let stderrBuf = "";
-            const responses = new Map();
-            const timer = setTimeout(() => {
-              child.kill();
-              reject(
-                new Error(
-                  `Packaged remote MCP timed out. stdout=${stdoutBuf} stderr=${stderrBuf}`,
-                ),
-              );
-            }, 20_000);
-            child.stderr.on("data", (d) => {
-              stderrBuf += d.toString("utf8");
-            });
-            child.stdout.on("data", (d) => {
-              stdoutBuf += d.toString("utf8");
-              let nl;
-              while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
-                const line = stdoutBuf.slice(0, nl).trim();
-                stdoutBuf = stdoutBuf.slice(nl + 1);
-                if (!line) continue;
-                const msg = JSON.parse(line);
-                if (msg.id !== undefined) {
-                  responses.set(msg.id, msg);
-                }
-                if (responses.has(1) && responses.has(2) && responses.has(3)) {
-                  clearTimeout(timer);
-                  child.stdin.end();
-                  child.kill();
-                  resolve(responses);
-                }
-              }
-            });
-            child.on("error", (err) => {
-              clearTimeout(timer);
-              reject(err);
-            });
-            child.stdin.write(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: 1,
-                method: "initialize",
-                params: {
-                  protocolVersion: "2024-11-05",
-                  capabilities: {},
-                  clientInfo: { name: "package-smoke", version: "1.0.0" },
+          const runMcp = async (target, env, surface) => {
+            const log = join(cliSmokeDir, `${randomUUID()}.jsonl`);
+            const result = await new Promise((resolve, reject) => {
+              const child = spawn(
+                process.execPath,
+                ["--import", tracePreload, cliBin, ...target, "mcp"],
+                {
+                  stdio: ["pipe", "pipe", "pipe"],
+                  shell: false,
+                  env: traceEnv(log, env),
                 },
-              }) +
-                "\n" +
+              );
+              let stdoutBuf = "";
+              let stderrBuf = "";
+              const responses = new Map();
+              const timer = setTimeout(() => {
+                child.kill();
+                reject(
+                  new Error(
+                    `Packaged remote MCP timed out. stdout=${stdoutBuf} stderr=${stderrBuf}`,
+                  ),
+                );
+              }, 20_000);
+              child.stderr.on("data", (d) => {
+                stderrBuf += d.toString("utf8");
+              });
+              child.stdout.on("data", (d) => {
+                stdoutBuf += d.toString("utf8");
+                let nl;
+                while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+                  const line = stdoutBuf.slice(0, nl).trim();
+                  stdoutBuf = stdoutBuf.slice(nl + 1);
+                  if (!line) continue;
+                  const msg = JSON.parse(line);
+                  if (msg.id !== undefined) {
+                    responses.set(msg.id, msg);
+                  }
+                  if (
+                    responses.has(1) &&
+                    responses.has(2) &&
+                    responses.has(3)
+                  ) {
+                    child.stdin.end();
+                    break;
+                  }
+                }
+              });
+              child.on("error", (err) => {
+                clearTimeout(timer);
+                reject(err);
+              });
+              child.on("close", (status) => {
+                clearTimeout(timer);
+                if (status === 0 && responses.size === 3) resolve(responses);
+                else
+                  reject(
+                    new Error(
+                      `Packaged MCP closed with ${status}: ${stderrBuf}`,
+                    ),
+                  );
+              });
+              child.stdin.write(
                 JSON.stringify({
                   jsonrpc: "2.0",
-                  method: "notifications/initialized",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2024-11-05",
+                    capabilities: {},
+                    clientInfo: { name: "package-smoke", version: "1.0.0" },
+                  },
                 }) +
-                "\n" +
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 2,
-                  method: "tools/list",
-                  params: {},
-                }) +
-                "\n" +
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 3,
-                  method: "tools/call",
-                  params: { name: "host_status", arguments: {} },
-                }) +
-                "\n",
-            );
-          });
+                  "\n" +
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    method: "notifications/initialized",
+                  }) +
+                  "\n" +
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 2,
+                    method: "tools/list",
+                    params: {},
+                  }) +
+                  "\n" +
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 3,
+                    method: "tools/call",
+                    params: { name: "host_status", arguments: {} },
+                  }) +
+                  "\n",
+              );
+            });
+            await assertLoadTrace(log, {
+              cli: true,
+              surface,
+              localEndpoint: liveStatus.endpoint,
+            });
+            return result;
+          };
+          const mcpResult = await runMcp(
+            ["--remote", "desk"],
+            remoteEnv,
+            "client",
+          );
           assert.ok(mcpResult.get(1)?.result?.serverInfo?.name);
           assert.ok(
             mcpResult
@@ -1154,18 +1508,93 @@ for (const name of names) {
           );
           const statusToolText =
             mcpResult.get(3)?.result?.content?.[0]?.text ?? "";
-          assert.ok(
-            statusToolText.includes(hostDeviceId),
-            `Remote MCP host_status tool must return target deviceId ${hostDeviceId}`,
+          assert.notEqual(mcpResult.get(3)?.result?.isError, true);
+          assert.equal(JSON.parse(statusToolText).deviceId, hostDeviceId);
+          const localMcp = await runMcp(["--state-dir", gwStateDir], gwEnv);
+          assert.equal(
+            JSON.parse(localMcp.get(3).result.content[0].text).deviceId,
+            hostDeviceId,
+          );
+
+          // Keep the local IPC endpoint available while the selected remote is unreachable.
+          const { addRemote } = await import(
+            (await resolveFrom(cliPackageDir, "@ipab/host/gateway-client")).href
+          );
+          for (const [alias, failure] of [
+            ["unpinned", /cold-root|REMOTE_ROOT/i],
+            ["no-projection", /projection|REMOTE_PROJECTION/i],
+            ["removed", /local.*(?:projection|member)|REMOTE_AUTH_FAILED/i],
+          ]) {
+            await addRemote(
+              {
+                alias,
+                origin: testJson.origin,
+                deviceId: hostDeviceId,
+                identityRef: alias,
+              },
+              { env: remoteEnv },
+            );
+            for (const argv of [
+              ["remote", "test", alias],
+              ["--remote", alias, "host", "status"],
+            ]) {
+              const invalid = await runCliAsync(
+                [...argv, "--json"],
+                { ...remoteEnv, IPAB_STATE_DIR: gwStateDir },
+                "client",
+              );
+              assert.notEqual(invalid.status, 0);
+              assert.match(`${invalid.stdout}\n${invalid.stderr}`, failure);
+            }
+          }
+          const unreachable = net.createServer((socket) => socket.destroy());
+          await new Promise((resolve, reject) => {
+            unreachable.once("error", reject);
+            unreachable.listen(0, "127.0.0.1", resolve);
+          });
+          try {
+            const selectedRemote = ["--remote", "unreachable"];
+            const negativeEnv = { ...remoteEnv, IPAB_STATE_DIR: gwStateDir };
+            await addRemote(
+              {
+                alias: "unreachable",
+                origin: `https://127.0.0.1:${unreachable.address().port}`,
+                deviceId: hostDeviceId,
+                identityRef: "client-b",
+              },
+              { env: negativeEnv },
+            );
+            const negative = await runCliAsync(
+              [...selectedRemote, "host", "status", "--json"],
+              negativeEnv,
+              "client",
+            );
+            assert.notEqual(negative.status, 0);
+            assert.equal(
+              JSON.parse(negative.stdout).error.code,
+              "REMOTE_TRANSPORT_ERROR",
+            );
+            const negativeMcp = await runMcp(
+              selectedRemote,
+              negativeEnv,
+              "client",
+            );
+            assert.equal(negativeMcp.get(3)?.result?.isError, true);
+            assert.equal(
+              JSON.parse(negativeMcp.get(3).result.content[0].text).error.code,
+              "REMOTE_TRANSPORT_ERROR",
+            );
+          } finally {
+            await new Promise((resolve) => unreachable.close(resolve));
+          }
+          console.log(
+            `Gateway smoke: target ${hostDeviceId}; local IPC and remote CLI/MCP selected the expected device`,
           );
 
           // 5. GW-30: Verify embedded Gateway source maps resolve to existing packaged sources.
-          for (const pkgName of ["host", "cli"]) {
+          {
             const gwDistDir = join(
-              process.cwd(),
-              "node_modules",
-              "@ipab",
-              pkgName,
+              hostPackageDir,
               "dist",
               "internal",
               "gateway",
@@ -1175,7 +1604,7 @@ for (const name of names) {
             );
             assert.ok(
               mapEntries.length > 0,
-              `Expected embedded gateway source maps in @ipab/${pkgName}`,
+              "Expected embedded gateway source maps in @ipab/host",
             );
             for (const mapFile of mapEntries) {
               const mapPath = join(gwDistDir, mapFile);
@@ -1184,8 +1613,15 @@ for (const name of names) {
                 Array.isArray(parsed.sources) && parsed.sources.length > 0,
                 `Empty sources array in ${mapPath}`,
               );
-              for (const srcRel of parsed.sources) {
-                await access(join(gwDistDir, srcRel));
+              for (const [index, srcRel] of parsed.sources.entries()) {
+                const source = await realpath(join(gwDistDir, srcRel));
+                assert.ok(source.startsWith(`${hostPackageDir}${sep}`));
+                if (mapFile.endsWith(".js.map")) {
+                  assert.equal(
+                    parsed.sourcesContent?.[index],
+                    await readFile(source, "utf8"),
+                  );
+                }
               }
               if (mapFile.endsWith(".js.map")) {
                 assert.ok(

@@ -77,7 +77,7 @@ import {
 import {
   createTestAuthorityFixture,
   createTestLeafIdentity,
-} from "./helpers/pki-fixture.js";
+} from "../../../test-support/gateway-pki.js";
 
 const tempDirs: string[] = [];
 
@@ -1069,7 +1069,7 @@ describe("Gateway unit coverage: errors, spawnFile, tls, remotes, directory, ide
         { deviceId: "dev-2" },
         { id: "dev-3" },
         { keyId: "dev-4" },
-      ] as unknown as string[],
+      ],
     });
     const verified = verifyRosterJws(
       validJws,

@@ -1,19 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { HostError, syntax } from "@ipab/host-client";
 import {
-  addRemote,
-  listRemotes,
-  probeRemoteHost,
-  removeRemote,
-} from "#gateway-client";
-import {
-  importGatewayIdentity,
-  initGatewayIdentity,
-  rotateGatewayIdentity,
-  sanitizeEd25519PublicJwk,
-  showGatewayIdentity,
-  validateLocalVerifiedProjection,
-} from "#gateway-identity";
+  loadGatewayClient,
+  loadGatewayIdentity,
+} from "../gateway-entrypoints.js";
 import type { CliCommandContext } from "./context.js";
 
 function optString(
@@ -79,6 +69,7 @@ export async function runGatewayCommand(
     const credentialsDir = optString(parsed.options, "credentials-dir");
     const opensslBin = optString(parsed.options, "openssl");
 
+    const { initGatewayIdentity } = await loadGatewayIdentity();
     const summary = await initGatewayIdentity({
       alias,
       deviceId,
@@ -114,6 +105,11 @@ export async function runGatewayCommand(
     );
     const credentialsDir = optString(parsed.options, "credentials-dir");
 
+    const {
+      importGatewayIdentity,
+      sanitizeEd25519PublicJwk,
+      validateLocalVerifiedProjection,
+    } = await loadGatewayIdentity();
     const [certRaw, keyPem] = await Promise.all([
       readFile(certPath),
       readFile(keyPath, "utf8"),
@@ -172,6 +168,7 @@ export async function runGatewayCommand(
     const credentialsDir = optString(parsed.options, "credentials-dir");
     const opensslBin = optString(parsed.options, "openssl");
 
+    const { rotateGatewayIdentity } = await loadGatewayIdentity();
     const summary = await rotateGatewayIdentity({
       alias,
       deviceId,
@@ -194,6 +191,7 @@ export async function runGatewayCommand(
   if (parsed.path === "gateway identity show") {
     const alias = first!;
     const credentialsDir = optString(parsed.options, "credentials-dir");
+    const { showGatewayIdentity } = await loadGatewayIdentity();
     const summary = await showGatewayIdentity({
       alias,
       env,
@@ -218,6 +216,7 @@ export async function runGatewayCommand(
     const origin = second!;
     const deviceId = requiredOptString(parsed.options, "device-id");
     const identityRef = requiredOptString(parsed.options, "identity-ref");
+    const { addRemote } = await loadGatewayClient();
     const entry = await addRemote(
       { alias, origin, deviceId, identityRef },
       { env },
@@ -230,6 +229,7 @@ export async function runGatewayCommand(
   }
 
   if (parsed.path === "remote list") {
+    const { listRemotes } = await loadGatewayClient();
     const remotes = await listRemotes({ env });
     emit(
       { remotes },
@@ -253,6 +253,7 @@ export async function runGatewayCommand(
         `Confirmation mismatch: pass --confirm ${alias} to remove remote "${alias}".`,
       );
     }
+    const { removeRemote } = await loadGatewayClient();
     const removed = await removeRemote(alias, { env });
     if (!removed) {
       throw new HostError(
@@ -267,6 +268,7 @@ export async function runGatewayCommand(
 
   if (parsed.path === "remote test") {
     const alias = first!;
+    const { probeRemoteHost } = await loadGatewayClient();
     const result = await probeRemoteHost({
       descriptor: { name: alias },
       env,

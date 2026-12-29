@@ -78,13 +78,13 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
   维护[开发者脚手架模板](https://github.com/silvermoon-work/ipab-sdk/tree/main/templates)
   与面向契约的 SDK 封装，不拥有任何底层或上层协议定义。
 
-| 分类                      | 目录                   | 包名                | 角色                                                                                                                                                                                        |
-| ------------------------- | ---------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 核心（长期留仓）**   | `packages/host`        | `@ipab/host`        | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选内置 mTLS Gateway 槽                                                                                                      |
-| **L1 核心（长期留仓）**   | `packages/host-client` | `@ipab/host-client` | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                                                                      |
-| **L1 私有内嵌（不发布）** | `packages/gateway`     | `@ipab/gateway`     | `private: true` 可选 TLS 1.3 mTLS Gateway 服务端、远端传输与 P-256 身份管理；编译期嵌入 `@ipab/host`（`#gateway`）与 `@ipab/cli`（`#gateway-client` / `#gateway-identity`），默认关闭零监听 |
-| **L1 核心（长期留仓）**   | `apps/cli`             | `@ipab/cli`         | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖）                                               |
-| **私有桌面伴侣（在建）**  | `apps/tray`            | `@ipab/tray`        | 通过 `@ipab/host-client` 使用本机 L1 IPC，通过 `@ipab/host/managed-service` 执行显式受管控制；不纳入 npm 交付                                                                               |
+| 分类                      | 目录                   | 包名                | 角色                                                                                                                                          |
+| ------------------------- | ---------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 核心（计划迁出）**   | `packages/host`        | `@ipab/host`        | 本机 L1 宿主运行期、L0 `ipab-kernel` 托管、SQLite/IPC 服务端与可选内置 mTLS Gateway 槽                                                        |
+| **L1 核心（计划迁出）**   | `packages/host-client` | `@ipab/host-client` | 零运行期依赖 L1 本地 IPC 客户端、Host API 契约、端点派生与用户配置工具                                                                        |
+| **L1 私有内嵌（不发布）** | `packages/gateway`     | `@ipab/gateway`     | `private: true` 可选 TLS 1.3 mTLS Gateway 服务端、远端传输与 P-256 身份管理；仅构建时嵌入 `@ipab/host`，默认关闭零监听                        |
+| **L1 核心（长期留仓）**   | `apps/cli`             | `@ipab/cli`         | 客户端 CLI / MCP 控制桥（`ipab`，支持 `--remote NAME`、`gateway status/identity`、`remote add/list/remove/test`，零 `@ipab/kernel` 直接依赖） |
+| **私有桌面伴侣（在建）**  | `apps/tray`            | `@ipab/tray`        | 通过 `@ipab/host-client` 使用本机 L1 IPC，通过 `@ipab/host/managed-service` 执行显式受管控制；不纳入 npm 交付                                 |
 
 - **非 npm 资产**：SDK 模板、Testlab MCP Apps 探针与报告、kernel Bundle 示例
   分别由目标仓维护（见 [非 npm 资产](../README.md#非-npm-资产)），不进入主仓
@@ -92,6 +92,15 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 
 跨仓与离线构建边界：
 
+- **Host 拆仓第一阶段**：仍在 `ipab` 单仓保留
+  `workspace:*`。CLI 不依赖也不打包私有
+  Gateway；远端连接和身份命令分别惰性加载 `@ipab/host/gateway-client`、
+  `@ipab/host/gateway-identity`，纯本地客户端不加载 Host。Tray 装配要求 CLI 与
+  Tray 解析同一个 Host 实例，校验受管服务入口、Windows Supervisor 源码和平台
+  Kernel；受管启动保留
+  `host run --managed-generation <代际> --state-dir <目录>`。
+  第二阶段拟将 Host、Host Client 和私有 Gateway 移到 `ipab-host`，CLI、Tray
+  留在 `ipab`；建仓、切换依赖来源与移交发布权另行批准。
 - **Layer 0 ABI 与 L0/L1 边界隔离**：
   - `@ipab/host-client` **零运行期依赖**（零 `@ipab/kernel`、零
     `@ipab/kernel-client`、零 `@ipab/host`）。
@@ -113,7 +122,7 @@ Daemon（`@ipab/host`）及其访问层（`@ipab/host-client`、`@ipab/cli`
 - **旧包退役边界**：`@ipab/hub`、`@ipab/hub-protocol`、`@ipab/ipfs-store` 已退出
   主仓源码与交付；不将旧 TypeScript Store 搬迁或改名复制，离线内容工具不启动
   Kernel；可选 mTLS Gateway 已作为私有包 `@ipab/gateway`
-  实现并嵌入 Host/CLI（默认关闭、独立降级），Sync 仍规划为独立 App（未实现）。
+  实现并仅嵌入 Host（默认关闭、独立降级），Sync 仍规划为独立 App（未实现）。
   历史部署与存量迁移注意事项见
   [旧自托管 Hub 退役与迁移说明](self-hosted-hub.md)。
 

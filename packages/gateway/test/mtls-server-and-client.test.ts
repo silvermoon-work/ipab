@@ -32,7 +32,7 @@ import { startGatewayServer, type GatewayServerHandle } from "../src/server.js";
 import {
   createTestAuthorityFixture,
   createTestLeafIdentity,
-} from "./helpers/pki-fixture.js";
+} from "../../../test-support/gateway-pki.js";
 
 const tempDirs: string[] = [];
 const activeServers: GatewayServerHandle[] = [];
@@ -1232,6 +1232,8 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
     const servedRosterEpoch = 1;
     let servedRosterMembers = ["dev-server", "dev-client"];
     let servedRosterNull = false;
+    let servedBadSignature = false;
+    const rogue = createTestAuthorityFixture();
     let servedMemberKeys: Record<string, string> | undefined;
     let servedDeviceId = "dev-server";
     let servedTrustUnavailable = false;
@@ -1260,6 +1262,9 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
                   epoch: servedRosterEpoch,
                   members: servedRosterMembers,
                   ...(servedMemberKeys ? { memberKeys: servedMemberKeys } : {}),
+                  ...(servedBadSignature
+                    ? { signingKey: rogue.rootPrivateKey }
+                    : {}),
                 }),
           }),
       },
@@ -1287,6 +1292,23 @@ describe("Gateway mTLS server & RemoteHostTransport (GW-10..GW-24)", () => {
 
     // 1. Valid gen=2 preflight succeeds, advances remoteRosterWatermark, and NEVER mutates localVerifiedProjection
     let callbackRan = 0;
+    servedBadSignature = true;
+    await expect(
+      connector.connect(descriptor, () => {
+        callbackRan += 1;
+        return Promise.resolve("should-not-run");
+      }),
+    ).rejects.toMatchObject({ code: "REMOTE_AUTH_FAILED" });
+    expect(callbackRan).toBe(0);
+    expect(
+      (
+        await loadGatewayIdentity({
+          alias: "cli-preflight",
+          credentialsDir: dir,
+        })
+      ).remoteRosterWatermark,
+    ).toBeNull();
+    servedBadSignature = false;
     await connector.connect(descriptor, () => {
       callbackRan += 1;
       return Promise.resolve("ok");

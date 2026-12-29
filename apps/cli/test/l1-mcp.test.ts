@@ -884,42 +884,58 @@ describe(
       }
     });
 
-    it("falls back to deferred scoped execution when an initial remote/custom scope is unavailable", async () => {
-      const [clientTransport, serverTransport] =
-        InMemoryTransport.createLinkedPair();
-      const mcpClient = new Client({
-        name: "remote-offline-test-client",
-        version: "1.0.0",
-      });
-      const offlineError = new HostError(
-        "Remote host unreachable",
-        1,
-        "REMOTE_UNAVAILABLE",
-        "transport",
-      );
+    it.each(["REMOTE_UNAVAILABLE", "REMOTE_TRANSPORT_ERROR"])(
+      "reports %s on the selected remote through the MCP tool error channel",
+      async (code) => {
+        const [clientTransport, serverTransport] =
+          InMemoryTransport.createLinkedPair();
+        const mcpClient = new Client({
+          name: "remote-offline-test-client",
+          version: "1.0.0",
+        });
+        const offlineError = new HostError(
+          "Remote host unreachable",
+          1,
+          code,
+          "transport",
+        );
 
-      const runPromise = runL1McpStdio({
-        target: { kind: "remote", name: "offline-remote" },
-        transport: serverTransport,
-        withWorkbenchFn: () => Promise.reject(offlineError),
-      });
+        const target = { kind: "remote", name: "offline-remote" } as const;
+        const openScope =
+          vi.fn<
+            (
+              target: Parameters<typeof runL1McpStdio>[0]["target"],
+            ) => Promise<never>
+          >();
+        openScope.mockRejectedValue(offlineError);
+        const runPromise = runL1McpStdio({
+          target,
+          transport: serverTransport,
+          withWorkbenchFn: openScope,
+        });
 
-      await mcpClient.connect(clientTransport);
-      const { tools } = await mcpClient.listTools();
-      expect(tools).toHaveLength(25);
+        await mcpClient.connect(clientTransport);
+        const { tools } = await mcpClient.listTools();
+        expect(tools).toHaveLength(25);
+        const scopesBeforeCall = openScope.mock.calls.length;
 
-      const res = await mcpClient.callTool({
-        name: "host_status",
-        arguments: {},
-      });
-      expect(res.isError).toBe(true);
-      expect(parseToolJson(res)).toMatchObject({
-        error: { code: "REMOTE_UNAVAILABLE" },
-      });
+        const res = await mcpClient.callTool({
+          name: "host_status",
+          arguments: {},
+        });
+        expect(res.isError).toBe(true);
+        expect(parseToolJson(res)).toMatchObject({
+          error: { code },
+        });
+        expect(openScope.mock.calls.length).toBeGreaterThan(scopesBeforeCall);
+        for (const [actual] of openScope.mock.calls) {
+          expect(actual).toEqual(target);
+        }
 
-      await mcpClient.close();
-      await serverTransport.close();
-      await runPromise;
-    });
+        await mcpClient.close();
+        await serverTransport.close();
+        await runPromise;
+      },
+    );
   },
 );

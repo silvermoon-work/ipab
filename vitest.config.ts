@@ -14,12 +14,6 @@ export default defineConfig({
       "#gateway": fileURLToPath(
         new URL("./packages/gateway/src/index.ts", import.meta.url),
       ),
-      "#gateway-client": fileURLToPath(
-        new URL("./packages/gateway/src/client.ts", import.meta.url),
-      ),
-      "#gateway-identity": fileURLToPath(
-        new URL("./packages/gateway/src/identity.ts", import.meta.url),
-      ),
     },
   },
   test: {

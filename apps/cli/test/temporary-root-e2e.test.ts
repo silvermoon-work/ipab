@@ -209,7 +209,7 @@ it.each(["shared", "private"] as const)(
 );
 
 it(
-  "isolates temporary root access to known CIDs in the common store",
+  "isolates temporary root writes while allowing known CIDs in the common store",
   { tags: ["release-e2e"], timeout: 30_000 },
   () =>
     fixture(async (host, connect) => {
@@ -233,7 +233,7 @@ it(
         ).resolves.toMatchObject({ states: ["complete"] });
         await expect(
           temporary.client.content.probe({ cids: [data.cid] }),
-        ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+        ).resolves.toMatchObject({ states: ["complete"] });
         const { data: temporaryData } = await edit(
           temporary.client,
           "temporary only",
@@ -508,10 +508,10 @@ it(
         ] as const) {
           await expect(
             client.content.probe({ cids: [outside] }),
-          ).rejects.toMatchObject(forbidden);
+          ).resolves.toMatchObject({ states: ["complete"] });
           await expect(
-            client.content.commit(changeSet([bind("/outside", outside)])),
-          ).rejects.toMatchObject(forbidden);
+            client.content.inspect({ target: target("/", outside) }),
+          ).resolves.toMatchObject({ cid: outside });
         }
 
         expect(await draft.client.content.snapshot()).toMatchObject({
@@ -1150,7 +1150,7 @@ it(
 );
 
 it(
-  "keeps isolated edits and CAR capabilities scoped, then publishes through ordinary multipath CAS",
+  "keeps edits root-scoped, reuses shared CAR blocks, and publishes through multipath CAS",
   { tags: ["release-e2e"], timeout: 90_000 },
   () =>
     fixture(async (host, connect) => {
@@ -1186,16 +1186,16 @@ it(
       );
       await expect(
         t.client.content.probe({ cids: [peerUpload.cid] }),
-      ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+      ).resolves.toMatchObject({ states: ["complete"] });
       await expect(
         t.client.content.inspect({ target: target("/", peerUpload.cid) }),
-      ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+      ).resolves.toMatchObject({ cid: peerUpload.cid });
       await expect(
         t.client.content.inspect({ target: target("/../project") }),
       ).rejects.toMatchObject({ code: "protocol.invalidRequest" });
       await expect(
         t.client.uploadCar(await makeCar(CID.parse(peerUpload.cid), [])),
-      ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+      ).resolves.toMatchObject({ cid: peerUpload.cid });
       const peerCar = await exportCar(sibling.client, "/", peerUpload.cid);
       const peerBlock = await peerCar.get(CID.parse(peerUpload.cid));
       if (!peerBlock) throw new Error("Missing file root");
@@ -1214,9 +1214,17 @@ it(
       );
       await expect(
         t.client.uploadCar(await makeCar(outer.cid, [outer])),
-      ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+      ).resolves.toMatchObject({ cid: outer.cid.toString() });
+      const reused = await t.derive(outer.cid.toString());
+      try {
+        expect(await entry(reused.client, "/nested-private")).toBe(
+          peerUpload.cid,
+        );
+      } finally {
+        await reused.release();
+      }
       await expect(t.derive(peerUpload.cid)).rejects.toMatchObject({
-        code: "temporaryRoot.forbidden",
+        code: "content.wrongKind",
       });
       await expect(
         wb.createTemporaryRoot({ cid: large.cid.toString() }),
@@ -1392,9 +1400,15 @@ it(
           code: "content.pathConflict",
           detail: { index: 1 },
         });
+        const missing = await block(
+          0x55,
+          Buffer.from("never uploaded test block"),
+        );
         await expect(
-          t.client.content.commit(changeSet([bind("/failed", peerUpload.cid)])),
-        ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+          t.client.content.commit(
+            changeSet([bind("/failed", missing.cid.toString())]),
+          ),
+        ).rejects.toMatchObject({ code: "content.incomplete" });
         expect(await t.client.content.snapshot()).toMatchObject({
           headCid: candidate,
         });
@@ -1685,7 +1699,7 @@ it.each(["caller abort", "release", "host stop"] as const)(
               for await (const chunk of source as AsyncIterable<unknown>) {
                 yield chunk;
               }
-              // Finish Host authorization, but withhold EOF from the real kernel.
+              // Withhold EOF from the real kernel while canceling the Host request.
               markEntered();
               if (!signal.aborted)
                 await once(signal, "abort", {
@@ -1743,7 +1757,7 @@ it.each(["caller abort", "release", "host stop"] as const)(
         expect(await t.client.content.snapshot()).toEqual(initial);
         await expect(
           t.client.content.probe({ cids: [candidate.cid.toString()] }),
-        ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+        ).resolves.toMatchObject({ states: ["missing"] });
         await t.release();
       } else {
         if (termination === "host stop") await host.start();
@@ -1912,7 +1926,6 @@ it.each(["shared", "private"] as const)(
         }
       };
       const sibling = await wb.createTemporaryRoot({ cid: base });
-      const forbidden = { code: "temporaryRoot.forbidden", httpStatus: 403 };
       const shard = node.Links.filter(({ Name }) => Name?.length === 2);
       let nestedPair: { parent: CID; child: CID } | undefined;
       for (const { Hash: parent } of shard) {
@@ -1936,9 +1949,6 @@ it.each(["shared", "private"] as const)(
         after: null,
         limit: 1,
       });
-      await expect(readCid(temporary.client, parent)).rejects.toMatchObject(
-        forbidden,
-      );
       const rootDownload = await temporary.client.downloadCar({
         target: target("/", base),
       });
@@ -1956,30 +1966,35 @@ it.each(["shared", "private"] as const)(
         );
       }
       expect(rootDownload.stream.readableEnded).toBe(true);
-      await expect(readCid(temporary.client, child)).rejects.toMatchObject(
-        forbidden,
-      );
-      await expect(readCid(temporary.client, parent)).rejects.toMatchObject(
-        forbidden,
-      );
-      await expect(readCid(sibling.client, parent)).rejects.toMatchObject(
-        forbidden,
-      );
-      await exportCar(sibling.client, "/", base);
-      await expect(readCid(sibling.client, cid)).rejects.toMatchObject(
-        forbidden,
-      );
+      for (const [client, shardCid] of [
+        [temporary.client, parent],
+        [temporary.client, child],
+        [sibling.client, parent],
+      ] as const) {
+        const archive = await readCid(client, shardCid);
+        expect((await archive.getRoots()).map(String)).toEqual([
+          String(shardCid),
+        ]);
+        expect((await archive.get(shardCid))?.bytes).toEqual(
+          received.get(String(shardCid)),
+        );
+      }
+      expect(
+        (await (await readCid(sibling.client, cid)).getRoots()).map(String),
+      ).toEqual([cid]);
       await expect(
         exportCar(temporary.client, "/not-root", parent.toString()),
-      ).rejects.toMatchObject(forbidden);
+      ).rejects.toMatchObject({ code: "content.notFound" });
       await expect(
         entry(temporary.client, "/", parent.toString()),
-      ).rejects.toMatchObject(forbidden);
+      ).resolves.toBe(String(parent));
       const outside = await wb.uploadFile(Buffer.from("external to /wide"));
-      for (const unauthorized of [headCid, outside.cid]) {
-        await expect(
-          readCid(temporary.client, unauthorized),
-        ).rejects.toMatchObject(forbidden);
+      for (const known of [headCid, outside.cid]) {
+        expect(
+          (await (await readCid(temporary.client, known)).getRoots()).map(
+            String,
+          ),
+        ).toEqual([known]);
       }
       const next = await temporary.client.uploadFile(
         Buffer.from("replacement"),
@@ -1998,9 +2013,13 @@ it.each(["shared", "private"] as const)(
         headCid: base,
       });
       const peer = await edit(sibling.client, "peer only", "/peer");
-      await expect(
-        readCid(temporary.client, peer.result.headCid),
-      ).rejects.toMatchObject(forbidden);
+      expect(
+        (
+          await (
+            await readCid(temporary.client, peer.result.headCid)
+          ).getRoots()
+        ).map(String),
+      ).toEqual([peer.result.headCid]);
       expect(await wb.content.snapshot()).toMatchObject({ headCid });
       await wb.content.commit({
         expectedHead: headCid,

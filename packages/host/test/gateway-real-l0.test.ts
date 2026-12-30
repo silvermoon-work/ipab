@@ -31,6 +31,7 @@ import {
 } from "@ipab/host-client";
 import { L1Host } from "../src/l1-host.js";
 import { L1KernelWatchdog } from "../src/l1-watchdog.js";
+import { connectHomeEndpoint } from "../src/managed-home-client.js";
 import { invalidContentQueries } from "./helpers/content-query-fixtures.js";
 import {
   createTestAuthorityFixture,
@@ -689,52 +690,201 @@ async function assertOnlySharedEvent(
   sharedCid: string,
   path: string,
   mutatePrivate: () => Promise<unknown>,
+  forbidden: string[] = [],
 ) {
   const before = await remote.content.snapshot();
   const project = { root: null, path: "/project-private-test" };
   const ancestor = await remote.content.inspect({ target: project });
-  const stream = await remote.openEvents({
-    topics: "content.headChanged",
-    sessions: "*",
-    lastEventId: before.cursor,
-    signal: AbortSignal.timeout(8_000),
-  });
+  const subscribe = () =>
+    remote.openEvents({
+      topics: "content.headChanged",
+      sessions: "*",
+      lastEventId: before.cursor,
+      signal: AbortSignal.timeout(8_000),
+    });
+  const receive = async (
+    stream: Awaited<ReturnType<typeof subscribe>>,
+    first: string,
+    last: string,
+    watermark: string,
+  ) => {
+    const parser = new StrictSseAbiParser((text) =>
+      parseStrictJson(text, 256 * 1024),
+    );
+    const changes: unknown[] = [];
+    try {
+      for await (const chunk of stream.bytes) {
+        for (const event of parser.push(chunk)) {
+          expect(
+            forbidden.every((value) => !JSON.stringify(event).includes(value)),
+          ).toBe(true);
+          if (event.event === "content.headChanged") changes.push(event.data);
+          if (event.id !== watermark) continue;
+          expect(changes).toEqual([
+            expect.objectContaining({
+              headCid: first,
+              previousHead: before.headCid,
+            }),
+            expect.objectContaining({ headCid: last, previousHead: first }),
+          ]);
+          return;
+        }
+      }
+      throw new Error("Missing shared content watermark.");
+    } finally {
+      stream.cancel();
+    }
+  };
+  const stream = await subscribe();
   try {
+    const update = (expectedHead: string, address: string) =>
+      remote.content.commit({
+        expectedHead,
+        changes: [
+          {
+            kind: "bind",
+            path: address,
+            cid: sharedCid,
+            expect: { kind: "absent" },
+          },
+        ],
+      });
+    const first = await update(before.headCid, path);
     await mutatePrivate();
     await expect(remote.content.snapshot()).resolves.toMatchObject({
-      headCid: before.headCid,
+      headCid: first.headCid,
     });
     await expect(
       remote.content.inspect({ target: project }),
     ).resolves.toMatchObject({ cid: ancestor.cid });
-    const { headCid } = await remote.content.commit({
-      expectedHead: before.headCid,
-      changes: [
-        { kind: "bind", path, cid: sharedCid, expect: { kind: "absent" } },
-      ],
+    const last = await update(first.headCid, `${path}-after`);
+    const { cursor } = await remote.content.snapshot();
+    await receive(stream, first.headCid, last.headCid, cursor);
+    await receive(await subscribe(), first.headCid, last.headCid, cursor);
+    console.log("H6 Gateway SSE", {
+      path,
+      first: first.headCid,
+      last: last.headCid,
+      cursor,
     });
-    const parser = new StrictSseAbiParser((text) =>
-      parseStrictJson(text, 256 * 1024),
-    );
-    for await (const chunk of stream.bytes) {
-      const event = parser
-        .push(chunk)
-        .find(({ event }) => event === "content.headChanged");
-      if (!event) continue;
-      expect(event.data).toMatchObject({
-        headCid,
-        previousHead: before.headCid,
-      });
-      console.log("Private fixture SSE", {
-        path,
-        before,
-        after: await remote.content.snapshot(),
-      });
-      return;
-    }
-    throw new Error("Missing shared content head event.");
   } finally {
     stream.cancel();
+  }
+}
+
+async function assertH6LiveRootSelectors(
+  host: L1Host,
+  local: L1IpcClient,
+  remote: WorkbenchClient,
+  wire: ReturnType<typeof gatewayWire>,
+  privateCid: string,
+  sharedCid: string,
+) {
+  const homeClient = await connectHomeEndpoint(
+    host.getEndpoint(),
+    host.getStatus(),
+  );
+  const prefix = "/v1/local/private/temporary-roots";
+  let release: (() => Promise<unknown>) | undefined;
+  try {
+    const home = await homeClient.initialize("h6-gateway-home", randomUUID());
+    const { handle } = await local.requestJson<{ handle: string }>(
+      "POST",
+      `${prefix}/create`,
+      { cid: null },
+    );
+    const draft = new L1IpcClient(
+      { endpoint: local.endpoint },
+      handle,
+      "private",
+    );
+    release = () => draft.requestJson("POST", `${prefix}/release`, {});
+    const homePath = "/h6-gateway-home-secret";
+    const draftPath = "/h6-gateway-lease-secret";
+    const forbidden = [
+      home.identity.rootId,
+      home.identity.homeId,
+      handle,
+      homePath,
+      draftPath,
+    ];
+    await assertOnlySharedEvent(
+      remote,
+      sharedCid,
+      "/h6-gateway-fence",
+      async () => {
+        const { cid: draftCid } = await draft.uploadFile(
+          Buffer.from("synthetic lease-only sentinel"),
+        );
+        const change = (path: string, cid: string) =>
+          ({ kind: "bind", path, cid, expect: { kind: "absent" } }) as const;
+        const homeUpdate = await home.commit({
+          expectedHead: (await home.snapshot()).headCid,
+          changes: [change(homePath, privateCid)],
+        });
+        const draftUpdate = await draft.content.commit({
+          expectedHead: (await draft.content.snapshot()).headCid,
+          changes: [change(draftPath, draftCid)],
+        });
+        forbidden.push(homeUpdate.headCid, draftUpdate.headCid, draftCid);
+      },
+      forbidden,
+    );
+    const before = await remote.content.snapshot();
+    for (const rootId of ["main", home.identity.rootId, handle]) {
+      for (const [route, body] of [
+        [
+          `/v1/content/file?path=/&rootId=${encodeURIComponent(rootId)}`,
+          undefined,
+        ],
+        ["/v1/content/inspect", { target: { root: null, path: "/", rootId } }],
+        [
+          "/v1/content/commit",
+          { rootId, expectedHead: before.headCid, changes: [] },
+        ],
+        [
+          `/v1/events?topics=content.headChanged&sessions=*&rootId=${encodeURIComponent(rootId)}`,
+          undefined,
+        ],
+      ] as const) {
+        const result = await wire(route, body);
+        expect(result.status).toBe(400);
+        expect(
+          forbidden.every((value) => !JSON.stringify(result).includes(value)),
+        ).toBe(true);
+      }
+    }
+    for (const [route, expected] of [
+      ["/v1/host/status", 200],
+      ["/v1/content/snapshot", 200],
+      ["/v2/root/list", 404],
+      ["/v2/gc/run", 404],
+      [`${prefix}/content/snapshot`, 403],
+    ] as const) {
+      const result = await wire(
+        route,
+        route.endsWith("/status") ? undefined : {},
+      );
+      expect(result.status).toBe(expected);
+      expect(
+        forbidden.every((value) => !JSON.stringify(result).includes(value)),
+      ).toBe(true);
+    }
+    const page = await wire("/v1/content/list", {
+      target: { root: null, path: "/" },
+      limit: 1,
+    });
+    expect(page.status).toBe(200);
+    expect(
+      forbidden.every((value) => !JSON.stringify(page).includes(value)),
+    ).toBe(true);
+    expect((await remote.content.snapshot()).headCid).toBe(before.headCid);
+  } finally {
+    try {
+      await release?.();
+    } finally {
+      homeClient.close();
+    }
   }
 }
 
@@ -1021,6 +1171,14 @@ describe(
               host,
               local,
               "/project-private-test",
+            );
+            await assertH6LiveRootSelectors(
+              host,
+              local,
+              clientB,
+              wire,
+              privateCid,
+              sharedCid,
             );
             await expect(
               clientB.content.inspect({

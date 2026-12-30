@@ -21,7 +21,11 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { ensureSecureDirectory, L1IpcClient } from "@ipab/host-client";
+import {
+  ensureSecureDirectory,
+  L1IpcClient,
+  type RootClient,
+} from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import {
   appInspect,
@@ -43,6 +47,7 @@ import {
   fsStat,
 } from "../src/kernel-content.js";
 import { L1Host } from "@ipab/host";
+import { buildBundle } from "../src/authoring.js";
 
 const execFileAsync = promisify(execFile);
 const cliMain = fileURLToPath(new URL("../dist/main.js", import.meta.url));
@@ -129,6 +134,198 @@ describe(
   "kernel-content real ipab-kernel e2e",
   { tags: ["release-e2e"] },
   () => {
+    it(
+      "round-trips an H6 Bundle across roots and into a fresh native block store",
+      { timeout: 90_000 },
+      async () => {
+        const fixture = await mkdtemp(
+          path.join(await realpath(tmpdir()), "h6-bundle-"),
+        );
+        const source = path.join(fixture, "source");
+        const stateDir = path.join(fixture, "state");
+        const freshDir = path.join(fixture, "fresh");
+        const host = new L1Host({ stateDir });
+        const fresh = new L1Host({ stateDir: freshDir });
+        const file = Buffer.alloc(800_000);
+        for (let i = 0; i < file.length; i += 4) file.writeUInt32BE(i, i);
+        const files = {
+          ".bundle.yaml": Buffer.from(
+            "title: H6 Bundle\ndescription: Real multi-root round trip\nentry: README.md\ntype: .bundle-type.yaml\n",
+          ),
+          ".bundle-type.yaml": Buffer.from("contentType: text/markdown\n"),
+          "README.md": Buffer.from("# H6\n"),
+          "assets/small.bin": Buffer.from([0, 255, 17, 34]),
+          "assets/large.bin": file,
+        };
+        const readCar = async (bytes: Uint8Array) => {
+          const car = await CarReader.fromBytes(bytes);
+          const blocks = new Map<string, Uint8Array>();
+          let raw = 0;
+          for await (const item of car.blocks()) {
+            expect(blocks.has(String(item.cid))).toBe(false);
+            blocks.set(String(item.cid), item.bytes);
+            if (item.cid.code === 0x55) raw++;
+          }
+          expect(raw).toBeGreaterThan(5);
+          return { roots: (await car.getRoots()).map(String), blocks };
+        };
+        try {
+          await mkdir(path.join(source, "assets"), { recursive: true });
+          for (const [name, bytes] of Object.entries(files)) {
+            await writeFile(path.join(source, name), bytes);
+          }
+          const carPath = path.join(fixture, "original.car");
+          const built = await buildBundle(source, { output: carPath });
+          const original = await readFile(carPath);
+          const baseline = await readCar(original);
+          expect(baseline.roots).toHaveLength(1);
+          // The offline builder also carries an unlinked schema block. L0
+          // stores the content closure, not this authoring-only sidecar.
+          expect(baseline.blocks.delete(built.schemaCid)).toBe(true);
+          const cid = baseline.roots[0]!;
+          const verify = async (root: RootClient, parent: string) => {
+            const target = { root: null, path: parent || "/" };
+            const bundle = await bundleInspectKernel(root, target);
+            expect(bundle).toMatchObject({
+              cid,
+              manifest: {
+                title: "H6 Bundle",
+                entry: "README.md",
+                type: ".bundle-type.yaml",
+              },
+            });
+            const nodes = [];
+            for (const [name, bytes] of Object.entries(files)) {
+              const target = { root: null, path: `${parent}/${name}` };
+              const node = await root.content.inspect({ target });
+              const file = await root.downloadFile({ target });
+              expect(file.nodeCid).toBe(node.cid);
+              expect(baseline.blocks.has(node.cid)).toBe(true);
+              expect(await buffer(file.stream)).toEqual(bytes);
+              nodes.push(node.cid);
+            }
+            const car = await root.downloadCar({ target });
+            expect(car.nodeCid).toBe(cid);
+            const bytes = await buffer(car.stream);
+            expect(await readCar(bytes)).toEqual(baseline);
+            return { bytes, nodes, manifest: bundle.manifest };
+          };
+          await ensureSecureDirectory(stateDir);
+          await host.start();
+          const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+          const privateRoot = ipc.localContent.private;
+          expect((await bundleImportKernel(privateRoot, carPath)).cid).toBe(
+            cid,
+          );
+          const keep = (
+            await privateRoot.uploadFile(Buffer.from("sibling bytes"))
+          ).cid;
+          const baselineHead = (await privateRoot.content.snapshot()).headCid;
+          const privateHead = (
+            await privateRoot.content.commit({
+              expectedHead: baselineHead,
+              changes: [
+                {
+                  kind: "bind",
+                  path: "/bundle",
+                  cid,
+                  expect: { kind: "absent" },
+                },
+                {
+                  kind: "bind",
+                  path: "/sibling",
+                  cid: keep,
+                  expect: { kind: "absent" },
+                },
+              ],
+            })
+          ).headCid;
+          const before = await verify(privateRoot, "/bundle");
+          const draft = await ipc.createTemporaryRoot({ cid: null });
+          let published: Awaited<ReturnType<typeof verify>>;
+          try {
+            await draft.client.content.commit({
+              expectedHead: (await draft.client.content.snapshot()).headCid,
+              changes: [
+                {
+                  kind: "bind",
+                  path: "/draft",
+                  cid,
+                  expect: { kind: "absent" },
+                },
+              ],
+            });
+            expect((await verify(draft.client, "/draft")).nodes).toEqual(
+              before.nodes,
+            );
+            const main = await ipc.content.snapshot();
+            const transfer = {
+              from: { space: "private", root: privateHead, path: "/bundle" },
+              to: { space: "shared", path: "/published" },
+              expect: { kind: "absent" },
+              expectedHead: main.headCid,
+              expose: true,
+            } as const;
+            await ipc.localContent.copy(transfer);
+            published = await verify(ipc, "/published");
+            expect(published.nodes).toEqual(before.nodes);
+            expect(published.manifest).toEqual(before.manifest);
+            expect((await privateRoot.content.snapshot()).headCid).toBe(
+              privateHead,
+            );
+            const sibling = await privateRoot.downloadFile({
+              target: { root: null, path: "/sibling" },
+            });
+            expect(sibling.nodeCid).toBe(keep);
+            expect(await buffer(sibling.stream)).toEqual(
+              Buffer.from("sibling bytes"),
+            );
+          } finally {
+            await draft.release();
+          }
+          await host.stop();
+          await ensureSecureDirectory(freshDir);
+          await fresh.start();
+          const imported = new L1IpcClient({ endpoint: fresh.getEndpoint() });
+          await expect(
+            imported.downloadCar({ target: { root: cid, path: "/" } }),
+          ).rejects.toMatchObject({
+            httpStatus: 404,
+            code: "content.notFound",
+          });
+          expect((await imported.uploadCar(published.bytes)).cid).toBe(cid);
+          await imported.content.commit({
+            expectedHead: (await imported.content.snapshot()).headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: "/imported",
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          const restored = await verify(imported, "/imported");
+          expect(restored.nodes).toEqual(before.nodes);
+          expect(restored.manifest).toEqual(before.manifest);
+          console.log("H6 Bundle", {
+            cid,
+            manifestCid: before.nodes[0],
+            blocks: baseline.blocks.size,
+          });
+        } finally {
+          await fresh.stop();
+          await host.stop();
+          await rm(fixture, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
     it(
       "isolates selected private paths through the built CLI and stdio MCP",
       { timeout: 120_000 },

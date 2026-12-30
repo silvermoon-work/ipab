@@ -316,7 +316,7 @@ describe(
       ).toThrow(L1IpcError);
       expect(() => parseContentTargetQuery("?path=/a")).toThrow(L1IpcError);
       expect(() => parseContentTargetQuery("?root=head")).toThrow(L1IpcError);
-      expect(parseContentTargetQuery("?root=head&&flag&path=/a")).toEqual({
+      expect(parseContentTargetQuery("?root=head&path=/a")).toEqual({
         root: null,
         path: "/a",
       });
@@ -515,12 +515,12 @@ describe(
       expect((await sendReq("GET", "/v1/does-not-exist")).statusCode).toBe(404);
       expect((await sendReq("GET", "/v1/content/commit")).statusCode).toBe(405);
 
-      // Events route with array last-event-id and destroyed res -> cancel called
+      // Events route with last-event-id and destroyed res -> cancel called
       const reqEv = Object.assign(Readable.from([]), {
         method: "GET",
-        url: "/v1/events?topics=*&&bare&sessions=*",
+        url: "/v1/events?topics=*&sessions=*",
         complete: true,
-        headers: { "last-event-id": ["boot:1", "boot:2"] },
+        headers: { "last-event-id": "boot:1" },
       }) as unknown as IncomingMessage;
       const resEv = makeFakeRes();
       resEv.destroy();
@@ -571,7 +571,7 @@ describe(
       await expect(
         openKernelCarWithRange(
           "mock",
-          { root: null, path: "/" },
+          { rootId: "main", path: "/" },
           "bytes=0-1",
           preAbort.signal,
         ),
@@ -589,7 +589,7 @@ describe(
       await expect(
         openKernelCarWithRange(
           missingEndpoint,
-          { root: null, path: "/" },
+          { rootId: "main", path: "/" },
           "bytes=0-1",
           new AbortController().signal,
         ),
@@ -599,39 +599,43 @@ describe(
       await withMockPipeServer(
         (req, res) => {
           const url = req.url ?? "";
-          if (url.includes("mode=timeout")) {
+          if (req.headers["last-event-id"] === "timeout") {
             // Hang without responding
             return;
           }
-          if (url.includes("mode=kernel-err")) {
+          if (req.headers["last-event-id"] === "kernel-err") {
             res.writeHead(409, { "Content-Type": MEDIA_TYPE_JSON });
             res.end(
               JSON.stringify({
                 error: {
                   code: "events.invalidCursor",
                   message: "stale cursor",
-                  detail: null,
+                  detail: {
+                    kind: "cursor",
+                    earliest: "11111111-1111-4111-8111-111111111111:1",
+                    current: "11111111-1111-4111-8111-111111111111:5",
+                  },
                 },
               }),
             );
             return;
           }
-          if (url.includes("mode=bad-err")) {
+          if (req.headers["last-event-id"] === "bad-err") {
             res.writeHead(500, { "Content-Type": "text/plain" });
             res.end("not json");
             return;
           }
-          if (url.includes("mode=huge-err")) {
+          if (req.headers["last-event-id"] === "huge-err") {
             res.writeHead(500, { "Content-Type": MEDIA_TYPE_JSON });
             res.end("x".repeat(70_000));
             return;
           }
-          if (url.includes("mode=bad-ct")) {
+          if (req.headers["last-event-id"] === "bad-ct") {
             res.writeHead(200, { "Content-Type": "text/plain" });
             res.end("wrong");
             return;
           }
-          if (url.startsWith("/v1/content/car")) {
+          if (url.startsWith("/v2/content/car")) {
             if (req.headers.range === "bytes=err") {
               res.writeHead(400, { "Content-Type": MEDIA_TYPE_JSON });
               res.end(
@@ -672,7 +676,7 @@ describe(
           await expect(
             openKernelEventStream(
               endpoint,
-              { topics: "*", sessions: "*", rawQuery: "mode=timeout" },
+              { topics: "*", sessions: "*", lastEventId: "timeout" },
               new AbortController().signal,
               30,
             ),
@@ -686,7 +690,7 @@ describe(
           await expect(
             openKernelEventStream(
               endpoint,
-              { topics: "*", sessions: "*", rawQuery: "mode=timeout" },
+              { topics: "*", sessions: "*", lastEventId: "timeout" },
               midAbort.signal,
               5_000,
             ),
@@ -699,8 +703,7 @@ describe(
               {
                 topics: "*",
                 sessions: "*",
-                rawQuery: "mode=kernel-err",
-                lastEventId: "old:1",
+                lastEventId: "kernel-err",
               },
               new AbortController().signal,
             ),
@@ -710,7 +713,7 @@ describe(
           await expect(
             openKernelEventStream(
               endpoint,
-              { topics: "*", sessions: "*", rawQuery: "mode=bad-err" },
+              { topics: "*", sessions: "*", lastEventId: "bad-err" },
               new AbortController().signal,
             ),
           ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
@@ -719,7 +722,7 @@ describe(
           await expect(
             openKernelEventStream(
               endpoint,
-              { topics: "*", sessions: "*", rawQuery: "mode=huge-err" },
+              { topics: "*", sessions: "*", lastEventId: "huge-err" },
               new AbortController().signal,
             ),
           ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
@@ -728,7 +731,7 @@ describe(
           await expect(
             openKernelEventStream(
               endpoint,
-              { topics: "*", sessions: "*", rawQuery: "mode=bad-ct" },
+              { topics: "*", sessions: "*", lastEventId: "bad-ct" },
               new AbortController().signal,
             ),
           ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
@@ -746,7 +749,7 @@ describe(
           await expect(
             openKernelCarWithRange(
               endpoint,
-              { root: null, path: "/" },
+              { rootId: "main", path: "/" },
               "bytes=err",
               new AbortController().signal,
             ),
@@ -754,7 +757,7 @@ describe(
           await expect(
             openKernelCarWithRange(
               endpoint,
-              { root: null, path: "/" },
+              { rootId: "main", path: "/" },
               "bytes=badjson",
               new AbortController().signal,
             ),
@@ -762,7 +765,7 @@ describe(
           await expect(
             openKernelCarWithRange(
               endpoint,
-              { root: null, path: "/" },
+              { rootId: "main", path: "/" },
               "bytes=badhdr",
               new AbortController().signal,
             ),
@@ -770,7 +773,7 @@ describe(
 
           const okCar = await openKernelCarWithRange(
             endpoint,
-            { root: null, path: "/" },
+            { rootId: "main", path: "/" },
             "bytes=0-3",
             new AbortController().signal,
           );

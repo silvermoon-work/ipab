@@ -292,7 +292,7 @@ describe("Host branch coverage polish", { tags: ["unit"] }, () => {
         await expect(
           openKernelEventStream(
             badEp,
-            { topics: "*", sessions: "*", rawQuery: "" },
+            { topics: "*", sessions: "*" },
             new AbortController().signal,
             0,
           ),
@@ -305,7 +305,7 @@ describe("Host branch coverage polish", { tags: ["unit"] }, () => {
         await expect(
           openKernelCarWithRange(
             badEp,
-            { root: null, path: "/" },
+            { rootId: "main", path: "/" },
             "bytes=0-1",
             carAbort.signal,
           ),

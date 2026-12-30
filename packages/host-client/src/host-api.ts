@@ -79,7 +79,6 @@ export interface EventFilter {
   readonly topics: string;
   readonly sessions: string;
   readonly lastEventId?: Cursor;
-  readonly rawQuery?: string;
 }
 
 export interface L1HostCapabilities {

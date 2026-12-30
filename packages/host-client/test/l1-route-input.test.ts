@@ -174,22 +174,55 @@ describe("l1-route-input parsers", { tags: ["unit"] }, () => {
     expect(parseRawEventFilter("?topics=*&sessions=*", undefined)).toEqual({
       topics: "*",
       sessions: "*",
-      rawQuery: "topics=*&sessions=*",
     });
     expect(
-      parseRawEventFilter("topics=trust.changed&flagonly&sessions=s1", "42"),
+      parseRawEventFilter(
+        "topics=trust.changed%2Csession.message&sessions=s1",
+        "42",
+      ),
     ).toEqual({
-      topics: "trust.changed",
+      topics: "trust.changed,session.message",
       sessions: "s1",
-      rawQuery: "topics=trust.changed&flagonly&sessions=s1",
       lastEventId: "42",
     });
-    expect(parseRawEventFilter("", ["7"])).toEqual({
-      topics: "",
-      sessions: "",
-      rawQuery: "",
-      lastEventId: "7",
+    expect(parseRawEventFilter("", undefined)).toEqual({
+      topics: "*",
+      sessions: "*",
     });
+    expect(() => parseRawEventFilter("", ["7", "8"])).toThrow();
+    for (const invalid of [
+      "roots=main",
+      "rootId=main",
+      "topics=&sessions=*",
+      "topics=*&to%70ics=*",
+      "topics=%",
+      "flagonly",
+    ]) {
+      expect(() => parseRawEventFilter(invalid, undefined)).toThrow();
+    }
+  });
+
+  it("rejects L0 root selectors and ambiguous L1 content queries", () => {
+    const target = { root: null, path: "/" };
+    for (const parse of [
+      () => parseTargetField({ ...target, rootId: "main" }),
+      () => parseContentInspectBody({ target, cid: "bafy1" }),
+      () =>
+        parseContentCommitBody({
+          expectedHead: null,
+          changes: [],
+          rootId: "main",
+        }),
+      () => parseContentTargetQuery("root=head&path=%2F&rootId=main"),
+      () => parseContentTargetQuery("root=head&path=%2F&%72oot=bafy1"),
+      () => parseContentTargetQuery("root=head&path=%"),
+      () => parseContentTargetQuery("root=head&path=/#fragment"),
+    ]) {
+      expect(parse).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+    }
+    expect(() =>
+      parseContentTargetQuery("root=head&path=%2F&space=private"),
+    ).toThrow(expect.objectContaining({ code: "PRIVATE_SCOPE_OVERRIDE" }));
   });
 
   it("parses services register/update and activities/notes bodies", () => {

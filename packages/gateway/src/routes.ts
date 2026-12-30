@@ -26,6 +26,7 @@ import {
   parseTrustListBody,
   reqStr,
   rejectContentSelectors,
+  assertAllowedContentFields,
   type HostApi,
   type HostCallContext,
   type RemotePrincipal,
@@ -355,9 +356,12 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
   ),
 
   // ── Content Control ──
-  "POST /v1/content/snapshot": jsonPost((_body, hostApi, ctx) =>
-    hostApi.content.snapshot(ctx),
-  ),
+  "POST /v1/content/snapshot": jsonPost((body, hostApi, ctx) => {
+    wrapInputParse(() => {
+      assertAllowedContentFields(body, []);
+    });
+    return hostApi.content.snapshot(ctx);
+  }),
   "POST /v1/content/inspect": jsonPost((body, hostApi, ctx) =>
     hostApi.content.inspect(
       wrapInputParse(() => parseContentInspectBody(body)),

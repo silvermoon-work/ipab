@@ -15,8 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { ensureKernel } from "@ipab/host";
-import { stateLocation } from "@ipab/host-client";
+import { ensureKernel, L1Host } from "@ipab/host";
+import { L1IpcClient, stateLocation } from "@ipab/host-client";
 import { describe, expect, it } from "vitest";
 import { buildBundle } from "../src/authoring.js";
 import { fsSet } from "../src/kernel-content.js";
@@ -194,29 +194,27 @@ describe(
           const inputs = await fingerprints(root);
           await mkdir(empty);
           const populate = async (dir: string, both: boolean) => {
-            const handle = await ensureKernel({
-              stateDir: dir,
-              mode: "managed",
-            });
+            const host = new L1Host({ stateDir: dir });
             try {
-              expect(handle.started).toBe(true);
-              expect(
-                (await fsSet(handle.client, "/base", baseCar.output)).cid,
-              ).toBe(baseCar.cid);
+              const status = await host.start();
+              const client = new L1IpcClient({ endpoint: status.endpoint });
+              expect((await fsSet(client, "/base", baseCar.output)).cid).toBe(
+                baseCar.cid,
+              );
               if (both)
                 expect(
-                  (await fsSet(handle.client, "/target", targetCar.output)).cid,
+                  (await fsSet(client, "/target", targetCar.output)).cid,
                 ).toBe(targetCar.cid);
-              return handle.client;
+              return client;
             } finally {
-              await handle.stop();
+              await host.stop();
             }
           };
           const client = await populate(state, true);
           await populate(fallback, true);
           await populate(defaultState, true);
           await populate(onlyBase, false);
-          await expect(client.kernel.ping()).rejects.toThrow();
+          await expect(client.hostStatus()).rejects.toThrow();
 
           const cids = [baseCar.cid, targetCar.cid];
           const coldHuman = await call(cids, state, empty);
@@ -224,7 +222,7 @@ describe(
           expect(coldHuman.stdout).toContain(`${cids[0]} -> ${cids[1]}\n`);
           expect(coldHuman.stdout).not.toContain("ignored.txt");
           expect(coldHuman.stdout).toContain("\nD remove.md\n");
-          await expect(client.kernel.ping()).rejects.toThrow();
+          await expect(client.hostStatus()).rejects.toThrow();
           const cold = await call([...cids, "--json"], state);
           expect(cold).toMatchObject({ code: 0, stderr: "", spawned: 1 });
           expect(JSON.parse(cold.stdout)).toMatchObject({
@@ -266,7 +264,7 @@ describe(
             expect(borrowed.started).toBe(true);
             expect(pid).toBeGreaterThan(0);
             const request = {
-              target: { root: null, path: "/" },
+              target: { rootId: "main", path: "/" },
               after: null,
               limit: 100,
             };

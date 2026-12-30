@@ -3,11 +3,12 @@ import { verifyRosterJws } from "#gateway";
 import {
   KernelProtocolError,
   type KernelClient,
-  type Target,
+  type Target as KernelTarget,
 } from "@ipab/kernel-client";
 import {
   contentPathError,
   HostApiError,
+  HostFailureError,
   isHostFailureError,
   type CarRead,
   type ContentApi,
@@ -16,7 +17,9 @@ import {
   type HostCallContext,
   type L1HostStatusResponse,
   type OpenBytes,
+  type Target,
 } from "@ipab/host-client";
+import { inspectMainRoot, MAIN_ROOT_ID } from "./kernel-abi.js";
 import {
   openKernelCarWithRange,
   openKernelEventStream,
@@ -73,9 +76,18 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   IDEMPOTENCY_CONFLICT: 409,
 };
 
-function validateContentTarget(target: Target): void {
+function toKernelTarget(target: Target): KernelTarget {
+  if (Object.keys(target).some((key) => key !== "root" && key !== "path")) {
+    throw new HostApiError(
+      "INVALID_INPUT",
+      "Invalid content target selector.",
+      400,
+    );
+  }
   const error = contentPathError(target.path);
   if (error) throw new HostApiError("INVALID_INPUT", error, 400);
+  const { root, path } = target;
+  return root === null ? { rootId: MAIN_ROOT_ID, path } : { cid: root, path };
 }
 
 /**
@@ -89,6 +101,23 @@ export function mapDomainError(err: unknown): never {
     throw err;
   }
   if (err instanceof KernelProtocolError) {
+    // The pinned client validates outgoing requests before opening the IPC connection.
+    if (
+      err.httpStatus === undefined &&
+      (/^Invalid (?:encoded )?[a-z]+\.[a-zA-Z]+ request$/.test(err.message) ||
+        err.message === "Invalid ABI v2 target" ||
+        err.message === "Invalid byte range")
+    ) {
+      throw new HostFailureError({
+        code:
+          err.message === "Invalid byte range"
+            ? "protocol.invalidRange"
+            : "protocol.invalidRequest",
+        message: err.message,
+        httpStatus: 400,
+        detail: null,
+      });
+    }
     throw new HostApiError("BAD_GATEWAY", err.message, 502);
   }
   if (
@@ -126,6 +155,7 @@ export interface L1HostApiDeps {
   ) => void | Promise<void>;
   readonly isStopping: () => boolean;
   readonly getKernelClient: () => KernelClient;
+  readonly getKernelSignal?: () => AbortSignal;
   readonly getDeviceId: () => string;
   readonly serviceManager: L1ServiceManager;
   readonly activityManager: L1ActivityManager;
@@ -141,7 +171,7 @@ export interface L1HostApiDeps {
   ) => Promise<OpenBytes>;
   readonly openCarWithRange?: (
     endpoint: string,
-    target: Target,
+    target: KernelTarget,
     range: string,
     signal: AbortSignal,
   ) => Promise<CarRead>;
@@ -535,12 +565,21 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
       deps.getKernelClient,
       deps.isStopping,
       deps.openCarWithRange,
+      deps.getKernelSignal,
     ),
 
     openEvents: (filter: EventFilter, ctx: HostCallContext) =>
-      guardWork(() =>
-        openEventsFn(deps.getKernelClient().endpoint, filter, ctx.signal),
-      ),
+      guardWork(() => {
+        const client = deps.getKernelClient();
+        const kernelSignal = deps.getKernelSignal?.();
+        return openEventsFn(
+          client.endpoint,
+          filter,
+          kernelSignal
+            ? AbortSignal.any([ctx.signal, kernelSignal])
+            : ctx.signal,
+        );
+      }),
   };
 }
 
@@ -548,10 +587,11 @@ export function createL1ContentApi(
   getClient: (ctx: HostCallContext) => KernelClient | Promise<KernelClient>,
   isStopping: () => boolean,
   openCarRangeFn = openKernelCarWithRange,
+  getKernelSignal?: () => AbortSignal,
 ): ContentApi {
   const withClient = async <T>(
     ctx: HostCallContext,
-    operation: (client: KernelClient) => Promise<T>,
+    operation: (client: KernelClient, signal: AbortSignal) => Promise<T>,
   ): Promise<T> => {
     try {
       ctx.signal.throwIfAborted();
@@ -563,55 +603,86 @@ export function createL1ContentApi(
         );
       }
       const client = await getClient(ctx);
-      ctx.signal.throwIfAborted();
-      return await operation(client);
+      const kernelSignal = getKernelSignal?.();
+      const signal = kernelSignal
+        ? AbortSignal.any([ctx.signal, kernelSignal])
+        : ctx.signal;
+      signal.throwIfAborted();
+      return await operation(client, signal);
     } catch (error) {
       mapDomainError(error);
     }
   };
   return {
     snapshot: (ctx) =>
-      withClient(ctx, async (client) => {
-        const info = await client.kernel.inspect({ signal: ctx.signal });
+      withClient(ctx, async (client, signal) => {
+        const info = await inspectMainRoot(client, { signal });
         return { headCid: info.headCid, cursor: info.cursor };
       }),
     inspect: (req, ctx) =>
-      withClient(ctx, async (client) => {
-        validateContentTarget(req.target);
-        const inspection = await client.content.inspect(req, {
-          signal: ctx.signal,
-        });
-        return reconcileRawLeafBundleInspection(client, inspection, ctx.signal);
+      withClient(ctx, async (client, signal) => {
+        const inspection = await client.content.inspect(
+          { target: toKernelTarget(req.target) },
+          { signal },
+        );
+        return reconcileRawLeafBundleInspection(client, inspection, signal);
       }),
     list: (req, ctx) =>
-      withClient(ctx, async (client) => {
-        validateContentTarget(req.target);
-        const page = await client.content.list(req, { signal: ctx.signal });
-        return reconcileRawLeafBundleList(client, page, ctx.signal);
+      withClient(ctx, async (client, signal) => {
+        const { target, after, limit } = req;
+        const page = await client.content.list(
+          { target: toKernelTarget(target), after, limit },
+          { signal },
+        );
+        return reconcileRawLeafBundleList(client, page, signal);
       }),
     probe: (req, ctx) =>
-      withClient(ctx, (client) =>
-        client.content.probe(req, { signal: ctx.signal }),
+      withClient(ctx, (client, signal) =>
+        client.content.probe(req, { signal }),
       ),
     commit: (req, ctx) =>
-      withClient(ctx, (client) =>
-        client.content.commit(req, { signal: ctx.signal }),
-      ),
+      withClient(ctx, async (client, signal) => {
+        if (
+          Object.keys(req).some(
+            (key) => key !== "expectedHead" && key !== "changes",
+          )
+        ) {
+          throw new HostApiError(
+            "INVALID_INPUT",
+            "Invalid content commit fields.",
+            400,
+          );
+        }
+        const { rootId, previousHead, headCid, cursor } =
+          await client.content.commit(
+            {
+              rootId: MAIN_ROOT_ID,
+              expectedHead: req.expectedHead,
+              changes: req.changes,
+            },
+            { signal },
+          );
+        if (rootId !== MAIN_ROOT_ID) {
+          throw new KernelProtocolError(
+            "Kernel returned a commit for an unexpected root.",
+          );
+        }
+        return { previousHead, headCid, cursor };
+      }),
     putFile: (source, ctx) =>
-      withClient(ctx, (client) =>
-        client.uploadFile(toReadable(source), { signal: ctx.signal }),
+      withClient(ctx, (client, signal) =>
+        client.uploadFile(toReadable(source), { signal }),
       ),
     putCar: (source, ctx) =>
-      withClient(ctx, (client) =>
-        client.uploadCar(toReadable(source), { signal: ctx.signal }),
+      withClient(ctx, (client, signal) =>
+        client.uploadCar(toReadable(source), { signal }),
       ),
     getFile: (target, range, ctx) =>
-      withClient(ctx, async (client) => {
-        validateContentTarget(target);
+      withClient(ctx, async (client, signal) => {
         const download = await client.downloadFile({
-          target,
+          target: toKernelTarget(target),
           ...(range !== undefined ? { range } : {}),
-          signal: ctx.signal,
+          signal,
         });
         let cancelled = false;
         return {
@@ -631,19 +702,19 @@ export function createL1ContentApi(
         };
       }),
     getCar: (target, ctx, range) =>
-      withClient(ctx, async (client) => {
-        validateContentTarget(target);
+      withClient(ctx, async (client, signal) => {
+        const kernelTarget = toKernelTarget(target);
         if (range !== undefined) {
           return await openCarRangeFn(
             client.endpoint,
-            target,
+            kernelTarget,
             range,
-            ctx.signal,
+            signal,
           );
         }
         const download = await client.downloadCar({
-          target,
-          signal: ctx.signal,
+          target: kernelTarget,
+          signal,
         });
         let cancelled = false;
         return {

@@ -798,11 +798,11 @@ describe(
             }),
           ).rejects.toBeInstanceOf(L1IpcError);
 
-          // kernel-event-source: rawQuery="", handshakeTimeoutMs=0
+          // Kernel SSE without a handshake timeout.
           await expect(
             openKernelEventStream(
               badEp,
-              { topics: "*", sessions: "*", rawQuery: "" },
+              { topics: "*", sessions: "*" },
               new AbortController().signal,
               0,
             ),
@@ -816,7 +816,7 @@ describe(
           await expect(
             openKernelCarWithRange(
               badEp,
-              { root: null, path: "/" },
+              { rootId: "main", path: "/" },
               "bytes=0-1",
               carAbort.signal,
             ),

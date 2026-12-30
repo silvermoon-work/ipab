@@ -32,10 +32,9 @@ function createFakeChild(pid = 4242): ChildProcess & {
 }
 
 const sampleInfo: KernelInfo = {
-  headCid: "bafyhead",
   cursor: "boot-1:1",
-  abiVersion: "1.0.0",
-  implementation: { name: "ipab-kernel", version: "0.1.0" },
+  abiVersion: "2.0.0",
+  implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
   deviceId: "dev-expected",
 };
 
@@ -100,7 +99,13 @@ describe(
 
       const discClient = {
         kernel: {
-          ping: vi.fn(() => Promise.reject(new Error("ECONNREFUSED"))),
+          ping: vi.fn(() =>
+            Promise.reject(
+              Object.assign(new Error("ECONNREFUSED"), {
+                code: "ECONNREFUSED",
+              }),
+            ),
+          ),
         },
       } as unknown as Pick<KernelClient, "kernel">;
       const disc = await probeKernelHealth(discClient, child);
@@ -157,6 +162,53 @@ describe(
       await expect(badDevice.start()).rejects.toThrow(/deviceId mismatch/);
     });
 
+    it("fences an attached client on an implementation mismatch without spawning or killing", async () => {
+      let version = "0.4.0-rc.1";
+      const spawnProcess = vi.fn();
+      const killPid = vi.fn();
+      const client = {
+        endpoint: "/expected/endpoint.sock",
+        kernel: {
+          ping: vi.fn().mockResolvedValue({}),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              ...sampleInfo,
+              implementation: { name: "ipab-kernel", version },
+            }),
+          ),
+        },
+      } as unknown as KernelClient;
+      const watchdog = new L1KernelWatchdog({
+        stateDir: "/tmp/state",
+        probeIntervalMs: 5,
+        deps: {
+          ensureDir: () => Promise.resolve(),
+          deriveEndpoint: () => client.endpoint,
+          createClient: () => client,
+          spawnProcess,
+          killPid,
+        },
+      });
+      await watchdog.start();
+      try {
+        version = "0.4.0-rc.2";
+        await vi.waitFor(() => {
+          expect(() => watchdog.getClient()).toThrow(
+            expect.objectContaining({ code: "KERNEL_INCOMPATIBLE" }),
+          );
+        });
+        expect(watchdog.getStatus().info).toBeNull();
+        version = "0.4.0-rc.1";
+        await vi.waitFor(() => {
+          expect(watchdog.getClient()).toBe(client);
+        });
+      } finally {
+        await watchdog.stop();
+      }
+      expect(spawnProcess).not.toHaveBeenCalled();
+      expect(killPid).not.toHaveBeenCalled();
+    });
+
     it("does not restart on kernel.busy, restarts after confirmed exit with backoff, and stops with shutdown fence", async () => {
       const child1 = createFakeChild(1001);
       const child2 = createFakeChild(1002);
@@ -166,7 +218,10 @@ describe(
       const ping = vi.fn(() => {
         pingStep += 1;
         // Call 1: initial attach check fails -> spawn child1
-        if (pingStep === 1) return Promise.reject(new Error("not started"));
+        if (pingStep === 1)
+          return Promise.reject(
+            Object.assign(new Error("not started"), { code: "ECONNREFUSED" }),
+          );
         // Call 2: startup wait succeeds
         if (pingStep === 2) return Promise.resolve({});
         // Call 3: loop probe -> kernel.busy (must NOT restart!)
@@ -292,7 +347,11 @@ describe(
       const failPingClient = {
         endpoint: "/expected/endpoint.sock",
         kernel: {
-          ping: vi.fn(() => Promise.reject(new Error("nope"))),
+          ping: vi.fn(() =>
+            Promise.reject(
+              Object.assign(new Error("nope"), { code: "ECONNREFUSED" }),
+            ),
+          ),
           inspect: vi.fn(() => Promise.resolve(sampleInfo)),
         },
       } as unknown as KernelClient;
@@ -373,7 +432,10 @@ describe(
         kernel: {
           ping: vi.fn(() => {
             discPingCount += 1;
-            if (discPingCount === 1) return Promise.reject(new Error("init"));
+            if (discPingCount === 1)
+              return Promise.reject(
+                Object.assign(new Error("init"), { code: "ECONNREFUSED" }),
+              );
             if (discPingCount === 2) return Promise.resolve({});
             if (discPingCount <= 4)
               return Promise.reject(new Error("disconnect"));
@@ -442,7 +504,9 @@ describe(
         kernel: {
           ping: vi.fn(() => {
             dyingChild.exitCode = 9;
-            return Promise.reject(new Error("EPIPE"));
+            return Promise.reject(
+              Object.assign(new Error("EPIPE"), { code: "ECONNREFUSED" }),
+            );
           }),
         },
       } as unknown as Pick<KernelClient, "kernel">;
@@ -463,7 +527,9 @@ describe(
           ping: vi.fn(() => {
             mismatchPing += 1;
             return mismatchPing === 1
-              ? Promise.reject(new Error("not up"))
+              ? Promise.reject(
+                  Object.assign(new Error("not up"), { code: "ECONNREFUSED" }),
+                )
               : Promise.resolve({});
           }),
           inspect: vi.fn(() =>
@@ -548,7 +614,9 @@ describe(
           ping: vi.fn(() => {
             detPing += 1;
             return detPing === 1
-              ? Promise.reject(new Error("not up"))
+              ? Promise.reject(
+                  Object.assign(new Error("not up"), { code: "ECONNREFUSED" }),
+                )
               : Promise.resolve({});
           }),
           inspect: vi.fn(() => Promise.resolve(sampleInfo)),
@@ -624,7 +692,9 @@ describe(
         await watchdog.stop();
         expect(spawnProcess).not.toHaveBeenCalled();
 
-        ping.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+        ping.mockRejectedValueOnce(
+          Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        );
         await watchdog.start();
         expect(spawnProcess).toHaveBeenCalledExactlyOnceWith(
           "/bin/ipab-kernel",
@@ -719,9 +789,14 @@ describe(
           ping: vi.fn(() => {
             if (!posixAlive) {
               return Promise.reject(
-                Object.assign(new Error("ECONNREFUSED"), {
-                  code: "ECONNREFUSED",
-                }),
+                Object.assign(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                  {
+                    code: "ECONNREFUSED",
+                  },
+                ),
               );
             }
             if (posixBusyOnce && posixSignals.length > 0) {
@@ -838,7 +913,11 @@ describe(
             esrchPingCount += 1;
             return esrchPingCount === 1
               ? Promise.resolve({})
-              : Promise.reject(new Error("ECONNREFUSED"));
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                );
           }),
           inspect: vi.fn(() => Promise.resolve(sampleInfo)),
         },
@@ -876,7 +955,11 @@ describe(
             goneInspectCount += 1;
             return goneInspectCount === 1
               ? Promise.resolve(sampleInfo)
-              : Promise.reject(new Error("ECONNREFUSED"));
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                );
           }),
         },
       } as unknown as KernelClient;
@@ -941,7 +1024,9 @@ describe(
             ping: vi.fn(async () => {
               pingCount += 1;
               if (pingCount === 1) {
-                throw new Error("not up");
+                throw Object.assign(new Error("not up"), {
+                  code: "ECONNREFUSED",
+                });
               }
               if (pingCount === 2) {
                 // Verify l1-kernel.pid is already written before health check completes.

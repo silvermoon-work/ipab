@@ -1,10 +1,13 @@
 import http, { type IncomingMessage } from "node:http";
 import {
+  buildEventsQuery,
   buildTargetQuery,
   KernelApiError,
   KernelProtocolError,
   MAX_ERROR_RESPONSE_BYTES,
   parseFailureEnvelope,
+  SseFrameParser,
+  type KernelSseEvent,
   type Target,
 } from "@ipab/kernel-client";
 import {
@@ -13,6 +16,8 @@ import {
   type EventFilter,
   type OpenBytes,
 } from "@ipab/host-client";
+import { MAIN_ROOT_ID } from "./kernel-abi.js";
+import { parseCursor } from "./l1-reconciler.js";
 
 export const DEFAULT_SSE_HANDSHAKE_TIMEOUT_MS = 5_000;
 
@@ -97,12 +102,52 @@ function isCarMediaType(contentType: string | string[] | undefined): boolean {
   );
 }
 
+async function* projectKernelEvents(
+  res: IncomingMessage,
+  cancel: () => void,
+): AsyncGenerator<Uint8Array> {
+  const parser = new SseFrameParser();
+  let previous: ReturnType<typeof parseCursor> | undefined;
+  const project = ({ id, event, data }: KernelSseEvent): Uint8Array => {
+    const cursor = parseCursor(id);
+    if (
+      previous !== undefined &&
+      (previous.boot !== cursor.boot ||
+        cursor.seq < previous.seq ||
+        (cursor.seq === previous.seq && event !== "events.checkpoint"))
+    ) {
+      throw new KernelProtocolError("Kernel SSE cursor is out of order.");
+    }
+    previous = cursor;
+    let projected: unknown = data;
+    if (event === "content.headChanged") {
+      if (data.rootId !== MAIN_ROOT_ID) {
+        throw new KernelProtocolError(
+          "Kernel emitted a head change for an unexpected root.",
+        );
+      }
+      projected = { previousHead: data.previousHead, headCid: data.headCid };
+    }
+    return Buffer.from(
+      `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(projected)}\n\n`,
+    );
+  };
+  try {
+    for await (const chunk of res) {
+      for (const event of parser.push(chunk as Buffer)) yield project(event);
+    }
+    for (const event of parser.finish()) yield project(event);
+  } finally {
+    cancel();
+  }
+}
+
 /**
- * Open a dedicated, independent SSE connection to the verified local L0 kernel (`GET /v1/events`).
+ * Open a dedicated, independent SSE connection to the verified local L0 kernel (`GET /v2/events`).
  * Resolves only after HTTP 200 + `text/event-stream` handshake completes (before the first frame).
  * Preserves L0 `KernelApiError` (400, 409 `events.invalidCursor`, etc.) on non-200 responses.
  */
-export function openKernelEventStream(
+export async function openKernelEventStream(
   endpoint: string,
   filter: EventFilter,
   signal: AbortSignal,
@@ -114,11 +159,17 @@ export function openKernelEventStream(
     );
   }
 
-  const query =
-    filter.rawQuery !== undefined
-      ? filter.rawQuery
-      : `topics=${filter.topics}&sessions=${filter.sessions}`;
-  const routePath = query.length > 0 ? `/v1/events?${query}` : "/v1/events";
+  let query: string;
+  try {
+    query = buildEventsQuery(
+      filter.topics.split(","),
+      filter.sessions.split(","),
+      [MAIN_ROOT_ID],
+    );
+  } catch (error) {
+    if (!(error instanceof KernelProtocolError)) throw error;
+    throw new HostApiError("INVALID_INPUT", error.message, 400);
+  }
 
   const headers: Record<string, string> = {
     Host: "localhost",
@@ -135,7 +186,7 @@ export function openKernelEventStream(
     const req = http.request({
       socketPath: endpoint,
       method: "GET",
-      path: routePath,
+      path: `/v2/events?${query}`,
       headers,
       agent: false,
     });
@@ -183,17 +234,18 @@ export function openKernelEventStream(
     });
 
     req.on("response", (res) => {
-      clearHandshakeTimer();
       const status = res.statusCode!;
 
       if (status !== 200) {
         void readKernelNonOkError(res, status).then((err) => {
+          clearHandshakeTimer();
           signal.removeEventListener("abort", onAbortDuringHandshake);
           settler.reject(err);
         });
         return;
       }
 
+      clearHandshakeTimer();
       if (!isSseMediaType(res.headers["content-type"])) {
         signal.removeEventListener("abort", onAbortDuringHandshake);
         res.destroy();
@@ -228,7 +280,7 @@ export function openKernelEventStream(
       signal.addEventListener("abort", cancel, { once: true });
 
       settler.resolve({
-        bytes: res,
+        bytes: projectKernelEvents(res, cancel),
         cancel,
       });
     });
@@ -238,8 +290,7 @@ export function openKernelEventStream(
 }
 
 /**
- * Forward `GET /v1/content/car` with an explicit `Range` header to L0 kernel so L0's
- * actual 0.3.0 behavior (200 or error) is preserved without synthesizing fake 206.
+ * Forward `GET /v2/content/car` with an explicit `Range` header without synthesizing a 206.
  */
 export function openKernelCarWithRange(
   endpoint: string,
@@ -258,7 +309,7 @@ export function openKernelCarWithRange(
     const req = http.request({
       socketPath: endpoint,
       method: "GET",
-      path: `/v1/content/car?${query}`,
+      path: `/v2/content/car?${query}`,
       headers: {
         Host: "localhost",
         Connection: "close",

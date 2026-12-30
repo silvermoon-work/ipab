@@ -14,7 +14,8 @@ import type {
   TrustListRequest,
   UpdateServiceInput,
 } from "./host-types.js";
-import { L1IpcError } from "./l1-ipc-wire.js";
+import type { EventFilter } from "./host-api.js";
+import { buildEventsQuery, L1IpcError } from "./l1-ipc-wire.js";
 
 export function reqStr(body: Record<string, unknown>, field: string): string {
   const val = body[field];
@@ -155,6 +156,7 @@ export function parseTargetField(raw: unknown): Target {
     );
   }
   const obj = raw as Record<string, unknown>;
+  assertAllowedContentFields(obj, ["root", "path"]);
   const root = obj.root;
   const pathVal = obj.path;
   if (root !== null && typeof root !== "string") {
@@ -208,7 +210,13 @@ export function parseContentTargetQuery(rawSearch: string): Target {
         400,
       );
     }
-    if (key !== "root" && key !== "path") continue;
+    if (key !== "root" && key !== "path") {
+      throw new L1IpcError(
+        "INVALID_INPUT",
+        "Unexpected content query parameter.",
+        400,
+      );
+    }
     if (params.has(key)) {
       throw new L1IpcError(
         "INVALID_INPUT",
@@ -234,12 +242,14 @@ export function parseContentTargetQuery(rawSearch: string): Target {
 export function parseContentInspectBody(
   body: Record<string, unknown>,
 ): ContentInspectRequest {
+  assertAllowedContentFields(body, ["target"]);
   return { target: parseTargetField(body.target) };
 }
 
 export function parseContentListBody(
   body: Record<string, unknown>,
 ): ContentListRequest {
+  assertAllowedContentFields(body, ["target", "after", "limit"]);
   const target = parseTargetField(body.target);
   const after = body.after;
   if (after !== null && typeof after !== "string") {
@@ -263,6 +273,7 @@ export function parseContentListBody(
 export function parseContentProbeBody(
   body: Record<string, unknown>,
 ): ContentProbeRequest {
+  assertAllowedContentFields(body, ["cids"]);
   if (
     !Array.isArray(body.cids) ||
     !body.cids.every((c) => typeof c === "string")
@@ -279,6 +290,7 @@ export function parseContentProbeBody(
 export function parseContentCommitBody(
   body: Record<string, unknown>,
 ): ContentCommitRequest {
+  assertAllowedContentFields(body, ["expectedHead", "changes"]);
   const expectedHead = body.expectedHead;
   if (expectedHead !== null && typeof expectedHead !== "string") {
     throw new L1IpcError(
@@ -300,35 +312,52 @@ export function parseContentCommitBody(
   };
 }
 
+export function assertAllowedContentFields(
+  body: Record<string, unknown>,
+  allowed: readonly string[],
+): void {
+  if (Object.keys(body).some((key) => !allowed.includes(key))) {
+    throw new L1IpcError(
+      "INVALID_INPUT",
+      "Unexpected content request field.",
+      400,
+    );
+  }
+}
+
 export function parseRawEventFilter(
   rawSearch: string,
   lastEventIdHeader: string | string[] | undefined,
-): {
-  topics: string;
-  sessions: string;
-  lastEventId?: string;
-  rawQuery: string;
-} {
+): EventFilter {
   const rawQuery = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
-  let topics = "";
-  let sessions = "";
-  for (const part of rawQuery.split("&")) {
-    if (!part) continue;
-    const eq = part.indexOf("=");
-    const key = eq === -1 ? part : part.slice(0, eq);
-    const val = eq === -1 ? "" : part.slice(eq + 1);
-    if (key === "topics") topics = val;
-    if (key === "sessions") sessions = val;
+  const params = new Map<string, string>();
+  const invalid = () =>
+    new L1IpcError("INVALID_INPUT", "Invalid event filters.", 400);
+  try {
+    for (const part of rawQuery ? rawQuery.split("&") : []) {
+      const eq = part.indexOf("=");
+      if (eq < 1) throw invalid();
+      const key = decodeURIComponent(part.slice(0, eq));
+      const value = decodeURIComponent(part.slice(eq + 1));
+      if ((key !== "topics" && key !== "sessions") || params.has(key))
+        throw invalid();
+      params.set(key, value);
+    }
+    const topics = params.get("topics") ?? "*";
+    const sessions = params.get("sessions") ?? "*";
+    buildEventsQuery(topics.split(","), sessions.split(","));
+    if (Array.isArray(lastEventIdHeader)) throw invalid();
+    return {
+      topics,
+      sessions,
+      ...(lastEventIdHeader !== undefined
+        ? { lastEventId: lastEventIdHeader }
+        : {}),
+    };
+  } catch (error) {
+    if (error instanceof L1IpcError) throw error;
+    throw invalid();
   }
-  const lastEventId = Array.isArray(lastEventIdHeader)
-    ? lastEventIdHeader[0]
-    : lastEventIdHeader;
-  return {
-    topics,
-    sessions,
-    rawQuery,
-    ...(lastEventId !== undefined ? { lastEventId } : {}),
-  };
 }
 
 export function parseServicesRegisterBody(

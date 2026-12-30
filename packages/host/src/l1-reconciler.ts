@@ -9,6 +9,7 @@ import {
   type Process,
   type Snapshot,
 } from "@ipab/kernel-client";
+import { inspectKernel, MAIN_ROOT_ID } from "./kernel-abi.js";
 import type { L1Store, OwnerKind, RunRecord } from "./l1-store.js";
 
 export const IPAB_RUN_ID_FLAG = "--ipab-run-id=";
@@ -345,7 +346,7 @@ export async function reconcileSnapshot(
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     const [info, list] = await Promise.all([
-      client.kernel.inspect(callOpts),
+      inspectKernel(client, callOpts),
       client.session.list(callOpts),
     ]);
     const inspectCursor = parseCursor(info.cursor);
@@ -602,7 +603,14 @@ export class L1Reconciler {
     }
     const ac = new AbortController();
     this.abortController = ac;
-    const initial = await this.reconcileOnce(ac.signal);
+    let initial: ReconcileSnapshotSummary;
+    try {
+      initial = await this.reconcileOnce(ac.signal);
+      ac.signal.throwIfAborted();
+    } catch (error) {
+      if (this.abortController === ac) this.abortController = null;
+      throw error;
+    }
     this.backgroundTasks = [
       this.runStreamLoop(ac.signal, initial.minCursor),
       this.runPeriodicSweepLoop(ac.signal),
@@ -676,6 +684,7 @@ export class L1Reconciler {
         for await (const ev of this.client.subscribeEvents({
           topics: ["session.stateChanged"],
           sessions: ["*"],
+          roots: [MAIN_ROOT_ID],
           lastEventId: cursor,
           signal,
         })) {
@@ -693,7 +702,6 @@ export class L1Reconciler {
           try {
             const fresh = await this.reconcileOnce(signal);
             cursor = fresh.minCursor;
-            continue;
           } catch {
             // Fall through to reconnect backoff.
           }
@@ -707,13 +715,6 @@ export class L1Reconciler {
         break;
       }
       if (this.isAborted(signal)) break;
-
-      try {
-        const fresh = await this.reconcileOnce(signal);
-        cursor = fresh.minCursor;
-      } catch {
-        // Retry on next iteration.
-      }
     }
   }
 

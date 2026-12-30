@@ -59,7 +59,7 @@ async function fixture(
     await ensureSecureDirectory(stateDir);
     await ensureSecureDirectory(join(stateDir, "runtime"));
     expect((await host.start()).kernel?.implementation.version).toBe(
-      "0.3.1-rc.1",
+      "0.4.0-rc.1",
     );
     await fn(host, () =>
       createL1WorkbenchClient(
@@ -759,7 +759,7 @@ it(
               bind("/metadata", before.headCid, null),
             ]),
           ),
-        ).rejects.toMatchObject({ code: "content.incomplete" });
+        ).rejects.toMatchObject({ code: "content.notFound", httpStatus: 404 });
         expect(await empty.content.snapshot()).toEqual(before);
       });
     }),
@@ -906,7 +906,7 @@ it(
       try {
         const kernel = host.getKernelClient();
         const downloadCar = kernel.downloadCar.bind(kernel);
-        const reads = new Map<string | null, Buffer[]>();
+        const reads = new Map<string, Buffer[]>();
         const timeline: unknown[] = [];
         const constructed: unknown[] = [];
         const observeRead = (event: unknown) => timeline.push(event);
@@ -918,7 +918,8 @@ it(
           .mockImplementation(async (request) => {
             expect(request.target.path).toBe("/");
             const output = await downloadCar(request);
-            const cid = request.target.root;
+            const cid = request.target.cid;
+            if (cid === undefined) throw new Error("Expected fixed CID read");
             const received: Buffer[] = [];
             expect(reads.has(cid)).toBe(false);
             reads.set(cid, received);

@@ -10,10 +10,12 @@ import {
   parseActivitiesRequestBody,
   parseActivitiesWaitBody,
   assertContentPath,
+  assertAllowedContentFields,
   parseContentCommitBody,
   parseContentInspectBody,
   parseContentListBody,
   parseContentProbeBody,
+  parseRawEventFilter,
   parseTargetField,
   rejectContentSelectors,
   type Condition,
@@ -96,37 +98,6 @@ function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
     if (v !== undefined) out[k] = v;
   }
   return out as Partial<T>;
-}
-
-function parseRawEventFilter(
-  rawSearch: string,
-  lastEventIdHeader: string | string[] | undefined,
-): {
-  topics: string;
-  sessions: string;
-  lastEventId?: string;
-  rawQuery: string;
-} {
-  const rawQuery = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
-  let topics = "";
-  let sessions = "";
-  for (const part of rawQuery.split("&")) {
-    if (!part) continue;
-    const eq = part.indexOf("=");
-    const key = eq === -1 ? part : part.slice(0, eq);
-    const val = eq === -1 ? "" : part.slice(eq + 1);
-    if (key === "topics") topics = val;
-    if (key === "sessions") sessions = val;
-  }
-  const lastEventId = Array.isArray(lastEventIdHeader)
-    ? lastEventIdHeader[0]
-    : lastEventIdHeader;
-  return {
-    topics,
-    sessions,
-    rawQuery,
-    ...(lastEventId !== undefined ? { lastEventId } : {}),
-  };
 }
 
 type RouteExecutor = (
@@ -637,7 +608,10 @@ const ROUTE_TABLE: Readonly<
     POST: localPost((api, body, ctx) => api.move(parseTransfer(body), ctx)),
   },
   "/v1/content/snapshot": {
-    POST: contentPost((_body, hostApi, ctx) => hostApi.content.snapshot(ctx)),
+    POST: contentPost((body, hostApi, ctx) => {
+      assertAllowedContentFields(body, []);
+      return hostApi.content.snapshot(ctx);
+    }),
   },
   "/v1/content/inspect": {
     POST: contentPost((body, hostApi, ctx) =>

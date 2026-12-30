@@ -1,6 +1,11 @@
 import { access, constants, lstat, mkdir, open } from "node:fs/promises";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
-import { KernelApiError, KernelProtocolError } from "@ipab/kernel-client";
+import {
+  inspectKernel,
+  inspectMainRoot,
+  isKernelIdleError,
+  KernelIncompatibleError,
+} from "./kernel-abi.js";
 import {
   createKernelClient,
   deriveKernelEndpoint,
@@ -22,20 +27,6 @@ function isEnoent(cause: unknown): boolean {
     cause !== null &&
     "code" in cause &&
     (cause as { code?: unknown }).code === "ENOENT"
-  );
-}
-
-function isKernelIdleError(cause: unknown): boolean {
-  if (typeof cause !== "object" || cause === null || !("code" in cause)) {
-    return false;
-  }
-  const code = (cause as { code?: unknown }).code;
-  return code === "ENOENT" || code === "ECONNREFUSED";
-}
-
-function isKernelProtocolFailure(cause: unknown): boolean {
-  return (
-    cause instanceof KernelProtocolError || cause instanceof KernelApiError
   );
 }
 
@@ -356,6 +347,7 @@ export async function doctorDevice(
   }
 
   let endpoint: string | null = null;
+  let daemonReady = false;
   if (stateDirReady) {
     try {
       endpoint = deriveKernelEndpoint(stateDir);
@@ -363,44 +355,42 @@ export async function doctorDevice(
       const callOptions = options.signal
         ? { signal: options.signal }
         : undefined;
-      let idle = false;
+      let info;
       try {
-        await client.kernel.ping(callOptions);
-      } catch (pingCause) {
-        if (!options.signal?.aborted && isKernelIdleError(pingCause)) {
-          idle = true;
-        } else {
-          throw pingCause;
-        }
+        info = await inspectKernel(client, callOptions);
+      } catch (error) {
+        if (options.signal?.aborted || !isKernelIdleError(error)) throw error;
       }
-      if (idle) {
+      if (info === undefined) {
         checks.push({
           id: "kernel-daemon",
           status: "ok",
           summary: `ipab-kernel is idle (will start on demand at ${endpoint}).`,
         });
       } else {
-        const info = await client.kernel.inspect(callOptions);
+        await inspectMainRoot(client, callOptions);
         checks.push({
           id: "kernel-daemon",
           status: "ok",
           summary: `ipab-kernel is running (abi ${info.abiVersion}, version ${info.implementation.version}, device ${info.deviceId})`,
         });
       }
+      daemonReady = true;
     } catch (cause) {
       checks.push({
         id: "kernel-daemon",
-        status: "warning",
-        summary: isKernelProtocolFailure(cause)
-          ? `ipab-kernel endpoint at ${endpoint ?? "unknown"} returned an incompatible protocol response.`
-          : "Could not probe ipab-kernel endpoint.",
+        status: "invalid",
+        summary:
+          cause instanceof KernelIncompatibleError
+            ? `Replace the incompatible ipab-kernel at ${endpoint ?? "unknown"} with the matching release.`
+            : "Could not probe ipab-kernel endpoint.",
         detail: message(cause),
       });
     }
   }
 
   return {
-    ready: stateDirReady && binaryReady,
+    ready: stateDirReady && binaryReady && daemonReady,
     stateDir,
     endpoint,
     checks,

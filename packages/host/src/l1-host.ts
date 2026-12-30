@@ -6,9 +6,14 @@ import {
   L1_API_VERSION,
   resolveKernelStateDir,
   type HostApi,
+  type KernelInfo,
   type L1HostStatusResponse,
 } from "@ipab/host-client";
-import type { KernelClient, KernelInfo } from "@ipab/kernel-client";
+import type {
+  KernelClient,
+  KernelInfo as L0KernelInfo,
+} from "@ipab/kernel-client";
+import { inspectKernel, inspectMainRoot } from "./kernel-abi.js";
 import {
   createEmbeddedGatewayController,
   GatewayLifecycle,
@@ -205,6 +210,10 @@ export class L1Host {
   private hostApi: HostApi | null = null;
   private ipcServer: L1IpcServer | null = null;
   private kernelInfo: KernelInfo | null = null;
+  private kernelEpoch = new AbortController();
+  private kernelRecovery: Promise<void> | null = null;
+  private kernelRecoveryAbort: AbortController | null = null;
+  private kernelMonitorStop: Promise<unknown> | null = null;
   private started = false;
   private stopped = true;
   private maintenanceTimer: NodeJS.Timeout | null = null;
@@ -240,7 +249,15 @@ export class L1Host {
     if (!this.watchdog) {
       throw new Error("L1Host has not been started.");
     }
-    return this.watchdog.getClient();
+    const client = this.watchdog.getClient();
+    if (this.kernelEpoch.signal.aborted) {
+      throw new HostApiError(
+        "KERNEL_UNAVAILABLE",
+        "Kernel recovery has not completed.",
+        503,
+      );
+    }
+    return client;
   }
 
   getHostApi(): HostApi {
@@ -334,10 +351,13 @@ export class L1Host {
           onHealthy: (newInfo) => {
             this.options.watchdogOptions?.callbacks?.onHealthy?.(newInfo);
             if (this.started && !this.stopPromise) {
-              this.kernelInfo = newInfo;
-              this.membershipSource?.invalidate();
-              void this.handleKernelRecovered(newInfo);
+              this.invalidateKernel(new Error("Kernel connection changed."));
+              this.recoverKernel(newInfo);
             }
+          },
+          onUnavailable: (error) => {
+            this.options.watchdogOptions?.callbacks?.onUnavailable?.(error);
+            this.invalidateKernel(error);
           },
           onShutdownFence: async () => {
             this.clearMaintenanceTimer();
@@ -352,7 +372,7 @@ export class L1Host {
 
       await this.options.managedStart?.beforeKernel();
       const info = await watchdog.start(signal);
-      this.kernelInfo = info;
+      this.kernelInfo = await this.readKernelStatus(info, signal);
 
       const boot = parseCursor(info.cursor).boot;
       const bootMode: "full_boot" | "recovery" =
@@ -430,7 +450,7 @@ export class L1Host {
       await reconciler.start();
 
       const membershipSource = new GatewayMembershipSource({
-        getKernelClient: () => this.watchdog!.getClient(),
+        getKernelClient: () => this.getKernelClient(),
         selfDeviceId: info.deviceId,
         watermarkPath: join(this.stateDir, "gateway", "roster-watermark.json"),
         syncCredentialsEnv: this.options.env ?? process.env,
@@ -525,7 +545,8 @@ export class L1Host {
           });
         },
         isStopping: () => this.isStopping(),
-        getKernelClient: () => this.watchdog!.getClient(),
+        getKernelClient: () => this.getKernelClient(),
+        getKernelSignal: () => this.kernelEpoch.signal,
         getDeviceId: () => this.kernelInfo!.deviceId,
         serviceManager,
         activityManager,
@@ -625,6 +646,10 @@ export class L1Host {
       throw new Error("L1Host has not been started.");
     }
     const workspace = this.store.getWorkspace();
+    const watchdog = this.watchdog.getStatus();
+    const visibleKernel = this.kernelEpoch.signal.aborted
+      ? null
+      : this.kernelInfo;
     return {
       stateDir: this.stateDir,
       stateHash: this.endpointInfo.stateHash,
@@ -632,9 +657,10 @@ export class L1Host {
       workbenchRunId: this.lock.workbenchRunId,
       deviceId: this.kernelInfo.deviceId,
       l1ApiVersion: L1_API_VERSION,
-      kernel: this.kernelInfo,
-      watchdog: this.watchdog.getStatus(),
-      trustUnavailable: this.trustMonitor?.isTrustUnavailable() ?? false,
+      kernel: visibleKernel,
+      watchdog: { ...watchdog, info: visibleKernel },
+      trustUnavailable:
+        !visibleKernel || (this.trustMonitor?.isTrustUnavailable() ?? false),
       shutdownFence: workspace?.shutdownFence ?? false,
       gateway: this.gatewayLifecycle?.getStatus() ?? {
         enabled: null,
@@ -709,6 +735,14 @@ export class L1Host {
       return;
     }
     const run = (async () => {
+      const kernel = this.watchdog?.getStatus();
+      if (
+        this.kernelEpoch.signal.aborted &&
+        kernel?.state === "healthy" &&
+        kernel.info
+      ) {
+        this.recoverKernel(kernel.info);
+      }
       try {
         await this.serviceManager?.tick();
       } catch {
@@ -806,27 +840,68 @@ export class L1Host {
     }
   }
 
-  private async handleKernelRecovered(newInfo: KernelInfo): Promise<void> {
-    if (this.isStopping()) return;
-    let recoveredBoot = parseCursor(newInfo.cursor).boot;
-    try {
-      const summary = await this.reconciler!.reconcileOnce();
-      recoveredBoot = summary.boot;
-    } catch {
-      // Best-effort reconcile step after kernel restart.
+  private async readKernelStatus(
+    info: L0KernelInfo,
+    signal?: AbortSignal,
+  ): Promise<KernelInfo> {
+    const client = this.watchdog!.getClient();
+    const options = signal ? { signal } : undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) info = await inspectKernel(client, options);
+      const main = await inspectMainRoot(client, options);
+      if (parseCursor(info.cursor).boot === parseCursor(main.cursor).boot) {
+        return { ...info, headCid: main.headCid, cursor: main.cursor };
+      }
     }
-    if (this.isStopping()) return;
-    try {
-      await this.scheduleBootRecovery(recoveredBoot);
-    } catch {
-      // Best-effort service recovery step after kernel restart.
-    }
-    if (this.isStopping()) return;
-    try {
-      await this.trustMonitor!.triggerScan();
-    } catch {
-      // Best-effort trust scan after kernel restart.
-    }
+    throw new Error(
+      "Could not read main status from a consistent kernel boot.",
+    );
+  }
+
+  private invalidateKernel(error: Error): void {
+    this.kernelEpoch.abort(error);
+    this.kernelRecoveryAbort?.abort(error);
+    this.membershipSource?.invalidate();
+    this.kernelMonitorStop ??= Promise.allSettled([
+      this.reconciler?.stop(),
+      this.trustMonitor?.stop(),
+    ]);
+  }
+
+  private recoverKernel(info: L0KernelInfo): void {
+    if (this.kernelRecovery || this.isStopping()) return;
+    const recovery = new AbortController();
+    this.kernelRecoveryAbort = recovery;
+    this.kernelRecovery = (async () => {
+      await this.kernelMonitorStop;
+      this.kernelMonitorStop = null;
+      if (this.isStopping()) return;
+      const status = await this.readKernelStatus(info, recovery.signal);
+      recovery.signal.throwIfAborted();
+      const summary = await this.reconciler!.start();
+      recovery.signal.throwIfAborted();
+      if (parseCursor(status.cursor).boot !== summary.boot) {
+        await this.reconciler!.stop();
+        throw new Error("Kernel boot changed during recovery.");
+      }
+      if (this.isStopping() || this.watchdog?.getStatus().state !== "healthy")
+        return;
+      this.kernelInfo = status;
+      this.kernelEpoch = new AbortController();
+      this.trustMonitor!.start();
+      await this.scheduleBootRecovery(summary.boot);
+    })()
+      .catch((error: unknown) => {
+        if (recovery.signal.aborted) return;
+        process.emitWarning(
+          error instanceof Error ? error.message : String(error),
+          { code: "KERNEL_RECOVERY" },
+        );
+      })
+      .finally(() => {
+        this.kernelRecovery = null;
+        this.kernelRecoveryAbort = null;
+      });
   }
 
   private async reconcileActivityBoot(
@@ -875,6 +950,7 @@ export class L1Host {
   private async performStop(): Promise<void> {
     const wasStarted = this.started;
     this.started = false;
+    this.kernelRecoveryAbort?.abort();
     this.clearMaintenanceTimer();
     // Keep the Node event loop alive until orderly teardown completes and waitForStop() resolves.
     const shutdownKeepAlive = setInterval(() => {}, 60_000);

@@ -20,7 +20,8 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { CarReader } from "@ipld/car";
-import { SseFrameParser } from "@ipab/kernel-client";
+import { parseStrictJson } from "@ipab/kernel-client";
+import { StrictSseAbiParser } from "../../../test-support/l1-sse.js";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { connectRemoteHostDirect, importGatewayIdentity } from "@ipab/gateway";
 import {
@@ -411,11 +412,11 @@ async function assertPrivateAbsentOverGateway(
     ]);
     expect(JSON.parse(responses[5].text) as unknown).toMatchObject({
       error: {
-        code: "content.incomplete",
-        detail: { kind: "missing", cids: [root] },
+        code: "content.notFound",
+        detail: null,
       },
     });
-    // The bind error echoes the requested CID, regardless of its origin.
+    // Not-found diagnostics must be indistinguishable regardless of CID origin.
     return responses.map((response) => ({
       ...response,
       text: response.text.replaceAll(root, "<requested-cid>"),
@@ -425,7 +426,7 @@ async function assertPrivateAbsentOverGateway(
   const missingResults = await absent(unknownCid);
   const historyResults = await absent(fixture.headCid);
   for (const [index, response] of missingResults.entries()) {
-    expect(response.status).toBe(index === 5 ? 409 : 404);
+    expect(response.status).toBe(404);
     for (const other of [privateResults[index], historyResults[index]]) {
       expect(other).toEqual(response);
     }
@@ -523,6 +524,28 @@ async function assertPrivateRoutesAreLocal(
   }
 }
 
+async function assertMainOnlyRoutes(
+  remote: WorkbenchClient,
+  wire: ReturnType<typeof gatewayWire>,
+) {
+  const before = await remote.content.snapshot();
+  for (const [route, body] of [
+    ["/v1/events?topics=*&sessions=*&roots=main", undefined],
+    ["/v1/content/file?root=head&rootId=main&path=%2F", undefined],
+    [
+      "/v1/content/inspect",
+      { target: { root: null, rootId: "main", path: "/" } },
+    ],
+    ["/v1/content/commit", { rootId: "main", expectedHead: null, changes: [] }],
+  ] as const) {
+    expect((await wire(route, body)).status).toBe(400);
+  }
+  for (const route of ["/v2/kernel/inspect", "/v2/root/list", "/v2/gc/run"]) {
+    expect((await wire(route, {})).status).toBe(404);
+  }
+  expect((await remote.content.snapshot()).headCid).toBe(before.headCid);
+}
+
 async function assertOnlySharedEvent(
   remote: WorkbenchClient,
   sharedCid: string,
@@ -550,7 +573,9 @@ async function assertOnlySharedEvent(
         { kind: "bind", path, cid: sharedCid, expect: { kind: "absent" } },
       ],
     });
-    const parser = new SseFrameParser();
+    const parser = new StrictSseAbiParser((text) =>
+      parseStrictJson(text, 256 * 1024),
+    );
     for await (const chunk of stream.bytes) {
       const event = parser
         .push(chunk)
@@ -633,7 +658,7 @@ describe(
         });
         try {
           const bootStatus = await bootstrapHost.start();
-          expect(bootStatus.kernel?.implementation.version).toBe("0.3.1-rc.1");
+          expect(bootStatus.kernel?.implementation.version).toBe("0.4.0-rc.1");
           hostDeviceId = bootStatus.deviceId;
           const gen1Roster = signRealRoster(root, "1", "1", [
             { deviceId: hostDeviceId, key: hostHotKey.publicJwk },
@@ -862,6 +887,7 @@ describe(
               peerIpc,
             );
             await assertPrivateRoutesAreLocal(wire);
+            await assertMainOnlyRoutes(clientB, wire);
             await expect(
               clientB.content.inspect({
                 target: { root: sharedCid, path: "/" },

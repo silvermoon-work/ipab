@@ -2,7 +2,11 @@ import { access, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buffer } from "node:stream/consumers";
-import { SseFrameParser, type KernelSseEvent } from "@ipab/kernel-client";
+import { parseStrictJson } from "@ipab/kernel-client";
+import {
+  StrictSseAbiParser,
+  type StrictSseFrame,
+} from "../../../test-support/l1-sse.js";
 import { describe, expect, it, vi } from "vitest";
 import { L1Host, withL1HostClient } from "../src/l1-host.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
@@ -1119,7 +1123,7 @@ describe(
             }),
           ).rejects.toMatchObject({ code: "INVALID_INPUT", statusCode: 400 });
 
-          // 4b. Strict SSE ABI E2E using @ipab/kernel-client SseFrameParser over real L1Host IPC
+          // 4b. Strict SSE ABI E2E over real L1Host IPC
           const beforeSse = await client.content.snapshot();
           const uploaded = await client.uploadFile(
             Buffer.from("host-sse-abi-check", "utf8"),
@@ -1128,9 +1132,12 @@ describe(
             topics: ["content.headChanged"],
             sessions: ["*"],
             lastEventId: beforeSse.cursor,
+            signal: AbortSignal.timeout(10_000),
           });
-          const sseParser = new SseFrameParser();
-          const parsedEvents: KernelSseEvent[] = [];
+          const sseParser = new StrictSseAbiParser((text) =>
+            parseStrictJson(text, 256 * 1024),
+          );
+          const parsedEvents: StrictSseFrame[] = [];
           const sseReader = (async () => {
             for await (const chunk of evStream.bytes) {
               const events = sseParser.push(
@@ -1145,6 +1152,28 @@ describe(
               }
             }
           })();
+          const kernel = host.getKernelClient();
+          const sideRoot = await kernel.root.create({
+            initialCid: null,
+            ttlMs: null,
+          });
+          await kernel.content.commit({
+            rootId: sideRoot.rootId,
+            expectedHead: sideRoot.headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: "/side-only",
+                cid: uploaded.cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: "/side-only" },
+            }),
+          ).rejects.toMatchObject({ code: "content.notFound" });
           const committed = await client.content.commit({
             expectedHead: null,
             changes: [
@@ -1178,7 +1207,52 @@ describe(
           // On-demand withL1HostClient starts & stops an ephemeral L1Host when none is running
           const onDemand = await withL1HostClient(
             { stateDir, initTrust: true, verifyDirectory: false },
-            (c) => c.hostStatus(),
+            async (c) => {
+              await expect(
+                c.openEvents({
+                  topics: ["content.headChanged"],
+                  sessions: ["*"],
+                  lastEventId: committed.cursor,
+                }),
+              ).rejects.toMatchObject({
+                code: "events.invalidCursor",
+                httpStatus: 409,
+              });
+              const fresh = await c.content.snapshot();
+              const resumed = await c.openEvents({
+                topics: ["content.headChanged"],
+                sessions: ["*"],
+                lastEventId: fresh.cursor,
+                signal: AbortSignal.timeout(10_000),
+              });
+              try {
+                const next = await c.content.commit({
+                  expectedHead: fresh.headCid,
+                  changes: [
+                    {
+                      kind: "remove",
+                      path: "/host-sse-ping",
+                      expect: { kind: "equal", cid: uploaded.cid },
+                    },
+                  ],
+                });
+                const parser = new StrictSseAbiParser((text) =>
+                  parseStrictJson(text, 256 * 1024),
+                );
+                for await (const chunk of resumed.bytes) {
+                  const head = parser
+                    .push(chunk)
+                    .find(({ event }) => event === "content.headChanged");
+                  if (head) {
+                    expect(head.id).toBe(next.cursor);
+                    return c.hostStatus();
+                  }
+                }
+                throw new Error("Missing main event after reconnect.");
+              } finally {
+                resumed.cancel();
+              }
+            },
           );
           expect(onDemand.deviceId).toBe(started.deviceId);
 

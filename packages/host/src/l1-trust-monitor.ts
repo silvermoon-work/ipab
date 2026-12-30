@@ -7,6 +7,7 @@ import {
   type TrustChangedEvent,
   type Verdict,
 } from "@ipab/kernel-client";
+import { MAIN_ROOT_ID } from "./kernel-abi.js";
 import type {
   LaunchGrantRecord,
   L1Store,
@@ -475,6 +476,7 @@ export class L1TrustMonitor {
         for await (const ev of this.client.subscribeEvents({
           topics: ["trust.changed", "session.stateChanged"],
           sessions: ["*"],
+          roots: [MAIN_ROOT_ID],
           ...(lastCursor !== undefined ? { lastEventId: lastCursor } : {}),
           signal,
         })) {
@@ -493,9 +495,6 @@ export class L1TrustMonitor {
           err.code === "events.invalidCursor"
         ) {
           lastCursor = undefined;
-          isReconnect = true;
-          void this.triggerScan();
-          continue;
         }
       }
 

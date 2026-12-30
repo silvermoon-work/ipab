@@ -160,9 +160,8 @@ describe(
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
 
       const kernelInfo: KernelInfo = {
-        headCid: "bafyhead",
-        abiVersion: "1.0.0",
-        implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+        abiVersion: "2.0.0",
+        implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
         deviceId: "dev-lifecycle",
         cursor: `${boot}:1`,
       };
@@ -214,6 +213,16 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() => Promise.resolve({ ok: true })),
           inspect: vi.fn(() =>
@@ -579,6 +588,16 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-rec",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() => {
             if (!pingHealthy) {
@@ -588,9 +607,8 @@ describe(
           }),
           inspect: vi.fn(() =>
             Promise.resolve({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-rec",
               cursor: `${boot}:${String(seq)}`,
             }),
@@ -912,6 +930,16 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-dedup",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             pingHealthy
@@ -920,9 +948,8 @@ describe(
           ),
           inspect: vi.fn(() =>
             Promise.resolve({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-dedup",
               cursor: `${boot}:${String(seq)}`,
             }),
@@ -1276,12 +1303,21 @@ describe(
         const sseQueue = new EventBroadcaster<KernelSseEvent>();
         const mockKernelClient = {
           endpoint: "mock://kernel-gw",
+          root: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                rootId: "main",
+                expiresAt: null,
+                headCid: "bafyhead",
+                cursor: "boot-gw:1",
+              }),
+            ),
+          },
           kernel: {
             ping: vi.fn().mockResolvedValue({}),
             inspect: vi.fn().mockResolvedValue({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-gw",
               cursor: "boot-gw:1",
             }),
@@ -1362,12 +1398,21 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-trust-hang",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: "boot-trust-hang:1",
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn().mockResolvedValue({ ok: true }),
           inspect: vi.fn().mockResolvedValue({
-            headCid: "bafyhead",
-            abiVersion: "1.0.0",
-            implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+            abiVersion: "2.0.0",
+            implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
             deviceId: "dev-trust-hang",
             cursor: "boot-trust-hang:1",
           }),
@@ -1446,16 +1491,29 @@ describe(
 
         const mockKernelClient = {
           endpoint: "mock://kernel-runtime-dir",
+          root: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                rootId: "main",
+                expiresAt: null,
+                headCid: "bafyhead",
+                cursor: "boot-runtime-dir:1",
+              }),
+            ),
+          },
           kernel: {
             ping: vi.fn(() =>
               spawned
                 ? Promise.resolve({ ok: true })
-                : Promise.reject(new Error("not started")),
+                : Promise.reject(
+                    Object.assign(new Error("not started"), {
+                      code: "ECONNREFUSED",
+                    }),
+                  ),
             ),
             inspect: vi.fn().mockResolvedValue({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-runtime-dir",
               cursor: "boot-runtime-dir:1",
             }),
@@ -1635,25 +1693,42 @@ describe(
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
       const mockKernelClient = {
         endpoint: "mock://kernel-boot-transient",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:5`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
           inspect: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({
-                  headCid: "bafyhead",
-                  abiVersion: "1.0.0",
+                  abiVersion: "2.0.0",
                   implementation: {
                     name: "ipab-kernel",
-                    version: "0.3.0-mock",
+                    version: "0.4.0-rc.1",
                   },
                   deviceId: "dev-boot-transient",
                   cursor: `${boot}:5`,
                 })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
         },
         session: {
@@ -1890,25 +1965,42 @@ describe(
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
       const mockKernelClient = {
         endpoint: "mock://kernel-boot-persistent",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:9`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
           inspect: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({
-                  headCid: "bafyhead",
-                  abiVersion: "1.0.0",
+                  abiVersion: "2.0.0",
                   implementation: {
                     name: "ipab-kernel",
-                    version: "0.3.0-mock",
+                    version: "0.4.0-rc.1",
                   },
                   deviceId: "dev-boot-persistent",
                   cursor: `${boot}:9`,
                 })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
         },
         session: {
@@ -2234,16 +2326,29 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-trust-fail",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: "boot-trust-fail:1",
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             spawned
               ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("not started")),
+              : Promise.reject(
+                  Object.assign(new Error("not started"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
           inspect: vi.fn().mockResolvedValue({
-            headCid: "bafyhead",
-            abiVersion: "1.0.0",
-            implementation: { name: "ipab-kernel", version: "0.3.1-mock" },
+            abiVersion: "2.0.0",
+            implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
             deviceId: "dev-trust-fail",
             cursor: "boot-trust-fail:1",
           }),
@@ -2329,16 +2434,29 @@ describe(
 
         const mockKernelClient = {
           endpoint: `mock://kernel-late-abort-${abortPhase}`,
+          root: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                rootId: "main",
+                expiresAt: null,
+                headCid: "bafyhead",
+                cursor: `boot-late-abort-${abortPhase}:1`,
+              }),
+            ),
+          },
           kernel: {
             ping: vi.fn(() =>
               spawned
                 ? Promise.resolve({ ok: true })
-                : Promise.reject(new Error("not started")),
+                : Promise.reject(
+                    Object.assign(new Error("not started"), {
+                      code: "ECONNREFUSED",
+                    }),
+                  ),
             ),
             inspect: vi.fn().mockResolvedValue({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.1-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: `dev-late-abort-${abortPhase}`,
               cursor: `boot-late-abort-${abortPhase}:1`,
             }),

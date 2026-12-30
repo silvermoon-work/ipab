@@ -5,13 +5,19 @@ import {
 } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { HostError } from "@ipab/host-client";
+import { HostApiError, HostError } from "@ipab/host-client";
 import { resolveKernelBinaryPath } from "@ipab/kernel";
 import {
   KernelApiError,
   type KernelClient,
   type KernelInfo,
 } from "@ipab/kernel-client";
+import {
+  inspectKernel,
+  isKernelIdleError,
+  KernelIncompatibleError,
+  kernelProbeError,
+} from "./kernel-abi.js";
 import {
   buildKernelArgs,
   clearKernelPidFile,
@@ -45,6 +51,7 @@ export type WatchdogLifecycleState =
 
 export interface L1WatchdogCallbacks {
   readonly onHealthy?: (info: KernelInfo) => void;
+  readonly onUnavailable?: (error: Error) => void;
   readonly onBusy?: (message: string) => void;
   readonly onDisconnected?: (error: Error, consecutiveFailures: number) => void;
   readonly onExited?: (
@@ -178,7 +185,7 @@ export async function probeKernelHealth(
     if (err instanceof KernelApiError && err.code === "kernel.busy") {
       return { state: "busy", message: err.message };
     }
-    return { state: "disconnected", error: toError(err) };
+    return { state: "disconnected", error: toError(kernelProbeError(err)) };
   }
 }
 
@@ -240,6 +247,7 @@ export class L1KernelWatchdog {
     readonly boot: string;
   } | null = null;
   private info: KernelInfo | null = null;
+  private unavailable: Error | null = null;
   private endpoint: string | null = null;
   private shutdownFence = false;
   private restartCount = 0;
@@ -281,6 +289,15 @@ export class L1KernelWatchdog {
   }
 
   getClient(): KernelClient {
+    if (this.unavailable !== null) {
+      throw new HostApiError(
+        this.unavailable instanceof KernelIncompatibleError
+          ? this.unavailable.code
+          : "KERNEL_UNAVAILABLE",
+        this.unavailable.message,
+        503,
+      );
+    }
     if (!this.client) {
       throw new Error("L1KernelWatchdog has not been started.");
     }
@@ -325,6 +342,7 @@ export class L1KernelWatchdog {
     this.endpoint = expectedEndpoint;
 
     const info = await this.launchOrAttachKernel(signal);
+    this.unavailable = null;
     this.info = info;
     this.state = "healthy";
     this.healthySinceMs = this.now();
@@ -416,7 +434,7 @@ export class L1KernelWatchdog {
     client: KernelClient,
     signal?: AbortSignal,
   ): Promise<KernelInfo> {
-    const info = await client.kernel.inspect(signal ? { signal } : undefined);
+    const info = await inspectKernel(client, signal ? { signal } : undefined);
     if (
       this.options.expectedDeviceId !== undefined &&
       info.deviceId !== this.options.expectedDeviceId
@@ -489,7 +507,7 @@ export class L1KernelWatchdog {
     );
     let inspected: KernelInfo;
     try {
-      inspected = await client.kernel.inspect({
+      inspected = await inspectKernel(client, {
         signal: AbortSignal.timeout(probeTimeoutMs),
       });
     } catch {
@@ -560,6 +578,15 @@ export class L1KernelWatchdog {
       const info = await this.verifyIdentity(client, signal);
       this.inheritAttachedPid(info);
       return info;
+    }
+    if (initialProbe.state === "busy") {
+      throw new Error(initialProbe.message);
+    }
+    if (
+      initialProbe.state === "disconnected" &&
+      !isKernelIdleError(initialProbe.error)
+    ) {
+      throw initialProbe.error;
     }
 
     return this.spawnAndWaitForReady(signal);
@@ -642,6 +669,13 @@ export class L1KernelWatchdog {
           throw err;
         }
       }
+      if (
+        probe.state === "disconnected" &&
+        probe.error instanceof KernelIncompatibleError
+      ) {
+        await this.terminateCurrentChild();
+        throw probe.error;
+      }
 
       const remaining = deadline - this.now();
       if (remaining <= 0) break;
@@ -689,24 +723,42 @@ export class L1KernelWatchdog {
       }
       if (this.shouldStopLoop(signal)) break;
 
-      const probe = await probeKernelHealth(this.client!, this.child, {
+      let probe = await probeKernelHealth(this.client!, this.child, {
         timeoutMs: probeTimeoutMs,
         signal,
       });
       if (this.shouldStopLoop(signal)) break;
 
       if (probe.state === "healthy") {
-        consecutiveDisconnects = 0;
-        if (this.state !== "healthy") {
-          this.state = "healthy";
-          this.healthySinceMs = this.now();
-        } else if (
-          this.healthySinceMs !== null &&
-          this.now() - this.healthySinceMs >= healthyResetMs
-        ) {
-          this.consecutiveRestarts = 0;
+        try {
+          const info = await this.verifyIdentity(
+            this.client!,
+            AbortSignal.any([signal, AbortSignal.timeout(probeTimeoutMs)]),
+          );
+          if (this.shouldStopLoop(signal)) break;
+          const recovered =
+            this.unavailable !== null ||
+            (this.info !== null &&
+              parseCursor(info.cursor).boot !==
+                parseCursor(this.info.cursor).boot);
+          this.info = info;
+          this.unavailable = null;
+          consecutiveDisconnects = 0;
+          if (this.state !== "healthy") {
+            this.state = "healthy";
+            this.healthySinceMs = this.now();
+          } else if (
+            this.healthySinceMs !== null &&
+            this.now() - this.healthySinceMs >= healthyResetMs
+          ) {
+            this.consecutiveRestarts = 0;
+          }
+          if (recovered) this.options.callbacks?.onHealthy?.(info);
+          continue;
+        } catch (error) {
+          if (this.shouldStopLoop(signal)) break;
+          probe = { state: "disconnected", error: toError(error) };
         }
-        continue;
       }
 
       if (probe.state === "busy") {
@@ -718,6 +770,13 @@ export class L1KernelWatchdog {
       }
 
       if (probe.state === "disconnected") {
+        this.markUnavailable(probe.error);
+        if (probe.error instanceof KernelIncompatibleError) {
+          this.attachedPid = null;
+          this.attachedIdentity = null;
+          consecutiveDisconnects = 0;
+          continue;
+        }
         consecutiveDisconnects += 1;
         this.options.callbacks?.onDisconnected?.(
           probe.error,
@@ -731,6 +790,7 @@ export class L1KernelWatchdog {
         this.attachedPid = null;
         this.attachedIdentity = null;
       } else {
+        this.markUnavailable(new Error("Kernel process exited."));
         const exitedPid = this.child?.pid ?? this.attachedPid ?? undefined;
         this.child = null;
         this.attachedPid = null;
@@ -771,6 +831,7 @@ export class L1KernelWatchdog {
       try {
         const info = await this.spawnAndWaitForReady(signal);
         this.info = info;
+        this.unavailable = null;
         this.restartCount += 1;
         consecutiveDisconnects = 0;
         this.state = "healthy";
@@ -780,9 +841,18 @@ export class L1KernelWatchdog {
           info,
         );
         this.options.callbacks?.onHealthy?.(info);
-      } catch {
-        // Failed restart attempt; next loop iteration will retry with higher backoff.
+      } catch (error) {
+        this.markUnavailable(toError(error));
       }
     }
+  }
+
+  private markUnavailable(error: Error): void {
+    if (this.unavailable?.message !== error.message) {
+      this.options.callbacks?.onUnavailable?.(error);
+    }
+    this.unavailable = error;
+    this.info = null;
+    this.state = "restarting";
   }
 }

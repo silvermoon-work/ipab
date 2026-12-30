@@ -42,7 +42,7 @@ import {
   fsSet,
   fsStat,
 } from "../src/kernel-content.js";
-import { ensureKernel, L1Host, type KernelHandle } from "@ipab/host";
+import { L1Host } from "@ipab/host";
 
 const execFileAsync = promisify(execFile);
 const cliMain = fileURLToPath(new URL("../dist/main.js", import.meta.url));
@@ -448,8 +448,8 @@ describe(
         try {
           const status = await host.start();
           const ipc = new L1IpcClient({ endpoint: status.endpoint });
-          expect(status.kernel?.implementation.version).toBe("0.3.1-rc.1");
-          expect(status.kernel?.abiVersion).toBe("1.0.0");
+          expect(status.kernel?.implementation.version).toBe("0.4.0-rc.1");
+          expect(status.kernel?.abiVersion).toBe("2.0.0");
           console.log("Golden tree runtime", {
             implementation: status.kernel?.implementation,
             abi: status.kernel?.abiVersion,
@@ -1061,14 +1061,12 @@ describe(
         const workDir = path.join(root, "work");
         await mkdir(workDir, { recursive: true });
 
-        let handle: KernelHandle | null = null;
+        const host = new L1Host({ stateDir });
         try {
-          // This test bypasses L1Host, so provision the same private directories
-          // explicitly. Elevated Windows tokens can default ownership to Administrators.
           await ensureSecureDirectory(stateDir);
           await ensureSecureDirectory(path.join(stateDir, "runtime"));
-          handle = await ensureKernel({ stateDir, mode: "managed" });
-          const { client } = handle;
+          const status = await host.start();
+          const client = new L1IpcClient({ endpoint: status.endpoint });
 
           // 1. Single file: fs set -> fs ls / fs stat / fs cat / fs get
           const helloFile = path.join(workDir, "hello.txt");
@@ -1305,7 +1303,7 @@ describe(
             fsStat(client, { root: null, path: "/notes/hello.txt" }),
           ).rejects.toMatchObject({ code: "NOT_FOUND" });
         } finally {
-          await handle?.stop();
+          await host.stop();
           await rm(root, {
             recursive: true,
             force: true,

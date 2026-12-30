@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import type { HostCallContext } from "@ipab/host-client";
 import {
   KernelApiError,
@@ -40,7 +41,7 @@ const kernelError = (code: "root.notFound" | "root.busy", httpStatus: number) =>
   });
 
 function fixture() {
-  const kernel = new KernelClient({ endpoint: "/unused" });
+  const kernel = new KernelClient({ stateDir: tmpdir() });
   const creates = vi
     .spyOn(kernel.root, "create")
     .mockImplementation(() => Promise.resolve(snapshot()));

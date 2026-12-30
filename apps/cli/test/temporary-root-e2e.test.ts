@@ -294,9 +294,12 @@ it(
                 socketPath: endpoint,
                 method: "POST",
                 path,
+                agent: false,
                 headers: [
                   "Host",
                   "localhost",
+                  "Connection",
+                  "close",
                   "Content-Type",
                   "application/json",
                   "Content-Length",
@@ -312,7 +315,9 @@ it(
                 });
               },
             );
-            req.on("error", reject);
+            req.on("error", (cause) => {
+              reject(new Error(`Raw IPC request failed: ${path}`, { cause }));
+            });
             req.end("{}");
           },
         );

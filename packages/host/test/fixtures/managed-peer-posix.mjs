@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import { connectVerifiedEndpoint } from "../../dist/managed-home-client.js";
 import { verifyPeer } from "../../dist/managed-home-peer.js";
 
 const root = await mkdtemp("/tmp/ipab-peer-");
-const endpoint = path.join(root, "peer.sock");
+const executable = path.join(root, "node");
+const sockets = path.join(root, "sockets");
+const endpoint = path.join(sockets, "peer.sock");
 const signal = AbortSignal.timeout(10_000);
 const children = [];
 const foreignClient = `
@@ -31,7 +33,7 @@ const foreignServer = `
 function alien(code, socket) {
   const child = spawn(
     "sudo",
-    ["-n", "-u", "nobody", "--", process.execPath, "-e", code, socket],
+    ["-n", "-u", "nobody", "--", executable, "-e", code, socket],
     { stdio: ["pipe", "pipe", "inherit"], signal },
   );
   children.push(child);
@@ -41,8 +43,12 @@ function alien(code, socket) {
 const sameUid = (error) => error?.code === "PEER_DENIED";
 let server;
 try {
-  // Only this disposable fixture permits transport access from the second OS account.
-  await chmod(root, 0o777);
+  // The runner's Node tool cache may not be traversable by the second account.
+  await copyFile(process.execPath, executable);
+  await chmod(executable, 0o555);
+  await mkdir(sockets);
+  await chmod(sockets, 0o1777);
+  await chmod(root, 0o711);
   server = createServer();
   server.listen(endpoint);
   await once(server, "listening", { signal });
@@ -60,7 +66,7 @@ try {
   server.close();
   await once(server, "close", { signal });
 
-  const foreignEndpoint = path.join(root, "foreign.sock");
+  const foreignEndpoint = path.join(sockets, "foreign.sock");
   const other = alien(foreignServer, foreignEndpoint);
   const otherExit = once(other, "exit", { signal });
   const [ready] = await once(other.stdout, "data", { signal });

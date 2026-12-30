@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -11,6 +11,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it } from "vitest";
 import { inspectCar } from "../src/internal/h5/car.js";
+import { inventory } from "../src/internal/h5/io.js";
 import { equal, strictJson } from "../src/internal/h5/protocol.js";
 
 const script = fileURLToPath(
@@ -136,4 +137,23 @@ describe("H5 offline maintenance entry point", { tags: ["unit"] }, () => {
     expect(result.stderr).toContain("--confirm-before-writes");
     expect(result.stderr).not.toContain("ENOENT");
   });
+
+  it.skipIf(process.platform !== "win32")(
+    "preserves Windows ACLs when the backup path exceeds MAX_PATH",
+    async () => {
+      const scratch = await mkdtemp(path.join(tmpdir(), "h5-long-path-"));
+      try {
+        const source = path.join(scratch, "source");
+        const target = path.join(scratch, "a".repeat(180), "b".repeat(90));
+        await mkdir(source);
+        await mkdir(target, { recursive: true });
+        await writeFile(path.join(source, "fixture.txt"), "H5\n");
+        const signal = AbortSignal.timeout(10_000);
+        const copied = await inventory(source, signal, target);
+        expect((await inventory(target, signal)).digest).toBe(copied.digest);
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -1,5 +1,6 @@
 import { chmod, chown, lstat } from "node:fs/promises";
 import type { Stats } from "node:fs";
+import path from "node:path";
 import { load } from "koffi";
 import { native } from "../../managed-home-peer.js";
 import { demand } from "./protocol.js";
@@ -29,13 +30,14 @@ function windowsSecurity() {
   const ownerGroupDacl = 7;
   return {
     read(file: string): Buffer {
+      const name = path.toNamespacedPath(file);
       const needed = Buffer.alloc(4);
-      get(file, ownerGroupDacl, null, 0, needed);
+      get(name, ownerGroupDacl, null, 0, needed);
       const size = needed.readUInt32LE();
       demand(size >= 20 && size <= 128 * 1024, "ACL_UNAVAILABLE", "backup ACL");
       const descriptor = Buffer.alloc(size);
       demand(
-        get(file, ownerGroupDacl, descriptor, size, needed) !== 0,
+        get(name, ownerGroupDacl, descriptor, size, needed) !== 0,
         "ACL_UNAVAILABLE",
         "backup ACL",
       );
@@ -45,7 +47,7 @@ function windowsSecurity() {
       const protectedDacl = (descriptor.readUInt16LE(2) & 0x1000) !== 0;
       demand(
         set(
-          file,
+          path.toNamespacedPath(file),
           ownerGroupDacl + (protectedDacl ? 0x80000000 : 0x20000000),
           descriptor,
         ) !== 0,

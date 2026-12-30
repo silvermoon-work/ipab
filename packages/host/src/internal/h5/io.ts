@@ -176,7 +176,7 @@ async function acquireNative(file: string): Promise<Release> {
     );
     const close = dll.func("int32_t __stdcall CloseHandle(intptr_t)");
     const handle: unknown = create(
-      file,
+      path.toNamespacedPath(file),
       0x80000000,
       0,
       null,

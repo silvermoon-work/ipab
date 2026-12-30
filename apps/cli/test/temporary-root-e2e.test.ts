@@ -1712,13 +1712,14 @@ it.each(["caller abort", "release", "host stop"] as const)(
             (async function* () {
               for await (const chunk of source as AsyncIterable<unknown>) {
                 yield chunk;
-                markEntered();
-                if (!signal.aborted)
-                  await once(signal, "abort", {
-                    signal: AbortSignal.timeout(10_000),
-                  });
-                signal.throwIfAborted();
               }
+              // Finish Host authorization, but withhold EOF from the real kernel.
+              markEntered();
+              if (!signal.aborted)
+                await once(signal, "abort", {
+                  signal: AbortSignal.timeout(10_000),
+                });
+              signal.throwIfAborted();
             })(),
           );
           try {

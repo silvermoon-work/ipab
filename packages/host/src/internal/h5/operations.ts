@@ -40,6 +40,7 @@ import {
   checksum,
   demand,
   equal,
+  MigrationError,
   object,
   parsePlan,
   sha256,
@@ -345,16 +346,34 @@ async function baseline(
       const ref = `${sourceId}.car`;
       const original = path.join(work, `${sourceId}.old.car`);
       await withLegacy(tools, root, source, signal, async (client) => {
-        const downloaded = await client.downloadCar({
-          target: { root: sourceCid, path: "/" },
-          signal,
-        });
-        demand(
-          downloaded.rootCid === sourceCid && downloaded.nodeCid === sourceCid,
-          "OLD_EXPORT_DRIFT",
-          sourceId,
-        );
-        await saveStream(downloaded.stream, original, signal);
+        try {
+          const downloaded = await client.downloadCar({
+            target: { root: sourceCid, path: "/" },
+            signal,
+          });
+          demand(
+            downloaded.rootCid === sourceCid &&
+              downloaded.nodeCid === sourceCid,
+            "OLD_EXPORT_DRIFT",
+            sourceId,
+          );
+          await saveStream(downloaded.stream, original, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          // ABI 1 may only signal an incomplete closure by terminating the CAR stream.
+          if (
+            error instanceof Error &&
+            "code" in error &&
+            (error.code === "content.incomplete" ||
+              error.code === "content.notFound" ||
+              error.code === "ECONNRESET" ||
+              error.code === "ERR_STREAM_PREMATURE_CLOSE")
+          )
+            throw new MigrationError("OLD_EXPORT_FAILED", sourceId, {
+              cause: error,
+            });
+          throw error;
+        }
       });
       const old = await inspectCar(
         original,

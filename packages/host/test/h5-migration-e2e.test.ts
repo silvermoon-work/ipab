@@ -838,7 +838,10 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
             await rejectsWith(h5("export", ...exportArgs), "BUSY_OR_UNKNOWN");
           },
         );
-        const preSource = await inventory(workbenches[0]!.source, signal);
+        const preSources = await Promise.all(
+          workbenches.map(({ source }) => inventory(source, signal)),
+        );
+        const preSource = preSources[0]!;
         const { planDigest, baselineDigest } = await execute(
           { operation: "export", planFile, out: evidence },
           signal,
@@ -1155,6 +1158,9 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           await rejectsWith(h5("verify", ...verifyArgs), diagnostic);
         }
         await writeFile(manifestFile, goodManifest);
+        expect((await inventory(target, signal)).digest).toBe(
+          targetInventory.digest,
+        );
         await rename(anchors, `${anchors}.frozen`);
         await rejectsWith(
           h5("verify", ...verifyArgs),
@@ -1202,8 +1208,28 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
             { ...row, rootId: row.rootId },
             "h5-fixture-pending",
           );
+          repair.homes.begin(
+            "runtime",
+            "unfinished",
+            row.deviceId,
+            "h5-fixture-init",
+          );
         } finally {
           repair.close();
+        }
+        await rejectsWith(
+          h5("verify", ...verifyArgs),
+          "OWNER_MISMATCH: home_root",
+        );
+        const cleanupStore = new L1Store(getL1StorePath(target));
+        try {
+          cleanupStore.homes.cancelInitialization(
+            "runtime",
+            "unfinished",
+            "h5-fixture-init",
+          );
+        } finally {
+          cleanupStore.close();
         }
         const privateRoot = record(privateRows[0]).rootId;
         if (typeof privateRoot !== "string")
@@ -1258,9 +1284,14 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           expect(replacement.rootId).not.toBe(privateRoot);
         });
         await rejectsWith(h5("verify", ...verifyArgs), "roots on disk");
-        expect((await inventory(workbenches[0]!.source, signal)).digest).toBe(
-          preSource.digest,
-        );
+        for (const [i, row] of workbenches.entries()) {
+          expect((await inventory(row.source, signal)).digest).toBe(
+            preSources[i]!.digest,
+          );
+          expect((await inventory(row.backup, signal)).digest).toBe(
+            preSources[i]!.digest,
+          );
+        }
         for (const state of ["writes-opened", "unknown"]) {
           await writeJson(window, { ...before, state });
           await rejectsWith(h5("restore", ...restoreArgs), "ROLLBACK_WINDOW");

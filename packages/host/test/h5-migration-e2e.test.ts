@@ -731,36 +731,55 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           h5("export", "--out", path.join(home, "rejected-new-tools")),
           "KERNEL_VERSION",
         );
-        for (const kind of ["missing-metadata", "new-schema"]) {
+        for (const kind of ["missing-metadata", "new-schema", "missing-leaf"]) {
           const invalidSource = path.join(home, kind);
           await mkdir(invalidSource, { mode: 0o700 });
           await inventory(first.source, signal, invalidSource);
           const metadata = path.join(invalidSource, "content", "metadata.db");
+          const invalidPrivate = path.join(invalidSource, "private-v1");
           if (kind === "missing-metadata") {
             await rm(metadata);
-          } else {
+          } else if (kind === "new-schema") {
             const db = new DatabaseSync(metadata);
             try {
               db.exec("CREATE TABLE roots (root_id TEXT PRIMARY KEY)");
             } finally {
               db.close();
             }
+          } else {
+            await writeFile(
+              path.join(invalidPrivate, "ipab-private-store"),
+              `${invalidSource}\n`,
+            );
+            const db = new DatabaseSync(
+              path.join(invalidPrivate, "content", "metadata.db"),
+            );
+            try {
+              const result = db
+                .prepare("DELETE FROM blocks WHERE cid <> ?")
+                .run(first.private.sourceCid);
+              expect(result.changes).toBeGreaterThan(0);
+            } finally {
+              db.close();
+            }
           }
           const altered = (await inventory(invalidSource, signal)).digest;
           await writeJson(planFile, {
-            ...plan,
+            ...withPreExported,
             workbenches: [
               {
-                ...first,
+                ...withPreExported.workbenches[0]!,
                 source: invalidSource,
                 backup: path.join(home, `backup-${kind}`),
               },
-              ...workbenches.slice(1),
+              ...withPreExported.workbenches.slice(1),
             ],
           });
           await rejectsWith(
             h5("export", "--out", path.join(home, `rejected-${kind}`)),
-            "INVALID_OLD_STORE",
+            kind === "missing-leaf"
+              ? "OLD_EXPORT_FAILED: private-0"
+              : "INVALID_OLD_STORE",
           );
           expect((await inventory(invalidSource, signal)).digest).toBe(altered);
         }

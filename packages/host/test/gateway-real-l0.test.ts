@@ -703,7 +703,6 @@ describe(
 
         const peer = new L1Host({
           stateDir: path.join(workDir, "state-b"),
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           env,
         });
@@ -726,7 +725,6 @@ describe(
           stateDir,
           trustRoot: rootPath,
           initTrust: true,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
         });
         try {
@@ -799,7 +797,6 @@ describe(
         const host = new L1Host({
           stateDir,
           trustRoot: rootPath,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
           env,
@@ -1176,7 +1173,6 @@ describe(
           const host2 = new L1Host({
             stateDir,
             trustRoot: rootPath,
-            verifyDirectory: false,
             maintenanceIntervalMs: 0,
             trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
             env,
@@ -1361,7 +1357,6 @@ describe(
           stateDir,
           trustRoot: rootPath,
           initTrust: true,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
         });
         try {
@@ -1425,7 +1420,6 @@ describe(
         const host = new L1Host({
           stateDir,
           trustRoot: rootPath,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
           env,
@@ -1541,7 +1535,6 @@ describe(
           stateDir,
           trustRoot: rootPath,
           initTrust: true,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
         });
         try {
@@ -1605,7 +1598,6 @@ describe(
         const host = new L1Host({
           stateDir,
           trustRoot: rootPath,
-          verifyDirectory: false,
           maintenanceIntervalMs: 0,
           trustMonitorOptions: { fullSweepIntervalMs: 30_000 },
           env,

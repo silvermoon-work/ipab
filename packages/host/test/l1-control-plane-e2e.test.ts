@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { buffer } from "node:stream/consumers";
+import { ensureSecureDirectory } from "@ipab/host-client";
 import { parseStrictJson } from "@ipab/kernel-client";
 import {
   StrictSseAbiParser,
@@ -33,10 +34,12 @@ describe(
       "fences an interrupted first root creation without allocating again",
       { timeout: 30_000 },
       async () => {
-        const stateDir = await mkdtemp(
+        const fixture = await mkdtemp(
           path.join(tmpdir(), "ipab-private-stop-"),
         );
-        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
+        const host = new L1Host({ stateDir });
         const client = new L1IpcClient({ stateDir });
         try {
           await host.start();
@@ -92,7 +95,7 @@ describe(
           });
         } finally {
           await host.stop();
-          await rm(stateDir, {
+          await rm(fixture, {
             recursive: true,
             force: true,
             maxRetries: 10,
@@ -106,10 +109,12 @@ describe(
       "persists the established identity and refuses a missing receipt on restart",
       { timeout: 60_000 },
       async () => {
-        const stateDir = await mkdtemp(
+        const fixture = await mkdtemp(
           path.join(tmpdir(), "ipab-private-retry-"),
         );
-        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
+        const host = new L1Host({ stateDir });
         const client = new L1IpcClient({ stateDir });
         const privateClient = client.localContent.private;
         try {
@@ -182,7 +187,7 @@ describe(
           });
         } finally {
           await host.stop();
-          await rm(stateDir, {
+          await rm(fixture, {
             recursive: true,
             force: true,
             maxRetries: 10,
@@ -196,15 +201,16 @@ describe(
       "revalidates the same private root across a shared kernel replacement",
       { timeout: 30_000 },
       async () => {
-        const stateDir = await mkdtemp(
+        const fixture = await mkdtemp(
           path.join(tmpdir(), "ipab-private-recovery-"),
         );
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
         const restarting = deferred<void>();
         const resume = deferred<void>();
         let spawns = 0;
         const host = new L1Host({
           stateDir,
-          verifyDirectory: false,
           watchdogOptions: {
             beforeSpawn: async () => {
               if (++spawns === 2) {
@@ -267,7 +273,7 @@ describe(
         } finally {
           resume.resolve();
           await host.stop();
-          await rm(stateDir, {
+          await rm(fixture, {
             recursive: true,
             force: true,
             maxRetries: 10,
@@ -281,16 +287,15 @@ describe(
       "preserves the retired directory and refuses to start it as main",
       { timeout: 30_000 },
       async () => {
-        const stateDir = await mkdtemp(
+        const fixture = await mkdtemp(
           path.join(tmpdir(), "ipab-legacy-private-"),
         );
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
         const legacy = path.join(stateDir, "private-v1");
         const sentinel = path.join(legacy, "ipab-private-device");
-        const host = new L1Host({ stateDir, verifyDirectory: false });
-        const wrongHost = new L1Host({
-          stateDir: legacy,
-          verifyDirectory: false,
-        });
+        const host = new L1Host({ stateDir });
+        const wrongHost = new L1Host({ stateDir: legacy });
         const client = new L1IpcClient({ stateDir });
         try {
           await mkdir(legacy);
@@ -315,7 +320,7 @@ describe(
         } finally {
           await wrongHost.stop();
           await host.stop();
-          await rm(stateDir, {
+          await rm(fixture, {
             recursive: true,
             force: true,
             maxRetries: 10,
@@ -331,10 +336,10 @@ describe(
         timeout: 60_000,
       },
       async () => {
-        const stateDir = await mkdtemp(
-          path.join(tmpdir(), "ipab-private-e2e-"),
-        );
-        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const fixture = await mkdtemp(path.join(tmpdir(), "ipab-private-e2e-"));
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
+        const host = new L1Host({ stateDir });
         const client = new L1IpcClient({ stateDir });
         const target = { root: null, path: "/project/state" };
         const request = <T>(route: string, body?: unknown) =>
@@ -915,7 +920,7 @@ describe(
           await expect(client.content.snapshot()).resolves.toEqual(stillShared);
         } finally {
           await host.stop();
-          await rm(stateDir, {
+          await rm(fixture, {
             recursive: true,
             force: true,
             maxRetries: 10,
@@ -929,13 +934,11 @@ describe(
       "serves service registry, handoff note CAS, trust evaluation, and orderly shutdown over real L1 IPC",
       { timeout: 60_000 },
       async () => {
-        const stateDir = await mkdtemp(
-          path.join(tmpdir(), "ipab-l1-ctrl-e2e-"),
-        );
+        const fixture = await mkdtemp(path.join(tmpdir(), "ipab-l1-ctrl-e2e-"));
+        const stateDir = path.join(fixture, "state");
         const host = new L1Host({
           stateDir,
           initTrust: true,
-          verifyDirectory: false,
         });
 
         try {
@@ -955,9 +958,8 @@ describe(
           expect(host.getKernelClient()).toBeDefined();
 
           // withL1HostClient reuses the already-running L1Host over UDS/Named Pipe
-          const viaHelper = await withL1HostClient(
-            { stateDir, verifyDirectory: false },
-            (c) => c.hostStatus(),
+          const viaHelper = await withL1HostClient({ stateDir }, (c) =>
+            c.hostStatus(),
           );
           expect(viaHelper.workbenchRunId).toBe(started.workbenchRunId);
 
@@ -1396,7 +1398,7 @@ describe(
 
           // On-demand withL1HostClient starts & stops an ephemeral L1Host when none is running
           const onDemand = await withL1HostClient(
-            { stateDir, initTrust: true, verifyDirectory: false },
+            { stateDir, initTrust: true },
             async (c) => {
               await expect(
                 c.openEvents({
@@ -1450,12 +1452,11 @@ describe(
           const badHost = new L1Host({
             stateDir,
             binaryPath: path.join(stateDir, "nonexistent-kernel-bin"),
-            verifyDirectory: false,
           });
           await expect(badHost.start()).rejects.toThrow();
         } finally {
           await host.stop().catch(() => {});
-          await rm(stateDir, { recursive: true, force: true });
+          await rm(fixture, { recursive: true, force: true });
         }
       },
     );

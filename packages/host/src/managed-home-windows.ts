@@ -1,6 +1,15 @@
 import { closeSync } from "node:fs";
 import { Socket } from "node:net";
-import { address, decode, encode, load, offsetof, sizeof, struct } from "koffi";
+import {
+  address,
+  alloc,
+  decode,
+  encode,
+  free as freeAllocation,
+  load,
+  sizeof,
+  struct,
+} from "koffi";
 import {
   denied,
   native,
@@ -94,7 +103,7 @@ const pipeOpen = native<
   kernel,
   "void *CreateFileW(str16, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *)",
 );
-const pipeConnect = native<(pipe: Handle, overlapped: Buffer) => number>(
+const pipeConnect = native<(pipe: Handle, overlapped: object) => number>(
   kernel,
   "int ConnectNamedPipe(void *, void *)",
 );
@@ -104,12 +113,12 @@ const createEvent = native<
 const overlappedResult = native<
   (
     pipe: Handle,
-    overlapped: Buffer,
-    transferred: Buffer,
+    overlapped: object,
+    transferred: number[],
     wait: number,
   ) => number
->(kernel, "int GetOverlappedResult(void *, void *, void *, int)");
-const cancel = native<(pipe: Handle, overlapped: Buffer) => number>(
+>(kernel, "int GetOverlappedResult(void *, void *, _Out_ uint32_t *, int)");
+const cancel = native<(pipe: Handle, overlapped: object) => number>(
   kernel,
   "int CancelIoEx(void *, void *)",
 );
@@ -250,7 +259,7 @@ export function startWindowsPipe(
     inherit: 0,
   });
   const state = { stopped: false };
-  let waiting: { handle: Handle; overlapped: Buffer } | undefined;
+  let waiting: { handle: Handle; overlapped: object } | undefined;
   const listener = (first: boolean) => {
     // FILE_FLAG_FIRST_PIPE_INSTANCE and PIPE_REJECT_REMOTE_CLIENTS.
     const mode = first ? 0x40080003 : 0x40000003;
@@ -283,10 +292,19 @@ export function startWindowsPipe(
   const acceptConnection = async (pipe: Handle) => {
     const event = createEvent(null, 1, 0, null);
     if (!event) throw new Error("Could not allocate a pipe accept event.");
+    let overlapped: object | undefined;
     try {
-      const overlapped = Buffer.alloc(sizeof(overlapType));
-      encode(overlapped, offsetof(overlapType, "event"), "void *", event);
-      if (pipeConnect(pipe, overlapped)) return true;
+      // Windows retains OVERLAPPED until the accept finishes, even after cancellation.
+      const request = alloc(overlapType, 1) as object;
+      overlapped = request;
+      encode(request, overlapType, {
+        internal: 0,
+        internalHigh: 0,
+        offset: 0,
+        offsetHigh: 0,
+        event,
+      });
+      if (pipeConnect(pipe, request)) return true;
       const code = lastError();
       if (code === pipeConnected) return true;
       if (code !== ioPending) {
@@ -294,23 +312,34 @@ export function startWindowsPipe(
           `Could not accept a named pipe connection (${String(code)}).`,
         );
       }
-      waiting = { handle: pipe, overlapped };
+      waiting = { handle: pipe, overlapped: request };
       return await new Promise<boolean>((resolve, reject) => {
-        overlappedResult.async(
-          pipe,
-          overlapped,
-          Buffer.alloc(4),
-          1,
-          (error: unknown, result) => {
-            if (error instanceof Error) reject(error);
-            else if (error !== null && error !== undefined)
-              reject(new Error("Named pipe wait failed.", { cause: error }));
-            else resolve(result !== 0);
-          },
-        );
+        try {
+          overlappedResult.async(
+            pipe,
+            request,
+            [0],
+            1,
+            (error: unknown, result) => {
+              if (error instanceof Error) reject(error);
+              else if (error !== null && error !== undefined)
+                reject(new Error("Named pipe wait failed.", { cause: error }));
+              else resolve(result !== 0);
+            },
+          );
+        } catch (error) {
+          cancel(pipe, request);
+          overlappedResult(pipe, request, [0], 1);
+          reject(
+            new Error("Could not schedule the named pipe wait.", {
+              cause: error,
+            }),
+          );
+        }
       });
     } finally {
       waiting = undefined;
+      if (overlapped) freeAllocation(overlapped);
       close(event);
     }
   };

@@ -19,6 +19,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it } from "vitest";
 import { inspectCar } from "../src/internal/h5/car.js";
 import { inventory, readSmall } from "../src/internal/h5/io.js";
+import { withNative } from "../src/internal/h5/native.js";
 import { equal, strictJson } from "../src/internal/h5/protocol.js";
 
 const script = fileURLToPath(
@@ -30,6 +31,27 @@ function h5(...args: string[]) {
 }
 
 describe("H5 offline maintenance entry point", { tags: ["unit"] }, () => {
+  it("reports an early native exit without exposing native stderr", async () => {
+    const privatePath = path.join(tmpdir(), "h5-private-diagnostic-marker");
+    await expect(
+      withNative(
+        privatePath,
+        process.execPath,
+        () =>
+          Promise.reject(
+            Object.assign(new Error("not listening"), { code: "ENOENT" }),
+          ),
+        AbortSignal.timeout(5000),
+        () => Promise.reject(new Error("must not enter the callback")),
+      ),
+    ).rejects.toMatchObject({
+      code: "KERNEL_EXIT",
+      message: expect.stringMatching(
+        /^KERNEL_EXIT: startup \(exit=\d+; stderr=invalid-argument\)$/u,
+      ) as unknown,
+    });
+  });
+
   it("does not execute an operation without arguments", () => {
     const result = h5();
     expect(result.status).toBe(2);

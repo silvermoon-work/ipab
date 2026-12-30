@@ -95,7 +95,6 @@ export type L1IpcServerOptions =
       readonly endpoint: string;
       readonly hostApi: HostApi;
       readonly localContent?: LocalContentApi;
-      readonly temporaryRootStateDir?: string;
       readonly managedHome?: ManagedHomeUpgrade;
       readonly onFatal?: (error: unknown) => void;
       readonly handler?: never;
@@ -121,8 +120,7 @@ export class L1IpcServer {
   readonly endpoint: string;
   private readonly hostApi: HostApi | undefined;
   private readonly localContent: LocalContentApi | undefined;
-  private readonly temporaryRoots: TemporaryRoots | undefined;
-  private readonly privateTemporaryRoots: TemporaryRoots | undefined;
+  private temporaryRoots: TemporaryRoots | undefined;
   private readonly handler: L1IpcRouteHandler | undefined;
   private readonly managedHome: ManagedHomeUpgrade | undefined;
   private readonly onFatal: ((error: unknown) => void) | undefined;
@@ -139,21 +137,6 @@ export class L1IpcServer {
     this.endpoint = options.endpoint;
     this.hostApi = options.hostApi;
     this.localContent = options.localContent;
-    this.temporaryRoots =
-      options.hostApi && options.temporaryRootStateDir
-        ? new TemporaryRoots(
-            options.hostApi.content,
-            options.temporaryRootStateDir,
-          )
-        : undefined;
-    this.privateTemporaryRoots =
-      options.localContent && options.temporaryRootStateDir
-        ? new TemporaryRoots(
-            options.localContent.private,
-            options.temporaryRootStateDir,
-            "private",
-          )
-        : undefined;
     this.handler = options.handler;
     this.managedHome = options.managedHome;
     this.onFatal = options.onFatal;
@@ -169,8 +152,13 @@ export class L1IpcServer {
     if (this.server) return;
     this.stopping = false;
     this.shutdownAbort = new AbortController();
-    await this.temporaryRoots?.start();
-    await this.privateTemporaryRoots?.start();
+    // Both spaces use one lease port; private publication still uses localContent.
+    this.temporaryRoots = this.hostApi
+      ? new TemporaryRoots(
+          this.hostApi.content,
+          this.localContent ? this.hostApi.content : undefined,
+        )
+      : undefined;
 
     if (process.platform !== "win32") {
       if (this.verifyDirectory) {
@@ -235,8 +223,7 @@ export class L1IpcServer {
     if (!server) return;
     this.server = null;
     this.stopping = true;
-    this.temporaryRoots?.close();
-    this.privateTemporaryRoots?.close();
+    const rootDrain = this.temporaryRoots?.close();
     this.shutdownAbort.abort();
     const homeDrain = this.managedHome?.stop();
     const windowsDrain = this.windowsPipe?.close();
@@ -256,6 +243,7 @@ export class L1IpcServer {
     this.sockets.clear();
     await homeDrain;
     await windowsDrain;
+    await rootDrain;
 
     await Promise.race([
       closePromise,
@@ -293,7 +281,6 @@ export class L1IpcServer {
         this.shutdownAbort.signal,
         this.localContent,
         this.temporaryRoots,
-        this.privateTemporaryRoots,
       );
       return;
     }

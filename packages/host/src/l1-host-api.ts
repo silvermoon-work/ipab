@@ -1,8 +1,10 @@
 import { Readable } from "node:stream";
 import { verifyRosterJws } from "#gateway";
 import {
+  KernelApiError,
   KernelProtocolError,
   type KernelClient,
+  type RootSnapshot,
   type Target as KernelTarget,
 } from "@ipab/kernel-client";
 import {
@@ -54,6 +56,7 @@ import {
 } from "./l1-service-manager.js";
 import { L1StoreError } from "./l1-store.js";
 import { WebHostError, type L1WebHost } from "./l1-web-host.js";
+import { fail, leaseTime } from "./temporary-root-errors.js";
 
 const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   note_conflict: 409,
@@ -658,13 +661,63 @@ function assertKernelEpoch(epoch: AbortSignal | undefined): void {
   );
 }
 
+export interface LeasePort {
+  create(
+    cid: string | null,
+    ttlMs: number,
+    ctx: HostCallContext,
+  ): Promise<RootSnapshot>;
+  inspect(rootId: string, ctx: HostCallContext): Promise<RootSnapshot>;
+  renew(
+    rootId: string,
+    ttlMs: number,
+    ctx: HostCallContext,
+  ): Promise<RootSnapshot>;
+  delete(rootId: string, ctx: HostCallContext): Promise<void>;
+  bind(rootId: string): ContentApi;
+}
+
+const leasePorts = new WeakMap<ContentApi, LeasePort>();
+
+export function getLeasePort(
+  content: ContentApi | undefined,
+): LeasePort | undefined {
+  return content && leasePorts.get(content);
+}
+
+function mapLeaseError(error: unknown, deleting: boolean): void {
+  if (!(error instanceof KernelApiError)) return;
+  switch (error.code) {
+    case "root.notFound":
+      if (!deleting)
+        fail("temporaryRoot.gone", "Temporary root is no longer live.", 410);
+      break;
+    case "root.limit":
+    case "root.busy":
+      fail("temporaryRoot.limit", "Kernel lease capacity reached.", 429);
+  }
+}
+
+async function inspectLease(
+  client: KernelClient,
+  signal: AbortSignal,
+  rootId: string,
+): Promise<RootSnapshot> {
+  const snapshot = await client.root.inspect({ rootId }, { signal });
+  if (snapshot.rootId !== rootId)
+    throw new KernelProtocolError("Kernel returned an unexpected lease root.");
+  if (leaseTime(snapshot.expiresAt) <= Date.now())
+    fail("temporaryRoot.gone", "Temporary root is no longer live.", 410);
+  return snapshot;
+}
+
 export function createL1ContentApi(
   getClient: (ctx: HostCallContext) => KernelClient | Promise<KernelClient>,
   isStopping: () => boolean,
   openCarRangeFn = openKernelCarWithRange,
   getKernelSignal?: () => AbortSignal,
 ): ContentApi {
-  return createBoundContentApi(
+  const main = createBoundContentApi(
     async (ctx) => {
       const client = await getClient(ctx);
       return {
@@ -677,6 +730,63 @@ export function createL1ContentApi(
     openCarRangeFn,
     getKernelSignal,
   );
+  const withKernel = kernelContentRunner(isStopping, getKernelSignal);
+  const withLease = <T>(
+    ctx: HostCallContext,
+    operation: (client: KernelClient, signal: AbortSignal) => Promise<T>,
+    mode: "lease" | "delete" = "lease",
+  ) =>
+    withKernel(
+      ctx,
+      async (signal) => {
+        const client = await getClient({ ...ctx, signal });
+        signal.throwIfAborted();
+        return operation(client, signal);
+      },
+      mode,
+    );
+  leasePorts.set(main, {
+    create: (initialCid, ttlMs, ctx) =>
+      withLease(ctx, (client, signal) =>
+        client.root.create({ initialCid, ttlMs }, { signal }),
+      ),
+    inspect: (rootId, ctx) =>
+      withLease(ctx, (client, signal) => inspectLease(client, signal, rootId)),
+    renew: (rootId, ttlMs, ctx) =>
+      withLease(ctx, (client, signal) =>
+        client.root.renew({ rootId, ttlMs }, { signal }),
+      ),
+    delete: (rootId, ctx) =>
+      withLease(
+        ctx,
+        async (client, signal) => {
+          try {
+            await client.root.delete({ rootId }, { signal });
+          } catch (error) {
+            if (!(
+              error instanceof KernelApiError && error.code === "root.notFound"
+            ))
+              throw error;
+          }
+        },
+        "delete",
+      ),
+    bind: (rootId) =>
+      createBoundContentApi(
+        async (ctx) => {
+          const client = await getClient(ctx);
+          const readSnapshot = (signal: AbortSignal) =>
+            inspectLease(client, signal, rootId);
+          return { client, rootId, readSnapshot };
+        },
+        isStopping,
+        openCarRangeFn,
+        getKernelSignal,
+        undefined,
+        "lease",
+      ),
+  });
+  return main;
 }
 
 interface ContentBinding {
@@ -688,23 +798,22 @@ interface ContentBinding {
   readonly verify?: () => void;
 }
 
-export function createBoundContentApi(
-  bind: (ctx: HostCallContext) => Promise<ContentBinding>,
+function kernelContentRunner(
   isStopping: () => boolean,
-  openCarRangeFn = openKernelCarWithRange,
   getKernelSignal?: () => AbortSignal,
-  authorize?: (ctx: HostCallContext) => void,
-): ContentApi {
-  const withClient = async <T>(
+) {
+  return async <T>(
     ctx: HostCallContext,
-    operation: (binding: ContentBinding, signal: AbortSignal) => Promise<T>,
+    operation: (signal: AbortSignal) => Promise<T>,
+    mode?: "lease" | "delete",
     validate?: () => void,
+    authorize?: (ctx: HostCallContext) => void,
   ): Promise<T> => {
     let kernelSignal: AbortSignal | undefined;
     try {
       authorize?.(ctx);
       ctx.signal.throwIfAborted();
-      if (isStopping()) {
+      if (mode !== "delete" && isStopping()) {
         throw new HostApiError(
           "HOST_STOPPING",
           "L1 host is shutting down.",
@@ -717,15 +826,46 @@ export function createBoundContentApi(
         ? AbortSignal.any([ctx.signal, kernelSignal])
         : ctx.signal;
       signal.throwIfAborted();
-      const binding = await bind({ ...ctx, signal });
-      signal.throwIfAborted();
-      binding.verify?.();
-      return await operation(binding, signal);
+      return await operation(signal);
     } catch (error) {
       assertKernelEpoch(kernelSignal);
+      if (mode !== undefined) mapLeaseError(error, mode === "delete");
       mapDomainError(error);
     }
   };
+}
+
+export function createBoundContentApi(
+  bind: (ctx: HostCallContext) => Promise<ContentBinding>,
+  isStopping: () => boolean,
+  openCarRangeFn = openKernelCarWithRange,
+  getKernelSignal?: () => AbortSignal,
+  authorize?: (ctx: HostCallContext) => void,
+  mode?: "lease",
+): ContentApi {
+  const withKernel = kernelContentRunner(isStopping, getKernelSignal);
+  const withClient = <T>(
+    ctx: HostCallContext,
+    operation: (binding: ContentBinding, signal: AbortSignal) => Promise<T>,
+    validate?: () => void,
+    needsLiveLease?: () => boolean,
+  ): Promise<T> =>
+    withKernel(
+      ctx,
+      async (signal) => {
+        const binding = await bind({ ...ctx, signal });
+        signal.throwIfAborted();
+        binding.verify?.();
+        if (mode === "lease" && needsLiveLease?.()) {
+          await binding.readSnapshot(signal);
+          signal.throwIfAborted();
+        }
+        return operation(binding, signal);
+      },
+      mode,
+      validate,
+      authorize,
+    );
   return {
     snapshot: (ctx) =>
       withClient(ctx, async ({ readSnapshot }, signal) => {
@@ -745,6 +885,7 @@ export function createBoundContentApi(
         () => {
           validateHistoricalTarget(parseContentInspectBody(req).target);
         },
+        () => req.target.root !== null,
       ),
     list: (req, ctx) =>
       withClient(
@@ -760,6 +901,7 @@ export function createBoundContentApi(
         () => {
           validateHistoricalTarget(parseContentListBody(req).target);
         },
+        () => req.target.root !== null,
       ),
     probe: (req, ctx) =>
       withClient(
@@ -769,6 +911,7 @@ export function createBoundContentApi(
         () => {
           parseContentProbeBody(req);
         },
+        () => true,
       ),
     commit: (req, ctx) =>
       withClient(
@@ -800,12 +943,20 @@ export function createBoundContentApi(
         },
       ),
     putFile: (source, ctx) =>
-      withClient(ctx, ({ client }, signal) =>
-        client.uploadFile(toReadable(source), { signal }),
+      withClient(
+        ctx,
+        ({ client }, signal) =>
+          client.uploadFile(toReadable(source), { signal }),
+        undefined,
+        () => true,
       ),
     putCar: (source, ctx) =>
-      withClient(ctx, ({ client }, signal) =>
-        client.uploadCar(toReadable(source), { signal }),
+      withClient(
+        ctx,
+        ({ client }, signal) =>
+          client.uploadCar(toReadable(source), { signal }),
+        undefined,
+        () => true,
       ),
     getFile: (target, range, ctx) =>
       withClient(
@@ -836,6 +987,7 @@ export function createBoundContentApi(
         () => {
           validateHistoricalTarget(parseTargetField(target));
         },
+        () => target.root !== null,
       ),
     getCar: (target, ctx, range) =>
       withClient(
@@ -869,6 +1021,7 @@ export function createBoundContentApi(
         () => {
           validateHistoricalTarget(parseTargetField(target));
         },
+        () => target.root !== null,
       ),
   };
 }

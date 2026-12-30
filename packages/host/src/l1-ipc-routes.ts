@@ -22,15 +22,17 @@ import {
   rejectRootSelectorEnvelope,
   rejectRootSelectorHeaders,
   rejectRootSelectorQuery,
+  type Change,
   type Condition,
   type ContentAddress,
+  type ContentSpace,
   type ContentTransfer,
   type HostApi,
   type HostCallContext,
 } from "@ipab/host-client";
 import type { OpenActivityInput } from "./l1-activity-manager.js";
 import type { LocalContentApi } from "./l1-private-content.js";
-import { fail } from "./temporary-root-editor.js";
+import { fail } from "./temporary-root-errors.js";
 import type { TemporaryRoots } from "./temporary-roots.js";
 import {
   assertMediaType,
@@ -112,6 +114,7 @@ type RouteExecutor = (
   ctx: HostCallContext,
   localContent?: LocalContentApi,
   temporary?: TemporaryRoots,
+  space?: ContentSpace,
 ) => Promise<void>;
 
 interface RouteEntry {
@@ -126,17 +129,27 @@ function jsonPostRoute(
     body: Record<string, unknown>,
     hostApi: HostApi,
     ctx: HostCallContext,
+    space?: ContentSpace,
   ) => Promise<unknown>,
   content = false,
 ): RouteEntry {
   return {
-    run: async (req, res, rawSearch, hostApi, ctx) => {
+    run: async (
+      req,
+      res,
+      rawSearch,
+      hostApi,
+      ctx,
+      _localContent,
+      _temporary,
+      space,
+    ) => {
       if (content) assertNoContentQuery(rawSearch);
       assertMediaType(req, "json");
       const body = await readBoundedJsonBody(req, strict);
       if (content) rejectContentSelectors(body);
       else rejectRootSelectorEnvelope(body);
-      const result = await fn(body, hostApi, ctx);
+      const result = await fn(body, hostApi, ctx, space);
       sendJson(res, 200, result);
     },
   };
@@ -179,6 +192,42 @@ function parseAddress(body: Record<string, unknown>): ContentAddress {
     );
   }
   return { space, path };
+}
+
+function temporaryChange(value: unknown): Change {
+  const {
+    kind,
+    path,
+    cid,
+    expect: rawExpect,
+  } = objectFields(value, ["kind", "path", "cid", "expect"]);
+  const condition = objectFields(rawExpect, ["kind", "cid"]);
+  let expect: Condition;
+  if (condition.kind === "equal") {
+    expect = { kind: "equal", cid: reqStr(condition, "cid") };
+  } else if (
+    (condition.kind === "any" || condition.kind === "absent") &&
+    !Object.hasOwn(condition, "cid")
+  ) {
+    expect = { kind: condition.kind };
+  } else {
+    return fail(
+      "protocol.invalidRequest",
+      "Invalid temporary path condition.",
+      400,
+    );
+  }
+  if (typeof path === "string") {
+    assertContentPath(path);
+    if (kind === "bind" && typeof cid === "string")
+      return { kind, path, cid, expect };
+    if (kind === "remove" && cid === undefined) return { kind, path, expect };
+  }
+  return fail(
+    "protocol.invalidRequest",
+    "Invalid temporary content change.",
+    400,
+  );
 }
 
 function parseTransfer(raw: Record<string, unknown>): ContentTransfer {
@@ -272,14 +321,32 @@ function lifecycle(
   operation: "create" | "derive" | "renew" | "release",
 ): RouteEntry {
   return {
-    run: async (req, res, rawSearch, _api, ctx, _localContent, temporary) => {
-      if (!temporary)
+    run: async (
+      req,
+      res,
+      rawSearch,
+      _api,
+      ctx,
+      _localContent,
+      temporary,
+      space,
+    ) => {
+      if (!temporary || !space)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);
+      if (rawSearch)
+        fail(
+          "protocol.invalidRequest",
+          "Temporary lifecycle does not accept a query.",
+          400,
+        );
       assertMediaType(req, "json");
-      const body = await readBoundedJsonBody(req, true);
-      rejectContentSelectors(body);
-      rejectContentSelectors(
-        Object.fromEntries(new URLSearchParams(rawSearch)),
+      const body = objectFields(
+        await readBoundedJsonBody(req, true),
+        operation === "renew"
+          ? ["ttlMs"]
+          : operation === "release"
+            ? []
+            : ["cid", "ttlMs"],
       );
       if (operation === "create") {
         if (req.headers[temporaryHeader] !== undefined)
@@ -288,7 +355,11 @@ function lifecycle(
             "Unexpected temporary root handle.",
             400,
           );
-        sendJson(res, 200, await temporary.create(body.cid, body.ttlMs, ctx));
+        sendJson(
+          res,
+          200,
+          await temporary.create(space, body.cid, body.ttlMs, ctx),
+        );
         return;
       }
       const handle = temporaryHandle(req);
@@ -296,12 +367,16 @@ function lifecycle(
         sendJson(
           res,
           200,
-          await temporary.create(body.cid, body.ttlMs, ctx, handle),
+          await temporary.create(space, body.cid, body.ttlMs, ctx, handle),
         );
       } else if (operation === "renew") {
-        sendJson(res, 200, await temporary.renew(handle, body.ttlMs, ctx));
+        sendJson(
+          res,
+          200,
+          await temporary.renew(space, handle, body.ttlMs, ctx),
+        );
       } else {
-        temporary.release(handle, ctx);
+        await temporary.release(space, handle, ctx);
         sendJson(res, 200, {});
       }
     },
@@ -630,9 +705,16 @@ const ROUTE_TABLE: Readonly<
     ),
   },
   "/v1/content/commit": {
-    POST: contentPost((body, hostApi, ctx) =>
-      hostApi.content.commit(parseContentCommitBody(body), ctx),
-    ),
+    POST: contentPost((body, hostApi, ctx, space) => {
+      const { expectedHead, changes } = parseContentCommitBody(body);
+      return hostApi.content.commit(
+        {
+          expectedHead,
+          changes: space === undefined ? changes : changes.map(temporaryChange),
+        },
+        ctx,
+      );
+    }),
   },
 
   // ── Content Byte Streams ──
@@ -756,7 +838,6 @@ export async function dispatchHostApiRequest(
   shutdownSignal: AbortSignal,
   localContent?: LocalContentApi,
   temporary?: TemporaryRoots,
-  privateTemporary?: TemporaryRoots,
 ): Promise<void> {
   const method = String(req.method ?? "GET").toUpperCase();
   const { pathname, rawSearch } = parseRequestTarget(String(req.url ?? "/"));
@@ -768,7 +849,8 @@ export async function dispatchHostApiRequest(
   const temporaryPath = isPrivateTemporary
     ? `${temporaryPrefix}${pathname.slice(privateTemporaryPrefix.length)}`
     : pathname;
-  const roots = isPrivateTemporary ? privateTemporary : temporary;
+  const space = isPrivateTemporary ? "private" : "shared";
+  const isTemporary = temporaryPath.startsWith(temporaryPrefix);
   const scoped = temporaryPath.startsWith(`${temporaryPrefix}content/`);
   const routePath = scoped
     ? `/v1/${temporaryPath.slice(temporaryPrefix.length)}`
@@ -843,15 +925,21 @@ export async function dispatchHostApiRequest(
     rejectRootSelectorHeaders(req.headers);
     rejectRootSelectorQuery(rawSearch);
     if (scoped) {
-      if (!roots)
+      if (!temporary)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);
-      const content = roots.content(temporaryHandle(req), ctx);
-      await route.run(req, res, rawSearch, { ...hostApi, content }, ctx);
+      const content = temporary.content(space, temporaryHandle(req), ctx);
+      await route.run(
+        req,
+        res,
+        rawSearch,
+        { ...hostApi, content },
+        ctx,
+        undefined,
+        undefined,
+        space,
+      );
     } else {
-      if (
-        !temporaryPath.startsWith(temporaryPrefix) &&
-        req.headers[temporaryHeader] !== undefined
-      ) {
+      if (!isTemporary && req.headers[temporaryHeader] !== undefined) {
         fail(
           "protocol.invalidRequest",
           "Unexpected temporary root handle.",
@@ -865,13 +953,20 @@ export async function dispatchHostApiRequest(
         privateContent ? { ...hostApi, content: privateContent } : hostApi,
         ctx,
         localContent,
-        roots,
+        temporary,
+        isTemporary ? space : undefined,
       );
     }
   } catch (err) {
     sendHostError(
       res,
-      scoped && err instanceof L1IpcError && err.code === "INVALID_INPUT"
+      isTemporary &&
+        err instanceof L1IpcError &&
+        [
+          "INVALID_INPUT",
+          "PRIVATE_SCOPE_OVERRIDE",
+          "PRIVATE_BIND_FORBIDDEN",
+        ].includes(err.code)
         ? new HostFailureError({
             code: "protocol.invalidRequest",
             httpStatus: 400,

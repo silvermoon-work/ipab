@@ -69,7 +69,7 @@ export function validateRemoteName(raw: string): string {
  */
 export interface WorkbenchClient {
   createTemporaryRoot?(
-    input: { cid: string; ttlMs?: number },
+    input: { cid: string | null; ttlMs?: number },
     opts?: L1IpcCallOptions,
   ): Promise<TemporaryRoot>;
   // ── Host ──

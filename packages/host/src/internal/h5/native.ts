@@ -13,13 +13,10 @@ import type {
   KernelClient,
   RootSnapshot,
 } from "@ipab/kernel-client";
-import {
-  attachStderrCollector,
-  createKernelClient,
-  stopKernelProcess,
-} from "../../kernel-host.js";
+import { createKernelClient, stopKernelProcess } from "../../kernel-host.js";
 import { inspectKernel, isKernelIdleError } from "../../kernel-abi.js";
 import { parseCursor } from "../../l1-reconciler.js";
+import { attachStderrCollector } from "../kernel-stderr.js";
 import { checkPath, readSmall, secureDir } from "./io.js";
 import { demand, MigrationError, strictJson } from "./protocol.js";
 

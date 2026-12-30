@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { L1IpcClient, managedLocations } from "@ipab/host-client";
 import { describe, expect, it } from "vitest";
-import { inspectWorkbenchLock } from "../src/l1-endpoint.js";
+import {
+  defaultIsProcessAlive,
+  inspectWorkbenchLock,
+} from "../src/l1-endpoint.js";
 import { fields } from "../src/managed-home-protocol.js";
 import { parseCursor } from "../src/l1-reconciler.js";
 
@@ -30,6 +33,21 @@ async function message(child: ChildProcess): Promise<unknown> {
   } finally {
     observation.abort();
   }
+}
+
+async function stopOrphanKernel(pid: number): Promise<void> {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (
+      !error ||
+      typeof error !== "object" ||
+      !("code" in error) ||
+      error.code !== "ESRCH"
+    )
+      throw error;
+  }
+  await expect.poll(() => defaultIsProcessAlive(pid)).toBe(false);
 }
 
 describe(
@@ -166,17 +184,7 @@ describe(
               })
               .toBe("missing");
           } else if (orphanKernel !== undefined) {
-            try {
-              process.kill(orphanKernel, "SIGKILL");
-            } catch (error) {
-              if (
-                !error ||
-                typeof error !== "object" ||
-                !("code" in error) ||
-                error.code !== "ESRCH"
-              )
-                throw error;
-            }
+            await stopOrphanKernel(orphanKernel);
           }
           await rm(account, {
             recursive: true,

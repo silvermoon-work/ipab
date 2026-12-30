@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { ManagedHomeStore } from "./managed-home-store.js";
 
 export type L1StoreErrorCode =
   | "IDENTITY_UNKNOWN"
@@ -622,6 +623,7 @@ export interface L1StoreOptions {
  * Enforces WAL + FULL sync + foreign_keys and short transactions across all 7 entity groups.
  */
 export class L1Store {
+  readonly homes: ManagedHomeStore;
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly now: () => string;
@@ -636,6 +638,7 @@ export class L1Store {
     this.db.exec("PRAGMA synchronous = FULL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.homes = new ManagedHomeStore(this.db);
     this.db.exec(SCHEMA_SQL);
     this.ensureWorkspaceKernelPidColumn();
     this.ensureActivityDetachedSinceColumn();

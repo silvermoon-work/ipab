@@ -125,6 +125,9 @@ CAS 显式发布。
 默认显示文本补丁和二进制摘要；机器输出与退出码见
 [Bundle 对比参考](docs/reference.md#bundle-diff--离线版本对比)。
 
+同一用户下的 Runtime Home 可通过[受管 Home 入口](docs/managed-home.md)
+共享 Host 与块库，同时保留各自的持久根和独占写租约。
+
 `#`、`%` 可以直接用于文件名和内容树路径，例如
 `ipab fs stat '/demo/C#/%20literal.txt'`。只有 `ipfs://` 子路径和 HTTP
 内容查询需要转义；`C%23/%2520literal.txt` 与 `C%23/%20literal.txt`

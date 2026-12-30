@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { userInfo } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import {
   installManagedIfAbsent,
@@ -108,7 +109,11 @@ export async function serveTray(
 
   const client =
     scope && new L1IpcClient({ endpoint: scope.identity.endpoint });
-  const serviceInput = { stateDir: dir, env: process.env };
+  const serviceInput = {
+    stateDir: dir,
+    env: process.env,
+    managedAccount: userInfo().homedir,
+  };
   const readManagement = managementReader(serviceInput);
   const participant = `ipab-tray-${randomUUID()}`;
   let machine = initialMachine;

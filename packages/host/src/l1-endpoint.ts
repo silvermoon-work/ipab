@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  unlink,
+} from "node:fs/promises";
 import path from "node:path";
 import {
   canonicalizeStateDir,
@@ -18,6 +27,7 @@ import {
   type L1EndpointInfo,
   type SecureDirectoryDeps,
 } from "@ipab/host-client";
+import { withLocalStartGate } from "./local-start-gate.js";
 
 export {
   canonicalizeStateDir,
@@ -62,6 +72,8 @@ export interface AcquireWorkbenchLockOptions {
   readonly isProcessAlive?: (pid: number) => boolean;
   readonly now?: () => string;
   readonly directoryDeps?: SecureDirectoryDeps;
+  readonly serialize?: boolean;
+  readonly beforeReclaim?: () => Promise<void>;
 }
 
 export function defaultIsProcessAlive(pid: number): boolean {
@@ -72,7 +84,7 @@ export function defaultIsProcessAlive(pid: number): boolean {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     // EPERM means the process exists but belongs to another privilege context.
-    return code === "EPERM";
+    return code !== "ESRCH";
   }
 }
 
@@ -139,34 +151,121 @@ export async function inspectWorkbenchLock(
   stateDirInput: string,
   options?: { readonly isProcessAlive?: (pid: number) => boolean },
 ): Promise<WorkbenchLockInspection> {
+  const { inspection } = await inspectLock(
+    stateDirInput,
+    options?.isProcessAlive,
+  );
+  return inspection;
+}
+
+function privateFile(stat: BigIntStats): boolean {
+  return (
+    stat.isFile() &&
+    (process.platform === "win32" ||
+      (stat.uid === BigInt(process.geteuid?.() ?? -1) &&
+        (stat.mode & 0o077n) === 0n))
+  );
+}
+
+async function lockStat(file: string): Promise<BigIntStats | undefined> {
+  return lstat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+}
+
+function sameFile(a: BigIntStats, b: BigIntStats): boolean {
+  return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+}
+
+async function publishingLink(
+  lockPath: string,
+  stat: BigIntStats,
+): Promise<string | undefined> {
+  if (stat.nlink !== 2n || !privateFile(stat)) return undefined;
+  const directory = path.dirname(lockPath);
+  const prefix = `${path.basename(lockPath)}.`;
+  for (const name of await readdir(directory)) {
+    if (
+      !name.startsWith(prefix) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(
+        name.slice(prefix.length),
+      )
+    )
+      continue;
+    const staged = path.join(directory, name);
+    const candidate = await lockStat(staged);
+    if (
+      candidate?.nlink === 2n &&
+      privateFile(candidate) &&
+      sameFile(candidate, stat)
+    )
+      return staged;
+  }
+  return undefined;
+}
+
+async function inspectLock(
+  stateDirInput: string,
+  isProcessAlive = defaultIsProcessAlive,
+): Promise<{ inspection: WorkbenchLockInspection; staged?: string }> {
   const lockPath = getWorkbenchLockPath(stateDirInput);
-  const isProcessAlive = options?.isProcessAlive ?? defaultIsProcessAlive;
   let raw: string;
+  let staged: string | undefined;
   try {
+    let stat = await lockStat(lockPath);
+    for (let attempt = 0; stat?.nlink === 2n && attempt < 3; attempt++) {
+      staged = await publishingLink(lockPath, stat);
+      // The publisher can remove its staging name while we inspect it.
+      const current = await lockStat(lockPath);
+      const unchanged = current && sameFile(current, stat);
+      if (!current || !unchanged || current.nlink !== 2n) staged = undefined;
+      stat = current;
+      if (unchanged || current?.ino === 0n) break;
+    }
+    if (!stat) return { inspection: { status: "missing", lockPath } };
+    if (!privateFile(stat) || (stat.nlink !== 1n && !staged)) {
+      return {
+        inspection: {
+          status: "unreadable",
+          lockPath,
+          reason: "Lock is not a private regular file.",
+        },
+      };
+    }
     raw = await readFile(lockPath, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
-      return { status: "missing", lockPath };
+      return { inspection: { status: "missing", lockPath } };
     }
     return {
-      status: "unreadable",
-      lockPath,
-      ...(code ? { code } : {}),
-      reason: err instanceof Error ? err.message : String(err),
+      inspection: {
+        status: "unreadable",
+        lockPath,
+        ...(code ? { code } : {}),
+        reason: err instanceof Error ? err.message : String(err),
+      },
     };
   }
   const metadata = parseWorkbenchLockMetadata(raw);
   if (!metadata) {
     return {
-      status: "malformed",
-      lockPath,
-      reason: "Lock file does not contain valid WorkbenchLockMetadata JSON.",
+      inspection: {
+        status: "malformed",
+        lockPath,
+        reason: "Lock file does not contain valid WorkbenchLockMetadata JSON.",
+      },
     };
   }
-  return isProcessAlive(metadata.pid)
-    ? { status: "live", lockPath, metadata }
-    : { status: "stale", lockPath, metadata };
+  return {
+    inspection: {
+      status: isProcessAlive(metadata.pid) ? "live" : "stale",
+      lockPath,
+      metadata,
+    },
+    ...(staged ? { staged } : {}),
+  };
 }
 
 /**
@@ -183,7 +282,21 @@ export async function acquireWorkbenchLock(
   } else {
     await mkdir(stateDir, { recursive: true });
   }
+  const gate = path.join(stateDir, "l1-lock-gate.sqlite");
+  if (!options.serialize) return claimWorkbenchLock(stateDir, options);
+  const lock = await withLocalStartGate(gate, () =>
+    claimWorkbenchLock(stateDir, options),
+  );
+  return {
+    ...lock,
+    release: () => withLocalStartGate(gate, lock.release),
+  };
+}
 
+async function claimWorkbenchLock(
+  stateDir: string,
+  options: AcquireWorkbenchLockOptions,
+): Promise<WorkbenchLockHandle> {
   const lockPath = getWorkbenchLockPath(stateDir);
   const workbenchRunId = options.workbenchRunId ?? randomUUID();
   const pid = options.pid ?? process.pid;
@@ -195,39 +308,48 @@ export async function acquireWorkbenchLock(
   const payload = `${JSON.stringify(metadata)}\n`;
 
   const tryCreate = async (): Promise<boolean> => {
+    const temp = options.serialize
+      ? `${lockPath}.${randomUUID()}.tmp`
+      : lockPath;
     try {
-      const handle = await open(lockPath, "wx", POSIX_LOCK_MODE);
+      const handle = await open(temp, "wx", POSIX_LOCK_MODE);
       try {
         await handle.writeFile(payload, "utf8");
         await handle.sync();
       } finally {
         await handle.close();
       }
+      if (options.serialize) await link(temp, lockPath);
       return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
         return false;
       }
       throw err;
+    } finally {
+      if (options.serialize)
+        await unlink(temp).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
     }
   };
 
   if (!(await tryCreate())) {
-    let existing: WorkbenchLockMetadata | null = null;
-    try {
-      const raw = await readFile(lockPath, "utf8");
-      existing = parseWorkbenchLockMetadata(raw);
-    } catch {
-      // Unreadable lock file is treated as unknown owner.
-    }
+    const { inspection, staged } = await inspectLock(stateDir, isProcessAlive);
+    const existing = "metadata" in inspection ? inspection.metadata : null;
 
     if (
       reclaimStale &&
-      existing !== null &&
-      existing.pid !== pid &&
-      !isProcessAlive(existing.pid)
+      inspection.status === "stale" &&
+      (!staged || options.serialize) &&
+      inspection.metadata.pid !== pid
     ) {
+      await options.beforeReclaim?.();
       try {
+        if (staged)
+          await unlink(staged).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+          });
         await unlink(lockPath);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {

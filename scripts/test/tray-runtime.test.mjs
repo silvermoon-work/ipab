@@ -96,7 +96,7 @@ test(
       }
       await mkPackage(host, "@ipab/host", {
         dependencies: { "@ipab/kernel": "0.0.0" },
-        exports: { "./managed-service": "./dist/l1-os-service-manager.js" },
+        exports: { "./managed-service": "./dist/managed-service.js" },
       });
       await mkPackage(kernel, "@ipab/kernel", {
         exports: { ".": { import: "./dist/index.js" } },
@@ -114,7 +114,7 @@ test(
         link(host, "@ipab/kernel", kernel),
         link(kernel, "@ipab/kernel-win32-fixture", native),
         writeFile(join(cli, "dist", "main.js"), ""),
-        writeFile(join(host, "dist", "l1-os-service-manager.js"), ""),
+        writeFile(join(host, "dist", "managed-service.js"), ""),
         writeFile(
           join(kernel, "dist", "index.js"),
           'export const resolvePlatformPackageName = () => "@ipab/kernel-win32-fixture";',
@@ -535,7 +535,7 @@ test(
           );
         });
       await checkMissing(
-        join(cliHost, "dist", "l1-os-service-manager.js"),
+        join(cliHost, "dist", "managed-service.js"),
         /Missing required Tray runtime asset/,
       );
       if (process.platform === "win32") {

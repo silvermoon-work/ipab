@@ -44,7 +44,7 @@ import {
   createLocalContentApi,
   PrivateKernelSlot,
 } from "./l1-private-content.js";
-import { L1IpcClient, L1IpcServer } from "./l1-ipc.js";
+import { assertIdleL1Endpoint, L1IpcClient, L1IpcServer } from "./l1-ipc.js";
 import { L1Reconciler, parseCursor } from "./l1-reconciler.js";
 import { L1ServiceManager } from "./l1-service-manager.js";
 import { getL1StorePath, L1Store, type RunRecord } from "./l1-store.js";
@@ -54,6 +54,8 @@ import {
 } from "./l1-trust-monitor.js";
 import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
 import { L1WebHost, type L1WebHostOptions } from "./l1-web-host.js";
+import { ManagedHomeLeases } from "./managed-home-leases.js";
+import { ManagedHomeUpgrade } from "./managed-home-upgrade.js";
 import { validateTrustRootFile } from "./trust-root.js";
 
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 5_000;
@@ -213,6 +215,7 @@ export class L1Host {
   private gatewayInitPromise: Promise<void> | null = null;
   private hostApi: HostApi | null = null;
   private ipcServer: L1IpcServer | null = null;
+  private managedHome: ManagedHomeUpgrade | null = null;
   private kernelInfo: KernelInfo | null = null;
   private kernelEpoch = new AbortController();
   private kernelRecovery: Promise<void> | null = null;
@@ -291,6 +294,11 @@ export class L1Host {
     await assertSharedStateDirectory(this.stateDir);
     const lock = await acquireWorkbenchLock(this.stateDir, {
       verifyDirectory,
+      serialize: true,
+      beforeReclaim: () =>
+        assertIdleL1Endpoint(
+          deriveL1Endpoint(this.stateDir, this.options.endpointDeps).endpoint,
+        ),
       ...(this.options.managedStart
         ? { workbenchRunId: this.options.managedStart.runId }
         : {}),
@@ -316,6 +324,7 @@ export class L1Host {
         this.options.endpointDeps,
       );
       this.endpointInfo = endpointInfo;
+      await assertIdleL1Endpoint(endpointInfo.endpoint);
 
       const prevWorkspace = store.getWorkspace();
       const persistedKernel = prevWorkspace
@@ -593,6 +602,30 @@ export class L1Host {
       this.gatewayLifecycle = gatewayLifecycle;
 
       startupSignal.throwIfAborted();
+      const managedHome = new ManagedHomeUpgrade(
+        new ManagedHomeLeases(store.homes, lock.workbenchRunId, () => {
+          const client = this.getKernelClient();
+          const kernel = this.kernelInfo;
+          const pid = watchdog.getStatus().pid;
+          if (!kernel || !pid || this.isStopping()) {
+            throw new HostApiError(
+              "HOST_NOT_READY",
+              "The shared kernel is not ready.",
+              503,
+            );
+          }
+          return {
+            client,
+            pid,
+            signal: this.kernelEpoch.signal,
+            boot: parseCursor(kernel.cursor).boot,
+            deviceId: kernel.deviceId,
+          };
+        }),
+        endpointInfo.stateHash,
+        lock.workbenchRunId,
+      );
+      this.managedHome = managedHome;
       const ipcServer = new L1IpcServer({
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
@@ -602,6 +635,13 @@ export class L1Host {
           privateKernel.content,
         ),
         temporaryRootStateDir: this.stateDir,
+        managedHome,
+        onFatal: (error) => {
+          process.emitWarning(`L1 IPC listener failed: ${String(error)}`);
+          void this.stop().catch((cause: unknown) => {
+            process.emitWarning(`L1 IPC shutdown failed: ${String(cause)}`);
+          });
+        },
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;
@@ -823,6 +863,7 @@ export class L1Host {
   }
 
   private invalidateKernel(error: Error): void {
+    this.managedHome?.invalidate();
     const reason = new HostApiError(
       error instanceof KernelIncompatibleError
         ? error.code
@@ -930,6 +971,7 @@ export class L1Host {
   private async performStop(): Promise<void> {
     const wasStarted = this.started;
     this.started = false;
+    this.managedHome?.invalidate();
     this.kernelRecoveryAbort?.abort();
     this.clearMaintenanceTimer();
     // Keep the Node event loop alive until orderly teardown completes and waitForStop() resolves.
@@ -986,6 +1028,7 @@ export class L1Host {
         this.ipcServer = null;
         await safeRun(() => target.stop());
       }
+      this.managedHome = null;
       this.hostApi = null;
       if (this.privateKernel) {
         const target = this.privateKernel;

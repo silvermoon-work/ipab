@@ -32,7 +32,7 @@ async function preview(
   directories.push(root);
   const nodeBin = await realpath(process.execPath);
   const entry = "cli/dist/main.js";
-  const manager = "node_modules/@ipab/host/dist/l1-os-service-manager.js";
+  const manager = "node_modules/@ipab/host/dist/managed-service.js";
   const transitive = "node_modules/@ipab/host-client/dist/index.js";
   const kernel = `node_modules/@ipab/kernel-fixture/bin/ipab-kernel${process.platform === "win32" ? ".exe" : ""}`;
   const toPath = (relative: string) => join(root, ...relative.split("/"));

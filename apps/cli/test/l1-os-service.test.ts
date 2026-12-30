@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as host from "@ipab/host";
@@ -234,6 +234,7 @@ describe("ipab managed host CLI", { tags: ["mock"] }, () => {
       trustRoot,
       nodeBin,
       env,
+      managedAccount: userInfo().homedir,
       entry,
     });
     expect(start).not.toHaveBeenCalled();
@@ -271,6 +272,7 @@ describe("ipab managed host CLI", { tags: ["mock"] }, () => {
       expect(operation).toHaveBeenCalledExactlyOnceWith({
         stateDir,
         env,
+        managedAccount: userInfo().homedir,
         entry,
       });
     }
@@ -291,7 +293,7 @@ describe("ipab managed host CLI", { tags: ["mock"] }, () => {
       ),
     ).toBe(17);
     expect(managed).toHaveBeenCalledExactlyOnceWith(
-      { stateDir, env, entry },
+      { stateDir, env, managedAccount: userInfo().homedir, entry },
       "generation-7",
     );
     expect(foreground).not.toHaveBeenCalled();

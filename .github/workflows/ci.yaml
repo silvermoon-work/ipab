@@ -138,6 +138,9 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: git rev-parse HEAD
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
@@ -150,6 +153,17 @@ jobs:
           pnpm --filter @ipab/cli exec vitest run --root . --config
           ../../vitest.config.ts --reporter=verbose
           test/kernel-content-e2e.test.ts test/temporary-root-e2e.test.ts
+      - run: >-
+          pnpm --filter @ipab/host exec vitest run --root . --config
+          ../../vitest.config.ts --reporter=verbose test/l1-endpoint.test.ts
+          test/managed-home-e2e.test.ts test/managed-home-election-e2e.test.ts
+      - name: Managed Home native different-user IPC denial (POSIX)
+        if: runner.os != 'Windows'
+        run: node packages/host/test/fixtures/managed-peer-posix.mjs
+      - name: Managed Home native different-user IPC denial (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\packages\host\test\fixtures\test-managed-peer-windows.ps1
   tray-macos:
     name: macOS tray adapter
     runs-on: macos-15-intel

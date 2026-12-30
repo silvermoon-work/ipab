@@ -1114,9 +1114,14 @@ for (const name of names) {
           assert.equal(s.gateway.listening, false);
           assert.equal(s.gateway.endpoint, undefined);
           const addresses = observedListeners.map((server) => server.address());
-          assert.ok(
-            addresses.includes(s.endpoint),
-            "Listener probe missed local IPC",
+          const { L1IpcClient } = await import("@ipab/host-client");
+          const endpointStatus = await new L1IpcClient({
+            stateDir: gwStateDir,
+          }).hostStatus();
+          assert.equal(
+            endpointStatus.workbenchRunId,
+            s.workbenchRunId,
+            "IPC health response did not come from the started Host",
           );
           assert.ok(
             addresses.every((address) => typeof address === "string"),

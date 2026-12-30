@@ -825,7 +825,7 @@ internal static class DesktopSessionTest
         foreach (var file in new[] { dependency, Path.Combine(artifact, @"dist\bridge.js"),
             Path.Combine(artifact, "package.json"), Path.Combine(artifact, @"node_modules\@ipab\host-client\package.json"),
             Path.Combine(artifact, @"node_modules\@ipab\host\package.json"),
-            Path.Combine(artifact, @"node_modules\@ipab\host\dist\l1-os-service-manager.js") })
+            Path.Combine(artifact, @"node_modules\@ipab\host\dist\managed-service.js") })
         {
             Directory.CreateDirectory(Path.GetDirectoryName(file));
             File.WriteAllText(file, "");

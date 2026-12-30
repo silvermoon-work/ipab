@@ -1,4 +1,13 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -158,6 +167,91 @@ describe(
       }
     });
 
+    it("allows concurrent readers during publication and reclaims an interrupted publication under the gate", async () => {
+      const state = await mkdtemp(path.join(tmpdir(), "ipab-lock-publish-"));
+      try {
+        const lockPath = getWorkbenchLockPath(state);
+        const staging = `${lockPath}.${randomUUID()}.tmp`;
+        await writeFile(
+          staging,
+          JSON.stringify({
+            pid: 12345,
+            workbenchRunId: "interrupted",
+            acquiredAt: new Date().toISOString(),
+          }),
+          { mode: 0o600 },
+        );
+        await link(staging, lockPath);
+        const readers = await Promise.all(
+          Array.from({ length: 8 }, () =>
+            inspectWorkbenchLock(state, {
+              isProcessAlive: () => true,
+            }),
+          ),
+        );
+        expect(readers.map(({ status }) => status)).toEqual(
+          Array(8).fill("live"),
+        );
+        expect((await lstat(lockPath)).nlink).toBe(2);
+        const contenders = await Promise.allSettled(
+          [23456, 34567].map((pid) =>
+            acquireWorkbenchLock(state, {
+              pid,
+              serialize: true,
+              verifyDirectory: false,
+              isProcessAlive: (candidate) => candidate !== 12345,
+            }),
+          ),
+        );
+        const winners = contenders.filter(
+          (result) => result.status === "fulfilled",
+        );
+        expect(winners).toHaveLength(1);
+        expect(
+          contenders.find((result) => result.status === "rejected"),
+        ).toMatchObject({
+          reason: { code: "LOCK_HELD" },
+        });
+        await expect(lstat(staging)).rejects.toMatchObject({ code: "ENOENT" });
+        expect((await lstat(lockPath)).nlink).toBe(1);
+        await winners[0]?.value.release();
+      } finally {
+        await rm(state, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses an unrelated hard link even when the recorded PID is dead", async () => {
+      const state = await mkdtemp(path.join(tmpdir(), "ipab-lock-linked-"));
+      try {
+        const lockPath = getWorkbenchLockPath(state);
+        await writeFile(
+          lockPath,
+          JSON.stringify({
+            pid: 12345,
+            workbenchRunId: "linked",
+            acquiredAt: new Date().toISOString(),
+          }),
+          { mode: 0o600 },
+        );
+        await link(lockPath, path.join(state, "unrelated"));
+        const isProcessAlive = () => false;
+        await expect(
+          inspectWorkbenchLock(state, { isProcessAlive }),
+        ).resolves.toMatchObject({
+          status: "unreadable",
+        });
+        await expect(
+          acquireWorkbenchLock(state, {
+            serialize: true,
+            verifyDirectory: false,
+            isProcessAlive,
+          }),
+        ).rejects.toMatchObject({ code: "LOCK_HELD" });
+        expect((await lstat(lockPath)).nlink).toBe(2);
+      } finally {
+        await rm(state, { recursive: true, force: true });
+      }
+    });
     it("acquires exclusive workbench lock, rejects live contention, and reclaims stale dead-PID locks", async () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-l1-lock-"));
       try {
@@ -255,11 +349,10 @@ describe(
         // Malformed lock (invalid JSON and missing/invalid fields)
         const malformedDir = path.join(root, "malformed");
         await mkdir(malformedDir, { recursive: true });
-        await writeFile(
-          getWorkbenchLockPath(malformedDir),
-          "{bad-json",
-          "utf8",
-        );
+        await writeFile(getWorkbenchLockPath(malformedDir), "{bad-json", {
+          encoding: "utf8",
+          mode: 0o600,
+        });
         expect(await inspectWorkbenchLock(malformedDir)).toMatchObject({
           status: "malformed",
           lockPath: getWorkbenchLockPath(malformedDir),

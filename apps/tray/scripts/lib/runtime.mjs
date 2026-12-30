@@ -21,7 +21,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const hostName = "@ipab/host";
-const managedService = "dist/l1-os-service-manager.js";
+const managedService = "dist/managed-service.js";
 const supervisorSource = "src/windows-host-supervisor.cs";
 
 function sourcePackage(path) {
@@ -308,7 +308,7 @@ export function verifyInstallRuntime(resources) {
     import { fileURLToPath, pathToFileURL } from "node:url";
     const canonical = process.platform === "win32" ? realpathSync.native : realpathSync;
     const root = canonical(process.cwd());
-    const manager = join(root, "node_modules", "@ipab", "host", "dist", "l1-os-service-manager.js");
+    const manager = join(root, "node_modules", "@ipab", "host", ${JSON.stringify(managedService)});
     registerHooks({
       resolve(specifier, context, next) {
         const result = next(specifier, context);

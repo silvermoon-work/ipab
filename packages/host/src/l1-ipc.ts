@@ -1,10 +1,10 @@
-import { mkdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, unlink } from "node:fs/promises";
 import http, {
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from "node:http";
-import type { Socket } from "node:net";
+import { createConnection, type Socket } from "node:net";
 import path from "node:path";
 import {
   ensureL1SocketDirectory,
@@ -18,6 +18,7 @@ import {
 } from "@ipab/host-client";
 import { dispatchHostApiRequest } from "./l1-ipc-routes.js";
 import type { LocalContentApi } from "./l1-private-content.js";
+import type { ManagedHomeUpgrade } from "./managed-home-upgrade.js";
 import { TemporaryRoots } from "./temporary-roots.js";
 import {
   ActiveStreamRegistry,
@@ -42,12 +43,61 @@ export type L1IpcRouteHandler = (
   body: Record<string, unknown>,
 ) => Promise<unknown>;
 
+export async function assertIdleL1Endpoint(endpoint: string): Promise<void> {
+  if (process.platform !== "win32") {
+    const stat = await lstat(endpoint).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!stat) return;
+    if (!stat.isSocket() || stat.uid !== process.geteuid?.()) {
+      throw new Error("Refusing to replace an unsafe local IPC endpoint.");
+    }
+  }
+  const socket = createConnection(endpoint);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.setTimeout(1_000, () => {
+        reject(new Error("Local IPC liveness is unknown."));
+      });
+      socket.once("connect", () => {
+        reject(new Error("Refusing to replace a live local IPC endpoint."));
+      });
+      socket.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ECONNREFUSED") resolve();
+        else reject(error);
+      });
+    });
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function clearStaleUnixSocket(endpoint: string): Promise<void> {
+  const stat = await lstat(endpoint).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (!stat) return;
+  if (!stat.isSocket() || stat.uid !== process.geteuid?.()) {
+    throw new Error("Refusing to replace an unsafe local IPC endpoint.");
+  }
+  await assertIdleL1Endpoint(endpoint);
+  const current = await lstat(endpoint);
+  if (current.ino !== stat.ino || current.dev !== stat.dev) {
+    throw new Error("The local IPC endpoint changed during inspection.");
+  }
+  await unlink(endpoint);
+}
+
 export type L1IpcServerOptions =
   | {
       readonly endpoint: string;
       readonly hostApi: HostApi;
       readonly localContent?: LocalContentApi;
       readonly temporaryRootStateDir?: string;
+      readonly managedHome?: ManagedHomeUpgrade;
+      readonly onFatal?: (error: unknown) => void;
       readonly handler?: never;
       readonly verifyDirectory?: boolean;
       readonly shutdownDrainTimeoutMs?: number;
@@ -57,6 +107,8 @@ export type L1IpcServerOptions =
       readonly handler: L1IpcRouteHandler;
       readonly hostApi?: never;
       readonly localContent?: never;
+      readonly managedHome?: never;
+      readonly onFatal?: never;
       readonly verifyDirectory?: boolean;
       readonly shutdownDrainTimeoutMs?: number;
     };
@@ -72,6 +124,9 @@ export class L1IpcServer {
   private readonly temporaryRoots: TemporaryRoots | undefined;
   private readonly privateTemporaryRoots: TemporaryRoots | undefined;
   private readonly handler: L1IpcRouteHandler | undefined;
+  private readonly managedHome: ManagedHomeUpgrade | undefined;
+  private readonly onFatal: ((error: unknown) => void) | undefined;
+  private windowsPipe: { close: () => Promise<void> } | undefined;
   private readonly verifyDirectory: boolean;
   private readonly shutdownDrainTimeoutMs: number;
   private readonly registry = new ActiveStreamRegistry();
@@ -100,6 +155,8 @@ export class L1IpcServer {
           )
         : undefined;
     this.handler = options.handler;
+    this.managedHome = options.managedHome;
+    this.onFatal = options.onFatal;
     this.verifyDirectory = options.verifyDirectory ?? true;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 1_500;
   }
@@ -124,10 +181,10 @@ export class L1IpcServer {
           mode: 0o700,
         });
       }
-      await unlink(this.endpoint).catch(() => {});
+      if (this.managedHome) await clearStaleUnixSocket(this.endpoint);
     }
 
-    const server = http.createServer((req, res) => {
+    const server = http.createServer({ headersTimeout: 10_000 }, (req, res) => {
       void this.handleRequest(req, res);
     });
     server.on("connection", (socket) => {
@@ -136,6 +193,25 @@ export class L1IpcServer {
         this.sockets.delete(socket);
       });
     });
+    if (this.managedHome) {
+      const managedHome = this.managedHome;
+      server.on("upgrade", (req, socket, head) => {
+        managedHome.accept(req, socket as Socket, head);
+      });
+    }
+
+    if (this.managedHome && process.platform === "win32") {
+      const { startWindowsPipe } = await import("./managed-home-windows.js");
+      this.windowsPipe = startWindowsPipe(
+        this.endpoint,
+        (socket) => server.emit("connection", socket),
+        (error) => {
+          this.onFatal?.(error);
+        },
+      );
+      this.server = server;
+      return;
+    }
 
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
@@ -162,6 +238,9 @@ export class L1IpcServer {
     this.temporaryRoots?.close();
     this.privateTemporaryRoots?.close();
     this.shutdownAbort.abort();
+    const homeDrain = this.managedHome?.stop();
+    const windowsDrain = this.windowsPipe?.close();
+    this.windowsPipe = undefined;
 
     const closePromise = new Promise<void>((resolve) => {
       server.close(() => {
@@ -175,6 +254,8 @@ export class L1IpcServer {
       socket.destroy();
     }
     this.sockets.clear();
+    await homeDrain;
+    await windowsDrain;
 
     await Promise.race([
       closePromise,
@@ -183,10 +264,6 @@ export class L1IpcServer {
         timer.unref();
       }),
     ]);
-
-    if (process.platform !== "win32") {
-      await unlink(this.endpoint).catch(() => {});
-    }
   }
 
   private async handleRequest(

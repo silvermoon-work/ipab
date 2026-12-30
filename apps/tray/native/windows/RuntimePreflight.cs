@@ -54,7 +54,7 @@ internal sealed class RuntimePreflight
             Path.Combine(root, "node_modules", "@ipab", "host-client", "package.json"),
             Path.Combine(root, @"node_modules\@ipab\host-client\dist\index.js"),
             Path.Combine(root, "node_modules", "@ipab", "host", "package.json"),
-            Path.Combine(root, @"node_modules\@ipab\host\dist\l1-os-service-manager.js") })
+            Path.Combine(root, @"node_modules\@ipab\host\dist\managed-service.js") })
             if (!File.Exists(required))
                 throw new FileNotFoundException("Tray artifact file is missing: " + required);
 

@@ -307,7 +307,9 @@ it(
               (res) => {
                 res.resume();
                 res.on("error", reject);
-                res.on("end", () => resolve(res.statusCode));
+                res.on("end", () => {
+                  resolve(res.statusCode);
+                });
               },
             );
             req.on("error", reject);

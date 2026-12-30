@@ -18,7 +18,8 @@ import {
 } from "./helpers/h6-native.js";
 
 const chunkSize = 256 * 1024;
-const streamChunks = 192;
+const streamChunks = 384;
+const streamBytesPerMs = (32 * 1024) / 1_000;
 
 function fixtureChunk(label: number, index: number) {
   const bytes = Buffer.alloc(chunkSize, label);
@@ -214,10 +215,18 @@ async function exercise(mode: "auto" | "manual") {
           Readable.from(fixtureBytes(79, 5), { objectMode: false }),
         )
       ).cid;
-      const orphanUpload = performance.now();
       const orphanHead = (
         await commit(orphan.client, bind("/orphan/deep/file", orphanFile))
       ).headCid;
+      // Upload the directory closure too; the file upload protects only its own DAG.
+      const car = await orphan.client.downloadCar({ target: target("/") });
+      const uploadStarted = Date.now();
+      const upload = await orphan.client.uploadCar(car.stream);
+      const orphanUpload = performance.now();
+      expect(upload.cid).toBe(orphanHead);
+      expect(Date.parse(upload.protectedUntil)).toBeGreaterThanOrEqual(
+        uploadStarted + 60 * minute,
+      );
       const orphanBlocks = await carBlocks(orphan.client, "/", orphanHead);
       const positives = [
         await carBlocks(wb, "/", (await wb.content.snapshot()).headCid),
@@ -238,6 +247,7 @@ async function exercise(mode: "auto" | "manual") {
         orphanHead,
         uploadMs: orphanUpload - boot,
         uploadUntilMs: orphanUpload - boot + 60 * minute,
+        protectedUntil: upload.protectedUntil,
         oldHeadUntilMs: orphanRemoved - boot + 15 * minute,
       });
 
@@ -299,6 +309,7 @@ async function exercise(mode: "auto" | "manual") {
       expect(await consume()).toBe(true);
       await release(flight);
       const flightRemoved = performance.now();
+      const firstBytes = received;
       const eligible = Math.max(
         flightUpload + 60 * minute,
         flightRemoved + 15 * minute,
@@ -313,7 +324,12 @@ async function exercise(mode: "auto" | "manual") {
         eligibleMs: eligible - boot,
       });
       const pump = async () => {
-        await sleep(30_000, undefined, { signal });
+        const nextRead =
+          flightRemoved + (received - firstBytes) / streamBytesPerMs;
+        // Pace bytes rather than reads to keep actual socket progress below the idle deadline.
+        await sleep(Math.max(0, nextRead - performance.now()), undefined, {
+          signal,
+        });
         expect(await consume()).toBe(true);
         // The producer has a single 256 KiB queued chunk; keep tens of MiB beyond IPC buffers.
         expect(received + reader!.readableLength).toBeLessThan(

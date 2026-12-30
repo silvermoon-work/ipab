@@ -2,6 +2,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   HostError,
+  PRIVATE_ROOT_RECEIPT,
   PRIVATE_STATE_DIRECTORY,
   PRIVATE_STATE_PAIR_MARKER,
   PRIVATE_STATE_STORE_MARKER,
@@ -34,7 +35,9 @@ export async function assertNotPrivateSource(
   const isMarker = (name: string) => {
     const key = name.toLowerCase();
     return (
-      key === PRIVATE_STATE_PAIR_MARKER || key === PRIVATE_STATE_STORE_MARKER
+      key === PRIVATE_STATE_PAIR_MARKER ||
+      key === PRIVATE_STATE_STORE_MARKER ||
+      key === PRIVATE_ROOT_RECEIPT
     );
   };
   if (isMarker(basename(resolved))) denyPrivateState();
@@ -46,6 +49,7 @@ export async function assertNotPrivateSource(
     signal?.throwIfAborted();
     if (
       (await exists(join(folder, PRIVATE_STATE_STORE_MARKER))) ||
+      (await exists(join(folder, PRIVATE_ROOT_RECEIPT))) ||
       (basename(folder).toLowerCase() === PRIVATE_STATE_DIRECTORY &&
         (await exists(join(dirname(folder), PRIVATE_STATE_PAIR_MARKER))))
     )

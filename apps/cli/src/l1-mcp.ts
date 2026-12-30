@@ -782,7 +782,7 @@ export function createL1McpServer(options: CreateL1McpServerOptions): Server {
         name: `fs_${verb}`,
         description:
           verb === "copy"
-            ? "Copy local content; private-to-shared copy requires expose=true and may make the CID readable before commit."
+            ? "Copy a fixed CID using destination CAS. Private-to-shared copy requires expose=true and cannot publish the entire private root. A known CID may already be readable."
             : "Atomically move a current path within a local content space; never crosses spaces.",
         inputSchema: {
           type: "object",

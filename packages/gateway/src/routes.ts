@@ -27,6 +27,7 @@ import {
   parseTrustListBody,
   reqStr,
   rejectContentSelectors,
+  rejectRootSelectorHeaders,
   assertAllowedContentFields,
   type HostApi,
   type HostCallContext,
@@ -534,6 +535,16 @@ async function handleGatewayRequest(
   res.once("close", onResClose);
 
   try {
+    wrapInputParse(() => {
+      rejectRootSelectorHeaders(req.headers);
+    });
+    if (req.headers["ipab-temporary-root"] !== undefined) {
+      throw new GatewayHttpError(
+        "INVALID_INPUT",
+        "Unexpected temporary root handle.",
+        400,
+      );
+    }
     if (rawPath.startsWith("/v1/local/")) {
       throw new GatewayHttpError(
         "PRIVATE_LOCAL_ONLY",
@@ -551,11 +562,7 @@ async function handleGatewayRequest(
 
     const handler = GATEWAY_ROUTES[routeKey];
     if (!handler) {
-      throw new GatewayHttpError(
-        "NOT_FOUND",
-        `Unknown Gateway route: ${routeKey}`,
-        404,
-      );
+      throw new GatewayHttpError("NOT_FOUND", "Unknown Gateway route.", 404);
     }
     if (method === "POST" && rawPath.startsWith("/v1/content/")) {
       wrapInputParse(() => {

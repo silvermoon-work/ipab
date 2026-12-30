@@ -37,10 +37,16 @@ export interface Target {
   path: Path;
 }
 
+/**
+ * `shared` addresses main; `private` addresses the local default root, not a
+ * Runtime Home. This prevents accidental writes or publishing, not CID reads:
+ * both roots use one block store and known CIDs may be read or probed.
+ */
 export type ContentSpace = "shared" | "private";
 export const PRIVATE_STATE_DIRECTORY = "private-v1";
 export const PRIVATE_STATE_PAIR_MARKER = "private-v1.owner";
 export const PRIVATE_STATE_STORE_MARKER = "ipab-private-store";
+export const PRIVATE_ROOT_RECEIPT = "local-private-v2.json";
 export interface ContentAddress {
   readonly space: ContentSpace;
   readonly path: string;
@@ -50,10 +56,13 @@ export interface ContentScope extends ContentAddress {
   readonly origin: "direct" | "inherited";
 }
 export interface ContentTransfer {
+  /** A historical `root` is an immutable CID, never a root selector. */
   readonly from: ContentAddress & Target;
   readonly to: ContentAddress;
   readonly expect: Condition;
+  /** Destination HEAD CAS; null leaves the destination path condition in force. */
   readonly expectedHead: string | null;
+  /** Required for private-to-shared copy; does not allow publishing the whole private root. */
   readonly expose?: true;
 }
 

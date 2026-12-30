@@ -91,8 +91,9 @@ try {
 
 将示例中的 `wb.content`、`wb.uploadFile` 和 `wb.createTemporaryRoot` 分别替换为
 `wb.localContent.private` 上的同名入口，即可在本机私有空间完成同样的操作。
-私有临时根只在私有库中查找基线，也可使用空私有树的 `snapshot().headCid`，
-或先向私有库导入一个空目录 CAR。候选 CID 必须通过私有路径 CAS 显式发布：
+私有临时根在同一块库中查找基线，可使用空私有树的 `snapshot().headCid`，
+或先导入一个空目录 CAR。句柄不能在不同空间混用，但已知候选 CID 可能由普通
+内容接口读取或探活。候选必须通过私有路径 CAS 才能成为私有树中的路径：
 更新现有绑定用 `equal(A)`，首次绑定用 `absent`。私有操作不修改共享 HEAD，
 也不产生共享 SSE 事件。临时句柄不得在私有与共享路由之间混用；
 远端 Gateway 不提供私有临时根操作。

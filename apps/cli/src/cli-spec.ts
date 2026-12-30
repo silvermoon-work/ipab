@@ -210,7 +210,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     options: [
       "--from-space, --to-space  shared or private",
-      "--expose  Allow the copied closure to become CID-readable before the path commit",
+      "--expose  Allow publishing the selected private path to shared; a known CID may already be readable",
     ],
     examples: [
       "ipab fs cp /report /published/report --from-space private --to-space shared --expose",

@@ -136,7 +136,7 @@ async function edit(client: RootClient, text: string, path: string) {
 }
 
 it(
-  "keeps temporary roots on shared storage when private content is available",
+  "isolates temporary root access to known CIDs in the common store",
   { tags: ["release-e2e"], timeout: 30_000 },
   () =>
     fixture(async (host, connect) => {
@@ -157,7 +157,7 @@ it(
       try {
         await expect(
           wb.content.probe({ cids: [data.cid] }),
-        ).resolves.toMatchObject({ states: ["missing"] });
+        ).resolves.toMatchObject({ states: ["complete"] });
         await expect(
           temporary.client.content.probe({ cids: [data.cid] }),
         ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
@@ -168,7 +168,9 @@ it(
         );
         expect(await entry(temporary.client, "/same")).toBe(temporaryData.cid);
         expect(await entry(privateClient, "/same")).toBe(data.cid);
-        expect(await wb.content.snapshot()).toEqual(initial);
+        expect(await wb.content.snapshot()).toMatchObject({
+          headCid: initial.headCid,
+        });
       } finally {
         await temporary.release();
       }
@@ -176,7 +178,7 @@ it(
 );
 
 it(
-  "publishes private temporary roots by CAS without exposing them to the shared kernel",
+  "publishes private temporary roots by CAS without changing main or mixing handles",
   { tags: ["release-e2e"], timeout: 90_000 },
   () =>
     fixture(async (host, connect) => {
@@ -206,12 +208,19 @@ it(
       let liveHandle: string;
       try {
         expect(local.createTemporaryRoot).toBeTypeOf("function");
-        await expect(wb.createTemporaryRoot({ cid: a })).rejects.toMatchObject({
-          code: "content.incomplete",
-        });
-        await expect(
-          local.createTemporaryRoot({ cid: sharedCid }),
-        ).rejects.toMatchObject({ code: "content.incomplete" });
+        for (const [client, cid] of [
+          [wb, a],
+          [local, sharedCid],
+        ] as const) {
+          const knownBaseline = await client.createTemporaryRoot({ cid });
+          try {
+            await expect(
+              knownBaseline.client.content.snapshot(),
+            ).resolves.toMatchObject({ headCid: cid });
+          } finally {
+            await knownBaseline.release();
+          }
+        }
         const draft = await local.createTemporaryRoot({ cid: a });
         const fresh = await local.createTemporaryRoot({ cid: empty });
         const shared = await wb.createTemporaryRoot({ cid: sharedCid });
@@ -363,14 +372,14 @@ it(
         }
         await fresh.release();
         await shared.release();
-        expect(await wb.content.snapshot()).toEqual(sharedBefore);
+        expect(await wb.content.snapshot()).toMatchObject({
+          headCid: sharedBefore.headCid,
+        });
         expect(
           await wb.content.probe({ cids: [a, b, unpublished] }),
-        ).toMatchObject({ states: ["missing", "missing", "missing"] });
+        ).toMatchObject({ states: ["complete", "complete", "complete"] });
         for (const cid of [a, b]) {
-          await expect(entry(wb, "/", cid)).rejects.toMatchObject({
-            code: "content.notFound",
-          });
+          await expect(entry(wb, "/", cid)).resolves.toBe(cid);
         }
         const marker = await edit(wb, "shared event marker", "/marker");
         let received = "";
@@ -417,7 +426,7 @@ it(
       expect(Date.parse(recovery.protectedUntil)).toBeGreaterThan(Date.now());
       await expect(
         restarted.content.probe({ cids: [b, unpublished] }),
-      ).resolves.toMatchObject({ states: ["missing", "missing"] });
+      ).resolves.toMatchObject({ states: ["complete", "complete"] });
     }),
 );
 

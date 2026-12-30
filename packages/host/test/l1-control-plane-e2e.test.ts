@@ -1,6 +1,15 @@
-import { access, mkdtemp, rename, rm } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { buffer } from "node:stream/consumers";
 import { parseStrictJson } from "@ipab/kernel-client";
 import {
@@ -11,6 +20,7 @@ import { describe, expect, it, vi } from "vitest";
 import { L1Host, withL1HostClient } from "../src/l1-host.js";
 import { L1IpcClient } from "../src/l1-ipc.js";
 import { L1KernelWatchdog } from "../src/l1-watchdog.js";
+import { deferred } from "../src/managed-home-protocol.js";
 
 const SAMPLE_APP_CID =
   "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
@@ -20,7 +30,7 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     it(
-      "reopens private storage after a shutdown during first startup",
+      "fences an interrupted first root creation without allocating again",
       { timeout: 30_000 },
       async () => {
         const stateDir = await mkdtemp(
@@ -30,25 +40,22 @@ describe(
         const client = new L1IpcClient({ stateDir });
         try {
           await host.start();
-          const emptyHead = (await client.content.snapshot()).headCid;
+          const shared = (await client.content.snapshot()).headCid;
           let notifyStarted!: () => void;
           const started = new Promise<void>(
             (resolve) => (notifyStarted = resolve),
           );
-          const delayed = vi.spyOn(L1KernelWatchdog.prototype, "start");
-          delayed.mockImplementationOnce(async function (
-            this: L1KernelWatchdog,
-            signal,
-          ) {
-            delayed.mockRestore();
-            const info = await this.start(signal);
+          const kernel = host.getKernelClient();
+          const delayed = vi.spyOn(kernel.root, "create");
+          delayed.mockImplementationOnce(async (_, options) => {
+            const signal = options?.signal;
             if (!signal)
               throw new Error("Missing private startup cancellation signal");
-            const abort = new Promise<void>((resolve) => {
+            const abort = new Promise<never>((_, reject) => {
               signal.addEventListener(
                 "abort",
                 () => {
-                  resolve();
+                  reject(new Error("Fixture creation cancelled"));
                 },
                 {
                   once: true,
@@ -56,8 +63,7 @@ describe(
               );
             });
             notifyStarted();
-            await abort;
-            return info;
+            return await abort;
           });
           try {
             const opening = client.localContent.private.content.snapshot();
@@ -74,10 +80,15 @@ describe(
             delayed.mockRestore();
           }
           await host.start();
+          const create = vi.spyOn(host.getKernelClient().root, "create");
           await expect(
             client.localContent.private.content.snapshot(),
-          ).resolves.toMatchObject({
-            headCid: emptyHead,
+          ).rejects.toMatchObject({
+            code: "PRIVATE_UNAVAILABLE",
+          });
+          expect(create).not.toHaveBeenCalled();
+          await expect(client.content.snapshot()).resolves.toMatchObject({
+            headCid: shared,
           });
         } finally {
           await host.stop();
@@ -92,7 +103,7 @@ describe(
     );
 
     it(
-      "resumes interrupted private initialization but refuses missing established identity",
+      "persists the established identity and refuses a missing receipt on restart",
       { timeout: 60_000 },
       async () => {
         const stateDir = await mkdtemp(
@@ -104,28 +115,10 @@ describe(
         try {
           await host.start();
           const shared = await client.content.snapshot();
-          const interrupted = vi.spyOn(L1KernelWatchdog.prototype, "start");
-          let injected = false;
-          interrupted.mockImplementationOnce(async function (
-            this: L1KernelWatchdog,
-            signal,
-          ) {
-            interrupted.mockRestore();
-            await this.start(signal);
-            injected = true;
-            throw new Error("Synthetic failure after private kernel startup");
-          });
-          try {
-            await expect(
-              privateClient.content.snapshot(),
-            ).rejects.toMatchObject({
-              code: "PRIVATE_UNAVAILABLE",
-            });
-            expect(injected).toBe(true);
-          } finally {
-            interrupted.mockRestore();
-          }
           const initial = await privateClient.content.snapshot();
+          const { dbPath, homes } = host.getStore();
+          const rootId = homes.get("local", "default")?.rootId;
+          expect(rootId).toBeTruthy();
           const { cid } = await privateClient.uploadFile(
             Buffer.from("retry fixture"),
           );
@@ -142,17 +135,16 @@ describe(
           });
           await host.stop();
           await host.start();
+          expect(host.getStore().homes.get("local", "default")?.rootId).toBe(
+            rootId,
+          );
           const read = () =>
             privateClient.content.inspect({
               target: { root: committed.headCid, path: "/retained" },
             });
           await expect(read()).resolves.toMatchObject({ cid });
           await host.stop();
-          const identity = path.join(
-            stateDir,
-            "private-v1",
-            "ipab-private-device",
-          );
+          const identity = path.join(stateDir, "local-private-v2.json");
           const backup = `${identity}.fixture-backup`;
           await rename(identity, backup);
           await host.start();
@@ -164,14 +156,164 @@ describe(
           await expect(access(identity)).rejects.toMatchObject({
             code: "ENOENT",
           });
-          await expect(client.content.snapshot()).resolves.toEqual(
-            sharedAfterRestart,
-          );
+          await expect(client.content.snapshot()).resolves.toMatchObject({
+            headCid: sharedAfterRestart.headCid,
+          });
           await host.stop();
           await rename(backup, identity);
           await host.start();
           await expect(read()).resolves.toMatchObject({ cid });
+          await host.stop();
+          const db = new DatabaseSync(dbPath);
+          try {
+            db.exec(
+              "DELETE FROM home_root WHERE owner = 'local' AND home_id = 'default'",
+            );
+          } finally {
+            db.close();
+          }
+          await host.start();
+          await expect(read()).rejects.toMatchObject({
+            code: "PRIVATE_UNAVAILABLE",
+          });
+          expect(host.getStore().homes.get("local", "default")).toBeUndefined();
+          await expect(client.content.snapshot()).resolves.toMatchObject({
+            headCid: shared.headCid,
+          });
         } finally {
+          await host.stop();
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
+      "revalidates the same private root across a shared kernel replacement",
+      { timeout: 30_000 },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-private-recovery-"),
+        );
+        const restarting = deferred<void>();
+        const resume = deferred<void>();
+        let spawns = 0;
+        const host = new L1Host({
+          stateDir,
+          verifyDirectory: false,
+          watchdogOptions: {
+            beforeSpawn: async () => {
+              if (++spawns === 2) {
+                restarting.resolve();
+                await resume.promise;
+              }
+            },
+          },
+        });
+        const client = new L1IpcClient({ stateDir });
+        const local = client.localContent.private;
+        try {
+          await host.start();
+          const shared = await client.content.snapshot();
+          const { cid } = await local.uploadFile(
+            Buffer.from("persist across kernel replacement"),
+          );
+          const target = { root: null, path: "/retained" };
+          const written = await local.content.commit({
+            expectedHead: (await local.content.snapshot()).headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: target.path,
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          const identity = host.getStore().homes.get("local", "default");
+          const pid = host.getStatus().watchdog.pid;
+          if (!pid) throw new Error("Missing fixture kernel PID");
+          process.kill(pid, "SIGKILL");
+          await restarting.promise;
+          await expect(local.content.snapshot()).rejects.toMatchObject({
+            code: "KERNEL_UNAVAILABLE",
+          });
+          resume.resolve();
+          await vi.waitFor(
+            async () => {
+              await expect(
+                local.content.inspect({ target }),
+              ).resolves.toMatchObject({ cid });
+            },
+            { timeout: 12_000 },
+          );
+          expect(host.getStatus().watchdog.pid).not.toBe(pid);
+          expect(spawns).toBe(2);
+          expect(host.getStore().homes.get("local", "default")).toEqual(
+            identity,
+          );
+          const restored = await local.content.snapshot();
+          expect(restored.headCid).toBe(written.headCid);
+          expect(restored.cursor.split(":")[0]).not.toBe(
+            written.cursor.split(":")[0],
+          );
+          await expect(client.content.snapshot()).resolves.toMatchObject({
+            headCid: shared.headCid,
+          });
+        } finally {
+          resume.resolve();
+          await host.stop();
+          await rm(stateDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
+      "preserves the retired directory and refuses to start it as main",
+      { timeout: 30_000 },
+      async () => {
+        const stateDir = await mkdtemp(
+          path.join(tmpdir(), "ipab-legacy-private-"),
+        );
+        const legacy = path.join(stateDir, "private-v1");
+        const sentinel = path.join(legacy, "ipab-private-device");
+        const host = new L1Host({ stateDir, verifyDirectory: false });
+        const wrongHost = new L1Host({
+          stateDir: legacy,
+          verifyDirectory: false,
+        });
+        const client = new L1IpcClient({ stateDir });
+        try {
+          await mkdir(legacy);
+          await writeFile(sentinel, "legacy fixture");
+          await writeFile(
+            path.join(stateDir, "private-v1.owner"),
+            "private-v1\n",
+          );
+          await host.start();
+          const shared = await client.content.snapshot();
+          await expect(
+            client.localContent.private.content.snapshot(),
+          ).rejects.toMatchObject({ code: "PRIVATE_UNAVAILABLE" });
+          expect(host.getStore().homes.get("local", "default")).toBeUndefined();
+          await expect(wrongHost.start()).rejects.toMatchObject({
+            code: "PRIVATE_LOCAL_ONLY",
+          });
+          await expect(readFile(sentinel, "utf8")).resolves.toBe(
+            "legacy fixture",
+          );
+          await expect(client.content.snapshot()).resolves.toEqual(shared);
+        } finally {
+          await wrongHost.stop();
           await host.stop();
           await rm(stateDir, {
             recursive: true,
@@ -225,18 +367,30 @@ describe(
           ).rejects.toMatchObject({
             code: "ENOENT",
           });
+          expect(host.getStore().homes.get("local", "default")).toBeUndefined();
           const starts = vi.spyOn(L1KernelWatchdog.prototype, "start");
+          const kernel = host.getKernelClient();
+          const create = vi.spyOn(kernel.root, "create");
           const privateBefore = await (async () => {
             try {
               const [first, concurrentFirst] = await Promise.all([
                 client.localContent.private.content.snapshot(),
                 client.localContent.private.content.snapshot(),
               ]);
-              expect(starts).toHaveBeenCalledTimes(1);
+              expect(starts).not.toHaveBeenCalled();
+              expect(create).toHaveBeenCalledTimes(1);
               expect(concurrentFirst).toEqual(first);
+              const identity = host.getStore().homes.get("local", "default");
+              expect(identity?.rootId).toBeTruthy();
+              const [createdRoot] = create.mock.results;
+              await expect(createdRoot?.value).resolves.toMatchObject({
+                rootId: identity?.rootId,
+                expiresAt: null,
+              });
               return first;
             } finally {
               starts.mockRestore();
+              create.mockRestore();
             }
           })();
           const copy = {
@@ -292,9 +446,9 @@ describe(
             expect: { kind: "absent" },
             expectedHead: committed.headCid,
           });
-          await expect(client.content.snapshot()).resolves.toEqual(
-            sharedAfterSeed,
-          );
+          await expect(client.content.snapshot()).resolves.toMatchObject({
+            headCid: sharedAfterSeed.headCid,
+          });
           await host.stop();
           await host.start();
           const sharedAfterRestart = await client.content.snapshot();
@@ -432,9 +586,9 @@ describe(
           await expect(
             privateClient.content.inspect({ target }),
           ).resolves.toMatchObject({ cid: seed.cid });
-          await expect(client.content.snapshot()).resolves.toEqual(
-            sharedAfterRestart,
-          );
+          await expect(client.content.snapshot()).resolves.toMatchObject({
+            headCid: sharedAfterRestart.headCid,
+          });
 
           const sharedBeforeRace = await client.content.snapshot();
           const transfer = {
@@ -451,7 +605,7 @@ describe(
           });
           await expect(
             client.content.probe({ cids: [cid] }),
-          ).resolves.toMatchObject({ states: ["missing"] });
+          ).resolves.toMatchObject({ states: ["complete"] });
           for (const source of [cid, seed.cid]) {
             await expect(
               client.requestJson("POST", "/v1/content/commit", {
@@ -464,7 +618,7 @@ describe(
           }
           await expect(
             client.content.probe({ cids: [cid] }),
-          ).resolves.toMatchObject({ states: ["missing"] });
+          ).resolves.toMatchObject({ states: ["complete"] });
           await expect(client.content.snapshot()).resolves.toEqual(
             sharedBeforeRace,
           );
@@ -491,11 +645,10 @@ describe(
             code: "PRIVATE_SCOPE_OVERRIDE",
           });
           const sharedKernel = host.getKernelClient();
-          const uploadCar = sharedKernel.uploadCar.bind(sharedKernel);
+          const commit = sharedKernel.content.commit.bind(sharedKernel.content);
           const concurrent = vi
-            .spyOn(sharedKernel, "uploadCar")
+            .spyOn(sharedKernel.content, "commit")
             .mockImplementationOnce(async (input, options) => {
-              const receipt = await uploadCar(input, options);
               await client.content.commit({
                 expectedHead: sharedBeforeRace.headCid,
                 changes: [
@@ -507,19 +660,17 @@ describe(
                   },
                 ],
               });
-              return receipt;
+              return commit(input, options);
             });
           try {
             const racing = client.localContent.copy({
               ...transfer,
+              expect: { kind: "any" },
               to: { space: "shared", path: "/race-destination" },
             });
             await expect(racing).rejects.toMatchObject({
               code: "content.headConflict",
             });
-            await expect(racing).rejects.toThrow(
-              "may already be reachable by CID",
-            );
           } finally {
             concurrent.mockRestore();
           }
@@ -533,6 +684,70 @@ describe(
           await expect(
             client.content.probe({ cids: [cid] }),
           ).resolves.toMatchObject({ states: ["complete"] });
+
+          const contestedPath = "/contested-path";
+          const contested = vi
+            .spyOn(sharedKernel.content, "commit")
+            .mockImplementationOnce(async (input, options) => {
+              await client.content.commit({
+                expectedHead: null,
+                changes: [bind(contestedPath, seed.cid)],
+              });
+              return commit(input, options);
+            });
+          try {
+            await expect(
+              client.localContent.copy({
+                ...transfer,
+                to: { space: "shared", path: contestedPath },
+                expectedHead: null,
+              }),
+            ).rejects.toMatchObject({
+              code: "content.pathConflict",
+              detail: { kind: "path", index: 0, actual: seed.cid },
+            });
+            expect(contested).toHaveBeenCalledTimes(2);
+          } finally {
+            contested.mockRestore();
+          }
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: contestedPath },
+            }),
+          ).resolves.toMatchObject({ cid: seed.cid });
+          await client.localContent.copy({
+            ...transfer,
+            to: { space: "shared", path: contestedPath },
+            expectedHead: null,
+            expect: { kind: "equal", cid: seed.cid },
+          });
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: contestedPath },
+            }),
+          ).resolves.toMatchObject({ cid });
+
+          const dir = await client.content.inspect({
+            target: { root: null, path: "/project" },
+          });
+          await client.localContent.copy({
+            from: { space: "shared", root: dir.rootCid, path: "/project" },
+            to: { space: "private", path: "/incoming-dir" },
+            expect: { kind: "absent" },
+            expectedHead: null,
+          });
+          await client.localContent.copy({
+            from: { space: "private", root: null, path: "/incoming-dir" },
+            to: { space: "shared", path: "/outgoing-dir" },
+            expect: { kind: "absent" },
+            expectedHead: null,
+            expose: true,
+          });
+          await expect(
+            client.content.inspect({
+              target: { root: null, path: "/outgoing-dir" },
+            }),
+          ).resolves.toMatchObject({ cid: dir.cid });
 
           const privateOnly = await privateClient.uploadFile(
             Buffer.from("synthetic historical sibling"),
@@ -575,7 +790,6 @@ describe(
           };
           const oldCopy = { ...historicalCopy, expose: true } as const;
 
-          const beforeInterruption = await client.content.snapshot();
           await expect(
             client.localContent.copy(historicalCopy),
           ).rejects.toMatchObject({
@@ -583,32 +797,21 @@ describe(
           });
           await expect(
             client.content.probe({ cids: [selected.cid] }),
-          ).resolves.toMatchObject({ states: ["missing"] });
-          const interrupted = vi
-            .spyOn(sharedKernel, "uploadCar")
-            .mockImplementationOnce(async (input, options) => {
-              await uploadCar(input, options);
-              throw new Error(
-                "Synthetic transport interruption after CAR upload",
-              );
-            });
-          try {
-            const copy = client.localContent.copy(oldCopy);
-            await expect(copy).rejects.toThrow(
-              "may already be reachable by CID",
-            );
-            expect(interrupted).toHaveBeenCalledTimes(1);
-          } finally {
-            interrupted.mockRestore();
-          }
-          await expect(client.content.snapshot()).resolves.toEqual(
-            beforeInterruption,
-          );
-          await expect(
-            client.content.probe({ cids: [selected.cid] }),
           ).resolves.toMatchObject({ states: ["complete"] });
-
-          await client.localContent.copy(oldCopy);
+          const upload = vi
+            .spyOn(sharedKernel, "uploadCar")
+            .mockRejectedValue(new Error("Unexpected CAR upload"));
+          const download = vi
+            .spyOn(sharedKernel, "downloadCar")
+            .mockRejectedValue(new Error("Unexpected CAR download"));
+          try {
+            await client.localContent.copy(oldCopy);
+            expect(upload).not.toHaveBeenCalled();
+            expect(download).not.toHaveBeenCalled();
+          } finally {
+            upload.mockRestore();
+            download.mockRestore();
+          }
           await expect(
             client.content.inspect({
               target: { root: null, path: oldCopy.to.path },
@@ -619,13 +822,14 @@ describe(
               cids: [privateOnly.cid, overwrite.cid, oldRoot.headCid],
             }),
           ).resolves.toMatchObject({
-            states: ["missing", "missing", "missing"],
+            states: ["complete", "complete", "complete"],
           });
-          await expect(privateClient.content.snapshot()).resolves.toEqual(
-            privateCurrent,
+          await expect(privateClient.content.snapshot()).resolves.toMatchObject(
+            {
+              headCid: privateCurrent.headCid,
+            },
           );
 
-          const commit = sharedKernel.content.commit.bind(sharedKernel.content);
           const responseLost = vi
             .spyOn(sharedKernel.content, "commit")
             .mockImplementationOnce(async (input, options) => {
@@ -639,7 +843,7 @@ describe(
               to: { ...oldCopy.to, path: uncertainPath },
             });
             await expect(copy).rejects.toThrow(
-              "check the destination before retrying",
+              "Synthetic lost commit response",
             );
             expect(responseLost).toHaveBeenCalledTimes(1);
           } finally {
@@ -651,13 +855,13 @@ describe(
             }),
           ).resolves.toMatchObject({ cid: selected.cid });
 
-          let notifyUploadStarted!: () => void;
+          let notifyInspectStarted!: () => void;
           const inFlight = new Promise<void>(
-            (resolve) => (notifyUploadStarted = resolve),
+            (resolve) => (notifyInspectStarted = resolve),
           );
           const aborted = vi.fn();
           const paused = vi
-            .spyOn(sharedKernel, "uploadCar")
+            .spyOn(sharedKernel.content, "inspect")
             .mockImplementationOnce(async (_, options) => {
               const signal = options?.signal;
               if (!signal)
@@ -667,12 +871,12 @@ describe(
                   "abort",
                   () => {
                     aborted();
-                    reject(new Error("Fixture upload cancelled"));
+                    reject(new Error("Fixture inspect cancelled"));
                   },
                   { once: true },
                 );
               });
-              notifyUploadStarted();
+              notifyInspectStarted();
               return await waitForAbort;
             });
           try {
@@ -696,22 +900,6 @@ describe(
           } finally {
             paused.mockRestore();
           }
-          const privateState = path.join(stateDir, "private-v1");
-          const wrongHost = new L1Host({
-            stateDir: privateState,
-            verifyDirectory: false,
-          });
-          try {
-            await expect(wrongHost.start()).rejects.toMatchObject({
-              code: "PRIVATE_LOCAL_ONLY",
-            });
-          } finally {
-            await wrongHost.stop();
-          }
-          await rename(
-            privateState,
-            path.join(stateDir, "displaced-private-fixture"),
-          );
           await host.start();
           const stillShared = await client.content.snapshot();
           await expect(
@@ -719,9 +907,11 @@ describe(
               target: { root: null, path: "/shutdown-copy" },
             }),
           ).rejects.toMatchObject({ code: "content.notFound" });
-          await expect(privateClient.content.snapshot()).rejects.toMatchObject({
-            code: "PRIVATE_UNAVAILABLE",
-          });
+          await expect(privateClient.content.snapshot()).resolves.toMatchObject(
+            {
+              headCid: privateCurrent.headCid,
+            },
+          );
           await expect(client.content.snapshot()).resolves.toEqual(stillShared);
         } finally {
           await host.stop();

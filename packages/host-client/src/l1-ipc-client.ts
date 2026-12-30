@@ -59,6 +59,13 @@ export interface OpenEventsClientOptions {
   readonly signal?: AbortSignal;
 }
 
+/**
+ * Local IPC only. The default private root is separate from main and Runtime
+ * Home, but uses the same block store. Known CIDs (including historical
+ * directories) may still be read, probed or reused through ordinary content
+ * requests; use independent authorization or storage if CID reads must be
+ * confidential.
+ */
 export interface LocalContentClient {
   readonly private: Pick<
     L1IpcClient,
@@ -73,10 +80,12 @@ export interface LocalContentClient {
     address: ContentAddress,
     options?: L1IpcCallOptions,
   ): Promise<ContentScope>;
+  /** Bind the fixed source CID using destination CAS, without CAR transfer. */
   copy(
     input: ContentTransfer,
     options?: L1IpcCallOptions,
   ): Promise<ContentCommitResponse>;
+  /** Move atomically within one space; cross-root moves are not supported. */
   move(
     input: ContentTransfer,
     options?: L1IpcCallOptions,

@@ -371,7 +371,7 @@ async function assertPrivateAbsentOverGateway(
   await expect(
     remote.content.probe({ cids: [privateCid, unknownCid] }),
   ).resolves.toMatchObject({
-    states: ["missing", "missing"],
+    states: ["complete", "missing"],
   });
   const page = await remote.content.list({
     target: { root: headCid, path: "/project-private-test" },
@@ -389,7 +389,18 @@ async function assertPrivateAbsentOverGateway(
     range: "bytes=0-8",
   });
   expect((await buffer(publicFile.stream)).toString()).toBe("synthetic");
-  const absent = async (root: string) => {
+  const knownPrivate = await remote.downloadFile({
+    target: { root: privateCid, path: "/" },
+  });
+  expect((await buffer(knownPrivate.stream)).toString()).toBe(
+    "synthetic A-private block",
+  );
+  await expect(
+    remote.content.inspect({
+      target: { root: fixture.headCid, path: "/project-private-test/private" },
+    }),
+  ).resolves.toMatchObject({ cid: privateCid });
+  const assertUnknown = async (root: string) => {
     const target = { root, path: "/" };
     const query = `root=${root}&path=%2F`;
     const responses = await Promise.all([
@@ -416,21 +427,9 @@ async function assertPrivateAbsentOverGateway(
         detail: null,
       },
     });
-    // Not-found diagnostics must be indistinguishable regardless of CID origin.
-    return responses.map((response) => ({
-      ...response,
-      text: response.text.replaceAll(root, "<requested-cid>"),
-    }));
+    for (const response of responses) expect(response.status).toBe(404);
   };
-  const privateResults = await absent(privateCid);
-  const missingResults = await absent(unknownCid);
-  const historyResults = await absent(fixture.headCid);
-  for (const [index, response] of missingResults.entries()) {
-    expect(response.status).toBe(404);
-    for (const other of [privateResults[index], historyResults[index]]) {
-      expect(other).toEqual(response);
-    }
-  }
+  await assertUnknown(unknownCid);
   await expect(remote.content.snapshot()).resolves.toEqual({ headCid, cursor });
 }
 
@@ -444,6 +443,7 @@ function gatewayWire(
     body?: unknown,
     range?: string,
     mediaType = "application/json",
+    extraHeaders: Record<string, string> = {},
   ) => {
     const data =
       body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body);
@@ -459,15 +459,17 @@ function gatewayWire(
           port,
           path,
           method: data === undefined ? "GET" : "POST",
-          headers:
-            data === undefined
+          headers: {
+            ...(data === undefined
               ? range
                 ? { range }
                 : {}
               : {
                   "content-type": mediaType,
                   "content-length": Buffer.byteLength(data),
-                },
+                }),
+            ...extraHeaders,
+          },
           ca: server.certPem,
           key: member.keyPem,
           cert: member.certPem,
@@ -538,6 +540,24 @@ async function assertMainOnlyRoutes(
   existingPath: string,
 ) {
   const before = await remote.content.snapshot();
+  for (const header of [
+    "ipab-root-id",
+    "ipab-roots",
+    "ipab-owner",
+    "ipab-home-id",
+    "ipab-temporary-root",
+  ]) {
+    const sentinel = "private.fixture-selector";
+    const result = await wire(
+      "/v1/content/snapshot",
+      {},
+      undefined,
+      undefined,
+      { [header]: sentinel },
+    );
+    expect.soft(result.status).toBe(400);
+    expect.soft(result.text).not.toContain(sentinel);
+  }
   const kernel = host.getKernelClient();
   const commit = vi.spyOn(kernel.content, "commit");
   const uploadFile = vi.spyOn(kernel, "uploadFile");
@@ -614,7 +634,9 @@ async function assertOnlySharedEvent(
   });
   try {
     await mutatePrivate();
-    await expect(remote.content.snapshot()).resolves.toEqual(before);
+    await expect(remote.content.snapshot()).resolves.toMatchObject({
+      headCid: before.headCid,
+    });
     await expect(
       remote.content.inspect({ target: project }),
     ).resolves.toMatchObject({ cid: ancestor.cid });
@@ -812,7 +834,6 @@ describe(
           const clientB = connB.client;
           const clientC = connC.client;
           let nextGen = 4;
-          let privatePid: number | null = null;
           const sharedPid = host.getStatus().watchdog.pid;
           let privateHistory: {
             headCid: string;
@@ -847,24 +868,16 @@ describe(
               Buffer.from("synthetic shared block"),
             );
             const started = vi.spyOn(L1KernelWatchdog.prototype, "start");
-            started.mockImplementationOnce(async function (
-              this: L1KernelWatchdog,
-              signal,
-            ) {
-              started.mockRestore();
-              const info = await this.start(signal);
-              privatePid = this.getStatus().pid;
-              return info;
-            });
-            let x;
             try {
-              x = await privateSpace.uploadFile(
+              const x = await privateSpace.uploadFile(
                 Buffer.from("synthetic shared block"),
               );
+              expect(x.cid).toBe(sharedCid);
+              expect(started).not.toHaveBeenCalled();
+              expect(host.getStatus().watchdog.pid).toBe(sharedPid);
             } finally {
               started.mockRestore();
             }
-            expect(x.cid).toBe(sharedCid);
             for (const space of [local, privateSpace]) {
               const file = await space.downloadFile({
                 target: { root: sharedCid, path: "/" },
@@ -1131,14 +1144,13 @@ describe(
           // verify B IS admitted, then C revokes B via remote trust.apply({ roster })
           // and verify post-install cleanup is AWAITED before reply returns.
           await host.stop();
-          for (const pid of [sharedPid, privatePid]) {
-            if (pid === null) throw new Error("Missing fixture kernel PID.");
-            expect(() => process.kill(pid, 0)).toThrow(
-              expect.objectContaining({ code: "ESRCH" }),
-            );
-          }
+          if (sharedPid === null)
+            throw new Error("Missing fixture kernel PID.");
+          expect(() => process.kill(sharedPid, 0)).toThrow(
+            expect.objectContaining({ code: "ESRCH" }),
+          );
           console.log(
-            "Private fixture restart: B disconnected; A Host and both kernels stopped",
+            "Private fixture restart: B disconnected; A Host and its kernel stopped",
           );
 
           const rawDirectory2 = dirAuth.signDirectory({

@@ -19,6 +19,7 @@ import {
   parseRawEventFilter,
   parseTargetField,
   rejectContentSelectors,
+  rejectRootSelectorHeaders,
   type Condition,
   type ContentAddress,
   type ContentTransfer,
@@ -778,7 +779,7 @@ export async function dispatchHostApiRequest(
     sendJson(res, 404, {
       error: {
         code: "NOT_FOUND",
-        message: `Unknown L1 IPC route "${pathname}".`,
+        message: "Unknown L1 IPC route.",
       },
     });
     return;
@@ -793,7 +794,7 @@ export async function dispatchHostApiRequest(
       {
         error: {
           code: "METHOD_NOT_ALLOWED",
-          message: `Unsupported method ${method} for ${pathname}.`,
+          message: "Unsupported method for this route.",
         },
       },
       { Allow: allow },
@@ -836,6 +837,7 @@ export async function dispatchHostApiRequest(
   };
 
   try {
+    rejectRootSelectorHeaders(req.headers);
     if (scoped) {
       if (!roots)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);

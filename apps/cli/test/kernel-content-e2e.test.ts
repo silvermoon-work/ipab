@@ -348,7 +348,9 @@ describe(
           });
           expect(denied.isError).toBe(true);
           expect(JSON.stringify(denied)).toContain("PRIVATE_BIND_FORBIDDEN");
-          await expect(ipc.content.snapshot()).resolves.toEqual(shared);
+          await expect(ipc.content.snapshot()).resolves.toMatchObject({
+            headCid: shared.headCid,
+          });
           await run(
             "fs",
             "cp",
@@ -365,7 +367,7 @@ describe(
           ).resolves.toMatchObject({ cid: inspection.cid });
           await expect(
             ipc.localContent.private.content.snapshot(),
-          ).resolves.toEqual(privateSnapshot);
+          ).resolves.toMatchObject({ headCid: privateSnapshot.headCid });
           const bundleSource = path.join(root, "bundle");
           await mkdir(bundleSource);
           await writeFile(
@@ -395,7 +397,7 @@ describe(
           });
           await expect(
             ipc.content.probe({ cids: [cid] }),
-          ).resolves.toMatchObject({ states: ["missing"] });
+          ).resolves.toMatchObject({ states: ["complete"] });
         } finally {
           await mcp.close();
           await host.stop();

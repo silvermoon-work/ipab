@@ -152,8 +152,12 @@ export class L1IpcServer {
     if (this.server) return;
     this.stopping = false;
     this.shutdownAbort = new AbortController();
+    // Both spaces use one lease port; private publication still uses localContent.
     this.temporaryRoots = this.hostApi
-      ? new TemporaryRoots(this.hostApi.content, this.localContent?.private)
+      ? new TemporaryRoots(
+          this.hostApi.content,
+          this.localContent ? this.hostApi.content : undefined,
+        )
       : undefined;
 
     if (process.platform !== "win32") {

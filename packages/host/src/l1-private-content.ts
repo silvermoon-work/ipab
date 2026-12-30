@@ -1,63 +1,48 @@
 import { randomUUID } from "node:crypto";
-import {
-  lstat,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { type KernelClient, type RootSnapshot } from "@ipab/kernel-client";
 import {
+  assertAllowedContentFields,
+  assertContentPath,
   HostApiError,
   HostFailureError,
-  PRIVATE_STATE_DIRECTORY as PRIVATE_DIRECTORY,
-  PRIVATE_STATE_PAIR_MARKER as PAIR_MARKER,
-  PRIVATE_STATE_STORE_MARKER as STORE_MARKER,
-  isHostFailureError,
+  PRIVATE_ROOT_RECEIPT,
+  PRIVATE_STATE_DIRECTORY,
+  PRIVATE_STATE_PAIR_MARKER,
+  PRIVATE_STATE_STORE_MARKER,
   type ContentAddress,
   type ContentApi,
   type ContentScope,
   type ContentTransfer,
   type HostCallContext,
 } from "@ipab/host-client";
-import { deriveKernelEndpoint } from "./kernel-host.js";
-import { ensureSecureDirectory } from "./l1-endpoint.js";
-import { createL1ContentApi } from "./l1-host-api.js";
-import { L1KernelWatchdog, type L1WatchdogOptions } from "./l1-watchdog.js";
+import { inspectKernel, MAIN_ROOT_ID } from "./kernel-abi.js";
+import { assertContentCid, createBoundContentApi } from "./l1-host-api.js";
+import { parseCursor } from "./l1-reconciler.js";
+import type { ManagedHomeStore } from "./managed-home-store.js";
 
-async function exists(file: string): Promise<boolean> {
+async function statIfPresent(file: string) {
   try {
-    await lstat(file);
-    return true;
+    return await lstat(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
-  }
-}
-
-const INITIALIZING = "private-v1 initializing\n";
-const ESTABLISHED = "private-v1\n";
-
-async function writeMarker(file: string, value: string): Promise<void> {
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  await writeFile(temporary, value, { flag: "wx", mode: 0o600, flush: true });
-  try {
-    await rename(temporary, file);
-  } finally {
-    await rm(temporary, { force: true });
   }
 }
 
 export async function assertSharedStateDirectory(
   stateDir: string,
 ): Promise<void> {
-  if (!(await exists(stateDir))) return;
+  if (!(await statIfPresent(stateDir))) return;
   const resolved = await realpath(stateDir);
   if (
-    (await exists(path.join(resolved, STORE_MARKER))) ||
-    (path.basename(resolved).toLowerCase() === PRIVATE_DIRECTORY &&
-      (await exists(path.join(path.dirname(resolved), PAIR_MARKER))))
+    (await statIfPresent(path.join(resolved, PRIVATE_STATE_STORE_MARKER))) ||
+    (path.basename(resolved).toLowerCase() === PRIVATE_STATE_DIRECTORY &&
+      (await statIfPresent(
+        path.join(path.dirname(resolved), PRIVATE_STATE_PAIR_MARKER),
+      )))
   ) {
     throw new HostApiError(
       "PRIVATE_LOCAL_ONLY",
@@ -78,139 +63,290 @@ function assertLocal(ctx: HostCallContext): void {
   ctx.signal.throwIfAborted();
 }
 
-export class PrivateKernelSlot {
-  private readonly shutdown = new AbortController();
-  private opening: Promise<L1KernelWatchdog> | undefined;
-
-  constructor(
-    private readonly workbenchDir: string,
-    private readonly binary: Pick<
-      L1WatchdogOptions,
-      "env" | "nodeBin" | "binaryPath"
-    >,
-  ) {}
-
-  readonly content = createL1ContentApi(
-    async (ctx) => {
-      assertLocal(ctx);
-      const watchdog = await (this.opening ??= this.open().catch(
-        (cause: unknown) => {
-          this.opening = undefined;
-          throw new HostApiError(
-            "PRIVATE_UNAVAILABLE",
-            "Private storage could not be opened safely. Check local state and stop stray private kernel processes before retrying.",
-            503,
-            undefined,
-            { cause },
-          );
-        },
-      ));
-      ctx.signal.throwIfAborted();
-      const { state } = watchdog.getStatus();
-      if (state !== "healthy" && state !== "busy") {
-        throw new HostApiError(
-          "PRIVATE_UNAVAILABLE",
-          "The private kernel is recovering; retry when it is ready.",
-          503,
-        );
-      }
-      return watchdog.getClient();
-    },
-    () => this.shutdown.signal.aborted,
+const owner = "local";
+const homeId = "default";
+const unavailable = () =>
+  new HostApiError(
+    "PRIVATE_UNAVAILABLE",
+    "Private root ownership cannot be verified. Check local state before retrying.",
+    503,
   );
 
-  private async open(): Promise<L1KernelWatchdog> {
-    this.shutdown.signal.throwIfAborted();
-    const workbenchDir = await realpath(this.workbenchDir);
-    const stateDir = path.join(workbenchDir, PRIVATE_DIRECTORY);
-    const pair = path.join(workbenchDir, PAIR_MARKER);
-    const marker = path.join(stateDir, STORE_MARKER);
-    const identity = path.join(stateDir, "ipab-private-device");
-    const paired = await exists(pair);
-    const directoryExists = await exists(stateDir);
-    if (paired !== directoryExists)
-      throw new Error("Missing or unrecognized private state directory.");
-    if (!paired) {
-      await writeFile(pair, INITIALIZING, { flag: "wx", mode: 0o600 });
-      await ensureSecureDirectory(stateDir);
-      await writeFile(marker, `${workbenchDir}\n`, { flag: "wx", mode: 0o600 });
+interface PrivateIdentity {
+  readonly version: 1;
+  readonly deviceId: string;
+  readonly rootId: string;
+  readonly initId: string;
+}
+
+export interface SharedKernelGeneration {
+  readonly client: KernelClient;
+  readonly signal: AbortSignal;
+  readonly pid: number;
+  readonly boot: string;
+  readonly deviceId: string;
+}
+
+function sameIdentity(a: PrivateIdentity, b: PrivateIdentity): boolean {
+  return (
+    a.deviceId === b.deviceId && a.rootId === b.rootId && a.initId === b.initId
+  );
+}
+
+export class LocalPrivateRoot {
+  private readonly shutdown = new AbortController();
+  private readonly receiptPath: string;
+  private loadingReceipt: Promise<PrivateIdentity> | undefined;
+  private hasOwnershipHistory = false;
+  private observedIdentity: PrivateIdentity | undefined;
+
+  constructor(
+    private readonly stateDir: string,
+    private readonly homes: ManagedHomeStore,
+    private readonly generation: () => SharedKernelGeneration,
+    isStopping: () => boolean,
+    getKernelSignal: () => AbortSignal,
+  ) {
+    this.receiptPath = path.join(stateDir, PRIVATE_ROOT_RECEIPT);
+    this.content = createBoundContentApi(
+      (ctx) => this.resolve(ctx),
+      isStopping,
+      undefined,
+      () => AbortSignal.any([getKernelSignal(), this.shutdown.signal]),
+      assertLocal,
+    );
+  }
+
+  readonly content: ContentApi;
+
+  private async readReceipt(): Promise<PrivateIdentity | undefined> {
+    const stat = await statIfPresent(this.receiptPath);
+    if (!stat) return undefined;
+    this.hasOwnershipHistory = true;
+    if (
+      !stat.isFile() ||
+      stat.size > 4096 ||
+      (process.getuid &&
+        (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))
+    ) {
+      throw unavailable();
     }
-    if (!(await lstat(pair)).isFile())
-      throw new Error("Invalid private state pair marker.");
-    let phase = await readFile(pair, "utf8");
-    if (phase !== INITIALIZING && phase !== ESTABLISHED)
-      throw new Error("Unknown private state initialization phase.");
-    const verifyDirectory = async () => {
-      if (!(await exists(stateDir)))
-        throw new Error("Private state directory is missing.");
-      await ensureSecureDirectory(stateDir);
+    const file = await open(
+      this.receiptPath,
+      constants.O_RDONLY |
+        (process.platform === "win32" ? 0 : constants.O_NOFOLLOW),
+    );
+    try {
+      const actual = await file.stat();
       if (
-        !(await lstat(pair)).isFile() ||
-        !(await lstat(marker)).isFile() ||
-        (await readFile(pair, "utf8")) !== phase ||
-        (await readFile(marker, "utf8")) !== `${workbenchDir}\n`
-      ) {
-        throw new Error("Private state directory marker mismatch.");
-      }
+        actual.dev !== stat.dev ||
+        actual.ino !== stat.ino ||
+        actual.size !== stat.size
+      )
+        throw unavailable();
+      const raw: unknown = JSON.parse(await file.readFile("utf8"));
       if (
-        path.relative(stateDir, await realpath(stateDir)) !== "" ||
-        deriveKernelEndpoint(stateDir) === deriveKernelEndpoint(workbenchDir)
-      ) {
-        throw new Error(
-          "Private kernel state directory or endpoint aliases the workbench.",
-        );
-      }
-      await ensureSecureDirectory(path.join(stateDir, "runtime"));
+        typeof raw !== "object" ||
+        raw === null ||
+        !("version" in raw) ||
+        raw.version !== 1 ||
+        !("initId" in raw) ||
+        typeof raw.initId !== "string" ||
+        !raw.initId ||
+        !("deviceId" in raw) ||
+        typeof raw.deviceId !== "string" ||
+        !raw.deviceId ||
+        !("rootId" in raw) ||
+        typeof raw.rootId !== "string" ||
+        !raw.rootId ||
+        raw.rootId === MAIN_ROOT_ID
+      )
+        throw unavailable();
+      return {
+        version: 1,
+        initId: raw.initId,
+        deviceId: raw.deviceId,
+        rootId: raw.rootId,
+      };
+    } finally {
+      await file.close();
+    }
+  }
+
+  private async checkGeneration(
+    generation: SharedKernelGeneration,
+    signal: AbortSignal,
+  ) {
+    const info = await inspectKernel(generation.client, { signal });
+    signal.throwIfAborted();
+    if (
+      info.deviceId !== generation.deviceId ||
+      parseCursor(info.cursor).boot !== generation.boot
+    )
+      throw unavailable();
+  }
+
+  private async inspectRoot(
+    identity: PrivateIdentity,
+    generation: SharedKernelGeneration,
+    signal: AbortSignal,
+  ): Promise<RootSnapshot> {
+    if (identity.deviceId !== generation.deviceId) throw unavailable();
+    await this.checkGeneration(generation, signal);
+    const root = await generation.client.root.inspect(
+      { rootId: identity.rootId },
+      { signal },
+    );
+    signal.throwIfAborted();
+    if (
+      root.rootId !== identity.rootId ||
+      root.expiresAt !== null ||
+      parseCursor(root.cursor).boot !== generation.boot
+    )
+      throw unavailable();
+    return root;
+  }
+
+  private async initialize(generation: SharedKernelGeneration): Promise<void> {
+    const signal = AbortSignal.any([generation.signal, this.shutdown.signal]);
+    if (
+      this.hasOwnershipHistory ||
+      (await statIfPresent(
+        path.join(this.stateDir, PRIVATE_STATE_DIRECTORY),
+      )) ||
+      (await statIfPresent(path.join(this.stateDir, PRIVATE_STATE_PAIR_MARKER)))
+    ) {
+      throw new HostApiError(
+        "PRIVATE_UNAVAILABLE",
+        "Private storage has existing state without a verified mapping. Check local state; legacy storage requires offline migration.",
+        503,
+      );
+    }
+    await this.checkGeneration(generation, signal);
+    const initId = randomUUID();
+    this.hasOwnershipHistory = true;
+    this.homes.begin(owner, homeId, generation.deviceId, initId);
+    const root = await generation.client.root.create(
+      { initialCid: null, ttlMs: null },
+      { signal },
+    );
+    signal.throwIfAborted();
+    if (
+      !root.rootId ||
+      root.rootId === MAIN_ROOT_ID ||
+      root.expiresAt !== null ||
+      parseCursor(root.cursor).boot !== generation.boot
+    )
+      throw unavailable();
+    const identity: PrivateIdentity = {
+      version: 1,
+      initId,
+      rootId: root.rootId,
+      deviceId: generation.deviceId,
     };
-    await verifyDirectory();
-    let expectedDeviceId: string | undefined;
-    if (phase === ESTABLISHED || (await exists(identity))) {
-      if (!(await lstat(identity)).isFile())
-        throw new Error("Invalid private kernel identity file.");
-      expectedDeviceId = (await readFile(identity, "utf8")).trim();
-      if (!expectedDeviceId)
-        throw new Error("Missing private kernel identity.");
-    }
-    const watchdog = new L1KernelWatchdog({
-      ...this.binary,
-      stateDir,
-      supervised: true,
-      beforeSpawn: verifyDirectory,
-      validateIdentity: (info) => {
-        if (
-          expectedDeviceId !== undefined &&
-          info.deviceId !== expectedDeviceId
-        ) {
-          throw new Error(
-            "Private kernel identity does not match the recorded device.",
-          );
-        }
-      },
-      deps: { ensureDir: verifyDirectory },
+    this.observedIdentity = identity;
+    await writeFile(this.receiptPath, JSON.stringify(identity), {
+      flag: "wx",
+      mode: 0o600,
+      flush: true,
+    });
+    signal.throwIfAborted();
+    if (!this.homes.complete({ ...identity, owner, homeId }, initId))
+      throw unavailable();
+  }
+
+  private async loadReceipt(generation: SharedKernelGeneration) {
+    if (this.homes.get(owner, homeId)) this.hasOwnershipHistory = true;
+    const receipt = await this.readReceipt();
+    if (receipt) return receipt;
+    if (this.hasOwnershipHistory) throw unavailable();
+    await this.initialize(generation);
+    const initialized = await this.readReceipt();
+    if (!initialized) throw unavailable();
+    return initialized;
+  }
+
+  private async waitForReceipt(
+    generation: SharedKernelGeneration,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const existing = (this.loadingReceipt ??= this.loadReceipt(
+      generation,
+    ).finally(() => {
+      this.loadingReceipt = undefined;
+    }));
+    let cancel = () => {};
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = () => {
+        const reason: unknown = signal.reason;
+        reject(
+          reason instanceof Error
+            ? reason
+            : new DOMException("Request aborted.", "AbortError"),
+        );
+      };
+      signal.addEventListener("abort", cancel, { once: true });
     });
     try {
-      const info = await watchdog.start(this.shutdown.signal);
-      this.shutdown.signal.throwIfAborted();
-      if (expectedDeviceId === undefined) {
-        expectedDeviceId = info.deviceId;
-        await writeMarker(identity, `${info.deviceId}\n`);
-      }
-      if (phase === INITIALIZING) {
-        // No request can use this store until its identity and established marker are in place.
-        await writeMarker(pair, ESTABLISHED);
-        phase = ESTABLISHED;
-      }
-      return watchdog;
-    } catch (error) {
-      await watchdog.stop({ detachAttached: true });
-      throw error;
+      return await Promise.race([existing, cancelled]);
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
+  private async resolve(ctx: HostCallContext) {
+    assertLocal(ctx);
+    const generation = this.generation();
+    const signal = AbortSignal.any([
+      ctx.signal,
+      generation.signal,
+      this.shutdown.signal,
+    ]);
+    try {
+      const identity = await this.waitForReceipt(generation, signal);
+      signal.throwIfAborted();
+      const verify = () => {
+        signal.throwIfAborted();
+        const row = this.homes.get(owner, homeId);
+        if (
+          !row ||
+          row.deviceId !== identity.deviceId ||
+          row.rootId !== identity.rootId ||
+          row.initId !== identity.initId ||
+          (this.observedIdentity &&
+            !sameIdentity(this.observedIdentity, identity))
+        )
+          throw unavailable();
+      };
+      verify();
+      this.observedIdentity = identity;
+      const snapshot = await this.inspectRoot(identity, generation, signal);
+      return {
+        client: generation.client,
+        rootId: identity.rootId,
+        readSnapshot: () => Promise.resolve(snapshot),
+        verify,
+      };
+    } catch (cause) {
+      signal.throwIfAborted();
+      if (cause instanceof HostApiError && cause.code === "PRIVATE_UNAVAILABLE")
+        throw cause;
+      throw new HostApiError(
+        "PRIVATE_UNAVAILABLE",
+        "Private root ownership cannot be verified. Check local state before retrying.",
+        503,
+        undefined,
+        { cause },
+      );
     }
   }
 
   async stop(): Promise<void> {
-    this.shutdown.abort();
-    const watchdog = await this.opening?.catch(() => undefined);
-    await watchdog?.stop();
+    this.shutdown.abort(
+      new HostApiError("HOST_STOPPING", "L1 host is shutting down.", 503),
+    );
+    await this.loadingReceipt?.catch(() => undefined);
   }
 }
 
@@ -236,29 +372,37 @@ function contentHeadConflict(actual: string): HostFailureError {
   });
 }
 
-async function* boundedCopy(
-  bytes: AsyncIterable<Uint8Array>,
-  signal: AbortSignal,
-) {
-  const maximum = 512 * 1024 * 1024;
-  let total = 0;
-  for await (const chunk of bytes) {
-    signal.throwIfAborted();
-    total += chunk.byteLength;
-    if (total > maximum) {
-      throw new HostApiError(
-        "PAYLOAD_TOO_LARGE",
-        "Cross-space copy exceeds 512 MiB.",
-        413,
-      );
-    }
-    yield chunk;
-  }
+function assertAddress(address: unknown): asserts address is ContentAddress {
+  if (
+    typeof address !== "object" ||
+    address === null ||
+    !("space" in address) ||
+    !("path" in address) ||
+    (address.space !== "shared" && address.space !== "private") ||
+    typeof address.path !== "string"
+  )
+    throw new HostApiError("INVALID_INPUT", "Invalid content address.", 400);
+  assertContentPath(address.path);
+}
+
+function validateCondition(expect: unknown): void {
+  assertAllowedContentFields(expect, ["kind", "cid"]);
+  if (expect.kind === "equal") assertContentCid(expect.cid);
+  else if (
+    (expect.kind !== "absent" && expect.kind !== "any") ||
+    Object.hasOwn(expect, "cid")
+  )
+    throw new HostApiError(
+      "INVALID_INPUT",
+      "Invalid target path condition.",
+      400,
+    );
 }
 
 export function createLocalContentApi(
   shared: ContentApi,
   privateContent: ContentApi,
+  kernelSignal?: () => AbortSignal,
 ): LocalContentApi {
   const transfer = async (
     input: ContentTransfer,
@@ -266,7 +410,18 @@ export function createLocalContentApi(
     move: boolean,
   ) => {
     assertLocal(ctx);
+    assertAllowedContentFields(input, [
+      "from",
+      "to",
+      "expect",
+      "expectedHead",
+      "expose",
+    ]);
     const { from, to, expect, expectedHead, expose } = input;
+    assertAllowedContentFields(from, ["space", "root", "path"]);
+    assertAllowedContentFields(to, ["space", "path"]);
+    assertAddress(from);
+    assertAddress(to);
     const crosses = from.space !== to.space;
     const publishes = crosses && from.space === "private";
     if (move && crosses) {
@@ -299,110 +454,47 @@ export function createLocalContentApi(
         400,
       );
     }
+    if (from.root !== null) assertContentCid(from.root);
+    if (expectedHead !== null) assertContentCid(expectedHead);
+    validateCondition(expect);
+    const epoch = kernelSignal?.();
+    const signal = epoch ? AbortSignal.any([ctx.signal, epoch]) : ctx.signal;
+    const call = { ...ctx, signal };
+    signal.throwIfAborted();
     const source = from.space === "private" ? privateContent : shared;
     const destination = to.space === "private" ? privateContent : shared;
-    const root = from.root ?? (await source.snapshot(ctx)).headCid;
+    const root = from.root ?? (await source.snapshot(call)).headCid;
+    signal.throwIfAborted();
     const { cid } = await source.inspect(
       { target: { root, path: from.path } },
-      ctx,
+      call,
     );
+    signal.throwIfAborted();
     const bind = { kind: "bind", path: to.path, cid, expect } as const;
-    if (move) {
-      if (expectedHead !== null && expectedHead !== root) {
-        throw contentHeadConflict(root);
-      }
-      return destination.commit(
-        {
-          expectedHead: root,
-          changes: [
-            { kind: "remove", path: from.path, expect: { kind: "equal", cid } },
-            bind,
-          ],
-        },
-        ctx,
-      );
-    }
-    if (!crosses)
-      return destination.commit({ expectedHead, changes: [bind] }, ctx);
-
-    const current = (await destination.snapshot(ctx)).headCid;
-    if (expectedHead !== null && expectedHead !== current) {
-      throw contentHeadConflict(current);
-    }
-    if (expect.kind !== "any") {
-      let existing: string | null;
-      try {
-        existing = (
-          await destination.inspect(
-            { target: { root: current, path: to.path } },
-            ctx,
-          )
-        ).cid;
-      } catch (error) {
-        if (!isHostFailureError(error) || error.code !== "content.notFound")
-          throw error;
-        existing = null;
-      }
-      if (existing !== (expect.kind === "equal" ? expect.cid : null)) {
-        throw new HostFailureError({
-          code: "content.pathConflict",
-          message: "Target path condition failed.",
-          httpStatus: 409,
-          detail: { kind: "path", index: 0, actual: existing },
-        });
-      }
-    }
-    const car = await source.getCar({ root: cid, path: "/" }, ctx);
-    try {
-      if (car.nodeCid !== cid || car.rootCid !== cid) {
-        throw new HostApiError(
-          "BAD_GATEWAY",
-          "Source returned a CAR for the wrong content node.",
-          502,
-        );
-      }
-      try {
-        const receipt = await destination.putCar(
-          boundedCopy(car.bytes, ctx.signal),
-          ctx,
-        );
-        const probe = await destination.probe({ cids: [cid] }, ctx);
-        if (receipt.cid !== cid || probe.states[0] !== "complete") {
-          throw new HostApiError(
-            "BAD_GATEWAY",
-            "Destination did not receive the complete content node.",
-            502,
-          );
-        }
-        return await destination.commit({ expectedHead, changes: [bind] }, ctx);
-      } catch (error) {
-        if (!publishes) throw error;
-        const warning =
-          "The copy may already be reachable by CID; check the destination before retrying.";
-        if (isHostFailureError(error)) {
-          throw new HostFailureError({
-            code: error.code,
-            message: `${error.message} ${warning}`,
-            httpStatus: error.httpStatus,
-            detail: error.detail,
-          });
-        }
-        throw new HostApiError(
-          error instanceof HostApiError ? error.code : "PRIVATE_COPY_FAILED",
-          `${error instanceof HostApiError ? error.message : "Copy did not complete."} ${warning}`,
-          error instanceof HostApiError ? error.statusCode : 502,
-        );
-      }
-    } finally {
-      car.cancel();
-    }
+    if (!move)
+      return destination.commit({ expectedHead, changes: [bind] }, call);
+    if (expectedHead !== null && expectedHead !== root)
+      throw contentHeadConflict(root);
+    return destination.commit(
+      {
+        expectedHead: root,
+        changes: [
+          { kind: "remove", path: from.path, expect: { kind: "equal", cid } },
+          bind,
+        ],
+      },
+      call,
+    );
   };
   return {
     private: privateContent,
     scope: (address, ctx) => {
       assertLocal(ctx);
+      assertAllowedContentFields(address, ["space", "path"]);
+      assertAddress(address);
       return {
-        ...address,
+        space: address.space,
+        path: address.path,
         boundary: "/",
         origin: address.path === "/" ? "direct" : "inherited",
       };

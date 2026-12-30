@@ -19,6 +19,9 @@ import {
   parseRawEventFilter,
   parseTargetField,
   rejectContentSelectors,
+  rejectRootSelectorEnvelope,
+  rejectRootSelectorHeaders,
+  rejectRootSelectorQuery,
   type Change,
   type Condition,
   type ContentAddress,
@@ -145,6 +148,7 @@ function jsonPostRoute(
       assertMediaType(req, "json");
       const body = await readBoundedJsonBody(req, strict);
       if (content) rejectContentSelectors(body);
+      else rejectRootSelectorEnvelope(body);
       const result = await fn(body, hostApi, ctx, space);
       sendJson(res, 200, result);
     },
@@ -860,7 +864,7 @@ export async function dispatchHostApiRequest(
     sendJson(res, 404, {
       error: {
         code: "NOT_FOUND",
-        message: `Unknown L1 IPC route "${pathname}".`,
+        message: "Unknown L1 IPC route.",
       },
     });
     return;
@@ -875,7 +879,7 @@ export async function dispatchHostApiRequest(
       {
         error: {
           code: "METHOD_NOT_ALLOWED",
-          message: `Unsupported method ${method} for ${pathname}.`,
+          message: "Unsupported method for this route.",
         },
       },
       { Allow: allow },
@@ -918,6 +922,8 @@ export async function dispatchHostApiRequest(
   };
 
   try {
+    rejectRootSelectorHeaders(req.headers);
+    rejectRootSelectorQuery(rawSearch);
     if (scoped) {
       if (!temporary)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);

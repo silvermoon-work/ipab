@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ensureSecureDirectory, L1IpcClient } from "@ipab/host-client";
+import {
+  ensureSecureDirectory,
+  L1IpcClient,
+  type ContentCommitRequest,
+} from "@ipab/host-client";
 import { describe, expect, it, vi } from "vitest";
 import { L1Host } from "../src/l1-host.js";
 import type { ManagedHomeClient } from "../src/managed-home-client.js";
@@ -639,34 +643,62 @@ describe(
           const mainHead = await main.content.snapshot();
           const firstBlock = await main.uploadFile(Buffer.from("first Home"));
           const secondBlock = await main.uploadFile(Buffer.from("second Home"));
+          const local = main.localContent.private;
+          const localBlock = await local.uploadFile(
+            Buffer.from("local default"),
+          );
+          const mainBlock = await main.uploadFile(Buffer.from("main default"));
           const [a, b, contender] = await Promise.all([
             connect(),
             connect(),
             connect(),
           ]);
           const [first, second] = await Promise.all([
-            a.initialize("first", randomUUID()),
+            a.initialize("default", randomUUID()),
             b.initialize("second", randomUUID()),
           ]);
           expect(first.identity.deviceId).toBe(second.identity.deviceId);
           expect(first.identity.rootId).not.toBe(second.identity.rootId);
           expect(first.identity.rootId).not.toBe("main");
+          const localIdentity = host.getStore().homes.get("local", "default");
+          expect(localIdentity).toMatchObject({
+            owner: "local",
+            homeId: "default",
+            deviceId: first.identity.deviceId,
+          });
+          expect(localIdentity?.rootId).not.toBe(first.identity.rootId);
+          const target = { root: null, path: "/value" };
+          const place = (
+            headCid: string,
+            cid: string,
+          ): ContentCommitRequest & { expectedHead: string } => ({
+            expectedHead: headCid,
+            changes: [
+              {
+                kind: "bind",
+                path: target.path,
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
           await expect(contender.resume(first.identity)).rejects.toMatchObject({
             code: "HOME_BUSY",
           });
 
           const firstHead = await first.snapshot();
-          const result = await first.commit({
-            expectedHead: firstHead.headCid,
-            changes: [
-              {
-                kind: "bind",
-                path: "/value",
-                cid: firstBlock.cid,
-                expect: { kind: "any" },
-              },
-            ],
-          });
+          const localHead = await local.content.snapshot();
+          const [result, , mainResult] = await Promise.all([
+            first.commit(place(firstHead.headCid, firstBlock.cid)),
+            local.content.commit(place(localHead.headCid, localBlock.cid)),
+            main.content.commit(place(mainHead.headCid, mainBlock.cid)),
+          ]);
+          await expect(
+            local.content.inspect({ target }),
+          ).resolves.toMatchObject({ cid: localBlock.cid });
+          await expect(main.content.inspect({ target })).resolves.toMatchObject(
+            { cid: mainBlock.cid },
+          );
           const secondHead = await second.snapshot();
           await second.commit({
             expectedHead: secondHead.headCid,
@@ -706,7 +738,7 @@ describe(
             }),
           ).rejects.toMatchObject({ code: "HOME_IDENTITY_MISMATCH" });
           await expect(main.content.snapshot()).resolves.toMatchObject({
-            headCid: mainHead.headCid,
+            headCid: mainResult.headCid,
           });
 
           await host.stop();
@@ -716,6 +748,12 @@ describe(
           await expect(restored.inspect("/value")).resolves.toMatchObject({
             cid: firstBlock.cid,
           });
+          expect(host.getStore().homes.get("local", "default")).toEqual(
+            localIdentity,
+          );
+          await expect(
+            local.content.inspect({ target }),
+          ).resolves.toMatchObject({ cid: localBlock.cid });
         } finally {
           for (const client of clients) client.close();
           await host.stop();

@@ -22,6 +22,9 @@ import { parseContentTargetQuery, sendJson } from "../src/l1-ipc-stream.js";
 import { L1IpcClient, L1IpcServer } from "../src/l1-ipc.js";
 import { invalidContentQueries } from "./helpers/content-query-fixtures.js";
 
+const CAR_ROOT_CID =
+  "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
 const FAST_WIN_ENDPOINT_DEPS: DeriveL1EndpointDeps | undefined =
   process.platform === "win32"
     ? {
@@ -304,7 +307,7 @@ describe(
         downloadCar: vi.fn(() =>
           Promise.resolve({
             rootCid: "bafyhead",
-            nodeCid: "bafycarroot",
+            nodeCid: CAR_ROOT_CID,
             stream: Readable.from([bigPayload.subarray(0, 128 * 1024)]),
           }),
         ),
@@ -419,10 +422,10 @@ describe(
         expect(carReceipt.cid).toContain("bafycar-");
 
         const carDl = await client.downloadCar({
-          target: { root: "bafycarroot", path: "/" },
+          target: { root: CAR_ROOT_CID, path: "/" },
         });
         expect(carDl.rootCid).toBe("bafyhead");
-        expect(carDl.nodeCid).toBe("bafycarroot");
+        expect(carDl.nodeCid).toBe(CAR_ROOT_CID);
         expect((await drainReadable(carDl.stream)).length).toBe(128 * 1024);
 
         // Wrong media type on /v1/content/car -> 415

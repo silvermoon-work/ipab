@@ -42,7 +42,8 @@ import { createL1HostApi } from "./l1-host-api.js";
 import {
   assertSharedStateDirectory,
   createLocalContentApi,
-  PrivateKernelSlot,
+  LocalPrivateRoot,
+  type SharedKernelGeneration,
 } from "./l1-private-content.js";
 import { assertIdleL1Endpoint, L1IpcClient, L1IpcServer } from "./l1-ipc.js";
 import { L1Reconciler, parseCursor } from "./l1-reconciler.js";
@@ -202,7 +203,7 @@ export class L1Host {
   private store: L1Store | null = null;
   private endpointInfo: L1EndpointInfo | null = null;
   private watchdog: L1KernelWatchdog | null = null;
-  private privateKernel: PrivateKernelSlot | null = null;
+  private privateRoot: LocalPrivateRoot | null = null;
   private reconciler: L1Reconciler | null = null;
   private trustMonitor: L1TrustMonitor | null = null;
   private serviceManager: L1ServiceManager | null = null;
@@ -346,6 +347,10 @@ export class L1Host {
         persistedKernel,
         ...this.options.watchdogOptions,
         stateDir: this.stateDir,
+        beforeSpawn: async () => {
+          await this.options.watchdogOptions?.beforeSpawn?.();
+          await assertSharedStateDirectory(this.stateDir);
+        },
         callbacks: {
           ...this.options.watchdogOptions?.callbacks,
           onKernelPidChanged: (pid, newInfo) => {
@@ -576,15 +581,33 @@ export class L1Host {
         },
       });
       this.hostApi = hostApi;
-      const privateKernel = new PrivateKernelSlot(
+      const getGeneration = (): SharedKernelGeneration => {
+        const client = this.getKernelClient();
+        const kernel = this.kernelInfo;
+        const pid = watchdog.getStatus().pid;
+        if (!kernel || !pid || this.isStopping()) {
+          throw new HostApiError(
+            "HOST_NOT_READY",
+            "The shared kernel is not ready.",
+            503,
+          );
+        }
+        return {
+          client,
+          pid,
+          signal: this.kernelEpoch.signal,
+          boot: parseCursor(kernel.cursor).boot,
+          deviceId: kernel.deviceId,
+        };
+      };
+      const privateRoot = new LocalPrivateRoot(
         this.stateDir,
-        compact({
-          env: this.options.env,
-          nodeBin: this.options.nodeBin,
-          binaryPath: this.options.binaryPath,
-        }),
+        store.homes,
+        getGeneration,
+        () => this.isStopping(),
+        () => this.getKernelWorkSignal(),
       );
-      this.privateKernel = privateKernel;
+      this.privateRoot = privateRoot;
 
       const gatewayLifecycle = new GatewayLifecycle({
         ...this.options.gatewayOptions,
@@ -603,25 +626,7 @@ export class L1Host {
 
       startupSignal.throwIfAborted();
       const managedHome = new ManagedHomeUpgrade(
-        new ManagedHomeLeases(store.homes, lock.workbenchRunId, () => {
-          const client = this.getKernelClient();
-          const kernel = this.kernelInfo;
-          const pid = watchdog.getStatus().pid;
-          if (!kernel || !pid || this.isStopping()) {
-            throw new HostApiError(
-              "HOST_NOT_READY",
-              "The shared kernel is not ready.",
-              503,
-            );
-          }
-          return {
-            client,
-            pid,
-            signal: this.kernelEpoch.signal,
-            boot: parseCursor(kernel.cursor).boot,
-            deviceId: kernel.deviceId,
-          };
-        }),
+        new ManagedHomeLeases(store.homes, lock.workbenchRunId, getGeneration),
         endpointInfo.stateHash,
         lock.workbenchRunId,
       );
@@ -632,7 +637,8 @@ export class L1Host {
         hostApi,
         localContent: createLocalContentApi(
           hostApi.content,
-          privateKernel.content,
+          privateRoot.content,
+          () => this.getKernelWorkSignal(),
         ),
         managedHome,
         onFatal: (error) => {
@@ -971,6 +977,8 @@ export class L1Host {
     const wasStarted = this.started;
     this.started = false;
     this.managedHome?.invalidate();
+    const privateDrain = this.privateRoot?.stop();
+    this.privateRoot = null;
     this.kernelRecoveryAbort?.abort();
     this.clearMaintenanceTimer();
     // Keep the Node event loop alive until orderly teardown completes and waitForStop() resolves.
@@ -1029,11 +1037,7 @@ export class L1Host {
       }
       this.managedHome = null;
       this.hostApi = null;
-      if (this.privateKernel) {
-        const target = this.privateKernel;
-        this.privateKernel = null;
-        await safeRun(() => target.stop());
-      }
+      await privateDrain;
       if (this.serviceManager) {
         const target = this.serviceManager;
         this.serviceManager = null;

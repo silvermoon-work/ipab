@@ -157,6 +157,7 @@ jobs:
           pnpm --filter @ipab/host exec vitest run --root . --config
           ../../vitest.config.ts --reporter=verbose test/l1-endpoint.test.ts
           test/managed-home-e2e.test.ts test/managed-home-election-e2e.test.ts
+          test/l1-control-plane-e2e.test.ts test/gateway-real-l0.test.ts
       - name: Managed Home native different-user IPC denial (POSIX)
         if: runner.os != 'Windows'
         run: node packages/host/test/fixtures/managed-peer-posix.mjs

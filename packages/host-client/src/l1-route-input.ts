@@ -119,12 +119,51 @@ const spaceSelectors = new Set([
   "to-space",
 ]);
 
+const rootSelectors = new Set(["rootid", "roots", "owner", "homeid"]);
+
+function isRootSelector(key: string): boolean {
+  return rootSelectors.has(key.toLowerCase().replaceAll("-", ""));
+}
+
+function assertNotRootSelector(key: string): void {
+  if (isRootSelector(key)) {
+    throw new L1IpcError("INVALID_INPUT", "Unexpected root selector.", 400);
+  }
+}
+
+export function rejectRootSelectorHeaders(
+  headers: Readonly<Record<string, unknown>>,
+): void {
+  for (const name of Object.keys(headers)) {
+    assertNotRootSelector(name.toLowerCase().replace(/^ipab-/, ""));
+  }
+}
+
+export function rejectRootSelectorQuery(rawSearch: string): void {
+  for (const key of new URLSearchParams(rawSearch).keys()) {
+    assertNotRootSelector(key);
+  }
+}
+
+export function rejectRootSelectorEnvelope(
+  body: Readonly<Record<string, unknown>>,
+): void {
+  // Only protocol fields belong here, not opaque application payloads.
+  for (const key of Object.keys(body)) {
+    assertNotRootSelector(key);
+  }
+}
+
 export function rejectContentSelectors(input: unknown): void {
   const pending = [input];
+  const visited = new WeakSet<object>();
   while (pending.length) {
     const node = pending.pop();
-    if (typeof node !== "object" || node === null) continue;
+    if (typeof node !== "object" || node === null || visited.has(node))
+      continue;
+    visited.add(node);
     for (const [key, value] of Object.entries(node)) {
+      assertNotRootSelector(key);
       if (spaceSelectors.has(key)) {
         if (
           value === "private" &&
@@ -250,16 +289,12 @@ export function parseContentTargetQuery(rawSearch: string): Target {
   return { root: root === "head" ? null : root, path };
 }
 
-export function parseContentInspectBody(
-  body: Record<string, unknown>,
-): ContentInspectRequest {
+export function parseContentInspectBody(body: unknown): ContentInspectRequest {
   assertAllowedContentFields(body, ["target"]);
   return { target: parseTargetField(body.target) };
 }
 
-export function parseContentListBody(
-  body: Record<string, unknown>,
-): ContentListRequest {
+export function parseContentListBody(body: unknown): ContentListRequest {
   assertAllowedContentFields(body, ["target", "after", "limit"]);
   const target = parseTargetField(body.target);
   const after = body.after;
@@ -281,9 +316,7 @@ export function parseContentListBody(
   return { target, after, limit };
 }
 
-export function parseContentProbeBody(
-  body: Record<string, unknown>,
-): ContentProbeRequest {
+export function parseContentProbeBody(body: unknown): ContentProbeRequest {
   assertAllowedContentFields(body, ["cids"]);
   if (
     !Array.isArray(body.cids) ||
@@ -298,9 +331,7 @@ export function parseContentProbeBody(
   return { cids: body.cids };
 }
 
-export function parseContentCommitBody(
-  body: Record<string, unknown>,
-): ContentCommitRequest {
+export function parseContentCommitBody(body: unknown): ContentCommitRequest {
   assertAllowedContentFields(body, ["expectedHead", "changes"]);
   const expectedHead = body.expectedHead;
   if (expectedHead !== null && typeof expectedHead !== "string") {
@@ -324,10 +355,15 @@ export function parseContentCommitBody(
 }
 
 export function assertAllowedContentFields(
-  body: Record<string, unknown>,
+  body: unknown,
   allowed: readonly string[],
-): void {
-  if (Object.keys(body).some((key) => !allowed.includes(key))) {
+): asserts body is Record<string, unknown> {
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    Array.isArray(body) ||
+    Object.keys(body).some((key) => !allowed.includes(key))
+  ) {
     throw new L1IpcError(
       "INVALID_INPUT",
       "Unexpected content request field.",

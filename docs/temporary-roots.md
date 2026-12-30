@@ -89,7 +89,8 @@ CAR；下载不会授予内部子分片的显式读取权限。需要分析分�
 
 将示例中的 `wb.content`、`wb.uploadFile` 和 `wb.createTemporaryRoot` 分别替换为
 `wb.localContent.private` 上的同名入口，即可在本机私有空间完成同样的操作。
-私有临时根只在私有库中查找基线。两个空间都能直接从空目录起步，无须导入空 CAR：
+共享与私有临时根由同一个内核管理，在同一块库中查找基线。两个空间都能直接从
+空目录起步，无须导入空 CAR：
 
 ```ts
 const sharedDraft = await wb.createTemporaryRoot({ cid: null });
@@ -99,6 +100,7 @@ const privateDraft = await wb.localContent.private.createTemporaryRoot({
 });
 ```
 
+已知候选 CID 可能由普通内容接口读取或探活；路径与句柄隔离不是裸 CID 保密机制。
 候选 CID 必须通过所属空间的路径 CAS 显式发布：
 更新现有绑定用 `equal(A)`，首次绑定用 `absent`。私有操作不修改共享 HEAD，
 也不产生共享 SSE 事件。临时句柄不得在私有与共享路由之间混用；

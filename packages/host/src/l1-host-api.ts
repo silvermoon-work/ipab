@@ -8,9 +8,16 @@ import {
   type Target as KernelTarget,
 } from "@ipab/kernel-client";
 import {
-  contentPathError,
+  assertAllowedContentFields,
+  parseContentCommitBody,
+  parseContentInspectBody,
+  parseContentListBody,
+  parseContentProbeBody,
+  parseTargetField,
+  rejectContentSelectors,
   HostApiError,
   HostFailureError,
+  L1IpcError,
   isHostFailureError,
   type CarRead,
   type ContentApi,
@@ -21,6 +28,7 @@ import {
   type OpenBytes,
   type Target,
 } from "@ipab/host-client";
+import { CID } from "multiformats/cid";
 import { inspectMainRoot, MAIN_ROOT_ID } from "./kernel-abi.js";
 import {
   openKernelCarWithRange,
@@ -79,18 +87,29 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   IDEMPOTENCY_CONFLICT: 409,
 };
 
-function toKernelTarget(target: Target, rootId: string): KernelTarget {
-  if (Object.keys(target).some((key) => key !== "root" && key !== "path")) {
-    throw new HostApiError(
-      "INVALID_INPUT",
-      "Invalid content target selector.",
-      400,
-    );
-  }
-  const error = contentPathError(target.path);
-  if (error) throw new HostApiError("INVALID_INPUT", error, 400);
-  const { root, path } = target;
+function toKernelTarget({ root, path }: Target, rootId: string): KernelTarget {
   return root === null ? { rootId, path } : { cid: root, path };
+}
+
+function validateHistoricalTarget(target: Target): void {
+  if (target.root !== null) assertContentCid(target.root);
+}
+
+export function assertContentCid(value: unknown): void {
+  if (typeof value === "string") {
+    try {
+      CID.parse(value);
+      return;
+    } catch {
+      // The public error deliberately omits the supplied selector.
+    }
+  }
+  throw new HostFailureError({
+    code: "protocol.invalidRequest",
+    message: "Expected a CID.",
+    httpStatus: 400,
+    detail: null,
+  });
 }
 
 /**
@@ -102,6 +121,9 @@ export function mapDomainError(err: unknown): never {
   }
   if (err instanceof HostApiError) {
     throw err;
+  }
+  if (err instanceof L1IpcError) {
+    throw new HostApiError(err.code, err.message, err.statusCode);
   }
   if (err instanceof KernelProtocolError) {
     // The pinned client validates outgoing requests before opening the IPC connection.
@@ -611,6 +633,11 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
 
     openEvents: (filter: EventFilter, ctx: HostCallContext) =>
       guardWork(() => {
+        assertAllowedContentFields(filter, [
+          "topics",
+          "sessions",
+          "lastEventId",
+        ]);
         const client = deps.getKernelClient();
         const kernelSignal = deps.getKernelSignal?.();
         return openEventsFn(
@@ -671,19 +698,120 @@ function mapLeaseError(error: unknown, deleting: boolean): void {
   }
 }
 
+async function inspectLease(
+  client: KernelClient,
+  signal: AbortSignal,
+  rootId: string,
+): Promise<RootSnapshot> {
+  const snapshot = await client.root.inspect({ rootId }, { signal });
+  if (snapshot.rootId !== rootId)
+    throw new KernelProtocolError("Kernel returned an unexpected lease root.");
+  if (leaseTime(snapshot.expiresAt) <= Date.now())
+    fail("temporaryRoot.gone", "Temporary root is no longer live.", 410);
+  return snapshot;
+}
+
 export function createL1ContentApi(
   getClient: (ctx: HostCallContext) => KernelClient | Promise<KernelClient>,
   isStopping: () => boolean,
   openCarRangeFn = openKernelCarWithRange,
   getKernelSignal?: () => AbortSignal,
 ): ContentApi {
-  const withClient = async <T>(
+  const main = createBoundContentApi(
+    async (ctx) => {
+      const client = await getClient(ctx);
+      return {
+        client,
+        rootId: MAIN_ROOT_ID,
+        readSnapshot: (signal) => inspectMainRoot(client, { signal }),
+      };
+    },
+    isStopping,
+    openCarRangeFn,
+    getKernelSignal,
+  );
+  const withKernel = kernelContentRunner(isStopping, getKernelSignal);
+  const withLease = <T>(
     ctx: HostCallContext,
     operation: (client: KernelClient, signal: AbortSignal) => Promise<T>,
+    mode: "lease" | "delete" = "lease",
+  ) =>
+    withKernel(
+      ctx,
+      async (signal) => {
+        const client = await getClient({ ...ctx, signal });
+        signal.throwIfAborted();
+        return operation(client, signal);
+      },
+      mode,
+    );
+  leasePorts.set(main, {
+    create: (initialCid, ttlMs, ctx) =>
+      withLease(ctx, (client, signal) =>
+        client.root.create({ initialCid, ttlMs }, { signal }),
+      ),
+    inspect: (rootId, ctx) =>
+      withLease(ctx, (client, signal) => inspectLease(client, signal, rootId)),
+    renew: (rootId, ttlMs, ctx) =>
+      withLease(ctx, (client, signal) =>
+        client.root.renew({ rootId, ttlMs }, { signal }),
+      ),
+    delete: (rootId, ctx) =>
+      withLease(
+        ctx,
+        async (client, signal) => {
+          try {
+            await client.root.delete({ rootId }, { signal });
+          } catch (error) {
+            if (!(
+              error instanceof KernelApiError && error.code === "root.notFound"
+            ))
+              throw error;
+          }
+        },
+        "delete",
+      ),
+    bind: (rootId) =>
+      createBoundContentApi(
+        async (ctx) => {
+          const client = await getClient(ctx);
+          const readSnapshot = (signal: AbortSignal) =>
+            inspectLease(client, signal, rootId);
+          return { client, rootId, readSnapshot };
+        },
+        isStopping,
+        openCarRangeFn,
+        getKernelSignal,
+        undefined,
+        "lease",
+      ),
+  });
+  return main;
+}
+
+interface ContentBinding {
+  readonly client: KernelClient;
+  readonly rootId: string;
+  readonly readSnapshot: (
+    signal: AbortSignal,
+  ) => ReturnType<ContentApi["snapshot"]>;
+  readonly verify?: () => void;
+}
+
+function kernelContentRunner(
+  isStopping: () => boolean,
+  getKernelSignal?: () => AbortSignal,
+) {
+  return async <T>(
+    ctx: HostCallContext,
+    operation: (signal: AbortSignal) => Promise<T>,
     mode?: "lease" | "delete",
+    validate?: () => void,
+    authorize?: (ctx: HostCallContext) => void,
   ): Promise<T> => {
     let kernelSignal: AbortSignal | undefined;
     try {
+      authorize?.(ctx);
       ctx.signal.throwIfAborted();
       if (mode !== "delete" && isStopping()) {
         throw new HostApiError(
@@ -692,104 +820,103 @@ export function createL1ContentApi(
           503,
         );
       }
+      validate?.();
       kernelSignal = getKernelSignal?.();
-      const client = await getClient(ctx);
       const signal = kernelSignal
         ? AbortSignal.any([ctx.signal, kernelSignal])
         : ctx.signal;
       signal.throwIfAborted();
-      return await operation(client, signal);
+      return await operation(signal);
     } catch (error) {
       assertKernelEpoch(kernelSignal);
       if (mode !== undefined) mapLeaseError(error, mode === "delete");
       mapDomainError(error);
     }
   };
-  const inspectLease = async (
-    client: KernelClient,
-    signal: AbortSignal,
-    rootId: string,
-  ) => {
-    const snapshot = await client.root.inspect({ rootId }, { signal });
-    if (snapshot.rootId !== rootId)
-      throw new KernelProtocolError(
-        "Kernel returned an unexpected lease root.",
-      );
-    if (leaseTime(snapshot.expiresAt) <= Date.now())
-      fail("temporaryRoot.gone", "Temporary root is no longer live.", 410);
-    return snapshot;
-  };
-  const bind = (rootId: string): ContentApi => {
-    const temporary = rootId !== MAIN_ROOT_ID;
-    const withRoot = <T>(
-      ctx: HostCallContext,
-      operation: (client: KernelClient, signal: AbortSignal) => Promise<T>,
-      inspect = false,
-    ) =>
+}
+
+export function createBoundContentApi(
+  bind: (ctx: HostCallContext) => Promise<ContentBinding>,
+  isStopping: () => boolean,
+  openCarRangeFn = openKernelCarWithRange,
+  getKernelSignal?: () => AbortSignal,
+  authorize?: (ctx: HostCallContext) => void,
+  mode?: "lease",
+): ContentApi {
+  const withKernel = kernelContentRunner(isStopping, getKernelSignal);
+  const withClient = <T>(
+    ctx: HostCallContext,
+    operation: (binding: ContentBinding, signal: AbortSignal) => Promise<T>,
+    validate?: () => void,
+    needsLiveLease?: () => boolean,
+  ): Promise<T> =>
+    withKernel(
+      ctx,
+      async (signal) => {
+        const binding = await bind({ ...ctx, signal });
+        signal.throwIfAborted();
+        binding.verify?.();
+        if (mode === "lease" && needsLiveLease?.()) {
+          await binding.readSnapshot(signal);
+          signal.throwIfAborted();
+        }
+        return operation(binding, signal);
+      },
+      mode,
+      validate,
+      authorize,
+    );
+  return {
+    snapshot: (ctx) =>
+      withClient(ctx, async ({ readSnapshot }, signal) => {
+        const info = await readSnapshot(signal);
+        return { headCid: info.headCid, cursor: info.cursor };
+      }),
+    inspect: (req, ctx) =>
       withClient(
         ctx,
-        async (client, signal) => {
-          if (temporary && inspect) {
-            await inspectLease(client, signal, rootId);
-            signal.throwIfAborted();
-          }
-          return operation(client, signal);
+        async ({ client, rootId }, signal) => {
+          const inspection = await client.content.inspect(
+            { target: toKernelTarget(req.target, rootId) },
+            { signal },
+          );
+          return reconcileRawLeafBundleInspection(client, inspection, signal);
         },
-        temporary ? "lease" : undefined,
-      );
-    const select = (target: Target) => toKernelTarget(target, rootId);
-    return {
-      snapshot: (ctx) =>
-        withRoot(ctx, async (client, signal) => {
-          const info = temporary
-            ? await inspectLease(client, signal, rootId)
-            : await inspectMainRoot(client, { signal });
-          return { headCid: info.headCid, cursor: info.cursor };
-        }),
-      inspect: (req, ctx) =>
-        withRoot(
-          ctx,
-          async (client, signal) => {
-            const inspection = await client.content.inspect(
-              { target: select(req.target) },
-              { signal },
-            );
-            return reconcileRawLeafBundleInspection(client, inspection, signal);
-          },
-          req.target.root !== null,
-        ),
-      list: (req, ctx) =>
-        withRoot(
-          ctx,
-          async (client, signal) => {
-            const { target, after, limit } = req;
-            const page = await client.content.list(
-              { target: select(target), after, limit },
-              { signal },
-            );
-            return reconcileRawLeafBundleList(client, page, signal);
-          },
-          req.target.root !== null,
-        ),
-      probe: (req, ctx) =>
-        withRoot(
-          ctx,
-          (client, signal) => client.content.probe(req, { signal }),
-          true,
-        ),
-      commit: (req, ctx) =>
-        withRoot(ctx, async (client, signal) => {
-          if (
-            Object.keys(req).some(
-              (key) => key !== "expectedHead" && key !== "changes",
-            )
-          ) {
-            throw new HostApiError(
-              "INVALID_INPUT",
-              "Invalid content commit fields.",
-              400,
-            );
-          }
+        () => {
+          validateHistoricalTarget(parseContentInspectBody(req).target);
+        },
+        () => req.target.root !== null,
+      ),
+    list: (req, ctx) =>
+      withClient(
+        ctx,
+        async ({ client, rootId }, signal) => {
+          const { target, after, limit } = req;
+          const page = await client.content.list(
+            { target: toKernelTarget(target, rootId), after, limit },
+            { signal },
+          );
+          return reconcileRawLeafBundleList(client, page, signal);
+        },
+        () => {
+          validateHistoricalTarget(parseContentListBody(req).target);
+        },
+        () => req.target.root !== null,
+      ),
+    probe: (req, ctx) =>
+      withClient(
+        ctx,
+        ({ client }, signal) =>
+          client.content.probe({ cids: req.cids }, { signal }),
+        () => {
+          parseContentProbeBody(req);
+        },
+        () => true,
+      ),
+    commit: (req, ctx) =>
+      withClient(
+        ctx,
+        async ({ client, rootId }, signal) => {
           const {
             rootId: committedRoot,
             previousHead,
@@ -809,117 +936,92 @@ export function createL1ContentApi(
             );
           }
           return { previousHead, headCid, cursor };
-        }),
-      putFile: (source, ctx) =>
-        withRoot(
-          ctx,
-          (client, signal) => client.uploadFile(toReadable(source), { signal }),
-          true,
-        ),
-      putCar: (source, ctx) =>
-        withRoot(
-          ctx,
-          (client, signal) => client.uploadCar(toReadable(source), { signal }),
-          true,
-        ),
-      getFile: (target, range, ctx) =>
-        withRoot(
-          ctx,
-          async (client, signal) => {
-            const download = await client.downloadFile({
-              target: select(target),
-              ...(range !== undefined ? { range } : {}),
-              signal,
-            });
-            let cancelled = false;
-            return {
-              status: download.status,
-              rootCid: download.rootCid,
-              nodeCid: download.nodeCid,
-              etag: download.etag,
-              acceptRanges: download.acceptRanges,
-              contentLength: download.contentLength,
-              contentRange: download.contentRange,
-              bytes: download.stream,
-              cancel: () => {
-                if (cancelled) return;
-                cancelled = true;
-                download.stream.destroy();
-              },
-            };
-          },
-          target.root !== null,
-        ),
-      getCar: (target, ctx, range) =>
-        withRoot(
-          ctx,
-          async (client, signal) => {
-            const kernelTarget = select(target);
-            if (range !== undefined) {
-              return await openCarRangeFn(
-                client.endpoint,
-                kernelTarget,
-                range,
-                signal,
-              );
-            }
-            const download = await client.downloadCar({
-              target: kernelTarget,
-              signal,
-            });
-            let cancelled = false;
-            return {
-              rootCid: download.rootCid,
-              nodeCid: download.nodeCid,
-              bytes: download.stream,
-              cancel: () => {
-                if (cancelled) return;
-                cancelled = true;
-                download.stream.destroy();
-              },
-            };
-          },
-          target.root !== null,
-        ),
-    };
-  };
-  const main = bind(MAIN_ROOT_ID);
-  leasePorts.set(main, {
-    create: (initialCid, ttlMs, ctx) =>
-      withClient(
-        ctx,
-        (client, signal) =>
-          client.root.create({ initialCid, ttlMs }, { signal }),
-        "lease",
-      ),
-    inspect: (rootId, ctx) =>
-      withClient(
-        ctx,
-        (client, signal) => inspectLease(client, signal, rootId),
-        "lease",
-      ),
-    renew: (rootId, ttlMs, ctx) =>
-      withClient(
-        ctx,
-        (client, signal) => client.root.renew({ rootId, ttlMs }, { signal }),
-        "lease",
-      ),
-    delete: (rootId, ctx) =>
-      withClient(
-        ctx,
-        async (client, signal) => {
-          try {
-            await client.root.delete({ rootId }, { signal });
-          } catch (error) {
-            if (!(
-              error instanceof KernelApiError && error.code === "root.notFound"
-            ))
-              throw error;
-          }
         },
-        "delete",
+        () => {
+          parseContentCommitBody(req);
+          rejectContentSelectors(req.changes);
+        },
       ),
-    bind,
-  });
-  return main;
+    putFile: (source, ctx) =>
+      withClient(
+        ctx,
+        ({ client }, signal) =>
+          client.uploadFile(toReadable(source), { signal }),
+        undefined,
+        () => true,
+      ),
+    putCar: (source, ctx) =>
+      withClient(
+        ctx,
+        ({ client }, signal) =>
+          client.uploadCar(toReadable(source), { signal }),
+        undefined,
+        () => true,
+      ),
+    getFile: (target, range, ctx) =>
+      withClient(
+        ctx,
+        async ({ client, rootId }, signal) => {
+          const download = await client.downloadFile({
+            target: toKernelTarget(target, rootId),
+            ...(range !== undefined ? { range } : {}),
+            signal,
+          });
+          let cancelled = false;
+          return {
+            status: download.status,
+            rootCid: download.rootCid,
+            nodeCid: download.nodeCid,
+            etag: download.etag,
+            acceptRanges: download.acceptRanges,
+            contentLength: download.contentLength,
+            contentRange: download.contentRange,
+            bytes: download.stream,
+            cancel: () => {
+              if (cancelled) return;
+              cancelled = true;
+              download.stream.destroy();
+            },
+          };
+        },
+        () => {
+          validateHistoricalTarget(parseTargetField(target));
+        },
+        () => target.root !== null,
+      ),
+    getCar: (target, ctx, range) =>
+      withClient(
+        ctx,
+        async ({ client, rootId }, signal) => {
+          const kernelTarget = toKernelTarget(target, rootId);
+          if (range !== undefined) {
+            return await openCarRangeFn(
+              client.endpoint,
+              kernelTarget,
+              range,
+              signal,
+            );
+          }
+          const download = await client.downloadCar({
+            target: kernelTarget,
+            signal,
+          });
+          let cancelled = false;
+          return {
+            rootCid: download.rootCid,
+            nodeCid: download.nodeCid,
+            bytes: download.stream,
+            cancel: () => {
+              if (cancelled) return;
+              cancelled = true;
+              download.stream.destroy();
+            },
+          };
+        },
+        () => {
+          validateHistoricalTarget(parseTargetField(target));
+        },
+        () => target.root !== null,
+      ),
+  };
 }

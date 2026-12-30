@@ -165,10 +165,10 @@ describe(
       const kernelClient = {
         endpoint: "mock://kernel",
         root: {
-          inspect: vi.fn(() => {
+          inspect: vi.fn(({ rootId }: { rootId: string }) => {
             const n = headCounter++;
             return Promise.resolve({
-              rootId: "main",
+              rootId,
               headCid: `bafyhead${String(n)}`,
               cursor: `boot1:${String(n)}`,
               expiresAt: null,
@@ -345,10 +345,9 @@ describe(
           headCid: "bafyhead2",
           cursor: "boot1:2",
         });
-        expect(kernelClient.root.inspect).toHaveBeenCalledWith(
-          { rootId: "main" },
-          expect.objectContaining({ signal: expect.any(AbortSignal) }),
-        );
+        expect(
+          kernelClient.root.inspect.mock.calls.map(([request]) => request),
+        ).toEqual([{ rootId: "main" }, { rootId: "main" }]);
 
         const page = await wb.content.list({
           target: { root: "bafyhead1", path: "/d" },

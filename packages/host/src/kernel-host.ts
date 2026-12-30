@@ -245,7 +245,7 @@ async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   await delay(ms, undefined, signal ? { signal } : undefined);
 }
 
-function attachStderrCollector(child: ChildProcess): () => string {
+export function attachStderrCollector(child: ChildProcess): () => string {
   const chunks: Buffer[] = [];
   let collected = 0;
   let truncated = false;

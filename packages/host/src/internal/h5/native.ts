@@ -13,7 +13,11 @@ import type {
   KernelClient,
   RootSnapshot,
 } from "@ipab/kernel-client";
-import { createKernelClient, stopKernelProcess } from "../../kernel-host.js";
+import {
+  attachStderrCollector,
+  createKernelClient,
+  stopKernelProcess,
+} from "../../kernel-host.js";
 import { inspectKernel, isKernelIdleError } from "../../kernel-abi.js";
 import { parseCursor } from "../../l1-reconciler.js";
 import { checkPath, readSmall } from "./io.js";
@@ -61,6 +65,32 @@ function isLocator(value: unknown): value is {
 
 function isRunning(child: ChildProcess) {
   return child.exitCode === null && child.signalCode === null;
+}
+
+function startupDiagnostic(child: ChildProcess, stderr: string): string {
+  // Native stderr can include source paths and must not reach CLI output.
+  const categories: [RegExp, string][] = [
+    [/access (?:is )?denied|permission|owner|ACL|os error 5\b/i, "permission"],
+    [/address already in use|EADDRINUSE|already running/i, "occupied"],
+    [
+      /path too long|filename or extension is too long|os error 206\b/i,
+      "path-length",
+    ],
+    [/named pipe|named-pipe|socket|listen|bind/i, "endpoint"],
+    [/sqlite|database/i, "database"],
+    [
+      /bad option|unknown (?:argument|option)|invalid argument/i,
+      "invalid-argument",
+    ],
+    [/trust/i, "trust"],
+    [/not found|cannot find|no such file|os error [23]\b/i, "missing-file"],
+    [/panic|backtrace/i, "panic"],
+  ];
+  const details = categories
+    .filter(([pattern]) => pattern.test(stderr))
+    .map(([, category]) => category)
+    .join(",");
+  return `startup (exit=${child.exitCode ?? child.signalCode ?? "unknown"}; stderr=${details || (stderr ? "unclassified" : "empty")})`;
 }
 
 function verifyBinary(file: string, version: string) {
@@ -134,9 +164,11 @@ export async function withNative<T, I>(
     ["--state-dir", directory, "--node-bin", process.execPath],
     {
       windowsHide: true,
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
+  const readStderr = attachStderrCollector(child);
+  const closed = new Promise<void>((resolve) => child.once("close", resolve));
   const started = new Promise<void>((resolve, reject) => {
     child.once("spawn", resolve);
     child.once("error", reject);
@@ -147,7 +179,13 @@ export async function withNative<T, I>(
     let info: I;
     for (;;) {
       startup.throwIfAborted();
-      demand(isRunning(child), "KERNEL_EXIT", "startup");
+      if (!isRunning(child)) {
+        await Promise.race([closed, sleep(250, undefined, { ref: false })]);
+        throw new MigrationError(
+          "KERNEL_EXIT",
+          startupDiagnostic(child, readStderr()),
+        );
+      }
       try {
         info = await inspect(startup);
         break;

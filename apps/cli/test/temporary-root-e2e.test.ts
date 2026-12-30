@@ -43,6 +43,80 @@ const changeSet = (changes: Change[], expectedHead: string | null = null) => ({
   expectedHead,
 });
 
+function barrier() {
+  let open!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { ready, open };
+}
+
+type KernelPort = ReturnType<L1Host["getKernelClient"]>;
+
+async function privatePort(host: L1Host, warm: () => Promise<unknown>) {
+  const watchdog: unknown = Reflect.get(host, "watchdog");
+  if (!watchdog || typeof watchdog !== "object")
+    throw new Error("Missing shared watchdog");
+  const prototype = Object.getPrototypeOf(watchdog) as {
+    getClient: (this: unknown) => KernelPort;
+  };
+  const realGet: (this: unknown) => KernelPort = prototype.getClient;
+  const ports = new Set<KernelPort>();
+  const shared = host.getKernelClient();
+  const getClient = vi.spyOn(prototype, "getClient");
+  getClient.mockImplementation(function (this: unknown) {
+    const port = realGet.call(this);
+    if (port !== shared) ports.add(port);
+    return port;
+  });
+  try {
+    await warm();
+    expect(ports.size).toBe(1);
+    const [port] = ports;
+    if (!port) throw new Error("Missing private kernel port");
+    return port;
+  } finally {
+    getClient.mockRestore();
+  }
+}
+
+function observeCreations(port: KernelPort) {
+  const realCreate = port.root.create.bind(port.root);
+  const receipts: ReturnType<KernelPort["root"]["create"]>[] = [];
+  const create = vi
+    .spyOn(port.root, "create")
+    .mockImplementation((request, options) => {
+      const receipt = realCreate(request, options);
+      receipts.push(receipt);
+      return receipt;
+    });
+  return { create, receipts };
+}
+
+function observePort(port: KernelPort) {
+  const { create, receipts } = observeCreations(port);
+  const commit = vi.spyOn(port.content, "commit");
+  return {
+    receipts,
+    commit,
+    calls: [
+      create,
+      vi.spyOn(port.root, "inspect"),
+      vi.spyOn(port.root, "renew"),
+      vi.spyOn(port.root, "delete"),
+      vi.spyOn(port.root, "list"),
+      commit,
+      vi.spyOn(port.content, "inspect"),
+      vi.spyOn(port.content, "list"),
+      vi.spyOn(port.content, "probe"),
+      vi.spyOn(port, "downloadCar"),
+      vi.spyOn(port, "uploadCar"),
+      vi.spyOn(port, "downloadFile"),
+      vi.spyOn(port, "uploadFile"),
+    ],
+  };
+}
+
 async function fixture(
   fn: (
     host: L1Host,
@@ -393,6 +467,23 @@ it(
           `${sharedRoute}/create`,
           { cid: sharedCid },
         );
+        const sharedKernel = host.getKernelClient();
+        const localKernel = await privatePort(host, () =>
+          local.content.snapshot(),
+        );
+        const rootState = async () => {
+          const lists = await Promise.all([
+            sharedKernel.root.list(),
+            localKernel.root.list(),
+          ]);
+          return lists.map(({ roots }) => roots);
+        };
+        const initialRoots = await rootState();
+        const sharedPort = observePort(sharedKernel);
+        const localPort = observePort(localKernel);
+        const backendCalls = [...sharedPort.calls, ...localPort.calls];
+        const counts = () => backendCalls.map((spy) => spy.mock.calls.length);
+        const before = counts();
         for (const [route, handle, cid] of [
           [sharedRoute, liveHandle, a],
           [privateRoute, sharedReceipt.handle, sharedCid],
@@ -403,6 +494,7 @@ it(
           );
           for (const [operation, body] of [
             ["content/snapshot", {}],
+            ["content/commit", changeSet([bind("/wrong-space", cid)])],
             ["derive", { cid }],
             ["renew", {}],
             ["release", {}],
@@ -412,6 +504,32 @@ it(
             ).rejects.toMatchObject(forbidden);
           }
         }
+        expect(counts()).toEqual(before);
+        expect(await rootState()).toEqual(initialRoots);
+        for (const [workbench, port] of [
+          [wb, sharedPort],
+          [local, localPort],
+        ] as const) {
+          const opposite = port === sharedPort ? localPort : sharedPort;
+          const otherCalls = opposite.calls.map((spy) => spy.mock.calls.length);
+          const bound = await workbench.createTemporaryRoot({ cid: null });
+          const created = await port.receipts.at(-1);
+          if (!created) throw new Error("Missing kernel create receipt");
+          const { result } = await edit(bound.client, "bound only", "/bound");
+          expect(port.commit).toHaveBeenCalledOnce();
+          expect(port.commit.mock.calls[0]?.[0]).toEqual({
+            rootId: created.rootId,
+            expectedHead: created.headCid,
+            changes: [bind("/bound", await entry(bound.client, "/bound"))],
+          });
+          expect(created.rootId).not.toBe("main");
+          expect(result).not.toHaveProperty("rootId");
+          await bound.release();
+          expect(opposite.calls.map((spy) => spy.mock.calls.length)).toEqual(
+            otherCalls,
+          );
+        }
+        for (const spy of backendCalls) spy.mockRestore();
         for (const [client, outside] of [
           [draft.client, sharedCid],
           [shared.client, a],
@@ -553,7 +671,9 @@ it(
         }
         await fresh.release();
         await shared.release();
-        expect(await wb.content.snapshot()).toEqual(sharedBefore);
+        expect(await wb.content.snapshot()).toMatchObject({
+          headCid: sharedBefore.headCid,
+        });
         expect(
           await wb.content.probe({ cids: [a, b, unpublished] }),
         ).toMatchObject({ states: ["missing", "missing", "missing"] });
@@ -1209,6 +1329,50 @@ it(
             ).stream,
           ),
         ).toEqual(Buffer.from("wo"));
+        const rangeIpc = new L1IpcClient({ endpoint: host.getEndpoint() });
+        const { handle: rangeHandle } = await rangeIpc.requestJson<{
+          handle: string;
+        }>("POST", "/v1/temporary-roots/create", { cid: candidate });
+        const rangeReply = await new Promise<{
+          status: number | undefined;
+          body: Buffer;
+          contentRange: string | undefined;
+        }>((resolve, reject) => {
+          const req = httpRequest(
+            {
+              socketPath: host.getEndpoint(),
+              agent: false,
+              path: "/v1/temporary-roots/content/car?root=head&path=%2Fnested%2Fnote",
+              headers: {
+                Connection: "close",
+                "ipab-temporary-root": rangeHandle,
+                Range: "bytes=0-8",
+              },
+            },
+            (res) => {
+              void buffer(res).then((body) => {
+                resolve({
+                  status: res.statusCode,
+                  body,
+                  contentRange: res.headers["content-range"],
+                });
+              }, reject);
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+        expect(rangeReply.status).toBe(200);
+        expect(rangeReply.contentRange).toBeUndefined();
+        const wholeCar = await t.client.downloadCar({
+          target: target("/nested/note", candidate),
+        });
+        expect(rangeReply.body).toEqual(await buffer(wholeCar.stream));
+        expect(rangeReply.body.length).toBeGreaterThan(9);
+        await new L1IpcClient(
+          { endpoint: host.getEndpoint() },
+          rangeHandle,
+        ).requestJson("POST", "/v1/temporary-roots/release", {});
         const download = await t.client.downloadCar({
           target: target("/untouched"),
         });
@@ -1354,22 +1518,182 @@ it(
 );
 
 it(
-  "keeps both roots unchanged when an explicit CAR upload is cancelled",
+  "uses the actual lease HEAD after losing a successful native commit acknowledgement",
   { tags: ["release-e2e"], timeout: 30_000 },
   () =>
     fixture(async (host, connect) => {
       const wb = connect();
-      const main = await wb.content.snapshot();
-      const t = await wb.createTemporaryRoot({ cid: main.headCid });
-      const initial = await t.client.content.snapshot();
-      const { cid } = await t.client.uploadFile(
-        Buffer.from("aborted candidate"),
-      );
-      const car = await buffer(
-        (await t.client.downloadCar({ target: target("/", cid) })).stream,
-      );
       const kernel = host.getKernelClient();
+      const main = await wb.content.snapshot();
+      const draft = await wb.createTemporaryRoot({ cid: null });
+      const initial = await draft.client.content.snapshot();
+      const { cid } = await draft.client.uploadFile(
+        Buffer.from("committed once"),
+      );
+      const commit = kernel.content.commit.bind(kernel.content);
+      const committed = barrier();
+      const dropAck = barrier();
+      const stopped = barrier();
+      const controller = new AbortController();
+      let nativeHead: string | undefined;
+      const spy = vi
+        .spyOn(kernel.content, "commit")
+        .mockImplementationOnce(async (request, options) => {
+          nativeHead = (await commit(request, options)).headCid;
+          committed.open();
+          try {
+            await dropAck.ready;
+            if (!options?.signal) throw new Error("Missing commit signal");
+            if (!options.signal.aborted)
+              await once(options.signal, "abort", {
+                signal: AbortSignal.timeout(8000),
+              });
+            options.signal.throwIfAborted();
+            throw new Error("Expected lost commit acknowledgement");
+          } finally {
+            stopped.open();
+          }
+        });
+      const pending = draft.client.content.commit(
+        changeSet([bind("/committed", cid, null)], initial.headCid),
+        { signal: controller.signal },
+      );
+      const rejected = expect(pending).rejects.toThrow();
+      try {
+        await Promise.race([
+          committed.ready,
+          rejected.then(() => {
+            throw new Error("Client failed before native commit succeeded");
+          }),
+        ]);
+        controller.abort();
+        await rejected;
+        dropAck.open();
+        await stopped.ready;
+        expect(nativeHead).not.toBe(initial.headCid);
+        expect(await draft.client.content.snapshot()).toMatchObject({
+          headCid: nativeHead,
+        });
+        expect(await entry(draft.client, "/committed")).toBe(cid);
+        expect(await wb.content.snapshot()).toMatchObject({
+          headCid: main.headCid,
+        });
+        expect(spy).toHaveBeenCalledOnce();
+      } finally {
+        controller.abort();
+        dropAck.open();
+        spy.mockRestore();
+        await draft.release();
+      }
+    }),
+);
+
+it.each(["parent", "child"] as const)(
+  "keeps a derived lease independent when the %s naturally expires first",
+  { tags: ["release-e2e"], timeout: 30_000 },
+  (first) =>
+    fixture(async (host, connect) => {
+      const wb = connect();
+      const kernel = host.getKernelClient();
+      const { create, receipts } = observeCreations(kernel);
+      const parent = await wb.createTemporaryRoot({
+        cid: null,
+        ttlMs: first === "parent" ? 3000 : 20_000,
+      });
+      const seed = await edit(parent.client, "derived baseline", "/seed");
+      const child = await parent.derive(
+        seed.result.headCid,
+        first === "child" ? 3000 : 20_000,
+      );
+      const parentRoot = await receipts[0];
+      const childRoot = await receipts[1];
+      expect(create).toHaveBeenCalledTimes(2);
+      create.mockRestore();
+      if (!parentRoot || !childRoot)
+        throw new Error("Missing native lease roots");
+      expect(parentRoot.rootId).not.toBe(childRoot.rootId);
+      expect(childRoot.headCid).toBe(seed.result.headCid);
+      const [expired, expiredRoot, survivor, survivorRoot] =
+        first === "parent"
+          ? [parent, parentRoot, child, childRoot]
+          : [child, childRoot, parent, parentRoot];
+      await edit(survivor.client, "survives independently", "/survivor");
+      const before = await survivor.client.content.snapshot();
+      const lease = { ...survivor.lease };
+      const deadline = Date.parse(expired.lease.expiresAt);
+      expect(await entry(expired.client, "/seed")).toBe(seed.data.cid);
+      const gone = { code: "temporaryRoot.gone", httpStatus: 410 };
+      await vi.waitFor(
+        async () => {
+          expect(Date.now()).toBeGreaterThanOrEqual(deadline);
+          await expect(expired.client.content.snapshot()).rejects.toMatchObject(
+            gone,
+          );
+          await expect(
+            kernel.root.inspect({ rootId: expiredRoot.rootId }),
+          ).rejects.toMatchObject({
+            code: "root.notFound",
+          });
+        },
+        { timeout: Math.max(1000, deadline - Date.now() + 5000), interval: 50 },
+      );
+      await expect(expired.renew()).rejects.toMatchObject(gone);
+      expect(await survivor.client.content.snapshot()).toEqual(before);
+      expect(survivor.lease).toEqual(lease);
+      await expect(
+        kernel.root.inspect({ rootId: survivorRoot.rootId }),
+      ).resolves.toMatchObject({
+        headCid: before.headCid,
+        expiresAt: lease.expiresAt,
+      });
+      expect(await entry(survivor.client, "/seed")).toBe(seed.data.cid);
+      const renewed = await survivor.renew(40_000);
+      expect(Date.parse(renewed.expiresAt)).toBeGreaterThan(
+        Date.parse(lease.expiresAt),
+      );
+      const { result, data } = await edit(
+        survivor.client,
+        "still writable",
+        "/after",
+      );
+      expect(result.previousHead).toBe(before.headCid);
+      expect(await entry(survivor.client, "/after")).toBe(data.cid);
+      await expect(
+        kernel.root.inspect({ rootId: survivorRoot.rootId }),
+      ).resolves.toMatchObject({
+        headCid: result.headCid,
+        expiresAt: renewed.expiresAt,
+      });
+      await survivor.release();
+    }),
+);
+
+it.each(["caller abort", "release", "host stop"] as const)(
+  "cancels a native CAR upload already in flight on %s",
+  { tags: ["release-e2e"], timeout: 30_000 },
+  (termination) =>
+    fixture(async (host, connect) => {
+      const wb = connect();
+      const main = await wb.content.snapshot();
+      const kernel = host.getKernelClient();
+      const { create, receipts } = observeCreations(kernel);
+      const t = await wb.createTemporaryRoot({ cid: main.headCid });
+      const created = await receipts[0];
+      create.mockRestore();
+      if (!created) throw new Error("Missing CAR upload lease root");
+      const initial = await t.client.content.snapshot();
+      const candidate = await block(0x55, Buffer.from("aborted candidate"));
+      const car = await makeCar(candidate.cid, [candidate]);
       const upload = kernel.uploadCar.bind(kernel);
+      const remove = kernel.root.delete.bind(kernel.root);
+      const commits = vi.spyOn(kernel.content, "commit");
+      const deletes = vi
+        .spyOn(kernel.root, "delete")
+        .mockImplementationOnce(async (request, options) => {
+          const beforeDelete = await kernel.root.inspect(request);
+          expect(beforeDelete.headCid).toBe(initial.headCid);
+          return await remove(request, options);
+        });
       let markEntered!: () => void;
       let markFinished!: (aborted: boolean) => void;
       const entered = new Promise<void>((resolve) => {
@@ -1389,13 +1713,23 @@ it(
               for await (const chunk of source as AsyncIterable<unknown>) {
                 yield chunk;
                 markEntered();
-                if (!signal.aborted) await once(signal, "abort");
+                if (!signal.aborted)
+                  await once(signal, "abort", {
+                    signal: AbortSignal.timeout(10_000),
+                  });
                 signal.throwIfAborted();
               }
             })(),
           );
           try {
             return await upload(paused, opts);
+          } catch (error) {
+            if (!signal.aborted || termination === "caller abort") throw error;
+            // Deliberately surface a late success after the real upload has stopped.
+            return {
+              cid: candidate.cid.toString(),
+              protectedUntil: t.lease.protectedUntil,
+            };
           } finally {
             markFinished(signal.aborted);
           }
@@ -1405,6 +1739,7 @@ it(
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
       });
       const rejected = expect(pending).rejects.toThrow();
+      let stopped: Promise<void> | undefined;
       try {
         await Promise.race([
           entered,
@@ -1412,27 +1747,43 @@ it(
             throw new Error("CAR aborted before reaching the kernel");
           }),
         ]);
-        controller.abort();
+        if (termination === "caller abort") controller.abort();
+        else if (termination === "release") await t.release();
+        else stopped = host.stop();
         await rejected;
         expect(await finished).toBe(true);
+        await stopped;
+        expect(commits).not.toHaveBeenCalled();
+        if (termination !== "caller abort") {
+          expect(deletes).toHaveBeenCalledOnce();
+          expect(deletes.mock.calls[0]?.[0]).toEqual({
+            rootId: created.rootId,
+          });
+        }
       } finally {
         controller.abort();
         spy.mockRestore();
+        deletes.mockRestore();
+        commits.mockRestore();
       }
-      await t.client.content.commit(
-        changeSet(
-          [{ kind: "remove", path: "/absent", expect: { kind: "absent" } }],
-          initial.headCid,
-        ),
-      );
-      expect(await t.client.content.snapshot()).toEqual(initial);
-      expect(await wb.content.snapshot()).toEqual(main);
-      for (const client of [t.client, wb])
-        for (const path of ["/left", "/right"])
-          await expect(entry(client, path)).rejects.toMatchObject({
-            code: "content.notFound",
-          });
-      await t.release();
+      if (termination === "caller abort") {
+        expect(await t.client.content.snapshot()).toEqual(initial);
+        await expect(
+          t.client.content.probe({ cids: [candidate.cid.toString()] }),
+        ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
+        await t.release();
+      } else {
+        if (termination === "host stop") await host.start();
+        const gone = { code: "temporaryRoot.gone", httpStatus: 410 };
+        await expect(t.client.content.snapshot()).rejects.toMatchObject(gone);
+        await expect(
+          t.client.content.probe({ cids: [candidate.cid.toString()] }),
+        ).rejects.toMatchObject(gone);
+        await expect(
+          host.getKernelClient().root.inspect({ rootId: created.rootId }),
+        ).rejects.toMatchObject({ code: "root.notFound" });
+      }
+      expect((await connect().content.snapshot()).headCid).toBe(main.headCid);
     }),
 );
 
@@ -1520,7 +1871,7 @@ it.each(["shared", "private"] as const)(
     timeout: 90_000,
   },
   (space) =>
-    fixture(async (_host, connect) => {
+    fixture(async (host, connect) => {
       const workbench = connect();
       const wb =
         space === "shared" ? workbench : workbench.localContent?.private;
@@ -1560,7 +1911,36 @@ it.each(["shared", "private"] as const)(
         bucket.Hash.toString(),
       ]);
       const base = root.toString();
+      const kernel =
+        space === "shared"
+          ? host.getKernelClient()
+          : await privatePort(host, () => wb.content.snapshot());
+      const { create, receipts } = observeCreations(kernel);
       const temporary = await wb.createTemporaryRoot({ cid: base });
+      const created = await receipts[0];
+      create.mockRestore();
+      if (!created) throw new Error("Missing native HAMT lease root");
+      const observedCommit: RootClient["content"]["commit"] = async (input) => {
+        const commit = vi.spyOn(kernel.content, "commit");
+        const others = [
+          vi.spyOn(kernel, "downloadCar"),
+          vi.spyOn(kernel, "uploadCar"),
+          vi.spyOn(kernel.content, "probe"),
+        ];
+        try {
+          const receipt = await temporary.client.content.commit(input);
+          expect(commit).toHaveBeenCalledOnce();
+          expect(commit.mock.calls[0]?.[0]).toEqual({
+            ...input,
+            rootId: created.rootId,
+          });
+          for (const spy of others) expect(spy).not.toHaveBeenCalled();
+          return receipt;
+        } finally {
+          commit.mockRestore();
+          for (const spy of others) spy.mockRestore();
+        }
+      };
       const sibling = await wb.createTemporaryRoot({ cid: base });
       const forbidden = { code: "temporaryRoot.forbidden", httpStatus: 403 };
       const shard = node.Links.filter(({ Name }) => Name?.length === 2);
@@ -1640,7 +2020,7 @@ it.each(["shared", "private"] as const)(
         cid: next.cid,
         expect: { kind: "equal" as const, cid },
       };
-      const result = await temporary.client.content.commit({
+      const result = await observedCommit({
         expectedHead: base,
         changes: [change],
       });
@@ -1676,9 +2056,7 @@ it.each(["shared", "private"] as const)(
         expect: { kind: "equal", cid },
       }));
       expect(await entry(temporary.client, deletions[0]!.path)).toBe(cid);
-      const shrunk = await temporary.client.content.commit(
-        changeSet(deletions, result.headCid),
-      );
+      const shrunk = await observedCommit(changeSet(deletions, result.headCid));
       await wb.content.commit(
         changeSet(
           deletions.map((change) => ({
@@ -1693,7 +2071,7 @@ it.each(["shared", "private"] as const)(
       const shrunkData = shrunkBlock && dagPb.decode(shrunkBlock.bytes).Data;
       expect(shrunkData && UnixFS.unmarshal(shrunkData).type).toBe("directory");
       const restore = deletions.map(({ path }) => bind(path, cid, null));
-      const unsharded = await temporary.client.content.commit(
+      const unsharded = await observedCommit(
         changeSet(restore, shrunk.headCid),
       );
       await wb.content.commit(

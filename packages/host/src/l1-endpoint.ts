@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import {
   canonicalizeStateDir,
@@ -18,6 +18,7 @@ import {
   type L1EndpointInfo,
   type SecureDirectoryDeps,
 } from "@ipab/host-client";
+import { withLocalStartGate } from "./local-start-gate.js";
 
 export {
   canonicalizeStateDir,
@@ -62,6 +63,8 @@ export interface AcquireWorkbenchLockOptions {
   readonly isProcessAlive?: (pid: number) => boolean;
   readonly now?: () => string;
   readonly directoryDeps?: SecureDirectoryDeps;
+  readonly serialize?: boolean;
+  readonly beforeReclaim?: () => Promise<void>;
 }
 
 export function defaultIsProcessAlive(pid: number): boolean {
@@ -72,7 +75,7 @@ export function defaultIsProcessAlive(pid: number): boolean {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     // EPERM means the process exists but belongs to another privilege context.
-    return code === "EPERM";
+    return code !== "ESRCH";
   }
 }
 
@@ -143,6 +146,19 @@ export async function inspectWorkbenchLock(
   const isProcessAlive = options?.isProcessAlive ?? defaultIsProcessAlive;
   let raw: string;
   try {
+    const stat = await lstat(lockPath);
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      (process.platform !== "win32" &&
+        (stat.uid !== process.geteuid?.() || (stat.mode & 0o077) !== 0))
+    ) {
+      return {
+        status: "unreadable",
+        lockPath,
+        reason: "Lock is not a private regular file.",
+      };
+    }
     raw = await readFile(lockPath, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -183,7 +199,21 @@ export async function acquireWorkbenchLock(
   } else {
     await mkdir(stateDir, { recursive: true });
   }
+  const gate = path.join(stateDir, "l1-lock-gate.sqlite");
+  if (!options.serialize) return claimWorkbenchLock(stateDir, options);
+  const lock = await withLocalStartGate(gate, () =>
+    claimWorkbenchLock(stateDir, options),
+  );
+  return {
+    ...lock,
+    release: () => withLocalStartGate(gate, lock.release),
+  };
+}
 
+async function claimWorkbenchLock(
+  stateDir: string,
+  options: AcquireWorkbenchLockOptions,
+): Promise<WorkbenchLockHandle> {
   const lockPath = getWorkbenchLockPath(stateDir);
   const workbenchRunId = options.workbenchRunId ?? randomUUID();
   const pid = options.pid ?? process.pid;
@@ -195,38 +225,42 @@ export async function acquireWorkbenchLock(
   const payload = `${JSON.stringify(metadata)}\n`;
 
   const tryCreate = async (): Promise<boolean> => {
+    const temp = options.serialize
+      ? `${lockPath}.${randomUUID()}.tmp`
+      : lockPath;
     try {
-      const handle = await open(lockPath, "wx", POSIX_LOCK_MODE);
+      const handle = await open(temp, "wx", POSIX_LOCK_MODE);
       try {
         await handle.writeFile(payload, "utf8");
         await handle.sync();
       } finally {
         await handle.close();
       }
+      if (options.serialize) await link(temp, lockPath);
       return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
         return false;
       }
       throw err;
+    } finally {
+      if (options.serialize)
+        await unlink(temp).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
     }
   };
 
   if (!(await tryCreate())) {
-    let existing: WorkbenchLockMetadata | null = null;
-    try {
-      const raw = await readFile(lockPath, "utf8");
-      existing = parseWorkbenchLockMetadata(raw);
-    } catch {
-      // Unreadable lock file is treated as unknown owner.
-    }
+    const inspection = await inspectWorkbenchLock(stateDir, { isProcessAlive });
+    const existing = "metadata" in inspection ? inspection.metadata : null;
 
     if (
       reclaimStale &&
-      existing !== null &&
-      existing.pid !== pid &&
-      !isProcessAlive(existing.pid)
+      inspection.status === "stale" &&
+      inspection.metadata.pid !== pid
     ) {
+      await options.beforeReclaim?.();
       try {
         await unlink(lockPath);
       } catch (err) {

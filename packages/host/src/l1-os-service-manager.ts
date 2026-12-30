@@ -911,6 +911,32 @@ export async function inspectManaged(input: ServiceScope) {
   };
 }
 
+export async function managedHomeRegistrations(
+  env: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const base = root(env);
+  if (!(await existingPrivateDirectory(base))) return [];
+  const directories: string[] = [];
+  for (const key of await readdir(base)) {
+    if (!KEY.test(key)) continue;
+    const plan = await readPlan(path.join(base, key), env);
+    if (plan) directories.push(plan.manifest.stateDir);
+  }
+  return directories;
+}
+
+export async function managedHomeRegistrationPaused(
+  input: ServiceScope,
+): Promise<boolean> {
+  const plan = await locate(input);
+  if (!plan) return false;
+  const intent = await readIntent(plan);
+  return Boolean(
+    intent?.pausedSession &&
+    intent.pausedSession === (await loginSession(plan.spec, plan.directory)),
+  );
+}
+
 function managedConflict(): HostError {
   return serviceFailure(
     "MANAGED_CONFLICT",

@@ -50,8 +50,8 @@
       "import": "./dist/gateway-identity.js"
     },
     "./managed-service": {
-      "types": "./dist/l1-os-service-manager.d.ts",
-      "import": "./dist/l1-os-service-manager.js"
+      "types": "./dist/managed-service.d.ts",
+      "import": "./dist/managed-service.js"
     },
     "./package.json": "./package.json"
   },
@@ -92,6 +92,7 @@
     "@ipld/dag-pb": "catalog:",
     "@multiformats/murmur3": "catalog:",
     "ipfs-unixfs": "catalog:",
+    "koffi": "catalog:",
     "multiformats": "catalog:"
   },
   "devDependencies": {

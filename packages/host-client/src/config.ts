@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { isIP } from "node:net";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { HostError, syntax } from "./host-error.js";
+import { managedLocations, readManagedLocation } from "./managed-location.js";
 
 export type ConfigKey =
   | "bundle.outputDir"
@@ -169,11 +169,6 @@ export function validateUserConfig(
   return result;
 }
 
-function resolveHome(env: NodeJS.ProcessEnv): string {
-  const value = env.HOME || env.USERPROFILE;
-  return value ? resolve(value) : homedir();
-}
-
 export function stateLocation(
   flags: GlobalOptions,
   env: NodeJS.ProcessEnv = process.env,
@@ -182,19 +177,12 @@ export function stateLocation(
   if (value !== undefined && !value.trim()) {
     syntax("State directory must be nonempty.");
   }
+  const defaultLocation = () => {
+    const location = managedLocations();
+    return readManagedLocation(location.selection) ?? location.defaultStateDir;
+  };
   return {
-    path: resolve(
-      value ??
-        (process.platform === "win32"
-          ? join(
-              env.LOCALAPPDATA ?? join(resolveHome(env), "AppData", "Local"),
-              "ipab",
-            )
-          : join(
-              env.XDG_DATA_HOME ?? join(resolveHome(env), ".local", "share"),
-              "ipab",
-            )),
-    ),
+    path: resolve(value ?? defaultLocation()),
     source:
       flags.stateDir !== undefined
         ? "flag"

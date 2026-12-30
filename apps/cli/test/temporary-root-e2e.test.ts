@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { promisify } from "node:util";
@@ -58,9 +59,10 @@ async function fixture(
   try {
     await ensureSecureDirectory(stateDir);
     await ensureSecureDirectory(join(stateDir, "runtime"));
-    expect((await host.start()).kernel?.implementation.version).toBe(
-      "0.4.0-rc.1",
-    );
+    expect((await host.start()).kernel).toMatchObject({
+      abiVersion: "2.0.0",
+      implementation: { version: "0.4.0-rc.1" },
+    });
     await fn(host, () =>
       createL1WorkbenchClient(
         new L1IpcClient({ endpoint: host.getEndpoint() }),
@@ -106,26 +108,6 @@ async function entry(
   return (await client.content.inspect({ target: target(path, root) })).cid;
 }
 
-function firstCarRecord(bytes: Buffer) {
-  let end = 0;
-  const record = () => {
-    let length = 0;
-    for (let shift = 0; shift <= 21 && end < bytes.length; shift += 7) {
-      const byte = bytes[end++]!;
-      length += (byte & 127) * 2 ** shift;
-      if (byte < 128) {
-        end += length;
-        if (end <= bytes.length) return length;
-        break;
-      }
-    }
-    throw new Error("Missing complete CAR frame");
-  };
-  record();
-  const bufferBytes = record();
-  return { consumedBytes: end, bufferBytes };
-}
-
 async function edit(client: RootClient, text: string, path: string) {
   const { headCid } = await client.content.snapshot();
   const data = await client.uploadFile(Buffer.from(text));
@@ -150,15 +132,24 @@ it.each(["shared", "private"] as const)(
         { cid: null },
       );
       expect(draft).not.toHaveProperty("rootId");
-      const typedDraft = await official.createTemporaryRoot!({ cid: null });
+      const typedDraft = await official.createTemporaryRoot({ cid: null });
       try {
         const { headCid } = await typedDraft.client.content.snapshot();
         await expect(entry(typedDraft.client, "/")).resolves.toBe(headCid);
+        await expect(
+          typedDraft.client.content.list({
+            target: target("/"),
+            after: null,
+            limit: 1,
+          }),
+        ).resolves.toMatchObject({ entries: [], next: null });
         const { result, data } = await edit(typedDraft.client, space, "/file");
         await official.content.commit(
           changeSet([bind("/published", result.headCid, null)]),
         );
-        await expect(entry(official, "/published/file")).resolves.toBe(data.cid);
+        await expect(entry(official, "/published/file")).resolves.toBe(
+          data.cid,
+        );
       } finally {
         await typedDraft.release();
       }
@@ -181,7 +172,7 @@ it(
           cid: initial.headCid,
           space: "private",
         }),
-      ).rejects.toMatchObject({ code: "PRIVATE_SCOPE_OVERRIDE" });
+      ).rejects.toMatchObject({ code: "protocol.invalidRequest" });
 
       const temporary = await wb.createTemporaryRoot({ cid: initial.headCid });
       try {
@@ -198,10 +189,149 @@ it(
         );
         expect(await entry(temporary.client, "/same")).toBe(temporaryData.cid);
         expect(await entry(privateClient, "/same")).toBe(data.cid);
-        expect(await wb.content.snapshot()).toEqual(initial);
+        expect(await wb.content.snapshot()).toMatchObject({
+          headCid: initial.headCid,
+        });
       } finally {
         await temporary.release();
       }
+    }),
+);
+
+it(
+  "rejects untrusted lease selectors before touching the kernel",
+  {
+    tags: ["release-e2e"],
+    timeout: 30_000,
+  },
+  () =>
+    fixture(async (host, connect) => {
+      const wb = connect();
+      const kernel = host.getKernelClient();
+      const creates = vi.spyOn(kernel.root, "create");
+      const inspects = vi.spyOn(kernel.root, "inspect");
+      const commits = vi.spyOn(kernel.content, "commit");
+      const endpoint = host.getEndpoint();
+      const ipc = new L1IpcClient({ endpoint });
+      const prefix = "/v1/temporary-roots";
+      const base = (await wb.content.snapshot()).headCid;
+      inspects.mockClear();
+      const { handle } = await ipc.requestJson<{ handle: string }>(
+        "POST",
+        `${prefix}/create`,
+        {
+          cid: null,
+          ttlMs: 900_000,
+        },
+      );
+      expect(creates.mock.calls.map(([req]) => req)).toEqual([
+        { initialCid: null, ttlMs: 900_000 },
+      ]);
+      const scoped = new L1IpcClient({ endpoint }, handle);
+      const wrong = new L1IpcClient({ endpoint }, `private.${handle}`);
+      const fake = new L1IpcClient(
+        { endpoint },
+        randomBytes(32).toString("base64url"),
+      );
+      const invalid = { code: "protocol.invalidRequest", httpStatus: 400 };
+      for (const body of [
+        {},
+        { cid: "" },
+        ...[999, 900_001, null, 1000.5].map((ttlMs) => ({ cid: null, ttlMs })),
+      ]) {
+        await expect(
+          ipc.requestJson("POST", `${prefix}/create`, body),
+        ).rejects.toMatchObject(invalid);
+      }
+      for (const [route, body] of [
+        [`${prefix}/create`, { cid: null }],
+        [`${prefix}/renew?rootId=main`, {}],
+        [`${prefix}/renew`, { rootId: "main" }],
+        [`${prefix}/release`, { instanceId: "legacy" }],
+        [`${prefix}/derive`, { cid: null }],
+        [
+          `${prefix}/content/inspect`,
+          { target: { root: null, path: "/", rootId: "main" } },
+        ],
+        [
+          `${prefix}/content/commit`,
+          {
+            expectedHead: null,
+            changes: [{ ...bind("/x", base), rootId: "main" }],
+          },
+        ],
+        [
+          `${prefix}/content/commit`,
+          {
+            expectedHead: null,
+            changes: [
+              { ...bind("/x", base), expect: { kind: "any", owner: "other" } },
+            ],
+          },
+        ],
+      ] as const) {
+        await expect(
+          scoped.requestJson("POST", route, body),
+        ).rejects.toMatchObject(invalid);
+      }
+      await expect(
+        scoped.requestJson(
+          "GET",
+          `${prefix}/content/car?root=head&path=/&rootId=main`,
+        ),
+      ).rejects.toMatchObject(invalid);
+      await expect(
+        ipc.requestJson("POST", `${prefix}/content/snapshot`, {}),
+      ).rejects.toMatchObject(invalid);
+      for (const [path, handles] of [
+        ["/v1/content/snapshot", [handle]],
+        [`${prefix}/content/snapshot`, [handle, handle]],
+      ] as const) {
+        const status = await new Promise<number | undefined>(
+          (resolve, reject) => {
+            const req = httpRequest(
+              {
+                socketPath: endpoint,
+                method: "POST",
+                path,
+                headers: [
+                  "Host",
+                  "localhost",
+                  "Content-Type",
+                  "application/json",
+                  "Content-Length",
+                  "2",
+                  ...handles.flatMap((token) => ["ipab-temporary-root", token]),
+                ],
+              },
+              (res) => {
+                res.resume();
+                res.on("error", reject);
+                res.on("end", () => resolve(res.statusCode));
+              },
+            );
+            req.on("error", reject);
+            req.end("{}");
+          },
+        );
+        expect(status).toBe(400);
+      }
+      await expect(wrong.content.snapshot()).rejects.toMatchObject({
+        code: "temporaryRoot.forbidden",
+      });
+      await expect(fake.content.snapshot()).rejects.toMatchObject({
+        code: "temporaryRoot.gone",
+      });
+      expect(creates).toHaveBeenCalledOnce();
+      expect(inspects).not.toHaveBeenCalled();
+      expect(commits).not.toHaveBeenCalled();
+      await expect(scoped.content.snapshot()).resolves.toMatchObject({
+        headCid: base,
+      });
+      await scoped.requestJson("POST", `${prefix}/release`, {});
+      await expect(wb.content.snapshot()).resolves.toMatchObject({
+        headCid: base,
+      });
     }),
 );
 
@@ -237,11 +367,11 @@ it(
       try {
         expect(local.createTemporaryRoot).toBeTypeOf("function");
         await expect(wb.createTemporaryRoot({ cid: a })).rejects.toMatchObject({
-          code: "content.incomplete",
+          code: "content.notFound",
         });
         await expect(
           local.createTemporaryRoot({ cid: sharedCid }),
-        ).rejects.toMatchObject({ code: "content.incomplete" });
+        ).rejects.toMatchObject({ code: "content.notFound" });
         const draft = await local.createTemporaryRoot({ cid: a });
         const fresh = await local.createTemporaryRoot({ cid: empty });
         const shared = await wb.createTemporaryRoot({ cid: sharedCid });
@@ -365,9 +495,7 @@ it(
         expect(Date.parse(renewed.expiresAt)).toBeGreaterThan(
           Date.parse(lease.expiresAt),
         );
-        expect(
-          Date.parse(renewed.protectedUntil) - Date.parse(renewed.expiresAt),
-        ).toBeGreaterThanOrEqual(30_000);
+        expect(renewed.protectedUntil).toBe(renewed.expiresAt);
         await expect(expiring.client.content.snapshot()).resolves.toMatchObject(
           { headCid: empty },
         );
@@ -390,6 +518,31 @@ it(
           ).rejects.toMatchObject(gone);
           await expect(dead.renew()).rejects.toMatchObject(gone);
           await expect(dead.derive(empty)).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.content.inspect({ target: target("/") }),
+          ).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.content.list({
+              target: target("/"),
+              after: null,
+              limit: 1,
+            }),
+          ).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.content.probe({ cids: [empty] }),
+          ).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.uploadFile(Buffer.from("late")),
+          ).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.uploadCar(Buffer.from("late")),
+          ).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.downloadFile({ target: target("/next") }),
+          ).rejects.toMatchObject(gone);
+          await expect(
+            dead.client.downloadCar({ target: target("/") }),
+          ).rejects.toMatchObject(gone);
         }
         await fresh.release();
         await shared.release();
@@ -486,7 +639,9 @@ it(
         return { head: result.headCid, file: data.cid };
       };
       const local = await workflow(t.client);
-      expect(await wb.content.snapshot()).toEqual(initial);
+      expect(await wb.content.snapshot()).toMatchObject({
+        headCid: initial.headCid,
+      });
       expect(await workflow(wb)).toEqual(local);
       await t.release();
     }),
@@ -555,7 +710,7 @@ it.each(["bind", "remove"] as const)(
 );
 
 it(
-  "renews the protected set, fences expired handles and recovers only by probing the saved CID",
+  "renews only the live head, preserves fixed old-head windows and recovers by probing the saved CID",
   {
     tags: ["release-e2e"],
     timeout: 90_000,
@@ -563,56 +718,98 @@ it(
   () =>
     fixture(async (host, connect) => {
       const wb = connect();
-      const { headCid: base } = await wb.content.snapshot();
-      const t = await wb.createTemporaryRoot({ cid: base, ttlMs: 2000 });
-      const { cid: file } = await t.client.uploadFile(
-        Buffer.from("lease candidate"),
-      );
-      const candidate = await t.client.content.commit(
-        changeSet([bind("/candidate", file, null)]),
-      );
-      const original = t.lease;
-      const kernelContent = host.getKernelClient().content;
-      const realProbe = kernelContent.probe.bind(kernelContent);
-      const probes = vi.spyOn(kernelContent, "probe");
-      for (const ttl of [5000, 7000]) {
-        const lease = await t.renew(ttl);
-        expect(Date.parse(lease.expiresAt)).toBeGreaterThan(
-          Date.parse(original.expiresAt),
+      const kernel = host.getKernelClient();
+      const t = await wb.createTemporaryRoot({ cid: null, ttlMs: 2000 });
+      const base = (await edit(t.client, "old head zero", "/candidate")).result
+        .headCid;
+      const history: { cid: string; before: number; after: number }[] = [];
+      let head = base;
+      let file = "";
+      let candidate = await t.client.content.snapshot();
+      for (const text of ["old head one", "lease candidate"]) {
+        ({ cid: file } = await t.client.uploadFile(Buffer.from(text)));
+        const before = Date.now();
+        candidate = await t.client.content.commit(
+          changeSet([bind("/candidate", file)], head),
         );
-        expect(
-          Date.parse(lease.protectedUntil) - Date.parse(lease.expiresAt),
-        ).toBeGreaterThanOrEqual(30_000);
-        expect(probes.mock.lastCall?.[0].cids).toEqual([
-          base,
-          file,
-          candidate.headCid,
+        history.push({ cid: head, before, after: Date.now() });
+        head = candidate.headCid;
+      }
+      const original = t.lease;
+      const probes = vi.spyOn(kernel.content, "probe");
+      const renews = vi.spyOn(kernel.root, "renew");
+      const db = new DatabaseSync(
+        join(host.stateDir, "content", "metadata.db"),
+        { readOnly: true },
+      );
+      const oldHead = db.prepare(
+        "SELECT expires_utc_ms FROM old_heads WHERE cid = ?",
+      );
+      const oldHeads = () =>
+        history.map(({ cid }) => oldHead.get(cid)?.expires_utc_ms);
+      try {
+        const expires = oldHeads();
+        for (const [index, { before, after }] of history.entries()) {
+          expect(expires[index]).toBeGreaterThanOrEqual(before + 900_000 - 1);
+          expect(expires[index]).toBeLessThanOrEqual(after + 900_000 + 1);
+        }
+        for (const ttl of [5000, 7000]) {
+          const lease = await t.renew(ttl);
+          expect(Date.parse(lease.expiresAt)).toBeGreaterThan(
+            Date.parse(original.expiresAt),
+          );
+          expect(lease.protectedUntil).toBe(lease.expiresAt);
+        }
+        expect(oldHeads()).toEqual(expires);
+        expect(probes).not.toHaveBeenCalled();
+        expect(renews.mock.calls.map(([req]) => req.ttlMs)).toEqual([
+          5000, 7000,
         ]);
+        const firstRoot = renews.mock.calls[0]![0].rootId;
+        expect(firstRoot).not.toBe("main");
+        expect(renews.mock.calls[1]![0].rootId).toBe(firstRoot);
+        await t.client.content.commit(
+          changeSet([bind("/candidate", file, file)], candidate.headCid),
+        );
+        expect(oldHead.get(candidate.headCid)).toBeUndefined();
+        expect(oldHeads()).toEqual(expires);
+        await expect(
+          kernel.root.inspect({ rootId: firstRoot }),
+        ).resolves.toMatchObject({
+          headCid: candidate.headCid,
+          expiresAt: t.lease.expiresAt,
+        });
+        const disposable = await wb.createTemporaryRoot({ cid: null });
+        const disposableCid = (
+          await edit(disposable.client, "release window", "/released")
+        ).result.headCid;
+        const releaseStart = Date.now();
+        await disposable.release();
+        const releaseEnd = Date.now();
+        const releaseExpiry = oldHead.get(disposableCid)?.expires_utc_ms;
+        expect(releaseExpiry).toBeGreaterThanOrEqual(
+          releaseStart + 900_000 - 1,
+        );
+        expect(releaseExpiry).toBeLessThanOrEqual(releaseEnd + 900_000 + 1);
+        console.log(
+          "Kernel old-head windows (ms)",
+          history.map(({ before, after }, index) => ({
+            earliest: before + 900_000,
+            latest: after + 900_000,
+            observed: expires[index],
+          })),
+        );
+      } finally {
+        db.close();
       }
       const before = t.lease;
-      probes.mockResolvedValueOnce({
-        states: ["complete", "complete", "partial"],
-        protectedUntil: before.protectedUntil,
-      });
-      await expect(t.renew(9000)).rejects.toMatchObject({
-        code: "content.incomplete",
-      });
-      expect(t.lease).toBe(before);
-      probes.mockResolvedValueOnce({
-        states: ["complete", "complete", "complete"],
-        protectedUntil: before.expiresAt,
-      });
+      const bound = renews.mock.calls[0]![0].rootId;
+      const inspected = await kernel.root.inspect({ rootId: bound });
+      renews.mockResolvedValueOnce({ ...inspected, expiresAt: null });
       await expect(t.renew(9000)).rejects.toMatchObject({
         code: "temporaryRoot.protectionUnavailable",
       });
       expect(t.lease).toBe(before);
-      probes.mockResolvedValueOnce({
-        states: ["missing"],
-        protectedUntil: before.protectedUntil,
-      });
-      await expect(
-        t.client.content.commit(changeSet([bind("/bad", file)])),
-      ).rejects.toMatchObject({ code: "content.incomplete" });
       expect(await t.client.content.snapshot()).toMatchObject({
         headCid: candidate.headCid,
       });
@@ -655,9 +852,14 @@ it(
         crashed,
       );
       expect(await expired.content.snapshot()).toMatchObject({ headCid: base });
-      probes.mockResolvedValueOnce({
-        states: ["complete"],
-        protectedUntil: new Date().toISOString(),
+      const leaseRoot = (await kernel.root.list({})).roots.find(
+        (root) => root.headCid === base && root.expiresAt !== null,
+      );
+      if (!leaseRoot) throw new Error("Missing crash fixture lease");
+      renews.mockResolvedValueOnce({
+        ...leaseRoot,
+        cursor: inspected.cursor,
+        expiresAt: "invalid",
       });
       await expect(
         expired.requestJson("POST", "/v1/temporary-roots/renew", {
@@ -705,11 +907,14 @@ it(
       const finish = new Promise<void>((resolve) => {
         unblock = resolve;
       });
-      probes.mockImplementationOnce(async (input, options) => {
-        entered();
-        await finish;
-        return realProbe(input, options);
-      });
+      const realCommit = kernel.content.commit.bind(kernel.content);
+      const commits = vi
+        .spyOn(kernel.content, "commit")
+        .mockImplementationOnce(async (input, options) => {
+          entered();
+          await finish;
+          return realCommit(input, options);
+        });
       const pending = releasing.client.content.commit(
         changeSet([bind("/never", blockedFile.cid)]),
       );
@@ -720,7 +925,7 @@ it(
         await Promise.race([
           enter,
           outcome.then(() => {
-            throw new Error("Write did not reach probe");
+            throw new Error("Write did not reach the lease commit");
           }),
         ]);
         await releasing.release();
@@ -732,6 +937,8 @@ it(
         code: "temporaryRoot.gone",
       });
       probes.mockRestore();
+      renews.mockRestore();
+      commits.mockRestore();
       const request = { cids: [candidate.headCid] };
       await host.stop();
       await expect(wb.content.probe(request)).rejects.toThrow(
@@ -935,111 +1142,35 @@ it(
       })();
       try {
         const kernel = host.getKernelClient();
-        const downloadCar = kernel.downloadCar.bind(kernel);
-        const reads = new Map<string, Buffer[]>();
-        const timeline: unknown[] = [];
-        const constructed: unknown[] = [];
-        const observeRead = (event: unknown) => timeline.push(event);
-        const observeBuild = (event: unknown) => constructed.push(event);
-        const readChannel = channel("ipab.temporary-root.car");
-        const buildChannel = channel("ipab.temporary-root.directory");
-        const getCar = vi
-          .spyOn(kernel, "downloadCar")
-          .mockImplementation(async (request) => {
-            expect(request.target.path).toBe("/");
-            const output = await downloadCar(request);
-            const cid = request.target.cid;
-            if (cid === undefined) throw new Error("Expected fixed CID read");
-            const received: Buffer[] = [];
-            expect(reads.has(cid)).toBe(false);
-            reads.set(cid, received);
-            const read = output.stream.read.bind(output.stream);
-            vi.spyOn(output.stream, "read").mockImplementation((size) => {
-              const chunk: unknown = read(size);
-              if (chunk instanceof Uint8Array) {
-                received.push(Buffer.from(chunk));
-                timeline.push({ phase: "receive", cid });
-              }
-              return chunk;
-            });
-            const destroy = output.stream.destroy.bind(output.stream);
-            vi.spyOn(output.stream, "destroy").mockImplementation((error) => {
-              if (!output.stream.destroyed)
-                timeline.push({
-                  phase: "destroy",
-                  cid,
-                  eof: output.stream.readableEnded,
-                });
-              return destroy(error);
-            });
-            return output;
-          });
-        const upload = kernel.uploadCar.bind(kernel);
-        const transmitted: string[] = [];
-        const trace = vi
-          .spyOn(kernel, "uploadCar")
-          .mockImplementation(async (source, opts) => {
-            if (!(source instanceof Readable))
-              throw new Error("Expected sparse CAR stream");
-            const bytes = await buffer(source);
-            const car = await CarReader.fromBytes(bytes);
-            for await (const { cid } of car.blocks())
-              transmitted.push(cid.toString());
-            return upload(Readable.from([bytes]), opts);
-          });
-        readChannel.subscribe(observeRead);
-        buildChannel.subscribe(observeBuild);
-        const first = await edit(t.client, "one", "/nested/note").finally(
-          () => {
-            readChannel.unsubscribe(observeRead);
-            buildChannel.unsubscribe(observeBuild);
-            getCar.mockRestore();
-            trace.mockRestore();
-          },
-        );
-        const newBranch = await entry(t.client, "/nested");
-        const expected = [first.result.headCid, newBranch].sort();
-        expect([...transmitted].sort()).toEqual(expected);
-        expect(constructed).toHaveLength(expected.length);
-        expect(constructed).toEqual(
-          expect.arrayContaining(expected.map((cid) => ({ cid }))),
-        );
-        expect([...reads.keys()].sort()).toEqual(
-          [base, branch.cid.toString(), first.data.cid].sort(),
-        );
-        expect(reads.size).toBe(3);
-        const boundaries = [];
-        for (const [cid, chunks] of reads) {
-          const bytes = Buffer.concat(chunks);
-          const { consumedBytes, bufferBytes } = firstCarRecord(bytes);
-          const events = timeline.filter(
-            (event) =>
-              event &&
-              typeof event === "object" &&
-              "cid" in event &&
-              event.cid === cid,
-          );
-          expect(events).toEqual([
-            ...chunks.map(() => ({ phase: "receive", cid })),
-            { phase: "parsed", cid, consumedBytes },
-            { phase: "destroy", cid, eof: false },
-            { phase: "cancelled", cid },
-            { phase: "cached", cid, bufferBytes },
-          ]);
-          boundaries.push({
-            cid,
-            received: bytes.length,
-            consumedBytes,
-            bufferBytes,
-          });
-        }
-        console.log("L1 delta trace", { boundaries, constructed, transmitted });
+        const getCar = vi.spyOn(kernel, "downloadCar");
+        const uploadCar = vi.spyOn(kernel, "uploadCar");
+        const probe = vi.spyOn(kernel.content, "probe");
+        const commit = vi.spyOn(kernel.content, "commit");
+        const data = await t.client.uploadFile(Buffer.from("one"));
+        const request = changeSet([bind("/nested/note", data.cid)], base);
+        const first = { data, result: await t.client.content.commit(request) };
+        expect(commit).toHaveBeenCalledOnce();
+        const [forwarded, call] = commit.mock.calls[0]!;
+        expect(forwarded).toMatchObject(request);
+        expect(forwarded.rootId).not.toBe("main");
+        expect(Object.keys(forwarded).sort()).toEqual([
+          "changes",
+          "expectedHead",
+          "rootId",
+        ]);
+        expect(call?.signal).toBeInstanceOf(AbortSignal);
+        expect(getCar).not.toHaveBeenCalled();
+        expect(uploadCar).not.toHaveBeenCalled();
+        expect(probe).not.toHaveBeenCalled();
+        getCar.mockRestore();
+        uploadCar.mockRestore();
+        probe.mockRestore();
+        commit.mockRestore();
         const second = await edit(t.client, "two", "/nested/note");
         expect(second.result.previousHead).toBe(first.result.headCid);
         const candidate = second.result.headCid;
-        expect(await wb.content.snapshot()).toEqual({
+        expect(await wb.content.snapshot()).toMatchObject({
           headCid: initial.headCid,
-          cursor: initial.cursor,
         });
         expect(await entry(sibling.client, "/")).toBe(base);
         expect(await entry(t.client, "/untouched")).toBe(large.cid.toString());
@@ -1097,7 +1228,9 @@ it(
         expect(await entry(derived.client, "/nested/note")).toBe(
           independent.data.cid,
         );
-        expect(await t.client.content.snapshot()).toEqual(parent);
+        expect(await t.client.content.snapshot()).toMatchObject({
+          headCid: parent.headCid,
+        });
         expect(await entry(t.client, "/nested/note")).toBe(second.data.cid);
         await derived.release();
         await expect(
@@ -1121,7 +1254,6 @@ it(
         ).rejects.toMatchObject({ code: "temporaryRoot.forbidden" });
         expect(await t.client.content.snapshot()).toMatchObject({
           headCid: candidate,
-          cursor: second.result.cursor,
         });
         await expect(entry(t.client, "/failed")).rejects.toMatchObject({
           code: "content.notFound",
@@ -1143,6 +1275,9 @@ it(
           ),
         ).rejects.toMatchObject({ code: "content.pathConflict" });
         expect(await entry(wb, "/project")).toBe(base);
+        expect(await entry(t.client, "/nested/note", candidate)).toBe(
+          second.data.cid,
+        );
         await wb.content.commit(
           changeSet([
             bind("/project", candidate, base),
@@ -1154,7 +1289,22 @@ it(
         await expect(
           wb.content.commit(changeSet([bind("/project", base, base)])),
         ).rejects.toMatchObject({ code: "content.pathConflict" });
+        const old = await t.derive(first.result.headCid, 1000);
         await t.release();
+        await expect(entry(old.client, "/nested/note")).resolves.toBe(
+          first.data.cid,
+        );
+        const originalDeadline = old.lease.expiresAt;
+        const longer = await old.renew(5000);
+        expect(Date.parse(longer.expiresAt)).toBeGreaterThan(
+          Date.parse(originalDeadline),
+        );
+        await edit(
+          old.client,
+          "independent after parent released",
+          "/only-child",
+        );
+        await old.release();
         await sibling.release();
         expect(await entry(wb, "/project/nested/note")).toBe(second.data.cid);
         const race = await wb.createTemporaryRoot({ cid: base });
@@ -1178,6 +1328,16 @@ it(
         expect(rejected?.reason).toMatchObject({
           code: "content.headConflict",
         });
+        await Promise.all([
+          race.client.content.commit(
+            changeSet([bind("/independent-a", raceFile, null)]),
+          ),
+          race.client.content.commit(
+            changeSet([bind("/independent-b", raceFile, null)]),
+          ),
+        ]);
+        for (const path of ["/independent-a", "/independent-b"])
+          await expect(entry(race.client, path)).resolves.toBe(raceFile);
         await race.release();
       } finally {
         eventStream.cancel();
@@ -1187,7 +1347,7 @@ it(
 );
 
 it(
-  "keeps both roots unchanged when the sparse CAR upload is cancelled",
+  "keeps both roots unchanged when an explicit CAR upload is cancelled",
   { tags: ["release-e2e"], timeout: 30_000 },
   () =>
     fixture(async (host, connect) => {
@@ -1197,6 +1357,9 @@ it(
       const initial = await t.client.content.snapshot();
       const { cid } = await t.client.uploadFile(
         Buffer.from("aborted candidate"),
+      );
+      const car = await buffer(
+        (await t.client.downloadCar({ target: target("/", cid) })).stream,
       );
       const kernel = host.getKernelClient();
       const upload = kernel.uploadCar.bind(kernel);
@@ -1212,7 +1375,7 @@ it(
         .spyOn(kernel, "uploadCar")
         .mockImplementationOnce(async (source, opts) => {
           if (!(source instanceof Readable) || !opts?.signal)
-            throw new Error("Missing sparse CAR stream or signal");
+            throw new Error("Missing CAR stream or signal");
           const signal = opts.signal;
           const paused = Readable.from(
             (async function* () {
@@ -1231,22 +1394,15 @@ it(
           }
         });
       const controller = new AbortController();
-      const changes = [bind("/left/deep/item", cid), bind("/right", cid)];
-      const pending = t.client.content.commit(
-        changeSet(changes, initial.headCid),
-        {
-          signal: AbortSignal.any([
-            controller.signal,
-            AbortSignal.timeout(8000),
-          ]),
-        },
-      );
+      const pending = t.client.uploadCar(car, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+      });
       const rejected = expect(pending).rejects.toThrow();
       try {
         await Promise.race([
           entered,
           rejected.then(() => {
-            throw new Error("Commit aborted before upload");
+            throw new Error("CAR aborted before reaching the kernel");
           }),
         ]);
         controller.abort();
@@ -1417,21 +1573,6 @@ it.each(["shared", "private"] as const)(
       const { parent, child } = nestedPair;
       const readCid = (client: RootClient, cid: CID | string) =>
         exportCar(client, "/", cid.toString());
-      const assertShard = async (cid: CID) => {
-        const actual = await readCid(temporary.client, cid);
-        const oracle = await readCid(wb, cid);
-        expect(await actual.getRoots()).toEqual([cid]);
-        const expected = await oracle.get(cid);
-        expect(await actual.get(cid)).toEqual(expected);
-        const data = expected && dagPb.decode(expected.bytes).Data;
-        expect(data && UnixFS.unmarshal(data).type).toBe(
-          "hamt-sharded-directory",
-        );
-        const records = actual.blocks();
-        expect(await records.next()).toEqual({ done: false, value: expected });
-        expect((await records.next()).done).toBe(true);
-      };
-
       expect(await entry(temporary.client, "/", base)).toBe(base);
       await temporary.client.content.list({
         target: target("/", base),
@@ -1444,30 +1585,26 @@ it.each(["shared", "private"] as const)(
       const rootDownload = await temporary.client.downloadCar({
         target: target("/", base),
       });
-      try {
-        const records = await CarBlockIterator.fromIterable(
-          rootDownload.stream,
+      const records = await CarBlockIterator.fromIterable(rootDownload.stream);
+      expect(await records.getRoots()).toEqual([root]);
+      const received = new Map<string, Uint8Array>();
+      for await (const record of records)
+        received.set(record.cid.toString(), record.bytes);
+      expect(received.get(base)).toEqual(new Uint8Array(block.bytes));
+      for (const shardCid of [parent, child]) {
+        const expected = await reader.get(shardCid);
+        if (!expected) throw new Error("Missing shard in the reference CAR");
+        expect(received.get(shardCid.toString())).toEqual(
+          new Uint8Array(expected.bytes),
         );
-        expect(await records.getRoots()).toEqual([root]);
-        const first = records[Symbol.asyncIterator]();
-        try {
-          const record = await first.next();
-          if (record.done) throw new Error("Missing temporary CAR root block");
-          expect(record.value.cid).toEqual(root);
-          expect(Buffer.from(record.value.bytes).equals(block.bytes)).toBe(
-            true,
-          );
-        } finally {
-          await first.return?.();
-        }
-      } finally {
-        rootDownload.stream.destroy();
       }
+      expect(rootDownload.stream.readableEnded).toBe(true);
       await expect(readCid(temporary.client, child)).rejects.toMatchObject(
         forbidden,
       );
-      await assertShard(parent);
-      await assertShard(child);
+      await expect(readCid(temporary.client, parent)).rejects.toMatchObject(
+        forbidden,
+      );
       await expect(readCid(sibling.client, parent)).rejects.toMatchObject(
         forbidden,
       );
@@ -1552,7 +1689,13 @@ it.each(["shared", "private"] as const)(
       const unsharded = await temporary.client.content.commit(
         changeSet(restore, shrunk.headCid),
       );
+      await wb.content.commit(
+        changeSet(
+          restore.map((change) => ({ ...change, path: `/wide${change.path}` })),
+        ),
+      );
       expect(unsharded.headCid).toBe(result.headCid);
+      expect(unsharded.headCid).toBe(await entry(wb, "/wide"));
       await temporary.release();
       await temporary.release();
       await expect(readCid(temporary.client, parent)).rejects.toMatchObject({

@@ -241,7 +241,7 @@ export class L1IpcClient {
   }
 
   createTemporaryRoot(
-    input: { cid: string; ttlMs?: number },
+    input: { cid: string | null; ttlMs?: number },
     opts?: L1IpcCallOptions,
   ): Promise<TemporaryRoot> {
     return this.createScopedTemporaryRoot("shared", input, opts);
@@ -249,7 +249,7 @@ export class L1IpcClient {
 
   private async createScopedTemporaryRoot(
     space: ContentSpace,
-    input: { cid: string; ttlMs?: number },
+    input: { cid: string | null; ttlMs?: number },
     opts?: L1IpcCallOptions,
   ): Promise<TemporaryRoot> {
     const receipt = await this.requestJson<
@@ -297,7 +297,7 @@ export class L1IpcClient {
         if (Date.parse(next.expiresAt) >= Date.parse(lease.expiresAt)) {
           lease = Object.freeze(next);
         }
-        return next;
+        return lease;
       },
       release: async (opts) => {
         await ipc.requestJson("POST", `${prefix}/release`, {}, opts);

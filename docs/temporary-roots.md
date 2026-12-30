@@ -1,6 +1,7 @@
 # 临时根：隔离修改、预览与显式发布
 
-临时根由本机 Host 持有，初始 HEAD 是调用者已获授权的目录或 Bundle CID。
+本机 Host 持有不透明句柄，内核持有租约与 HEAD。初始 HEAD 是本空间中已完整
+存储的目录或 Bundle，或由内核创建的空目录。
 `RootClient`、`TemporaryRoot` 和 `TemporaryRootLease` 均从
 `@ipab/host-client` 导出，不需要安装或升级 App。旧 Host 不认识专用路由；
 远端工作台不提供工厂。两者均不会回退到主根。
@@ -74,16 +75,13 @@ try {
 权限，不区分同用户进程；不要把另持全权工作台客户端的代码当作已被沙箱隔离。
 只读预览应只调用读方法，不把完整的可写客户端交给不可信代码。
 
-通过临时根下载完整格式（未指定 Range）的 HAMT 目录 CAR 时，Host 验证目标根块，
-并在当前实例内记录该块直接引用的内部子分片。可用
-`downloadCar({ target: { root: shardCid, path: "/" } })`
-逐层读取这些子分片；每次仅返回该子分片块的 CAR，不展开后代。
-这类授权不适用于路径解析、Range 请求、其他操作或其他实例；普通目录 CAR
-仍按原样流式返回。
+下载 HAMT 目录与下载普通目录一样：不指定 Range 时，内核流式返回完整的单根
+CAR；下载不会授予内部子分片的显式读取权限。需要分析分片时，读取收到的 CAR。
+显式上传省块 CAR 时，Host 流式检查未提供的引用是否已获本句柄授权。
 
-临时提交只有实例可见，没有正式挂载路径和主根事件。变更使用结构共享，不上传
-未改子树；内核可能在响应首条记录前预读后续块，Host 在解析目标根记录后取消，
-不消费后续记录。消除内核预读的公开单块读取或仅根 CAR 导出由独立内核任务跟进。
+临时提交只向绑定的内核根提交一次，不读取或取消 CAR 首块，不拼装或上传编辑
+结果。内核使用与普通根相同的目录编码，临时修改不会换正式 HEAD，也不发布主根
+事件。
 正式发布只能显式提交到主根；`expectedHead: null` 让路径 CAS 在最新主树上执行，
 保留无关并发更新。若必须锁定整个主根，则传明确的主 `expectedHead`。
 
@@ -91,8 +89,17 @@ try {
 
 将示例中的 `wb.content`、`wb.uploadFile` 和 `wb.createTemporaryRoot` 分别替换为
 `wb.localContent.private` 上的同名入口，即可在本机私有空间完成同样的操作。
-私有临时根只在私有库中查找基线，也可使用空私有树的 `snapshot().headCid`，
-或先向私有库导入一个空目录 CAR。候选 CID 必须通过私有路径 CAS 显式发布：
+私有临时根只在私有库中查找基线。两个空间都能直接从空目录起步，无须导入空 CAR：
+
+```ts
+const sharedDraft = await wb.createTemporaryRoot({ cid: null });
+const privateDraft = await wb.localContent.private.createTemporaryRoot({
+  cid: null,
+  ttlMs: 120_000,
+});
+```
+
+候选 CID 必须通过所属空间的路径 CAS 显式发布：
 更新现有绑定用 `equal(A)`，首次绑定用 `absent`。私有操作不修改共享 HEAD，
 也不产生共享 SSE 事件。临时句柄不得在私有与共享路由之间混用；
 远端 Gateway 不提供私有临时根操作。
@@ -101,11 +108,16 @@ try {
 
 默认租期 5 分钟，可在 `1_000` 到 `900_000` 毫秒间指定整数
 `ttlMs`。长任务在剩余约一半时主动续期（流进行中也可并行 `renew`）。
-续期保留基线、历次成功 HEAD 与上传根；失败不会延长有效期。不要在正式 CAS 返回
-前释放唯一保护租约；若冲突后需要保留候选，应持租或先派生。`release()` 幂等，
-释放、到期或 Host 重启后句柄不可复用。已发布内容仍从主树可达。未发布内容
-在最后有限保护结束且没有其他引用后可被回收；释放不撤销已发的保护回执。
-真实物理清扫由独立 `ipab-kernel` 跟进，不可把过期等同于删除或 `missing`。
+续期仅维护当前 HEAD；`lease.protectedUntil` 等于 `expiresAt`，表示当前头的
+保守保护下界。失败不会延长可见租期，上传和显式 `probe` 的保护回执另计。
+历史 HEAD 的闭包自真正被换出或根被删除、到期摘除起至少保护 15 分钟；续期
+不会刷新已被换出的历史 HEAD。同一 CID 的其他保护可以延长实际可用期，15 分钟
+后仅可能具备回收条件，不保证立即 `missing`。
+
+若要更久保留旧头，在仍可用时显式发布或 `derive(oldCid)` 并维护独立租约；
+派生后父子各自读写、续租和释放。不要在正式 CAS 返回前释放唯一租约。
+`release()` 幂等；释放、到期或 Host 重启后句柄不可复用。已发布内容仍从正式树
+可达，释放不撤销已生效的其他保护。
 
 非法请求返回 `protocol.invalidRequest`；授权、终态、额度和保护不足分别为
 `temporaryRoot.forbidden`、`temporaryRoot.gone`、`temporaryRoot.limit`、

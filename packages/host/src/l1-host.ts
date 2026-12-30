@@ -634,7 +634,6 @@ export class L1Host {
           hostApi.content,
           privateKernel.content,
         ),
-        temporaryRootStateDir: this.stateDir,
         managedHome,
         onFatal: (error) => {
           process.emitWarning(`L1 IPC listener failed: ${String(error)}`);

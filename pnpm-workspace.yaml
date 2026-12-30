@@ -24,7 +24,6 @@ catalog:
   "@ipld/dag-pb": 4.2.0
   "@ipld/car": 5.4.6
   "@ipld/dag-cbor": 10.0.2
-  "@multiformats/murmur3": 2.2.8
   ajv: 8.20.0
   typebox: 1.4.7
   ipfs-unixfs-exporter: 16.2.3

@@ -83,6 +83,89 @@ describe("L1IpcClient unit tests", { tags: ["unit"] }, () => {
     ]);
   });
 
+  it("passes null in both scoped factories and keeps the newest lease on delayed renewals", async () => {
+    const calls: { path: string; body: unknown; handle: string | undefined }[] =
+      [];
+    const initial = "2030-01-01T00:00:00Z";
+    const older = "2030-01-01T00:00:10Z";
+    const newer = "2030-01-01T00:00:20Z";
+    let delayed: ServerResponse | undefined;
+    await withMockIpcServer(
+      (req, res) => {
+        const path = req.url ?? "";
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        req.once("end", () => {
+          const handle = req.headersDistinct["ipab-temporary-root"]?.[0];
+          calls.push({ path, body: JSON.parse(body) as unknown, handle });
+          const send = (
+            target: ServerResponse,
+            expiresAt: string,
+            token?: string,
+          ) => {
+            target.writeHead(200, { "Content-Type": MEDIA_TYPE_JSON });
+            target.end(
+              JSON.stringify({
+                expiresAt,
+                protectedUntil: expiresAt,
+                handle: token,
+              }),
+            );
+          };
+          if (path.endsWith("/create")) {
+            const prefix = path.includes("/private/") ? "private." : "";
+            send(res, initial, prefix + "x".repeat(43));
+          } else if (delayed) {
+            send(res, newer);
+            send(delayed, older);
+          } else {
+            delayed = res;
+          }
+        });
+      },
+      async (endpoint) => {
+        const client = new L1IpcClient({ endpoint });
+        const shared = await client.createTemporaryRoot({ cid: null });
+        const draft = await client.localContent.private.createTemporaryRoot({
+          cid: null,
+          ttlMs: 1000,
+        });
+        expect(Object.keys(shared.client).sort()).toEqual([
+          "content",
+          "downloadCar",
+          "downloadFile",
+          "uploadCar",
+          "uploadFile",
+        ]);
+        const short = draft.renew(10_000);
+        const long = draft.renew(20_000);
+        await expect(long).resolves.toMatchObject({ expiresAt: newer });
+        await expect(short).resolves.toEqual(draft.lease);
+      },
+    );
+    expect(calls.slice(0, 2)).toEqual([
+      {
+        path: "/v1/temporary-roots/create",
+        body: { cid: null },
+        handle: undefined,
+      },
+      {
+        path: "/v1/local/private/temporary-roots/create",
+        body: { cid: null, ttlMs: 1000 },
+        handle: undefined,
+      },
+    ]);
+    expect(calls.slice(2).map(({ path, handle }) => [path, handle])).toEqual(
+      Array.from({ length: 2 }, () => [
+        "/v1/local/private/temporary-roots/renew",
+        `private.${"x".repeat(43)}`,
+      ]),
+    );
+  });
+
   it("covers requestJson, framing limits, error envelopes, and all semantic RPC routes", async () => {
     const seen: Array<{ method: string; url: string }> = [];
     await withMockIpcServer(

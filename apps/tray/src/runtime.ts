@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const defaultResources = fileURLToPath(new URL("../", import.meta.url));
 const entry = "cli/dist/main.js";
-const manager = "node_modules/@ipab/host/dist/l1-os-service-manager.js";
+const manager = "node_modules/@ipab/host/dist/managed-service.js";
 const windowsSupervisor =
   "node_modules/@ipab/host/src/windows-host-supervisor.cs";
 const requiredFiles =

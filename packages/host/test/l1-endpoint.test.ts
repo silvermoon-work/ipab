@@ -255,11 +255,10 @@ describe(
         // Malformed lock (invalid JSON and missing/invalid fields)
         const malformedDir = path.join(root, "malformed");
         await mkdir(malformedDir, { recursive: true });
-        await writeFile(
-          getWorkbenchLockPath(malformedDir),
-          "{bad-json",
-          "utf8",
-        );
+        await writeFile(getWorkbenchLockPath(malformedDir), "{bad-json", {
+          encoding: "utf8",
+          mode: 0o600,
+        });
         expect(await inspectWorkbenchLock(malformedDir)).toMatchObject({
           status: "malformed",
           lockPath: getWorkbenchLockPath(malformedDir),

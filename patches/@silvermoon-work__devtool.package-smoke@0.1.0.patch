@@ -19,7 +19,19 @@ index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..4a6d2836a076466b9538d979193ca7bd
      const listed = JSON.parse(pnpm([
          "list",
          "--recursive",
-@@ -99,6 +103,7 @@ export async function packageSmoke(options) {
+@@ -74,7 +78,10 @@ export async function packageSmoke(options) {
+     }
+     if (!packages.length)
+         throw new Error("No non-private packages to smoke-test.");
+-    const allowBuilds = {};
++    const workspaceBuilds = object(JSON.parse(pnpm(["config", "get", "allowBuilds", "--json"], root, true)), "Workspace build policy");
++    const allowBuilds = Object.fromEntries(
++        Object.entries(workspaceBuilds).filter(([, allowed]) => allowed === false)
++    );
+     for (const name of options.allowBuilds ?? []) {
+         if (!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name))
+             throw new Error("Build permission requires an exact package name.");
+@@ -99,6 +106,7 @@ export async function packageSmoke(options) {
              packages: ["."],
              overrides,
              allowBuilds,

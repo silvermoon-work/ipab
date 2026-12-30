@@ -36,8 +36,8 @@ describe(
   "cross-process managed Home election",
   { tags: ["release-e2e"] },
   () => {
-    it.each(["close", "kill"])(
-      "keeps the elected Host and shared L0 after the initiating Home exits (%s)",
+    it.each(["close", "kill", "takeover"])(
+      "preserves the shared L0 through Home exit or Host takeover (%s)",
       {
         timeout: 90_000,
       },
@@ -46,6 +46,7 @@ describe(
         const { defaultStateDir: stateDir, controlDir } =
           managedLocations(account);
         const children: ChildProcess[] = [];
+        let orphanKernel: number | undefined;
         function launch(name: string) {
           const child = fork(
             new URL("./fixtures/managed-home-process.mjs", import.meta.url),
@@ -105,6 +106,28 @@ describe(
             });
           }
           await Promise.all([write(a, "/shared"), write(b, "/shared")]);
+          if (mode === "takeover") {
+            if (lock.status !== "live" || !before.watchdog.pid)
+              throw new Error("Missing isolated Host or kernel PID.");
+            orphanKernel = before.watchdog.pid;
+            process.kill(lock.metadata.pid, "SIGKILL");
+            await expect
+              .poll(async () => (await inspectWorkbenchLock(stateDir)).status)
+              .toBe("stale");
+            const c = launch("c");
+            const d = launch("d");
+            const [third, fourth] = await Promise.all([message(c), message(d)]);
+            expect(third).toHaveProperty("identity.homeId", "c");
+            expect(fourth).toHaveProperty("identity.homeId", "d");
+            const after = await main.hostStatus();
+            expect(after.workbenchRunId).not.toBe(before.workbenchRunId);
+            expect(after.watchdog.pid).toBe(orphanKernel);
+            expect(after.kernel && parseCursor(after.kernel.cursor).boot).toBe(
+              before.kernel && parseCursor(before.kernel.cursor).boot,
+            );
+            await Promise.all([write(c, "/shared"), write(d, "/shared")]);
+            return;
+          }
           expect([a.pid, b.pid]).toContain(intent.launcherPid);
           const launcher = intent.launcherPid === a.pid ? a : b;
           const survivor = launcher === a ? b : a;
@@ -142,6 +165,18 @@ describe(
                 timeout: 15_000,
               })
               .toBe("missing");
+          } else if (orphanKernel !== undefined) {
+            try {
+              process.kill(orphanKernel, "SIGKILL");
+            } catch (error) {
+              if (
+                !error ||
+                typeof error !== "object" ||
+                !("code" in error) ||
+                error.code !== "ESRCH"
+              )
+                throw error;
+            }
           }
           await rm(account, {
             recursive: true,

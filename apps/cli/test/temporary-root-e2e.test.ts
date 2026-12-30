@@ -53,33 +53,6 @@ function barrier() {
 
 type KernelPort = ReturnType<L1Host["getKernelClient"]>;
 
-async function privatePort(host: L1Host, warm: () => Promise<unknown>) {
-  const watchdog: unknown = Reflect.get(host, "watchdog");
-  if (!watchdog || typeof watchdog !== "object")
-    throw new Error("Missing shared watchdog");
-  const prototype = Object.getPrototypeOf(watchdog) as {
-    getClient: (this: unknown) => KernelPort;
-  };
-  const realGet: (this: unknown) => KernelPort = prototype.getClient;
-  const ports = new Set<KernelPort>();
-  const shared = host.getKernelClient();
-  const getClient = vi.spyOn(prototype, "getClient");
-  getClient.mockImplementation(function (this: unknown) {
-    const port = realGet.call(this);
-    if (port !== shared) ports.add(port);
-    return port;
-  });
-  try {
-    await warm();
-    expect(ports.size).toBe(1);
-    const [port] = ports;
-    if (!port) throw new Error("Missing private kernel port");
-    return port;
-  } finally {
-    getClient.mockRestore();
-  }
-}
-
 function observeCreations(port: KernelPort) {
   const realCreate = port.root.create.bind(port.root);
   const receipts: ReturnType<KernelPort["root"]["create"]>[] = [];
@@ -479,21 +452,10 @@ it(
           `${sharedRoute}/create`,
           { cid: sharedCid },
         );
-        const sharedKernel = host.getKernelClient();
-        const localKernel = await privatePort(host, () =>
-          local.content.snapshot(),
-        );
-        const rootState = async () => {
-          const lists = await Promise.all([
-            sharedKernel.root.list(),
-            localKernel.root.list(),
-          ]);
-          return lists.map(({ roots }) => roots);
-        };
-        const initialRoots = await rootState();
-        const sharedPort = observePort(sharedKernel);
-        const localPort = observePort(localKernel);
-        const backendCalls = [...sharedPort.calls, ...localPort.calls];
+        const kernel = host.getKernelClient();
+        const initialRoots = await kernel.root.list();
+        const port = observePort(kernel);
+        const backendCalls = port.calls;
         const counts = () => backendCalls.map((spy) => spy.mock.calls.length);
         const before = counts();
         for (const [route, handle, cid] of [
@@ -517,13 +479,10 @@ it(
           }
         }
         expect(counts()).toEqual(before);
-        expect(await rootState()).toEqual(initialRoots);
-        for (const [workbench, port] of [
-          [wb, sharedPort],
-          [local, localPort],
-        ] as const) {
-          const opposite = port === sharedPort ? localPort : sharedPort;
-          const otherCalls = opposite.calls.map((spy) => spy.mock.calls.length);
+        expect(await kernel.root.list()).toEqual(initialRoots);
+        const leaseIds = new Set<string>();
+        for (const workbench of [wb, local]) {
+          port.commit.mockClear();
           const bound = await workbench.createTemporaryRoot({ cid: null });
           const created = await port.receipts.at(-1);
           if (!created) throw new Error("Missing kernel create receipt");
@@ -535,12 +494,12 @@ it(
             changes: [bind("/bound", await entry(bound.client, "/bound"))],
           });
           expect(created.rootId).not.toBe("main");
+          leaseIds.add(created.rootId);
           expect(result).not.toHaveProperty("rootId");
           await bound.release();
-          expect(opposite.calls.map((spy) => spy.mock.calls.length)).toEqual(
-            otherCalls,
-          );
         }
+        expect(port.receipts).toHaveLength(2);
+        expect(leaseIds.size).toBe(2);
         for (const spy of backendCalls) spy.mockRestore();
         for (const [client, outside] of [
           [draft.client, sharedCid],
@@ -688,12 +647,13 @@ it(
         });
         expect(
           await wb.content.probe({ cids: [a, b, unpublished] }),
-        ).toMatchObject({ states: ["missing", "missing", "missing"] });
+        ).toMatchObject({ states: ["complete", "complete", "complete"] });
         for (const cid of [a, b]) {
-          await expect(entry(wb, "/", cid)).rejects.toMatchObject({
-            code: "content.notFound",
-          });
+          await expect(entry(wb, "/", cid)).resolves.toBe(cid);
         }
+        await expect(entry(wb, "/project")).rejects.toMatchObject({
+          code: "content.notFound",
+        });
         const marker = await edit(wb, "shared event marker", "/marker");
         let received = "";
         for await (const chunk of events.bytes) {
@@ -739,7 +699,7 @@ it(
       expect(Date.parse(recovery.protectedUntil)).toBeGreaterThan(Date.now());
       await expect(
         restarted.content.probe({ cids: [b, unpublished] }),
-      ).resolves.toMatchObject({ states: ["missing", "missing"] });
+      ).resolves.toMatchObject({ states: ["complete", "complete"] });
     }),
 );
 
@@ -1878,7 +1838,7 @@ it(
 );
 
 it.each(["shared", "private"] as const)(
-  "matches the %s kernel across native HAMT collisions and shard-to-flat conversion",
+  "matches the common kernel in %s across native HAMT collisions and shard-to-flat conversion",
   {
     tags: ["release-e2e"],
     timeout: 90_000,
@@ -1924,10 +1884,7 @@ it.each(["shared", "private"] as const)(
         bucket.Hash.toString(),
       ]);
       const base = root.toString();
-      const kernel =
-        space === "shared"
-          ? host.getKernelClient()
-          : await privatePort(host, () => wb.content.snapshot());
+      const kernel = host.getKernelClient();
       const { create, receipts } = observeCreations(kernel);
       const temporary = await wb.createTemporaryRoot({ cid: base });
       const created = await receipts[0];

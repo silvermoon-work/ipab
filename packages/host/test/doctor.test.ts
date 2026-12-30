@@ -650,23 +650,31 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-run-"));
       const stateDir = path.join(root, "state");
       const server = createHttpServer((req, res) => {
-        if (req.url === "/v1/kernel/ping") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end("{}");
-          return;
-        }
-        if (req.url === "/v1/kernel/inspect") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              headCid:
-                "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-              cursor: "11111111-1111-4111-8111-111111111111:0",
-              abiVersion: "1.0.0",
-              deviceId: "11111111-1111-4111-8111-111111111111",
-              implementation: { name: "ipab-kernel", version: "0.2.0-test" },
-            }),
-          );
+        const cursor = "11111111-1111-4111-8111-111111111111:0";
+        const response =
+          req.url === "/v2/kernel/inspect"
+            ? {
+                cursor,
+                abiVersion: "2.0.0",
+                deviceId: "11111111-1111-4111-8111-111111111111",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
+              }
+            : req.url === "/v2/root/inspect"
+              ? {
+                  rootId: "main",
+                  expiresAt: null,
+                  headCid:
+                    "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+                  cursor,
+                }
+              : null;
+        if (response) {
+          const bytes = Buffer.from(JSON.stringify(response));
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "content-length": bytes.length,
+          });
+          res.end(bytes);
           return;
         }
         res.writeHead(404, { "content-type": "text/plain" });
@@ -681,7 +689,7 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
         const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
         expect(kernelCheck?.status).toBe("ok");
         expect(kernelCheck?.summary).toBe(
-          "ipab-kernel is running (abi 1.0.0, version 0.2.0-test, device 11111111-1111-4111-8111-111111111111)",
+          "ipab-kernel is running (abi 2.0.0, version 0.4.0-rc.1, device 11111111-1111-4111-8111-111111111111)",
         );
       } finally {
         if (server.listening) {
@@ -693,13 +701,15 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
   );
 
   it(
-    "reports warning when kernel endpoint returns an incompatible protocol response",
+    "rejects a v1-only kernel without falling back",
     { timeout: WIN_ACL_TIMEOUT },
     async () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-proto-"));
       const stateDir = path.join(root, "state");
-      const server = createHttpServer((_req, res) => {
-        res.writeHead(500, { "content-type": "text/plain" });
+      const requested: (string | undefined)[] = [];
+      const server = createHttpServer((req, res) => {
+        requested.push(req.url);
+        res.writeHead(404, { "content-type": "text/plain" });
         res.end("not an ipab-kernel endpoint");
       });
       try {
@@ -709,9 +719,11 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
 
         const result = await doctorDevice(stateDir, process.env);
         const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
-        expect(kernelCheck?.status).toBe("warning");
+        expect(result.ready).toBe(false);
+        expect(requested).toEqual(["/v2/kernel/inspect"]);
+        expect(kernelCheck?.status).toBe("invalid");
         expect(kernelCheck?.summary).toContain(
-          "returned an incompatible protocol response",
+          "Replace the incompatible ipab-kernel",
         );
         expect(kernelCheck?.detail).toBeTruthy();
       } finally {
@@ -724,14 +736,13 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
   );
 
   it(
-    "reports warning when kernel endpoint returns an ABI error envelope",
+    "reports a valid kernel error without diagnosing an ABI mismatch",
     { timeout: WIN_ACL_TIMEOUT },
     async () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-apierr-"));
       const stateDir = path.join(root, "state");
       const server = createHttpServer((_req, res) => {
-        res.writeHead(500, { "content-type": "application/json" });
-        res.end(
+        const bytes = Buffer.from(
           JSON.stringify({
             error: {
               code: "kernel.internalError",
@@ -740,6 +751,11 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
             },
           }),
         );
+        res.writeHead(500, {
+          "content-type": "application/json",
+          "content-length": bytes.length,
+        });
+        res.end(bytes);
       });
       try {
         await doctorDevice(stateDir, process.env, { fix: true });
@@ -748,9 +764,10 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
 
         const result = await doctorDevice(stateDir, process.env);
         const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
-        expect(kernelCheck?.status).toBe("warning");
+        expect(result.ready).toBe(false);
+        expect(kernelCheck?.status).toBe("invalid");
         expect(kernelCheck?.summary).toContain(
-          "returned an incompatible protocol response",
+          "Could not probe ipab-kernel endpoint.",
         );
         expect(kernelCheck?.detail).toContain("incompatible backend");
       } finally {
@@ -763,7 +780,7 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
   );
 
   it(
-    "reports warning when probing kernel endpoint fails with a transport error",
+    "reports not ready when probing the kernel fails with a transport error",
     { timeout: WIN_ACL_TIMEOUT },
     async () => {
       const root = await mkdtemp(path.join(tmpdir(), "ipab-doctor-probe-"));
@@ -778,7 +795,8 @@ describe("doctorDevice kernel-daemon probe", { tags: ["unit"] }, () => {
 
         const result = await doctorDevice(stateDir, process.env);
         const kernelCheck = result.checks.find((c) => c.id === "kernel-daemon");
-        expect(kernelCheck?.status).toBe("warning");
+        expect(result.ready).toBe(false);
+        expect(kernelCheck?.status).toBe("invalid");
         expect(kernelCheck?.summary).toBe(
           "Could not probe ipab-kernel endpoint.",
         );

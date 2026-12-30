@@ -27,6 +27,7 @@ import {
 } from "../src/l1-endpoint.js";
 import { L1Host } from "../src/l1-host.js";
 import { L1IpcClient, L1IpcServer } from "../src/l1-ipc.js";
+import { L1ServiceManager } from "../src/l1-service-manager.js";
 import { L1Store } from "../src/l1-store.js";
 import { validateTrustRootFile } from "../src/trust-root.js";
 
@@ -160,9 +161,8 @@ describe(
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
 
       const kernelInfo: KernelInfo = {
-        headCid: "bafyhead",
-        abiVersion: "1.0.0",
-        implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+        abiVersion: "2.0.0",
+        implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
         deviceId: "dev-lifecycle",
         cursor: `${boot}:1`,
       };
@@ -187,26 +187,29 @@ describe(
         },
       );
 
-      const sessionStop = vi.fn((input: { sessionId: string }) => {
-        seq += 1;
-        const existing = activeProcesses.get(input.sessionId);
-        const proc: Process = {
-          sessionId: input.sessionId,
-          appCid: existing?.appCid ?? SAMPLE_APP_CID,
-          argv: existing?.argv ?? [],
-          startedAt: existing?.startedAt ?? new Date().toISOString(),
-          state: {
-            kind: "exited",
-            endedAt: new Date().toISOString(),
-            exit: { kind: "code", code: 0 },
-          },
-        };
-        activeProcesses.set(input.sessionId, proc);
-        return Promise.resolve({
-          cursor: `${boot}:${String(seq)}`,
-          process: proc,
-        });
-      });
+      const sessionStop = vi.fn(
+        (input: { sessionId: string }, options?: { signal: AbortSignal }) => {
+          options?.signal.throwIfAborted();
+          seq += 1;
+          const existing = activeProcesses.get(input.sessionId);
+          const proc: Process = {
+            sessionId: input.sessionId,
+            appCid: existing?.appCid ?? SAMPLE_APP_CID,
+            argv: existing?.argv ?? [],
+            startedAt: existing?.startedAt ?? new Date().toISOString(),
+            state: {
+              kind: "exited",
+              endedAt: new Date().toISOString(),
+              exit: { kind: "code", code: 0 },
+            },
+          };
+          activeProcesses.set(input.sessionId, proc);
+          return Promise.resolve({
+            cursor: `${boot}:${String(seq)}`,
+            process: proc,
+          });
+        },
+      );
 
       const sessionKill = vi.fn((input: { sessionId: string }) =>
         sessionStop(input),
@@ -214,6 +217,16 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() => Promise.resolve({ ok: true })),
           inspect: vi.fn(() =>
@@ -404,10 +417,9 @@ describe(
             }),
         );
 
-        expect(sessionStop).toHaveBeenCalledWith(
-          { sessionId: openedIdle.sessionId },
-          undefined,
-        );
+        const [stoppedSession, stopOptions] = sessionStop.mock.calls[0] ?? [];
+        expect(stoppedSession).toEqual({ sessionId: openedIdle.sessionId });
+        expect(stopOptions?.signal).toBeInstanceOf(AbortSignal);
 
         // Concurrent runMaintenanceTick calls coalesce cleanly
         await Promise.all([
@@ -579,6 +591,16 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-rec",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() => {
             if (!pingHealthy) {
@@ -588,9 +610,8 @@ describe(
           }),
           inspect: vi.fn(() =>
             Promise.resolve({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-rec",
               cursor: `${boot}:${String(seq)}`,
             }),
@@ -897,7 +918,7 @@ describe(
       }
     });
 
-    it("deduplicates concurrent onReconciled(bootChanged) + handleKernelRecovered + maintenance tick to a single new-boot run (ISS-019)", async () => {
+    it("fences an incompatible epoch and relaunches exactly once after new-boot reconciliation (ISS-019)", async () => {
       const stateDir = await mkdtemp(
         path.join(tmpdir(), "ipab-l1-host-boot-dedup-"),
       );
@@ -907,34 +928,50 @@ describe(
       let maxRunningSeen = 0;
       const activeProcesses = new Map<string, Process>();
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
-      let fakeChild = createFakeChildProcess();
-      let pingHealthy = true;
+      let compatible = true;
+      let listing = false;
+      let completeReconciliation!: () => void;
+      const reconciliation = new Promise<void>((resolve) => {
+        completeReconciliation = resolve;
+      });
 
       const mockKernelClient = {
         endpoint: "mock://kernel-dedup",
-        kernel: {
-          ping: vi.fn(() =>
-            pingHealthy
-              ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("down")),
-          ),
+        root: {
           inspect: vi.fn(() =>
             Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
               headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              cursor: `${boot}:${String(seq)}`,
+            }),
+          ),
+        },
+        kernel: {
+          ping: vi.fn(() => Promise.resolve({ ok: true })),
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              abiVersion: "2.0.0",
+              implementation: {
+                name: "ipab-kernel",
+                version: compatible ? "0.4.0-rc.1" : "0.3.0",
+              },
               deviceId: "dev-dedup",
               cursor: `${boot}:${String(seq)}`,
             }),
           ),
         },
         session: {
-          list: vi.fn(() =>
-            Promise.resolve({
+          list: vi.fn(async () => {
+            if (boot === "boot-dedup-2") {
+              listing = true;
+              await reconciliation;
+            }
+            return {
               cursor: `${boot}:${String(seq)}`,
               processes: [...activeProcesses.values()],
-            }),
-          ),
+            };
+          }),
           start: vi.fn(
             async (input: { appCid: string; argv?: readonly string[] }) => {
               // Deliberate async latency to expose any concurrent double-launch race
@@ -1006,7 +1043,7 @@ describe(
       const host = new L1Host({
         stateDir,
         verifyDirectory: false,
-        maintenanceIntervalMs: 15,
+        maintenanceIntervalMs: 60_000,
         ...(FAST_WIN_ENDPOINT_DEPS
           ? { endpointDeps: FAST_WIN_ENDPOINT_DEPS }
           : {}),
@@ -1018,16 +1055,14 @@ describe(
           deps: {
             resolveBinary: () => "mock-ipab-kernel",
             deriveEndpoint: () => "mock://kernel-dedup",
-            spawnProcess: () => {
-              fakeChild = createFakeChildProcess();
-              return fakeChild;
-            },
+            spawnProcess: () => createFakeChildProcess(),
             createClient: () => mockKernelClient,
             stopProcess: () => Promise.resolve(),
           },
         },
       });
 
+      const maintenance = vi.spyOn(L1ServiceManager.prototype, "tick");
       try {
         await host.start(new AbortController().signal);
         const client = new L1IpcClient({ endpoint: host.getEndpoint() });
@@ -1042,20 +1077,33 @@ describe(
 
         expect(sessionSeq).toBe(1);
 
-        // Simulate L0 crash & restart with a new boot while maintenance ticks fire rapidly
+        compatible = false;
+        await waitForCondition(() => host.getStatus().kernel === null);
+        expect(host.getStatus().kernel).toBeNull();
+        await expect(client.serviceStop("svc-single")).rejects.toMatchObject({
+          code: "KERNEL_INCOMPATIBLE",
+        });
+        await host.runMaintenanceTick();
+        expect.soft(maintenance).not.toHaveBeenCalled();
+        expect.soft(mockKernelClient.session.stop).not.toHaveBeenCalled();
+
         boot = "boot-dedup-2";
         seq = 1;
         activeProcesses.clear();
-        pingHealthy = false;
-        (fakeChild as unknown as { exitCode: number | null }).exitCode = 1;
-        await new Promise((r) => setTimeout(r, 35));
-        pingHealthy = true;
-
-        // Also trigger concurrent maintenance ticks right during boot recovery
-        const tickPromise = Promise.all([
+        compatible = true;
+        await waitForCondition(() => listing);
+        await Promise.all([
           host.runMaintenanceTick(),
           host.runMaintenanceTick(),
         ]);
+        expect(host.getStatus().kernel).toBeNull();
+        await expect(client.serviceStop("svc-single")).rejects.toMatchObject({
+          code: "KERNEL_UNAVAILABLE",
+        });
+        expect(mockKernelClient.session.stop).not.toHaveBeenCalled();
+        expect.soft(maintenance).not.toHaveBeenCalled();
+        expect(sessionSeq).toBe(1);
+        completeReconciliation();
 
         await waitForCondition(() => {
           const runs = host
@@ -1064,9 +1112,9 @@ describe(
             .filter((r) => r.kernelBoot === "boot-dedup-2");
           return runs.some((r) => r.status === "running");
         });
-        await tickPromise;
-        // Let any stray callbacks settle
-        await new Promise((r) => setTimeout(r, 80));
+        await host.runMaintenanceTick();
+        expect(host.getStatus().kernel).not.toBeNull();
+        expect.soft(maintenance).toHaveBeenCalledTimes(1);
 
         const allRuns = host
           .getStore()
@@ -1096,6 +1144,8 @@ describe(
         await host.stop();
         await inFlightTick;
       } finally {
+        completeReconciliation();
+        maintenance.mockRestore();
         sseQueue.close();
         await host.stop().catch(() => {});
         await rm(stateDir, { recursive: true, force: true });
@@ -1276,12 +1326,21 @@ describe(
         const sseQueue = new EventBroadcaster<KernelSseEvent>();
         const mockKernelClient = {
           endpoint: "mock://kernel-gw",
+          root: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                rootId: "main",
+                expiresAt: null,
+                headCid: "bafyhead",
+                cursor: "boot-gw:1",
+              }),
+            ),
+          },
           kernel: {
             ping: vi.fn().mockResolvedValue({}),
             inspect: vi.fn().mockResolvedValue({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-gw",
               cursor: "boot-gw:1",
             }),
@@ -1362,12 +1421,21 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-trust-hang",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: "boot-trust-hang:1",
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn().mockResolvedValue({ ok: true }),
           inspect: vi.fn().mockResolvedValue({
-            headCid: "bafyhead",
-            abiVersion: "1.0.0",
-            implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+            abiVersion: "2.0.0",
+            implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
             deviceId: "dev-trust-hang",
             cursor: "boot-trust-hang:1",
           }),
@@ -1446,16 +1514,29 @@ describe(
 
         const mockKernelClient = {
           endpoint: "mock://kernel-runtime-dir",
+          root: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                rootId: "main",
+                expiresAt: null,
+                headCid: "bafyhead",
+                cursor: "boot-runtime-dir:1",
+              }),
+            ),
+          },
           kernel: {
             ping: vi.fn(() =>
               spawned
                 ? Promise.resolve({ ok: true })
-                : Promise.reject(new Error("not started")),
+                : Promise.reject(
+                    Object.assign(new Error("not started"), {
+                      code: "ECONNREFUSED",
+                    }),
+                  ),
             ),
             inspect: vi.fn().mockResolvedValue({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: "dev-runtime-dir",
               cursor: "boot-runtime-dir:1",
             }),
@@ -1635,25 +1716,42 @@ describe(
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
       const mockKernelClient = {
         endpoint: "mock://kernel-boot-transient",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:5`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
           inspect: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({
-                  headCid: "bafyhead",
-                  abiVersion: "1.0.0",
+                  abiVersion: "2.0.0",
                   implementation: {
                     name: "ipab-kernel",
-                    version: "0.3.0-mock",
+                    version: "0.4.0-rc.1",
                   },
                   deviceId: "dev-boot-transient",
                   cursor: `${boot}:5`,
                 })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
         },
         session: {
@@ -1890,25 +1988,42 @@ describe(
       const sseQueue = new EventBroadcaster<KernelSseEvent>();
       const mockKernelClient = {
         endpoint: "mock://kernel-boot-persistent",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: `${boot}:9`,
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
           inspect: vi.fn(() =>
             kernelAlive
               ? Promise.resolve({
-                  headCid: "bafyhead",
-                  abiVersion: "1.0.0",
+                  abiVersion: "2.0.0",
                   implementation: {
                     name: "ipab-kernel",
-                    version: "0.3.0-mock",
+                    version: "0.4.0-rc.1",
                   },
                   deviceId: "dev-boot-persistent",
                   cursor: `${boot}:9`,
                 })
-              : Promise.reject(new Error("ECONNREFUSED")),
+              : Promise.reject(
+                  Object.assign(new Error("ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
         },
         session: {
@@ -2234,16 +2349,29 @@ describe(
 
       const mockKernelClient = {
         endpoint: "mock://kernel-trust-fail",
+        root: {
+          inspect: vi.fn(() =>
+            Promise.resolve({
+              rootId: "main",
+              expiresAt: null,
+              headCid: "bafyhead",
+              cursor: "boot-trust-fail:1",
+            }),
+          ),
+        },
         kernel: {
           ping: vi.fn(() =>
             spawned
               ? Promise.resolve({ ok: true })
-              : Promise.reject(new Error("not started")),
+              : Promise.reject(
+                  Object.assign(new Error("not started"), {
+                    code: "ECONNREFUSED",
+                  }),
+                ),
           ),
           inspect: vi.fn().mockResolvedValue({
-            headCid: "bafyhead",
-            abiVersion: "1.0.0",
-            implementation: { name: "ipab-kernel", version: "0.3.1-mock" },
+            abiVersion: "2.0.0",
+            implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
             deviceId: "dev-trust-fail",
             cursor: "boot-trust-fail:1",
           }),
@@ -2329,16 +2457,29 @@ describe(
 
         const mockKernelClient = {
           endpoint: `mock://kernel-late-abort-${abortPhase}`,
+          root: {
+            inspect: vi.fn(() =>
+              Promise.resolve({
+                rootId: "main",
+                expiresAt: null,
+                headCid: "bafyhead",
+                cursor: `boot-late-abort-${abortPhase}:1`,
+              }),
+            ),
+          },
           kernel: {
             ping: vi.fn(() =>
               spawned
                 ? Promise.resolve({ ok: true })
-                : Promise.reject(new Error("not started")),
+                : Promise.reject(
+                    Object.assign(new Error("not started"), {
+                      code: "ECONNREFUSED",
+                    }),
+                  ),
             ),
             inspect: vi.fn().mockResolvedValue({
-              headCid: "bafyhead",
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.1-mock" },
+              abiVersion: "2.0.0",
+              implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
               deviceId: `dev-late-abort-${abortPhase}`,
               cursor: `boot-late-abort-${abortPhase}:1`,
             }),

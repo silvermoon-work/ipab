@@ -1214,9 +1214,9 @@ describe(
             inspect: vi.fn(() =>
               Promise.resolve({
                 cursor: "boot-1:11",
-                boot: "boot-1",
-                pid: 1234,
-                startedAt: "2026-12-20T00:00:00.000Z",
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
+                deviceId: "dev-1",
               }),
             ),
           },

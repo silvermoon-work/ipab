@@ -93,7 +93,7 @@ export interface KernelContentOptions {
 }
 
 /**
- * Narrow content-plane client interface satisfied by both `WorkbenchClient` and `KernelClient`.
+ * Narrow L1 content-plane client interface used by the workbench.
  */
 export interface ContentClient {
   readonly content: {

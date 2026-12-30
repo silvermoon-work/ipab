@@ -94,7 +94,7 @@ async function readSmallFile(
   maxBytes: number,
   signal: AbortSignal,
 ): Promise<{ readonly cid: string; readonly bytes: Uint8Array } | null> {
-  const target = { root: rootCid, path: `/${relPath}` };
+  const target = { cid: rootCid, path: `/${relPath}` };
   const inspected = await client.content.inspect({ target }, { signal });
   if (!isFileOrRawBlock(inspected.node)) return null;
   const size = parseNonNegativeSize(inspected.node.size);
@@ -140,14 +140,14 @@ export async function reconcileRawLeafBundleInspection(
     );
 
     const entryInspection = await client.content.inspect(
-      { target: { root: inspection.cid, path: `/${manifest.entry}` } },
+      { target: { cid: inspection.cid, path: `/${manifest.entry}` } },
       { signal },
     );
     if (!isFileOrRawBlock(entryInspection.node)) return inspection;
 
     if (manifest.preview !== undefined) {
       const previewInspection = await client.content.inspect(
-        { target: { root: inspection.cid, path: `/${manifest.preview}` } },
+        { target: { cid: inspection.cid, path: `/${manifest.preview}` } },
         { signal },
       );
       if (!isFileOrRawBlock(previewInspection.node)) return inspection;
@@ -225,7 +225,7 @@ export async function reconcileRawLeafBundleList(
     let childInspection: Inspection;
     try {
       childInspection = await client.content.inspect(
-        { target: { root: entry.cid, path: "/" } },
+        { target: { cid: entry.cid, path: "/" } },
         { signal },
       );
     } catch (cause) {

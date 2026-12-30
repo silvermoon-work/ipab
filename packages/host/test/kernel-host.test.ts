@@ -35,10 +35,9 @@ import {
 
 function sampleKernelInfo(deviceId = "dev-1"): KernelInfo {
   return {
-    headCid: "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y",
     cursor: "1",
-    abiVersion: "1.0.0",
-    implementation: { name: "ipab-kernel", version: "0.1.0" },
+    abiVersion: "2.0.0",
+    implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
     deviceId,
   };
 }
@@ -176,6 +175,32 @@ describe("kernel-host unit helpers", { tags: ["unit"] }, () => {
 const noopAsync = (): Promise<void> => Promise.resolve();
 
 describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
+  it("rejects a reachable kernel with an incompatible implementation version without spawning", async () => {
+    const client = createFakeClient({
+      endpoint: "/tmp/ipab-existing.sock",
+      ping: vi.fn(() => Promise.resolve({})),
+      inspect: vi.fn(() =>
+        Promise.resolve({
+          ...sampleKernelInfo(),
+          abiVersion: "2.0.0" as const,
+          implementation: { name: "ipab-kernel", version: "0.4.0-rc.2" },
+        }),
+      ),
+    });
+    const spawnProcess = vi.fn();
+    await expect(
+      ensureKernel({
+        stateDir: "/tmp/state-existing",
+        deps: {
+          ensureDir: noopAsync,
+          createClient: () => client,
+          spawnProcess,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "KERNEL_INCOMPATIBLE" });
+    expect(spawnProcess).not.toHaveBeenCalled();
+  });
+
   it("attaches to an already-running kernel without spawning", async () => {
     const info = sampleKernelInfo("existing-dev");
     const client = createFakeClient({
@@ -209,7 +234,10 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
       endpoint: "/tmp/ipab-managed.sock",
       ping: vi.fn(() => {
         attempts += 1;
-        if (attempts < 3) return Promise.reject(new Error("ECONNREFUSED"));
+        if (attempts < 3)
+          return Promise.reject(
+            Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+          );
         return Promise.resolve({});
       }),
       inspect: vi.fn(() => Promise.resolve(info)),
@@ -256,7 +284,10 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
     const client = createFakeClient({
       ping: vi.fn(() => {
         attempts += 1;
-        if (attempts === 1) return Promise.reject(new Error("ENOENT"));
+        if (attempts === 1)
+          return Promise.reject(
+            Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
+          );
         return Promise.resolve({});
       }),
     });
@@ -294,7 +325,10 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
     const client = createFakeClient({
       ping: vi.fn(() => {
         pingCount += 1;
-        if (pingCount === 1) return Promise.reject(new Error("not ready"));
+        if (pingCount === 1)
+          return Promise.reject(
+            Object.assign(new Error("not ready"), { code: "ECONNREFUSED" }),
+          );
         return Promise.resolve({});
       }),
       inspect: vi.fn(() => Promise.resolve(info)),
@@ -329,7 +363,9 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
           child.stderr?.write("extra");
           child.exitCode = 2;
         }
-        return Promise.reject(new Error("ECONNREFUSED"));
+        return Promise.reject(
+          Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        );
       }),
     });
 
@@ -349,7 +385,11 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
 
   it("reports signal exit when kernel is terminated by signal before ready", async () => {
     const client = createFakeClient({
-      ping: vi.fn(() => Promise.reject(new Error("ECONNREFUSED"))),
+      ping: vi.fn(() =>
+        Promise.reject(
+          Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        ),
+      ),
     });
     const child = createFakeChild({ pid: 54_005 });
 
@@ -372,7 +412,11 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
 
   it("surfaces spawn errors cleanly", async () => {
     const client = createFakeClient({
-      ping: vi.fn(() => Promise.reject(new Error("ECONNREFUSED"))),
+      ping: vi.fn(() =>
+        Promise.reject(
+          Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        ),
+      ),
     });
     const child = createFakeChild({ pid: 55_005 });
 
@@ -385,7 +429,10 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
           createClient: () => client,
           spawnProcess: () => {
             queueMicrotask(() => {
-              child.emit("error", new Error("ENOENT"));
+              child.emit(
+                "error",
+                Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
+              );
             });
             return child as unknown as ChildProcess;
           },
@@ -407,7 +454,9 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
         if (timeoutPings === 2) {
           timeoutChild.stderr?.write("booting slowly");
         }
-        return Promise.reject(new Error("still booting"));
+        return Promise.reject(
+          Object.assign(new Error("still booting"), { code: "ECONNREFUSED" }),
+        );
       }),
     });
     let tick = 0;
@@ -437,7 +486,10 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
     const clientInspectFail = createFakeClient({
       ping: vi.fn(() => {
         pingAttempts += 1;
-        if (pingAttempts === 1) return Promise.reject(new Error("not up yet"));
+        if (pingAttempts === 1)
+          return Promise.reject(
+            Object.assign(new Error("not up yet"), { code: "ECONNREFUSED" }),
+          );
         return Promise.resolve({});
       }),
       inspect: vi.fn(() => Promise.reject(new Error("inspect failed"))),
@@ -494,7 +546,9 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
         if (pingStep === 2) {
           midAbort.abort(new Error("aborted during ping"));
         }
-        return Promise.reject(new Error("ECONNREFUSED"));
+        return Promise.reject(
+          Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        );
       }),
     });
     await expect(
@@ -515,7 +569,11 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
 
     const sleepAbortChild = createFakeChild({ pid: 58_009 });
     const sleepAbortClient = createFakeClient({
-      ping: vi.fn(() => Promise.reject(new Error("ECONNREFUSED"))),
+      ping: vi.fn(() =>
+        Promise.reject(
+          Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        ),
+      ),
     });
     await expect(
       ensureKernel({
@@ -585,7 +643,9 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
           if (crashPing === 2) {
             crashingChild.exitCode = 1;
           }
-          return Promise.reject(new Error("ECONNREFUSED"));
+          return Promise.reject(
+            Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }),
+          );
         }),
       });
 
@@ -624,7 +684,9 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
         ping: vi.fn(async () => {
           racePing += 1;
           if (racePing === 1) {
-            throw new Error("not ready yet");
+            throw Object.assign(new Error("not ready yet"), {
+              code: "ECONNREFUSED",
+            });
           }
           if (racePing === 2) {
             await writeFile(winnerPidPath, `${String(winnerPid)}\n`, "utf8");
@@ -779,9 +841,9 @@ describe(
           expect(handleA.pid).not.toBe(handleB.pid);
           expect(handleA.endpoint).not.toBe(handleB.endpoint);
 
-          expect(handleA.info.abiVersion).toBe("1.0.0");
-          expect(handleB.info.abiVersion).toBe("1.0.0");
-          expect(handleA.info.implementation.version).toBe("0.3.1-rc.1");
+          expect(handleA.info.abiVersion).toBe("2.0.0");
+          expect(handleB.info.abiVersion).toBe("2.0.0");
+          expect(handleA.info.implementation.version).toBe("0.4.0-rc.1");
           expect(handleB.info.implementation.version).toBe(
             handleA.info.implementation.version,
           );
@@ -808,19 +870,25 @@ describe(
           ).resolves.toMatchObject({ states: ["missing"] });
           await expect(
             handleB.client.content.commit({
-              expectedHead: handleB.info.headCid,
+              rootId: "main",
+              expectedHead: (
+                await handleB.client.root.inspect({ rootId: "main" })
+              ).headCid,
               changes: [bind],
             }),
           ).rejects.toThrow(/^content\./);
           const initial = await handleA.client.content.commit({
-            expectedHead: handleA.info.headCid,
+            rootId: "main",
+            expectedHead: (
+              await handleA.client.root.inspect({ rootId: "main" })
+            ).headCid,
             changes: [bind, { ...bind, path: "/sibling", cid: siblingCid }],
           });
           const directory = await handleA.client.content.inspect({
-            target: { root: initial.headCid, path: "/dir" },
+            target: { cid: initial.headCid, path: "/dir" },
           });
           const car = await handleA.client.downloadCar({
-            target: { root: directory.cid, path: "/" },
+            target: { cid: directory.cid, path: "/" },
           });
           const archive = await CarReader.fromIterable(car.stream);
           expect((await archive.getRoots()).map(String)).toEqual([
@@ -838,6 +906,7 @@ describe(
           expect(dagNodes.sort()).toEqual([directory.cid, cid].sort());
           expect(rawBodies).toEqual(["private preflight leaf"]);
           await handleA.client.content.commit({
+            rootId: "main",
             expectedHead: initial.headCid,
             changes: [
               {
@@ -850,12 +919,12 @@ describe(
           });
           await expect(
             handleA.client.content.inspect({
-              target: { root: null, path: "/moved" },
+              target: { rootId: "main", path: "/moved" },
             }),
           ).resolves.toMatchObject({ cid });
           await expect(
             handleA.client.content.inspect({
-              target: { root: null, path: bind.path },
+              target: { rootId: "main", path: bind.path },
             }),
           ).rejects.toMatchObject({ code: "content.notFound" });
 
@@ -882,7 +951,7 @@ describe(
           expect(handleARestarted.info.deviceId).toBe(handleA.info.deviceId);
           await expect(
             handleARestarted.client.content.inspect({
-              target: { root: initial.headCid, path: bind.path },
+              target: { cid: initial.headCid, path: bind.path },
             }),
           ).resolves.toMatchObject({ cid });
         } finally {

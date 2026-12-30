@@ -18,6 +18,12 @@ import {
   type CallOptions,
   type KernelInfo,
 } from "@ipab/kernel-client";
+import {
+  inspectKernel,
+  isKernelIdleError,
+  KernelIncompatibleError,
+  kernelProbeError,
+} from "./kernel-abi.js";
 
 export type KernelHostMode = "managed" | "detached";
 
@@ -172,11 +178,12 @@ export async function isKernelResponsive(
   try {
     await client.kernel.ping(signal ? { signal } : undefined);
     return true;
-  } catch {
+  } catch (error) {
     if (signal?.aborted) {
       throw toError(signal.reason, "Kernel ping aborted.");
     }
-    return false;
+    if (isKernelIdleError(error)) return false;
+    throw kernelProbeError(error);
   }
 }
 
@@ -301,7 +308,7 @@ export async function ensureKernel(
   const callOptions: CallOptions | undefined = signal ? { signal } : undefined;
 
   if (await isKernelResponsive(client, signal)) {
-    const info = await client.kernel.inspect(callOptions);
+    const info = await inspectKernel(client, callOptions);
     return {
       client,
       info,
@@ -384,7 +391,7 @@ export async function ensureKernel(
     if (child.exitCode !== null || child.signalCode !== null) {
       clearOwnPidFile();
       if (await isKernelResponsive(client, signal)) {
-        const info = await client.kernel.inspect(callOptions);
+        const info = await inspectKernel(client, callOptions);
         return {
           client,
           info,
@@ -411,7 +418,11 @@ export async function ensureKernel(
       ready = true;
       break;
     } catch (err) {
-      lastPingError = err;
+      lastPingError = kernelProbeError(err);
+      if (lastPingError instanceof KernelIncompatibleError) {
+        await stopChild();
+        throw lastPingError;
+      }
       if (signal?.aborted) {
         await stopChild();
         throw toError(signal.reason, "ensureKernel aborted while waiting.");
@@ -441,7 +452,7 @@ export async function ensureKernel(
 
   let info: KernelInfo;
   try {
-    info = await client.kernel.inspect(callOptions);
+    info = await inspectKernel(client, callOptions);
   } catch (err) {
     await stopChild();
     throw err;

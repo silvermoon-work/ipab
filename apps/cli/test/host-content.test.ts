@@ -164,15 +164,14 @@ describe(
       let headCounter = 1;
       const kernelClient = {
         endpoint: "mock://kernel",
-        kernel: {
-          inspect: vi.fn(() => {
+        root: {
+          inspect: vi.fn(({ rootId }: { rootId: string }) => {
             const n = headCounter++;
             return Promise.resolve({
+              rootId,
               headCid: `bafyhead${String(n)}`,
               cursor: `boot1:${String(n)}`,
-              abiVersion: "1.0.0",
-              implementation: { name: "ipab-kernel", version: "0.3.0" },
-              deviceId: "dev-1",
+              expiresAt: null,
             });
           }),
         },
@@ -196,6 +195,7 @@ describe(
             protectedUntil: "2026-12-20T05:00:00Z",
           }),
           commit: vi.fn().mockResolvedValue({
+            rootId: "main",
             previousHead: "bafyhead1",
             headCid: "bafyhead2",
             cursor: "boot1:2",
@@ -345,6 +345,9 @@ describe(
           headCid: "bafyhead2",
           cursor: "boot1:2",
         });
+        expect(
+          kernelClient.root.inspect.mock.calls.map(([request]) => request),
+        ).toEqual([{ rootId: "main" }, { rootId: "main" }]);
 
         const page = await wb.content.list({
           target: { root: "bafyhead1", path: "/d" },
@@ -384,7 +387,7 @@ describe(
         expect(kernelClient.content.commit).toHaveBeenCalledTimes(1);
         const [commitArg, commitOpts] = kernelClient.content.commit.mock
           .calls[0] as [unknown, { signal?: AbortSignal } | undefined];
-        expect(commitArg).toEqual(batchReq);
+        expect(commitArg).toEqual({ ...batchReq, rootId: "main" });
         expect(commitOpts?.signal).toBeInstanceOf(AbortSignal);
 
         // 5. Structured KernelApiError fidelity: 409 pathConflict (index 0/1, actual null/CID) and headConflict

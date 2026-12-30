@@ -11,6 +11,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import { L1Host } from "@ipab/host";
 import { L1IpcClient } from "@ipab/host";
+import {
+  StrictSseAbiParser,
+  type StrictSseFrame,
+} from "../../../test-support/l1-sse.js";
 import { createL1McpServer } from "../src/l1-mcp.js";
 import {
   createL1WorkbenchClient,
@@ -29,131 +33,8 @@ async function drainReadable(stream: Readable): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-interface StrictSseFrame {
-  readonly id: string;
-  readonly event: string;
-  readonly data: unknown;
-}
-
-const CURSOR_RE =
-  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:(0|[1-9]\d{0,19})$/;
-const CID_RE = /^b[a-z2-7]+$/;
-
-class StrictSseAbiParser {
-  private readonly decoder = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: true,
-  });
-  private lineBuffer = "";
-  private currentId: string | null = null;
-  private currentEvent: string | null = null;
-  private dataLines: string[] = [];
-
-  push(chunk: Uint8Array): StrictSseFrame[] {
-    const text = this.decoder.decode(chunk, { stream: true });
-    return this.consumeText(text, false);
-  }
-
-  private consumeText(text: string, final: boolean): StrictSseFrame[] {
-    const out: StrictSseFrame[] = [];
-    this.lineBuffer += text;
-    let idx = 0;
-    while (idx < this.lineBuffer.length) {
-      const lf = this.lineBuffer.indexOf("\n", idx);
-      const cr = this.lineBuffer.indexOf("\r", idx);
-      let end: number;
-      let nextIdx: number;
-      if (cr !== -1 && (lf === -1 || cr < lf)) {
-        if (!final && cr + 1 === this.lineBuffer.length) {
-          break;
-        }
-        end = cr;
-        nextIdx = this.lineBuffer.charCodeAt(cr + 1) === 0x0a ? cr + 2 : cr + 1;
-      } else if (lf !== -1) {
-        end = lf;
-        nextIdx = lf + 1;
-      } else {
-        break;
-      }
-      const line = this.lineBuffer.slice(idx, end);
-      idx = nextIdx;
-      const ev = this.processLine(line);
-      if (ev !== null) {
-        out.push(ev);
-      }
-    }
-    if (idx > 0) {
-      this.lineBuffer = this.lineBuffer.slice(idx);
-    }
-    return out;
-  }
-
-  private processLine(line: string): StrictSseFrame | null {
-    if (line === "") {
-      return this.dispatchFrame();
-    }
-    if (line.startsWith(":")) {
-      return null;
-    }
-    const colon = line.indexOf(":");
-    const field = colon === -1 ? line : line.slice(0, colon);
-    let value = colon === -1 ? "" : line.slice(colon + 1);
-    if (value.startsWith(" ")) {
-      value = value.slice(1);
-    }
-    if (field === "id") {
-      if (this.currentId !== null) throw new Error("Duplicate SSE id");
-      this.currentId = value;
-    } else if (field === "event") {
-      if (this.currentEvent !== null) throw new Error("Duplicate SSE event");
-      this.currentEvent = value;
-    } else if (field === "data") {
-      if (this.dataLines.length > 0) throw new Error("Duplicate SSE data");
-      this.dataLines.push(value);
-    }
-    return null;
-  }
-
-  private dispatchFrame(): StrictSseFrame | null {
-    if (
-      this.currentId === null &&
-      this.currentEvent === null &&
-      this.dataLines.length === 0
-    ) {
-      return null;
-    }
-    const id = this.currentId;
-    const event = this.currentEvent;
-    const dataLines = this.dataLines;
-    this.currentId = null;
-    this.currentEvent = null;
-    this.dataLines = [];
-    if (!id || !CURSOR_RE.test(id) || !event || dataLines.length !== 1) {
-      throw new Error(
-        "Invalid ABI SSE frame: requires valid cursor id, event, and single-line JSON data",
-      );
-    }
-    const data = parseStrictJson(dataLines[0]!, 256 * 1024);
-    if (event === "content.headChanged") {
-      if (
-        data === null ||
-        typeof data !== "object" ||
-        Array.isArray(data) ||
-        Object.keys(data).length !== 2 ||
-        typeof (data as { headCid?: unknown }).headCid !== "string" ||
-        !CID_RE.test((data as { headCid: string }).headCid) ||
-        typeof (data as { previousHead?: unknown }).previousHead !== "string" ||
-        !CID_RE.test((data as { previousHead: string }).previousHead)
-      ) {
-        throw new Error("Invalid content.headChanged SSE payload");
-      }
-    }
-    return { id, event, data };
-  }
-}
-
 describe(
-  "Phase C Host API real ipab-kernel@0.3.0 E2E (content, streams, Range, SSE, MCP 21 tools, config isolation)",
+  "Phase C Host API real ipab-kernel@0.4.0-rc.1 E2E (content, streams, Range, SSE, MCP 21 tools, config isolation)",
   { tags: ["release-e2e"] },
   () => {
     it(
@@ -451,12 +332,14 @@ describe(
           // 5. Independent SSE (/v1/events): open before write, receive strictly validated content.headChanged, and 400 on bad filter
           // Verify strict SSE parser itself rejects incomplete frames (no id / no data) and supports CRLF framing
           expect(() =>
-            new StrictSseAbiParser().push(
-              Buffer.from("event: content.headChanged\n\n", "utf8"),
-            ),
+            new StrictSseAbiParser((text) =>
+              parseStrictJson(text, 256 * 1024),
+            ).push(Buffer.from("event: content.headChanged\n\n", "utf8")),
           ).toThrow(/Invalid ABI SSE frame/);
           expect(
-            new StrictSseAbiParser().push(
+            new StrictSseAbiParser((text) =>
+              parseStrictJson(text, 256 * 1024),
+            ).push(
               Buffer.from(
                 `id: 00000000-0000-4000-8000-000000000000:1\r\nevent: content.headChanged\r\ndata: {"previousHead":"${cidX}","headCid":"${cidX}"}\r\n\r\n`,
                 "utf8",
@@ -470,7 +353,9 @@ describe(
             sessions: ["*"],
             lastEventId: beforeEv.cursor,
           });
-          const sseParser = new StrictSseAbiParser();
+          const sseParser = new StrictSseAbiParser((text) =>
+            parseStrictJson(text, 256 * 1024),
+          );
           const seenFrames: StrictSseFrame[] = [];
           const readerDone = (async () => {
             for await (const chunk of evStream.bytes) {
@@ -509,7 +394,7 @@ describe(
 
           await expect(
             wbA.openEvents({ topics: "", sessions: "*" }),
-          ).rejects.toMatchObject({ httpStatus: 400 });
+          ).rejects.toMatchObject({ statusCode: 400 });
 
           // 6. MCP server exposes the static tools on a single WorkbenchClient
           const mcpServer = createL1McpServer({ client: wbA });

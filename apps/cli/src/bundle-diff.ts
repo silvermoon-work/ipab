@@ -275,7 +275,7 @@ async function openSnapshot(
     let download;
     try {
       download = await handle.client.downloadCar({
-        target: { root: ref.cid.toV1().toString(), path: "/" },
+        target: { cid: ref.cid.toV1().toString(), path: "/" },
         signal,
       });
     } catch (cause) {

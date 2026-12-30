@@ -191,7 +191,10 @@ async function buildAndImportAppBundle(
     "utf8",
   );
   await writeFile(path.join(appDir, "index.mjs"), script, "utf8");
-  const imported = await bundleImportKernel(host.getKernelClient(), appDir);
+  const imported = await bundleImportKernel(
+    new L1IpcClient({ endpoint: host.getEndpoint() }),
+    appDir,
+  );
   return imported.cid;
 }
 

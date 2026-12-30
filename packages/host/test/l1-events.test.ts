@@ -33,7 +33,119 @@ describe(
   "Independent SSE passthrough state machine (/v1/events) (PC-09)",
   { tags: ["mock"] },
   () => {
-    it("flushes 200 SSE headers before first frame, forwards raw bytes & Last-Event-ID, preserves 400/409/502/504, and cleans up on cancel/stop", async () => {
+    it("validates the first split frame against the requested watermark", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-event-watermark-"));
+      const endpoint = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS).endpoint;
+      const boot = "11111111-1111-4111-8111-111111111111";
+      const oldBoot = "22222222-2222-4222-8222-222222222222";
+      const head =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+      const previousHead =
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      const checkpoint = (id: string) =>
+        `id: ${id}\nevent: events.checkpoint\ndata: {}\n\n`;
+      const change = (id: string) =>
+        `id: ${id}\nevent: content.headChanged\ndata: ${JSON.stringify({ rootId: "main", previousHead, headCid: head })}\n\n`;
+      let payload = "";
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(payload.slice(0, 50));
+        setImmediate(() => res.end(payload.slice(50)));
+      });
+      await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+      const flags = { topics: "*", sessions: "*" };
+      const resume = { ...flags, lastEventId: `${boot}:10` };
+      try {
+        for (const [filter, frame] of [
+          [flags, change(`${boot}:11`)],
+          [resume, change(`${oldBoot}:15`)],
+          [resume, checkpoint(`${boot}:9`)],
+          [resume, change(`${boot}:10`)],
+          [flags, ""],
+        ] as const) {
+          payload = frame;
+          const stream = await openKernelEventStream(
+            endpoint,
+            filter,
+            AbortSignal.timeout(2_000),
+          );
+          await expect
+            .soft(stream.bytes[Symbol.asyncIterator]().next())
+            .rejects.toThrow();
+          stream.cancel();
+        }
+        payload = checkpoint(`${boot}:10`) + change(`${boot}:15`);
+        const stream = await openKernelEventStream(
+          endpoint,
+          resume,
+          AbortSignal.timeout(2_000),
+        );
+        const frames: string[] = [];
+        for await (const bytes of stream.bytes) {
+          frames.push(Buffer.from(bytes).toString());
+        }
+        expect(frames).toEqual([
+          checkpoint(`${boot}:10`),
+          `id: ${boot}:15\nevent: content.headChanged\ndata: ${JSON.stringify({ previousHead, headCid: head })}\n\n`,
+        ]);
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve();
+          });
+        });
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("closes the L0 stream instead of exposing mismatched and malformed head events", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-event-roots-"));
+      const endpoint = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS).endpoint;
+      const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      const head =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+      const server = http.createServer((req, res) => {
+        const root = req.url?.includes("sessions=%2A")
+          ? { rootId: "22222222-2222-4222-8222-000000000001" }
+          : {};
+        const data = JSON.stringify({
+          ...root,
+          previousHead: cid,
+          headCid: head,
+        });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          "id: 11111111-1111-4111-8111-111111111111:10\nevent: content.head",
+        );
+        res.end(`Changed\ndata: ${data}\n\n`);
+      });
+      await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+      try {
+        for (const sessions of ["*", "22222222-2222-4222-8222-222222222222"]) {
+          const stream = await openKernelEventStream(
+            endpoint,
+            {
+              topics: "*",
+              sessions,
+              lastEventId: "11111111-1111-4111-8111-111111111111:9",
+            },
+            AbortSignal.timeout(2_000),
+          );
+          await expect(
+            stream.bytes[Symbol.asyncIterator]().next(),
+          ).rejects.toThrow();
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve();
+          });
+        });
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("flushes 200 SSE headers before first frame, projects SSE & forwards Last-Event-ID, preserves 400/409/502/504, and cleans up on cancel/stop", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-l1-events-"));
       const kernelDir = path.join(dir, "k");
       const hostDir = path.join(dir, "h");
@@ -84,8 +196,8 @@ describe(
                 message: "cursor out of window",
                 detail: {
                   kind: "cursor",
-                  earliest: "boot2:1",
-                  current: "boot2:5",
+                  earliest: "11111111-1111-4111-8111-111111111111:1",
+                  current: "11111111-1111-4111-8111-111111111111:5",
                 },
               },
             }),
@@ -99,13 +211,13 @@ describe(
           return;
         }
 
-        if (rawUrl.includes("sessions=wrongmedia")) {
+        if (rawUrl.includes("sessions=22222222-2222-4222-8222-000000000002")) {
           res.writeHead(200, { "Content-Type": "text/plain" });
           res.end("not sse");
           return;
         }
 
-        if (rawUrl.includes("sessions=hang")) {
+        if (rawUrl.includes("sessions=22222222-2222-4222-8222-000000000003")) {
           // Deliberately never write headers to trigger handshake timeout (504)
           activeUpstreamRes.add(res);
           res.on("close", () => {
@@ -128,12 +240,14 @@ describe(
           upstreamClosedCount += 1;
         });
 
-        if (rawUrl.includes("sessions=streamdata")) {
+        if (rawUrl.includes("sessions=22222222-2222-4222-8222-000000000001")) {
           // Emit raw comment, split UTF-8/frame bytes, and checkpoint
           setTimeout(() => {
             if (res.destroyed) return;
             res.write(": keepalive\n");
-            res.write("id: boot2:10\nevent: events.check");
+            res.write(
+              "id: 11111111-1111-4111-8111-111111111111:10\nevent: events.check",
+            );
             setTimeout(() => {
               if (res.destroyed) return;
               res.write("point\ndata: {}\n\n");
@@ -198,26 +312,31 @@ describe(
         const idleStream = await client.openEvents({
           topics: ["content.headChanged"],
           sessions: ["*"],
-          lastEventId: "boot2:1",
+          lastEventId: "11111111-1111-4111-8111-111111111111:1",
         });
-        expect(seenLastEventIds.at(-1)).toBe("boot2:1");
+        expect(seenPaths.at(-1)).toBe(
+          "/v2/events?topics=content.headChanged&sessions=%2A&roots=main",
+        );
+        expect(seenLastEventIds.at(-1)).toBe(
+          "11111111-1111-4111-8111-111111111111:1",
+        );
         expect(server.getActiveRequestCount()).toBe(1);
         idleStream.cancel();
         await new Promise((r) => setTimeout(r, 80));
         expect(server.getActiveRequestCount()).toBe(0);
         expect(upstreamClosedCount).toBeGreaterThanOrEqual(1);
 
-        // 2. Raw split bytes + comment + events.checkpoint forwarded verbatim
+        // 2. Split SSE frame is reassembled; checkpoints retain their cursor
         const dataStream = await client.openEvents({
           topics: ["content.headChanged"],
-          sessions: ["streamdata"],
+          sessions: ["22222222-2222-4222-8222-000000000001"],
         });
         const chunks: Buffer[] = [];
         for await (const chunk of dataStream.bytes) {
           chunks.push(Buffer.from(chunk));
         }
         expect(Buffer.concat(chunks).toString("utf8")).toBe(
-          ": keepalive\nid: boot2:10\nevent: events.checkpoint\ndata: {}\n\n",
+          "id: 11111111-1111-4111-8111-111111111111:10\nevent: events.checkpoint\ndata: {}\n\n",
         );
         expect(server.getActiveRequestCount()).toBe(0);
 
@@ -236,8 +355,8 @@ describe(
           expect(apiErr.code).toBe("events.invalidCursor");
           expect(apiErr.detail).toEqual({
             kind: "cursor",
-            earliest: "boot2:1",
-            current: "boot2:5",
+            earliest: "11111111-1111-4111-8111-111111111111:1",
+            current: "11111111-1111-4111-8111-111111111111:5",
           });
         }
 
@@ -245,16 +364,15 @@ describe(
         await expect(
           client.openEvents({ topics: "", sessions: "*" }),
         ).rejects.toMatchObject({
-          code: "protocol.invalidRequest",
-          httpStatus: 400,
-          detail: { kind: "field", pointer: "/topics" },
+          code: "INVALID_INPUT",
+          statusCode: 400,
         });
 
         // 5. Wrong upstream media type -> 502 BAD_GATEWAY
         await expect(
           client.openEvents({
             topics: ["content.headChanged"],
-            sessions: ["wrongmedia"],
+            sessions: ["22222222-2222-4222-8222-000000000002"],
           }),
         ).rejects.toMatchObject({
           code: "BAD_GATEWAY",
@@ -265,7 +383,7 @@ describe(
         await expect(
           client.openEvents({
             topics: ["content.headChanged"],
-            sessions: ["hang"],
+            sessions: ["22222222-2222-4222-8222-000000000003"],
           }),
         ).rejects.toMatchObject({
           code: "GATEWAY_TIMEOUT",
@@ -300,7 +418,7 @@ describe(
       const ep = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS).endpoint;
       const srv = http.createServer((req, res) => {
         const url = req.url ?? "/";
-        if (url.startsWith("/v1/content/car")) {
+        if (url.startsWith("/v2/content/car")) {
           if (req.headers.range === "bytes=0-10") {
             res.writeHead(200, {
               "Content-Type": "application/vnd.ipld.car; version=1",
@@ -336,17 +454,17 @@ describe(
           res.end(body);
           return;
         }
-        if (url.includes("sessions=hugeerr")) {
+        if (url.includes("sessions=22222222-2222-4222-8222-000000000004")) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end("x".repeat(20 * 1024));
           return;
         }
-        if (url.includes("sessions=malformederr")) {
+        if (url.includes("sessions=22222222-2222-4222-8222-000000000005")) {
           res.writeHead(500, { "Content-Type": "text/plain" });
           res.end("oops");
           return;
         }
-        if (url.includes("sessions=hangabort")) {
+        if (url.includes("sessions=22222222-2222-4222-8222-000000000006")) {
           return;
         }
         res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -367,7 +485,7 @@ describe(
         await expect(
           openKernelCarWithRange(
             ep,
-            { root: null, path: "/" },
+            { rootId: "main", path: "/" },
             "bytes=0-1",
             preAborted.signal,
           ),
@@ -390,7 +508,7 @@ describe(
         await expect(
           openKernelCarWithRange(
             badEp,
-            { root: null, path: "/" },
+            { rootId: "main", path: "/" },
             "bytes=0-1",
             new AbortController().signal,
           ),
@@ -400,14 +518,14 @@ describe(
         await expect(
           openKernelEventStream(
             ep,
-            { topics: "*", sessions: "hugeerr" },
+            { topics: "*", sessions: "22222222-2222-4222-8222-000000000004" },
             new AbortController().signal,
           ),
         ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
         await expect(
           openKernelEventStream(
             ep,
-            { topics: "*", sessions: "malformederr" },
+            { topics: "*", sessions: "22222222-2222-4222-8222-000000000005" },
             new AbortController().signal,
           ),
         ).rejects.toMatchObject({ code: "BAD_GATEWAY", statusCode: 502 });
@@ -420,7 +538,7 @@ describe(
         await expect(
           openKernelEventStream(
             ep,
-            { topics: "*", sessions: "hangabort" },
+            { topics: "*", sessions: "22222222-2222-4222-8222-000000000006" },
             midAbort.signal,
             2_000,
           ),
@@ -429,7 +547,7 @@ describe(
         // openKernelCarWithRange: 200 ok, 400 KernelApiError, bad headers 502, malformed err 502
         const carOk = await openKernelCarWithRange(
           ep,
-          { root: null, path: "/x" },
+          { rootId: "main", path: "/x" },
           "bytes=0-10",
           new AbortController().signal,
         );
@@ -442,7 +560,7 @@ describe(
         await expect(
           openKernelCarWithRange(
             ep,
-            { root: null, path: "/x" },
+            { rootId: "main", path: "/x" },
             "bytes=99-100",
             new AbortController().signal,
           ),
@@ -453,7 +571,7 @@ describe(
         await expect(
           openKernelCarWithRange(
             ep,
-            { root: null, path: "/x" },
+            { rootId: "main", path: "/x" },
             "bytes=bad-headers",
             new AbortController().signal,
           ),
@@ -461,7 +579,7 @@ describe(
         await expect(
           openKernelCarWithRange(
             ep,
-            { root: null, path: "/x" },
+            { rootId: "main", path: "/x" },
             "bytes=bad-json",
             new AbortController().signal,
           ),

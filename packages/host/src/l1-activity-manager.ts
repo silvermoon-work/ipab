@@ -91,7 +91,10 @@ export interface ActivityView {
 
 export interface L1ActivityManagerOptions {
   readonly store: L1Store;
-  readonly client: Pick<KernelClient, "session" | "trust">;
+  readonly client:
+    | Pick<KernelClient, "session" | "trust">
+    | (() => Pick<KernelClient, "session" | "trust">);
+  readonly getKernelSignal?: () => AbortSignal;
   readonly workspaceHash: string;
   readonly deviceId: string;
   readonly leaseTtlMs?: number;
@@ -129,6 +132,7 @@ function isRunningStatus(status: RunRecord["status"]): boolean {
 }
 
 function callOpts(signal?: AbortSignal): { signal: AbortSignal } | undefined {
+  signal?.throwIfAborted();
   return signal ? { signal } : undefined;
 }
 
@@ -148,7 +152,21 @@ interface CoalescedOpenBase {
  */
 export class L1ActivityManager {
   private readonly store: L1Store;
-  private readonly client: Pick<KernelClient, "session" | "trust">;
+  private readonly clientSource: L1ActivityManagerOptions["client"];
+  private readonly getKernelSignal: L1ActivityManagerOptions["getKernelSignal"];
+
+  private get client(): Pick<KernelClient, "session" | "trust"> {
+    return typeof this.clientSource === "function"
+      ? this.clientSource()
+      : this.clientSource;
+  }
+
+  private kernelRpcSignal(signal?: AbortSignal): AbortSignal | undefined {
+    const epoch = this.getKernelSignal?.();
+    return epoch && signal
+      ? AbortSignal.any([epoch, signal])
+      : (epoch ?? signal);
+  }
   private readonly workspaceHash: string;
   private readonly deviceId: string;
   private readonly leaseTtlMs: number;
@@ -172,7 +190,8 @@ export class L1ActivityManager {
 
   constructor(options: L1ActivityManagerOptions) {
     this.store = options.store;
-    this.client = options.client;
+    this.clientSource = options.client;
+    this.getKernelSignal = options.getKernelSignal;
     this.workspaceHash = options.workspaceHash;
     this.deviceId = options.deviceId;
     this.leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
@@ -495,6 +514,7 @@ export class L1ActivityManager {
 
     // Evaluate live L0 trust BEFORE creating activity/claim so denied opens leave no orphan records.
     const verdict = await this.evaluateTrustForGrant(appCid, input.signal);
+    input.signal?.throwIfAborted();
 
     // Create new logical activity + launch grant + instance claim atomically.
     const activityId = preallocatedActivityId ?? randomUUID();
@@ -900,6 +920,7 @@ export class L1ActivityManager {
               ? "killed"
               : "suspended";
     await this.withActivityLock(activityId, async () => {
+      options.signal?.throwIfAborted();
       const run = this.findActiveRun(activityId);
       if (!run) {
         this.finishActivity(activityId, terminalReason);
@@ -932,6 +953,7 @@ export class L1ActivityManager {
     const terminalReason: ActivityTerminalReason =
       reason === "trust_revoke" ? "trust_revoked" : "killed";
     await this.withActivityLock(activityId, async () => {
+      options.signal?.throwIfAborted();
       const run = this.findActiveRun(activityId);
       if (!run) {
         this.finishActivity(activityId, terminalReason);
@@ -955,6 +977,8 @@ export class L1ActivityManager {
     timeoutMilliseconds = 30_000,
     options: { signal?: AbortSignal; expectedSessionId?: string } = {},
   ): Promise<Payload> {
+    const signal = this.kernelRpcSignal(options.signal);
+    signal?.throwIfAborted();
     this.requireActivity(activityId);
     const run = this.findActiveRun(activityId);
     if (!run || !run.sessionId) {
@@ -985,8 +1009,9 @@ export class L1ActivityManager {
           payload,
           timeoutMilliseconds,
         },
-        callOpts(options.signal),
+        callOpts(signal),
       );
+      signal?.throwIfAborted();
       this.store.updateActivity(activityId, {
         operationState: "idle",
         lastInteractionAt: this.nowIso(),
@@ -1005,6 +1030,8 @@ export class L1ActivityManager {
     payload: Payload,
     options: { signal?: AbortSignal; expectedSessionId?: string } = {},
   ): Promise<void> {
+    const signal = this.kernelRpcSignal(options.signal);
+    signal?.throwIfAborted();
     this.requireActivity(activityId);
     const run = this.findActiveRun(activityId);
     if (!run || !run.sessionId) {
@@ -1025,8 +1052,9 @@ export class L1ActivityManager {
     const targetSessionId = run.sessionId;
     await this.client.session.notify(
       { sessionId: targetSessionId, payload },
-      callOpts(options.signal),
+      callOpts(signal),
     );
+    signal?.throwIfAborted();
     this.store.updateActivity(activityId, {
       lastInteractionAt: this.nowIso(),
     });

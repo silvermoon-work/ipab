@@ -310,10 +310,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-1:20",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),
@@ -350,10 +349,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-2:1",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),
@@ -499,10 +497,9 @@ describe(
             inspect: vi.fn(() => {
               inspectCalls += 1;
               return Promise.resolve({
-                headCid: "bafyhead",
                 cursor: `boot-1:${String(inspectCalls * 10)}`,
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               });
             }),
@@ -634,10 +631,9 @@ describe(
               // First attempt has mismatched boot -> forces retry
               const boot = call === 1 ? "boot-old" : "boot-x";
               return Promise.resolve({
-                headCid: "bafyhead",
                 cursor: `${boot}:50`,
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               });
             }),
@@ -718,10 +714,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-a:1",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),
@@ -757,10 +752,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-x:60",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),
@@ -885,10 +879,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-x:80",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),
@@ -985,10 +978,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-x:90",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),
@@ -1036,10 +1028,9 @@ describe(
           kernel: {
             inspect: vi.fn(() =>
               Promise.resolve({
-                headCid: "bafyhead",
                 cursor: "boot-x:91",
-                abiVersion: "1.0.0",
-                implementation: { name: "ipab-kernel", version: "0.1.0" },
+                abiVersion: "2.0.0",
+                implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
                 deviceId: "dev-1",
               }),
             ),

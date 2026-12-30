@@ -8,17 +8,22 @@
 Handoff Note 协同工作。
 
 > **当前 0.3.0 演进线说明**：本分支已完成向 L0 `ipab-kernel`（当前使用
-> `@ipab/kernel@0.3.1-rc.1` /
-> `@ipab/kernel-client@0.3.1-rc.1`）与 L1 本地宿主壳的迁移，彻底剥离
+> `@ipab/kernel@0.4.0-rc.1` /
+> `@ipab/kernel-client@0.4.0-rc.1`）与 L1 本地宿主壳的迁移，彻底剥离
 > `skill`（`skills@1.9.1`）、
 > `template`（`liquidjs`）、`app-authoring`/`prebuild`（`esbuild`），并已将
 > 旧自托管 Hub 与 TypeScript Store（`@ipab/hub`、`@ipab/hub-protocol`、
 > `@ipab/ipfs-store`）退出主仓源码与 npm 交付。`@ipab/cli` 与 `@ipab/bundle`
 > 生产交付均实现零 `@ipab/ipfs-store` 依赖（下游生态脱离与既有存量 Hub
 > 服务下线迁移须另行推进，不因主仓退出自动完成）。L1 Trust Monitor 已正式切换至
-> `@ipab/kernel@0.3.0` 强类型 `trust.changed` SSE 实时止损（含游标续传与
+> 内核强类型 `trust.changed` SSE 实时止损（含游标续传与
 > `409 events.invalidCursor` 缺口恢复）+ 30 秒全量复核；**暂不提前修改包版本号
 > 发版**，待全量端到端验收闭环后统一对齐发版。
+
+Host 与内核之间仅使用 L0 ABI `2.0.0` 的 `/v2/`；本地 IPC 与 Gateway
+仍提供 `/v1/`。L1 内容操作默认读写永久 `main` 根，显式 CID 仍读取固定
+快照。L1 SSE 只发布 `main` 换头事件，不暴露内核根标识。Host 拒绝不匹配的
+内核 ABI 或版本；不降级到旧协议，也不自动迁移旧库。
 
 > 愿景与设计思路见 [Vision](VISION.md)；正式版路线图与生态拆分见
 > [正式版路线图](docs/release-roadmap.md)。

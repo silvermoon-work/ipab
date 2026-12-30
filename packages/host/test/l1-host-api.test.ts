@@ -4,6 +4,7 @@ import {
   KernelApiError,
   KernelProtocolError,
   type KernelClient,
+  type Target as KernelTarget,
 } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -36,10 +37,19 @@ function makeCtx(signal?: AbortSignal): HostCallContext {
 function createDeps(overrides?: {
   isStopping?: () => boolean;
   getKernelClient?: () => KernelClient;
+  getKernelSignal?: () => AbortSignal;
   getDeviceId?: () => string;
 }) {
   const kernelClient = {
     endpoint: "mock://kernel",
+    root: {
+      inspect: vi.fn().mockResolvedValue({
+        rootId: "main",
+        expiresAt: null,
+        headCid: "bafyhead1",
+        cursor: "boot1:42",
+      }),
+    },
     kernel: {
       inspect: vi.fn().mockResolvedValue({
         headCid: "bafyhead1",
@@ -66,6 +76,7 @@ function createDeps(overrides?: {
         protectedUntil: "2026-12-20T01:00:00Z",
       }),
       commit: vi.fn().mockResolvedValue({
+        rootId: "main",
         previousHead: "bafyhead1",
         headCid: "bafyhead2",
         cursor: "boot1:43",
@@ -216,6 +227,9 @@ function createDeps(overrides?: {
     requestShutdown,
     isStopping: overrides?.isStopping ?? (() => false),
     getKernelClient: overrides?.getKernelClient ?? (() => kernelClient),
+    ...(overrides?.getKernelSignal
+      ? { getKernelSignal: overrides.getKernelSignal }
+      : {}),
     getDeviceId: overrides?.getDeviceId ?? (() => "dev-1"),
     serviceManager,
     activityManager,
@@ -237,6 +251,48 @@ function createDeps(overrides?: {
 }
 
 describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
+  it("cancels old-epoch work and rejects new L0 calls without blocking status or shutdown", async () => {
+    let epoch = new AbortController();
+    const { api, actSpies } = createDeps({
+      getKernelSignal: () => epoch.signal,
+    });
+    const input = { activityId: "a1", payload: { data: "AQ==" } };
+    const ctx = makeCtx();
+    let enter!: (signal: AbortSignal) => void;
+    const entered = new Promise<AbortSignal>((resolve) => {
+      enter = resolve;
+    });
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    actSpies.notify.mockImplementationOnce(
+      (
+        _activityId: string,
+        _payload: unknown,
+        opts: { signal: AbortSignal },
+      ) => {
+        enter(opts.signal);
+        return finished;
+      },
+    );
+    const pending = api.activities.notify(input, ctx);
+    const signal = await entered;
+    epoch.abort();
+    expect.soft(signal.aborted).toBe(true);
+    finish();
+    await expect.soft(pending).rejects.toMatchObject({ statusCode: 503 });
+    await expect
+      .soft(api.activities.notify(input, ctx))
+      .rejects.toMatchObject({ statusCode: 503 });
+    expect.soft(actSpies.notify).toHaveBeenCalledTimes(1);
+    await expect(api.host.status(ctx)).resolves.toBeDefined();
+    await expect(api.host.shutdown(ctx)).resolves.toEqual({ stopping: true });
+    epoch = new AbortController();
+    await expect(api.activities.notify(input, ctx)).resolves.toEqual({});
+    expect.soft(actSpies.notify).toHaveBeenCalledTimes(2);
+  });
+
   it("delegates host, services, activities, notes, trust, content, and events once per call", async () => {
     const {
       api,
@@ -344,7 +400,21 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       ctx,
     );
     await api.content.probe({ cids: ["c1", "c2"] }, ctx);
-    await api.content.commit({ expectedHead: null, changes: [] }, ctx);
+    expect(
+      await api.content.commit({ expectedHead: null, changes: [] }, ctx),
+    ).toEqual({
+      previousHead: "bafyhead1",
+      headCid: "bafyhead2",
+      cursor: "boot1:43",
+    });
+    expect(vi.mocked(kernelClient.content.commit)).toHaveBeenCalledWith(
+      { rootId: "main", expectedHead: null, changes: [] },
+      { signal: ctx.signal },
+    );
+    expect(vi.mocked(kernelClient.content.inspect)).toHaveBeenCalledWith(
+      { target: { rootId: "main", path: "/" } },
+      { signal: ctx.signal },
+    );
 
     // putFile / putCar with non-Readable AsyncIterable and Readable
     async function* gen() {
@@ -379,21 +449,23 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
     let kernelDown = true;
     const client1 = {
       endpoint: "mock://k1",
-      kernel: {
+      root: {
         inspect: vi.fn().mockResolvedValue({
+          rootId: "main",
+          expiresAt: null,
           headCid: "h1",
           cursor: "b1:1",
-          deviceId: "dev-1",
         }),
       },
     } as unknown as KernelClient;
     const client2 = {
       endpoint: "mock://k2",
-      kernel: {
+      root: {
         inspect: vi.fn().mockResolvedValue({
+          rootId: "main",
+          expiresAt: null,
           headCid: "h2",
           cursor: "b2:1",
-          deviceId: "dev-2",
         }),
       },
     } as unknown as KernelClient;
@@ -553,11 +625,10 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       "bafkreimanifest0000000000000000000000000000000000000000001";
 
     const inspectImpl = vi.fn(
-      async (req: {
-        target: { root: string | null; path: string };
-      }): Promise<Inspection> => {
+      async (req: { target: KernelTarget }): Promise<Inspection> => {
         await Promise.resolve();
-        const { root, path } = req.target;
+        const { cid, path } = req.target;
+        const root = cid ?? null;
         if (
           (root === null && path === "/qa/bug") ||
           (root === bundleCid && path === "/")
@@ -648,34 +719,31 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       },
     );
 
-    const downloadFileImpl = vi.fn(
-      async (req: { target: { root: string | null; path: string } }) => {
-        await Promise.resolve();
-        const { root, path } = req.target;
-        let payload: string;
-        if (root === bundleCid && path === "/.bundle.yaml") {
-          payload = manifestYaml;
-        } else if (root === bundleCid && path === "/bug-type.json") {
-          payload = typeJson;
-        } else if (root === invalidDirCid && path === "/.bundle.yaml") {
-          payload = "not: valid: [";
-        } else {
-          throw new Error(
-            `Unexpected download target: ${String(root)}:${path}`,
-          );
-        }
-        return {
-          status: 200 as const,
-          rootCid: root,
-          nodeCid: "bafkrei",
-          etag: '"etag"',
-          acceptRanges: "bytes" as const,
-          contentLength: BigInt(Buffer.byteLength(payload)),
-          contentRange: null,
-          stream: Readable.from([Buffer.from(payload, "utf8")]),
-        };
-      },
-    );
+    const downloadFileImpl = vi.fn(async (req: { target: KernelTarget }) => {
+      await Promise.resolve();
+      const { cid, path } = req.target;
+      const root = cid ?? null;
+      let payload: string;
+      if (root === bundleCid && path === "/.bundle.yaml") {
+        payload = manifestYaml;
+      } else if (root === bundleCid && path === "/bug-type.json") {
+        payload = typeJson;
+      } else if (root === invalidDirCid && path === "/.bundle.yaml") {
+        payload = "not: valid: [";
+      } else {
+        throw new Error(`Unexpected download target: ${String(root)}:${path}`);
+      }
+      return {
+        status: 200 as const,
+        rootCid: root,
+        nodeCid: "bafkrei",
+        etag: '"etag"',
+        acceptRanges: "bytes" as const,
+        contentLength: BigInt(Buffer.byteLength(payload)),
+        contentRange: null,
+        stream: Readable.from([Buffer.from(payload, "utf8")]),
+      };
+    });
 
     const listImpl = vi.fn(async () => {
       await Promise.resolve();
@@ -811,7 +879,7 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
 
     // A listing may outlive one of its referenced children, but must retain it.
     inspectImpl.mockImplementation((request) => {
-      if (request.target.root === bundleCid && request.target.path === "/")
+      if (request.target.cid === bundleCid && request.target.path === "/")
         return Promise.reject(
           new KernelApiError({
             code: "content.notFound",
@@ -925,72 +993,70 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
       },
     };
 
-    const inspectImpl = vi.fn(
-      async (req: { target: { root: string | null; path: string } }) => {
-        await Promise.resolve();
-        const { root, path } = req.target;
-        if (root === null && path.startsWith("/")) {
-          const cid = path.slice(1);
-          if (cid in filesByRoot) {
-            return {
-              rootCid: "bafyhead1",
-              cid,
-              node: {
-                kind: "directory" as const,
-                entries: 3,
-                invalidManifest: true,
-              },
-            };
-          }
+    const inspectImpl = vi.fn(async (req: { target: KernelTarget }) => {
+      await Promise.resolve();
+      const { cid, path } = req.target;
+      const root = cid ?? null;
+      if (root === null && path.startsWith("/")) {
+        const cid = path.slice(1);
+        if (cid in filesByRoot) {
+          return {
+            rootCid: "bafyhead1",
+            cid,
+            node: {
+              kind: "directory" as const,
+              entries: 3,
+              invalidManifest: true,
+            },
+          };
         }
-        if (root !== null && root in filesByRoot) {
-          const payload = filesByRoot[root]?.[path];
-          if (payload !== undefined) {
-            return {
-              rootCid: root,
-              cid: `bafkrei${root.slice(-6)}${path.replace(/[^a-z]/g, "")}`,
-              node: {
-                kind: "block" as const,
-                codec: "raw" as const,
-                size: String(Buffer.byteLength(payload)),
-              },
-            };
-          }
+      }
+      if (root !== null && root in filesByRoot) {
+        const payload = filesByRoot[root]?.[path];
+        if (payload !== undefined) {
+          return {
+            rootCid: root,
+            cid: `bafkrei${root.slice(-6)}${path.replace(/[^a-z]/g, "")}`,
+            node: {
+              kind: "block" as const,
+              codec: "raw" as const,
+              size: String(Buffer.byteLength(payload)),
+            },
+          };
         }
+      }
+      throw new KernelApiError({
+        code: "content.notFound",
+        message: `missing ${String(root)}:${path}`,
+        httpStatus: 404,
+        detail: null,
+      });
+    });
+
+    const downloadFileImpl = vi.fn(async (req: { target: KernelTarget }) => {
+      await Promise.resolve();
+      const { cid, path } = req.target;
+      const root = cid ?? null;
+      const payload = root !== null ? filesByRoot[root]?.[path] : undefined;
+      if (payload === undefined) {
         throw new KernelApiError({
           code: "content.notFound",
           message: `missing ${String(root)}:${path}`,
           httpStatus: 404,
           detail: null,
         });
-      },
-    );
-
-    const downloadFileImpl = vi.fn(
-      async (req: { target: { root: string | null; path: string } }) => {
-        await Promise.resolve();
-        const { root, path } = req.target;
-        const payload = root !== null ? filesByRoot[root]?.[path] : undefined;
-        if (payload === undefined) {
-          throw new KernelApiError({
-            code: "content.notFound",
-            message: `missing ${String(root)}:${path}`,
-            httpStatus: 404,
-            detail: null,
-          });
-        }
-        return {
-          status: 200 as const,
-          rootCid: root,
-          nodeCid: "bafkrei",
-          etag: '"etag"',
-          acceptRanges: "bytes" as const,
-          contentLength: BigInt(Buffer.byteLength(payload)),
-          contentRange: null,
-          stream: Readable.from([Buffer.from(payload, "utf8")]),
-        };
-      },
-    );
+      }
+      return {
+        status: 200 as const,
+        rootCid: root,
+        nodeCid: "bafkrei",
+        etag: '"etag"',
+        acceptRanges: "bytes" as const,
+        contentLength: BigInt(Buffer.byteLength(payload)),
+        contentRange: null,
+        stream: Readable.from([Buffer.from(payload, "utf8")]),
+      };
+    });
 
     const kernelClient = {
       content: { inspect: inspectImpl },
@@ -1041,68 +1107,67 @@ describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
     let downloadMode: "reset" | "stream-reset" | "storage-failure" = "reset";
     let listChildInspectError: Error | null = null;
 
-    const inspectImpl = vi.fn(
-      async (req: { target: { root: string | null; path: string } }) => {
-        await Promise.resolve();
-        const { root, path } = req.target;
-        if (
-          (root === null && path === "/qa/io") ||
-          (root === bundleCid && path === "/")
-        ) {
-          if (root === bundleCid && listChildInspectError !== null) {
-            throw listChildInspectError;
-          }
-          return {
-            rootCid: "bafyhead1",
-            cid: bundleCid,
-            node: {
-              kind: "directory" as const,
-              entries: 3,
-              invalidManifest: true,
-            },
-          };
+    const inspectImpl = vi.fn(async (req: { target: KernelTarget }) => {
+      await Promise.resolve();
+      const { cid, path } = req.target;
+      const root = cid ?? null;
+      if (
+        (root === null && path === "/qa/io") ||
+        (root === bundleCid && path === "/")
+      ) {
+        if (root === bundleCid && listChildInspectError !== null) {
+          throw listChildInspectError;
         }
-        if (root === bundleCid && path === "/.bundle.yaml") {
-          return {
-            rootCid: bundleCid,
-            cid: "bafkreimanifest",
-            node: {
-              kind: "block" as const,
-              codec: "raw" as const,
-              size: "64",
-            },
-          };
-        }
-        if (
-          (root === null && path === "/qa/missing") ||
-          (root === missingRefCid && path === "/")
-        ) {
-          return {
-            rootCid: "bafyhead1",
-            cid: missingRefCid,
-            node: {
-              kind: "directory" as const,
-              entries: 1,
-              invalidManifest: true,
-            },
-          };
-        }
-        if (root === missingRefCid && path === "/.bundle.yaml") {
-          throw new KernelApiError({
-            code: "content.notFound",
-            message: "manifest not found",
-            httpStatus: 404,
-            detail: null,
-          });
-        }
+        return {
+          rootCid: "bafyhead1",
+          cid: bundleCid,
+          node: {
+            kind: "directory" as const,
+            entries: 3,
+            invalidManifest: true,
+          },
+        };
+      }
+      if (root === bundleCid && path === "/.bundle.yaml") {
+        return {
+          rootCid: bundleCid,
+          cid: "bafkreimanifest",
+          node: {
+            kind: "block" as const,
+            codec: "raw" as const,
+            size: "64",
+          },
+        };
+      }
+      if (
+        (root === null && path === "/qa/missing") ||
+        (root === missingRefCid && path === "/")
+      ) {
+        return {
+          rootCid: "bafyhead1",
+          cid: missingRefCid,
+          node: {
+            kind: "directory" as const,
+            entries: 1,
+            invalidManifest: true,
+          },
+        };
+      }
+      if (root === missingRefCid && path === "/.bundle.yaml") {
         throw new KernelApiError({
           code: "content.notFound",
-          message: `unexpected ${String(root)}:${path}`,
+          message: "manifest not found",
           httpStatus: 404,
           detail: null,
         });
-      },
-    );
+      }
+      throw new KernelApiError({
+        code: "content.notFound",
+        message: `unexpected ${String(root)}:${path}`,
+        httpStatus: 404,
+        detail: null,
+      });
+    });
 
     const downloadFileImpl = vi.fn(async () => {
       await Promise.resolve();

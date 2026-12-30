@@ -17,6 +17,7 @@ import {
   parseContentListBody,
   parseContentProbeBody,
   parseContentTargetQuery,
+  assertNoContentQuery,
   parseNotesSetBody,
   parseRawEventFilter,
   parseServicesRegisterBody,
@@ -26,6 +27,7 @@ import {
   parseTrustListBody,
   reqStr,
   rejectContentSelectors,
+  assertAllowedContentFields,
   type HostApi,
   type HostCallContext,
   type RemotePrincipal,
@@ -355,9 +357,12 @@ const GATEWAY_ROUTES: Readonly<Record<string, GatewayRouteHandler>> = {
   ),
 
   // ── Content Control ──
-  "POST /v1/content/snapshot": jsonPost((_body, hostApi, ctx) =>
-    hostApi.content.snapshot(ctx),
-  ),
+  "POST /v1/content/snapshot": jsonPost((body, hostApi, ctx) => {
+    wrapInputParse(() => {
+      assertAllowedContentFields(body, []);
+    });
+    return hostApi.content.snapshot(ctx);
+  }),
   "POST /v1/content/inspect": jsonPost((body, hostApi, ctx) =>
     hostApi.content.inspect(
       wrapInputParse(() => parseContentInspectBody(body)),
@@ -536,13 +541,6 @@ async function handleGatewayRequest(
         403,
       );
     }
-    if (rawPath.startsWith("/v1/content/")) {
-      wrapInputParse(() => {
-        rejectContentSelectors(
-          Object.fromEntries(new URLSearchParams(rawSearch)),
-        );
-      });
-    }
     if (LOCAL_ONLY_ROUTES.has(routeKey)) {
       throw new GatewayHttpError(
         "LOCAL_ONLY_OPERATION",
@@ -558,6 +556,11 @@ async function handleGatewayRequest(
         `Unknown Gateway route: ${routeKey}`,
         404,
       );
+    }
+    if (method === "POST" && rawPath.startsWith("/v1/content/")) {
+      wrapInputParse(() => {
+        assertNoContentQuery(rawSearch);
+      });
     }
 
     const ctx = makeRemoteContext(principal, tracked.controller.signal);

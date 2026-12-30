@@ -9,6 +9,7 @@ import {
   type Process,
   type Snapshot,
 } from "@ipab/kernel-client";
+import { inspectKernel, MAIN_ROOT_ID } from "./kernel-abi.js";
 import type { L1Store, OwnerKind, RunRecord } from "./l1-store.js";
 
 export const IPAB_RUN_ID_FLAG = "--ipab-run-id=";
@@ -270,6 +271,7 @@ export async function launchWithIntent(
   input: LaunchWithIntentInput,
   options: { signal?: AbortSignal } = {},
 ): Promise<LaunchWithIntentResult> {
+  options.signal?.throwIfAborted();
   const runId = input.runId ?? randomUUID();
   const fullArgv = buildLaunchArgv({
     baseArgv: input.baseArgv,
@@ -334,7 +336,11 @@ export async function launchWithIntent(
 export async function reconcileSnapshot(
   store: L1Store,
   client: Pick<KernelClient, "kernel" | "session">,
-  options: { maxSnapshotRetries?: number; signal?: AbortSignal } = {},
+  options: {
+    maxSnapshotRetries?: number;
+    signal?: AbortSignal;
+    expectedBoot?: string;
+  } = {},
 ): Promise<ReconcileSnapshotSummary> {
   const maxRetries = options.maxSnapshotRetries ?? DEFAULT_MAX_SNAPSHOT_RETRIES;
   const callOpts = options.signal ? { signal: options.signal } : undefined;
@@ -344,8 +350,9 @@ export async function reconcileSnapshot(
   let processes: Process[] = [];
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
+    options.signal?.throwIfAborted();
     const [info, list] = await Promise.all([
-      client.kernel.inspect(callOpts),
+      inspectKernel(client, callOpts),
       client.session.list(callOpts),
     ]);
     const inspectCursor = parseCursor(info.cursor);
@@ -358,10 +365,14 @@ export async function reconcileSnapshot(
     }
   }
 
+  options.signal?.throwIfAborted();
   if (boot === null || watermark === null) {
     throw new Error(
       `Failed to capture consistent kernel snapshot within ${String(maxRetries)} attempts (kernel boot changed continuously).`,
     );
+  }
+  if (options.expectedBoot !== undefined && boot !== options.expectedBoot) {
+    throw new Error("Kernel boot changed during recovery.");
   }
 
   const matchedRunIds: string[] = [];
@@ -579,10 +590,14 @@ export class L1Reconciler {
     this.sleep = options.sleep ?? defaultSleep;
   }
 
-  async reconcileOnce(signal?: AbortSignal): Promise<ReconcileSnapshotSummary> {
+  async reconcileOnce(
+    signal?: AbortSignal,
+    expectedBoot?: string,
+  ): Promise<ReconcileSnapshotSummary> {
     const summary = await reconcileSnapshot(this.store, this.client, {
       maxSnapshotRetries: this.maxSnapshotRetries,
       ...(signal ? { signal } : {}),
+      ...(expectedBoot !== undefined ? { expectedBoot } : {}),
     });
     if (this.onRunExited) {
       for (const runId of [...summary.exitedRunIds, ...summary.lostRunIds]) {
@@ -596,13 +611,25 @@ export class L1Reconciler {
     return summary;
   }
 
-  async start(): Promise<ReconcileSnapshotSummary> {
+  async start(
+    options: { expectedBoot?: string; signal?: AbortSignal } = {},
+  ): Promise<ReconcileSnapshotSummary> {
     if (this.abortController) {
       throw new Error("L1Reconciler is already running.");
     }
     const ac = new AbortController();
     this.abortController = ac;
-    const initial = await this.reconcileOnce(ac.signal);
+    let initial: ReconcileSnapshotSummary;
+    try {
+      const signal = options.signal
+        ? AbortSignal.any([ac.signal, options.signal])
+        : ac.signal;
+      initial = await this.reconcileOnce(signal, options.expectedBoot);
+      signal.throwIfAborted();
+    } catch (error) {
+      if (this.abortController === ac) this.abortController = null;
+      throw error;
+    }
     this.backgroundTasks = [
       this.runStreamLoop(ac.signal, initial.minCursor),
       this.runPeriodicSweepLoop(ac.signal),
@@ -676,6 +703,7 @@ export class L1Reconciler {
         for await (const ev of this.client.subscribeEvents({
           topics: ["session.stateChanged"],
           sessions: ["*"],
+          roots: [MAIN_ROOT_ID],
           lastEventId: cursor,
           signal,
         })) {
@@ -693,7 +721,6 @@ export class L1Reconciler {
           try {
             const fresh = await this.reconcileOnce(signal);
             cursor = fresh.minCursor;
-            continue;
           } catch {
             // Fall through to reconnect backoff.
           }
@@ -707,13 +734,6 @@ export class L1Reconciler {
         break;
       }
       if (this.isAborted(signal)) break;
-
-      try {
-        const fresh = await this.reconcileOnce(signal);
-        cursor = fresh.minCursor;
-      } catch {
-        // Retry on next iteration.
-      }
     }
   }
 

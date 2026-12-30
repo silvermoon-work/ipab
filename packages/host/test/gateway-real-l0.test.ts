@@ -546,10 +546,12 @@ async function assertMainOnlyRoutes(
   const enable = vi.spyOn(api.services, "enable");
   const setNote = vi
     .spyOn(api.notes, "set")
-    .mockImplementation(async (note) => ({
-      note: { ...note, version: 1, author: null, updatedAt: null },
-      idempotentReplay: false,
-    }));
+    .mockImplementation((note) =>
+      Promise.resolve({
+        note: { ...note, version: 1, author: null, updatedAt: null },
+        idempotentReplay: false,
+      }),
+    );
   try {
     const sentinel = "private.fixture-selector";
     for (const [route, body] of [

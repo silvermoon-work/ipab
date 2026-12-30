@@ -133,15 +133,14 @@ describe(
           const update = (tree: typeof source, path: string) => async () => {
             concurrentHead = (await write(tree, path, newNode)).headCid;
           };
-          await expect(
-            copy(
-              targetStart.headCid,
-              { kind: "any" },
-              update(target, "/head-race"),
-            ),
-          ).rejects.toMatchObject({
+          const headConflict: unknown = await copy(
+            targetStart.headCid,
+            { kind: "any" },
+            update(target, "/head-race"),
+          ).catch((error: unknown) => error);
+          expect(headConflict).toMatchObject({
             code: "content.headConflict",
-            detail: { kind: "head", actual: expect.any(String) },
+            detail: { kind: "head", actual: concurrentHead },
           });
           expect((await target.content.snapshot()).headCid).toBe(
             concurrentHead,

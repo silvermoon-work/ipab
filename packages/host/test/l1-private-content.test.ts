@@ -1,13 +1,22 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ContentApi, HostCallContext } from "@ipab/host-client";
+import { KernelClient } from "@ipab/kernel-client";
 import { describe, expect, it, vi } from "vitest";
 import {
   createLocalContentApi,
   LocalPrivateRoot,
 } from "../src/l1-private-content.js";
 import { ManagedHomeStore } from "../src/managed-home-store.js";
+import { deferred } from "../src/managed-home-protocol.js";
 
 const cid = "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+const sourceHead =
+  "bafybeib2yagw7pnij6kyiym75vhohxjhttly5qi4ovrcerw7osi56edhli";
+const targetHead =
+  "bafybeiacqgghw6epn36bkq6yq56gqtwcizsvob5sdq2edswchkqgcbx7va";
 const ctx: HostCallContext = {
   source: "local",
   signal: new AbortController().signal,
@@ -41,8 +50,12 @@ describe("local content transfers", { tags: ["mock"] }, () => {
     async (space) => {
       const source = content();
       const target = content();
+      source.snapshot.mockResolvedValue({
+        headCid: sourceHead,
+        cursor: "boot:1",
+      });
       source.inspect.mockResolvedValue({
-        rootCid: cid,
+        rootCid: sourceHead,
         cid,
         node: { kind: "file", size: String(513 * 1024 * 1024) },
       });
@@ -59,13 +72,13 @@ describe("local content transfers", { tags: ["mock"] }, () => {
             path: "/copy",
           },
           expose: true,
-          expectedHead: cid,
+          expectedHead: targetHead,
           expect: expectPath,
         },
         ctx,
       );
       expect(source.inspect).toHaveBeenCalledExactlyOnceWith(
-        { target: { root: cid, path: "/source" } },
+        { target: { root: sourceHead, path: "/source" } },
         expect.objectContaining({ source: "local" }),
       );
       expect(target.snapshot).not.toHaveBeenCalled();
@@ -74,13 +87,97 @@ describe("local content transfers", { tags: ["mock"] }, () => {
       expect(target.probe).not.toHaveBeenCalled();
       expect(target.commit).toHaveBeenCalledExactlyOnceWith(
         {
-          expectedHead: cid,
+          expectedHead: targetHead,
           changes: [{ kind: "bind", path: "/copy", cid, expect: expectPath }],
         },
         expect.objectContaining({ source: "local" }),
       );
     },
   );
+
+  it("cancels just one waiter while the same local initialization finishes", async () => {
+    const dir = await mkdtemp(
+      path.join(tmpdir(), "ipab-local-private-waiter-"),
+    );
+    const db = new DatabaseSync(":memory:");
+    const homes = new ManagedHomeStore(db);
+    const client = new KernelClient({ stateDir: dir });
+    const snapshot = {
+      rootId: "fixture-local",
+      headCid: cid,
+      expiresAt: null,
+      cursor: "boot:1",
+    };
+    const creationStarted = deferred<void>();
+    const finishCreation = deferred<void>();
+    vi.spyOn(client.kernel, "inspect").mockResolvedValue({
+      cursor: snapshot.cursor,
+      abiVersion: "2.0.0",
+      implementation: { name: "ipab-kernel", version: "0.4.0-rc.1" },
+      deviceId: "fixture-device",
+    });
+    const create = vi
+      .spyOn(client.root, "create")
+      .mockImplementation(async (_input, options) => {
+        creationStarted.resolve();
+        await finishCreation.promise;
+        options?.signal?.throwIfAborted();
+        return snapshot;
+      });
+    const inspect = vi
+      .spyOn(client.root, "inspect")
+      .mockResolvedValue(snapshot);
+    const root = new LocalPrivateRoot(
+      dir,
+      homes,
+      () => ({
+        client,
+        signal: ctx.signal,
+        pid: 1,
+        boot: "boot",
+        deviceId: "fixture-device",
+      }),
+      () => false,
+      () => ctx.signal,
+    );
+    const abort = new AbortController();
+    const cancelled = root.content.snapshot({ ...ctx, signal: abort.signal });
+    const cancelledResult = expect(cancelled).rejects.toThrow(
+      "Fixture waiter cancelled",
+    );
+    try {
+      await creationStarted.promise;
+      const survivors = Promise.all([
+        root.content.snapshot(ctx),
+        root.content.snapshot(ctx),
+      ]);
+      try {
+        abort.abort(new Error("Fixture waiter cancelled"));
+        await cancelledResult;
+        expect(inspect).not.toHaveBeenCalled();
+      } finally {
+        finishCreation.resolve();
+        await expect(survivors).resolves.toEqual(
+          Array.from({ length: 2 }, () => ({
+            headCid: cid,
+            cursor: snapshot.cursor,
+          })),
+        );
+      }
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(inspect.mock.calls.map(([input]) => input.rootId)).toEqual([
+        snapshot.rootId,
+        snapshot.rootId,
+      ]);
+      expect(homes.get("local", "default")?.rootId).toBe(snapshot.rootId);
+      expect(homes.get("runtime", "default")).toBeUndefined();
+    } finally {
+      finishCreation.resolve();
+      await root.stop();
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it("does not commit on a new epoch if the source was resolved on the old one", async () => {
     const source = content();

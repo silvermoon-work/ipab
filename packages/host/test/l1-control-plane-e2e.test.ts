@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { buffer } from "node:stream/consumers";
-import { ensureSecureDirectory } from "@ipab/host-client";
+import { ensureSecureDirectory, PRIVATE_ROOT_RECEIPT } from "@ipab/host-client";
 import { parseStrictJson } from "@ipab/kernel-client";
 import {
   StrictSseAbiParser,
@@ -30,6 +30,310 @@ describe(
   "L1Host control plane E2E over real UDS/Named Pipe + real ipab-kernel",
   { tags: ["release-e2e"] },
   () => {
+    it.each(["shared", "private"] as const)(
+      "preserves copy CAS and the pinned node from %s during concurrent writes",
+      { timeout: 30_000 },
+      async (space) => {
+        const fixture = await mkdtemp(path.join(tmpdir(), "ipab-copy-cas-"));
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
+        const host = new L1Host({ stateDir });
+        const client = new L1IpcClient({ stateDir });
+        const local = client.localContent.private;
+        const [source, target] =
+          space === "shared" ? [client, local] : [local, client];
+        const from = { space, root: null, path: "/source" } as const;
+        const to = {
+          space: space === "shared" ? "private" : "shared",
+          path: "/destination",
+        } as const;
+        const inspect = (tree: typeof source, path: string) =>
+          tree.content.inspect({ target: { root: null, path } });
+        const write = (tree: typeof source, path: string, cid: string) =>
+          tree.content.commit({
+            expectedHead: null,
+            changes: [{ kind: "bind", path, cid, expect: { kind: "any" } }],
+          });
+        try {
+          await host.start();
+          const oldNode = (
+            await client.uploadFile(Buffer.from("pinned source"))
+          ).cid;
+          const newNode = (
+            await client.uploadFile(Buffer.from("concurrent update"))
+          ).cid;
+          const sourceStart = await write(source, from.path, oldNode);
+          const targetStart = await write(target, "/target-seed", newNode);
+          expect(
+            new Set([
+              sourceStart.headCid,
+              targetStart.headCid,
+              oldNode,
+              newNode,
+            ]).size,
+          ).toBe(4);
+          const kernel = host.getKernelClient();
+          const unexpected = () =>
+            Promise.reject(new Error("Copy must not stream content"));
+          const streams = [
+            vi.spyOn(kernel, "downloadCar").mockImplementation(unexpected),
+            vi.spyOn(kernel, "uploadCar").mockImplementation(unexpected),
+            vi.spyOn(kernel, "downloadFile").mockImplementation(unexpected),
+            vi.spyOn(kernel, "uploadFile").mockImplementation(unexpected),
+          ];
+          const rootId =
+            target === client
+              ? "main"
+              : host.getStore().homes.get("local", "default")?.rootId;
+          expect(rootId).toBeTruthy();
+          const commit = kernel.content.commit.bind(kernel.content);
+          const copy = async (
+            expectedHead: string | null,
+            expectPath: Parameters<
+              typeof client.localContent.copy
+            >[0]["expect"],
+            during?: () => Promise<unknown>,
+            concurrentWrites = during ? 1 : 0,
+            pinned = oldNode,
+          ) => {
+            const calls = vi
+              .spyOn(kernel.content, "commit")
+              .mockImplementationOnce(async (input, options) => {
+                await during?.();
+                return commit(input, options);
+              });
+            try {
+              return await client.localContent.copy({
+                from,
+                to,
+                expectedHead,
+                expect: expectPath,
+                ...(space === "private" ? { expose: true } : {}),
+              });
+            } finally {
+              const inputs = calls.mock.calls.map(([input]) => input);
+              calls.mockRestore();
+              expect(inputs).toHaveLength(1 + concurrentWrites);
+              expect(inputs[0]).toEqual({
+                expectedHead,
+                rootId,
+                changes: [
+                  {
+                    kind: "bind",
+                    path: to.path,
+                    cid: pinned,
+                    expect: expectPath,
+                  },
+                ],
+              });
+            }
+          };
+
+          let concurrentHead: string | undefined;
+          const update = (tree: typeof source, path: string) => async () => {
+            concurrentHead = (await write(tree, path, newNode)).headCid;
+          };
+          await expect(
+            copy(
+              targetStart.headCid,
+              { kind: "any" },
+              update(target, "/head-race"),
+            ),
+          ).rejects.toMatchObject({
+            code: "content.headConflict",
+            detail: { kind: "head", actual: expect.any(String) },
+          });
+          expect((await target.content.snapshot()).headCid).toBe(
+            concurrentHead,
+          );
+          await expect(inspect(target, to.path)).rejects.toMatchObject({
+            code: "content.notFound",
+          });
+          await expect(
+            copy(null, { kind: "absent" }, update(target, to.path)),
+          ).rejects.toMatchObject({
+            code: "content.pathConflict",
+            detail: { kind: "path", index: 0, actual: newNode },
+          });
+          expect((await target.content.snapshot()).headCid).toBe(
+            concurrentHead,
+          );
+          await expect(
+            copy(null, { kind: "equal", cid: oldNode }),
+          ).rejects.toMatchObject({
+            code: "content.pathConflict",
+            detail: { kind: "path", index: 0, actual: newNode },
+          });
+          expect((await target.content.snapshot()).headCid).toBe(
+            concurrentHead,
+          );
+          expect((await inspect(target, to.path)).cid).toBe(newNode);
+          expect((await source.content.snapshot()).headCid).toBe(
+            sourceStart.headCid,
+          );
+
+          const copied = await copy(
+            null,
+            { kind: "equal", cid: newNode },
+            async () => {
+              await write(target, "/unrelated", newNode);
+              await update(source, from.path)();
+            },
+            2,
+          );
+          expect((await target.content.snapshot()).headCid).toBe(
+            copied.headCid,
+          );
+          expect((await inspect(target, "/unrelated")).cid).toBe(newNode);
+          expect((await inspect(target, "/head-race")).cid).toBe(newNode);
+          expect((await inspect(target, to.path)).cid).toBe(oldNode);
+          expect((await source.content.snapshot()).headCid).toBe(
+            concurrentHead,
+          );
+          expect((await inspect(source, from.path)).cid).toBe(newNode);
+
+          const sourceBeforeFailure = await source.content.snapshot();
+          const availability = await source.content.probe({
+            cids: [SAMPLE_APP_CID],
+          });
+          expect(availability.states).toEqual(["missing"]);
+          const read = kernel.content.inspect.bind(kernel.content);
+          const resolved = vi
+            .spyOn(kernel.content, "inspect")
+            .mockImplementationOnce(async (input, opts) => ({
+              ...(await read(input, opts)),
+              cid: SAMPLE_APP_CID,
+            }));
+          try {
+            await expect(
+              copy(null, { kind: "any" }, undefined, 0, SAMPLE_APP_CID),
+            ).rejects.toMatchObject({ code: "content.notFound" });
+            expect(resolved).toHaveBeenCalledTimes(1);
+          } finally {
+            resolved.mockRestore();
+          }
+          expect((await target.content.snapshot()).headCid).toBe(
+            copied.headCid,
+          );
+          expect(await source.content.snapshot()).toEqual(sourceBeforeFailure);
+          expect((await inspect(target, to.path)).cid).toBe(oldNode);
+          for (const stream of streams) expect(stream).not.toHaveBeenCalled();
+        } finally {
+          await host.stop();
+          await rm(fixture, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it.each(["device", "other-kernel", "rootId", "missing", "leased"] as const)(
+      "refuses local private ownership drift: %s",
+      { timeout: 30_000 },
+      async (fault) => {
+        const fixture = await mkdtemp(
+          path.join(tmpdir(), "ipab-private-drift-"),
+        );
+        const stateDir = path.join(fixture, "state");
+        await ensureSecureDirectory(stateDir);
+        const host = new L1Host({ stateDir });
+        const client = new L1IpcClient({ stateDir });
+        try {
+          await host.start();
+          const kernel = host.getKernelClient();
+          const { deviceId } = await kernel.kernel.inspect();
+          const runtime = await kernel.root.create({
+            initialCid: null,
+            ttlMs: null,
+          });
+          const local = await kernel.root.create({
+            initialCid: null,
+            ttlMs: fault === "leased" ? 300_000 : null,
+          });
+          if (fault === "missing")
+            await kernel.root.delete({ rootId: local.rootId });
+          const homes = host.getStore().homes;
+          homes.begin("runtime", "default", deviceId, "fixture-runtime");
+          expect(
+            homes.complete(
+              {
+                owner: "runtime",
+                homeId: "default",
+                deviceId,
+                rootId: runtime.rootId,
+              },
+              "fixture-runtime",
+            ),
+          ).toBe(true);
+          const localDevice =
+            fault === "other-kernel" ? "fixture-other-device" : deviceId;
+          homes.begin("local", "default", localDevice, "fixture-local");
+          expect(
+            homes.complete(
+              {
+                owner: "local",
+                homeId: "default",
+                deviceId: localDevice,
+                rootId: local.rootId,
+              },
+              "fixture-local",
+            ),
+          ).toBe(true);
+          const receiptPath = path.join(stateDir, PRIVATE_ROOT_RECEIPT);
+          const receipt = JSON.stringify({
+            version: 1,
+            deviceId: fault === "device" ? "fixture-other-device" : localDevice,
+            rootId: fault === "rootId" ? runtime.rootId : local.rootId,
+            initId: "fixture-local",
+          });
+          await writeFile(receiptPath, receipt, { mode: 0o600, flag: "wx" });
+          const original = homes.get("local", "default");
+          const mainBefore = await client.content.snapshot();
+          const cid = (await client.uploadFile(Buffer.from("must not bind")))
+            .cid;
+          const create = vi.spyOn(kernel.root, "create");
+          const commit = vi.spyOn(kernel.content, "commit");
+          await expect(
+            client.localContent.private.content.commit({
+              expectedHead: null,
+              changes: [
+                {
+                  kind: "bind",
+                  path: "/must-not-bind",
+                  cid,
+                  expect: { kind: "any" },
+                },
+              ],
+            }),
+          ).rejects.toMatchObject({
+            code: "PRIVATE_UNAVAILABLE",
+            statusCode: 503,
+          });
+          expect(create).not.toHaveBeenCalled();
+          expect(commit).not.toHaveBeenCalled();
+          expect(homes.get("local", "default")).toEqual(original);
+          expect(await readFile(receiptPath, "utf8")).toBe(receipt);
+          expect((await client.content.snapshot()).headCid).toBe(
+            mainBefore.headCid,
+          );
+          expect(
+            (await kernel.root.inspect({ rootId: runtime.rootId })).headCid,
+          ).toBe(runtime.headCid);
+        } finally {
+          await host.stop();
+          await rm(fixture, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
     it(
       "fences an interrupted first root creation without allocating again",
       { timeout: 30_000 },

@@ -540,6 +540,73 @@ async function assertMainOnlyRoutes(
   existingPath: string,
 ) {
   const before = await remote.content.snapshot();
+  const api = host.getHostApi();
+  const status = vi.spyOn(api.host, "status");
+  const list = vi.spyOn(api.services, "list");
+  const enable = vi.spyOn(api.services, "enable");
+  const setNote = vi
+    .spyOn(api.notes, "set")
+    .mockImplementation(async (note) => ({
+      note: { ...note, version: 1, author: null, updatedAt: null },
+      idempotentReplay: false,
+    }));
+  try {
+    const sentinel = "private.fixture-selector";
+    for (const [route, body] of [
+      ["/v1/host/status?rootId=main", undefined],
+      [`/v1/host/status?%72oot-id=${sentinel}&owner=main`, undefined],
+      ["/v1/services/list", { rootId: "main" }],
+      ["/v1/services/list", { homeId: sentinel }],
+      [
+        "/v1/services/enable",
+        { serviceId: "fixture-not-registered", roots: [sentinel] },
+      ],
+    ] as const) {
+      const result = await wire(route, body);
+      expect.soft(result.status, route).toBe(400);
+      expect.soft(result.text).not.toContain(sentinel);
+      const error: unknown = await local
+        .requestJson(body ? "POST" : "GET", route, body)
+        .then(
+          () => null,
+          (cause: unknown) => cause,
+        );
+      expect.soft(error, route).toMatchObject({
+        statusCode: 400,
+        code: "INVALID_INPUT",
+        message: "Unexpected root selector.",
+      });
+      expect.soft(JSON.stringify(error)).not.toContain(sentinel);
+    }
+    expect.soft(status).not.toHaveBeenCalled();
+    expect.soft(list).not.toHaveBeenCalled();
+    expect.soft(enable).not.toHaveBeenCalled();
+    await local.requestJson("GET", "/v1/host/status?label=rootId%3Dmain");
+    expect((await wire("/v1/host/status?label=rootId%3Dmain")).status).toBe(
+      200,
+    );
+    await local.requestJson("POST", "/v1/services/list", {});
+    expect((await wire("/v1/services/list", {})).status).toBe(200);
+    const note = {
+      activityId: "fixture-activity",
+      operationId: "fixture-operation",
+      expectedVersion: 0,
+      text: '{"rootId":"main","owner":"sample"}',
+    };
+    await local.requestJson("POST", "/v1/notes/set", note);
+    expect((await wire("/v1/notes/set", note)).status).toBe(200);
+    expect(setNote.mock.calls.map(([input]) => input.text)).toEqual([
+      note.text,
+      note.text,
+    ]);
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(2);
+  } finally {
+    status.mockRestore();
+    list.mockRestore();
+    enable.mockRestore();
+    setNote.mockRestore();
+  }
   for (const header of [
     "ipab-root-id",
     "ipab-roots",

@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -11,7 +18,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it } from "vitest";
 import { inspectCar } from "../src/internal/h5/car.js";
-import { inventory } from "../src/internal/h5/io.js";
+import { inventory, readSmall } from "../src/internal/h5/io.js";
 import { equal, strictJson } from "../src/internal/h5/protocol.js";
 
 const script = fileURLToPath(
@@ -136,6 +143,26 @@ describe("H5 offline maintenance entry point", { tags: ["unit"] }, () => {
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("--confirm-before-writes");
     expect(result.stderr).not.toContain("ENOENT");
+  });
+
+  it("only accepts hard links when explicitly reading installed metadata", async () => {
+    const scratch = await mkdtemp(
+      path.join(await realpath(tmpdir()), "h5-links-"),
+    );
+    try {
+      const storeFile = path.join(scratch, "stored.json");
+      const installed = path.join(scratch, "package.json");
+      await writeFile(storeFile, "{}");
+      await link(storeFile, installed);
+      await expect(readSmall(installed, "plan")).rejects.toMatchObject({
+        code: "PATH_ALIAS",
+      });
+      await expect(
+        readSmall(installed, "kernel", { allowHardLinks: true }),
+      ).resolves.toEqual(Buffer.from("{}"));
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform !== "win32")(

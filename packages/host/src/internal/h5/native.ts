@@ -78,7 +78,10 @@ export async function legacyTools(directory: string) {
       path.join(directory, "node_modules", "@ipab", name),
     );
     const manifest = strictJson(
-      await readSmall(path.join(root, "package.json"), name),
+      // pnpm can hard-link installed metadata to its content-addressed store.
+      await readSmall(path.join(root, "package.json"), name, {
+        allowHardLinks: true,
+      }),
       name,
     );
     demand(

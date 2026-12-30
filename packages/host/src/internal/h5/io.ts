@@ -33,7 +33,11 @@ export async function statMaybe(file: string) {
   }
 }
 
-export async function checkPath(file: string, field: string) {
+export async function checkPath(
+  file: string,
+  field: string,
+  { allowHardLinks = false } = {},
+) {
   const stat = await statMaybe(file);
   if (!stat) {
     const parent = path.dirname(file);
@@ -44,7 +48,8 @@ export async function checkPath(file: string, field: string) {
   demand(
     !stat.isSymbolicLink() &&
       folded(await realpath(file)) === folded(file) &&
-      (stat.isDirectory() || (stat.isFile() && stat.nlink === 1)),
+      (stat.isDirectory() ||
+        (stat.isFile() && (allowHardLinks || stat.nlink === 1))),
     "PATH_ALIAS",
     field,
   );
@@ -88,8 +93,12 @@ export async function newDir(dir: string, field: string, allowEmpty = false) {
   await protectedDir(dir, field);
 }
 
-export async function readSmall(file: string, field: string) {
-  const stat = await checkPath(file, field);
+export async function readSmall(
+  file: string,
+  field: string,
+  options?: Parameters<typeof checkPath>[2],
+) {
+  const stat = await checkPath(file, field, options);
   demand(
     stat && stat.isFile() && stat.size <= limit,
     "MISSING_OR_LARGE_FILE",

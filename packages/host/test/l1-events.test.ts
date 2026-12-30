@@ -33,6 +33,71 @@ describe(
   "Independent SSE passthrough state machine (/v1/events) (PC-09)",
   { tags: ["mock"] },
   () => {
+    it("validates the first split frame against the requested watermark", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "ipab-event-watermark-"));
+      const endpoint = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS).endpoint;
+      const boot = "11111111-1111-4111-8111-111111111111";
+      const oldBoot = "22222222-2222-4222-8222-222222222222";
+      const head =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
+      const previousHead =
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      const checkpoint = (id: string) =>
+        `id: ${id}\nevent: events.checkpoint\ndata: {}\n\n`;
+      const change = (id: string) =>
+        `id: ${id}\nevent: content.headChanged\ndata: ${JSON.stringify({ rootId: "main", previousHead, headCid: head })}\n\n`;
+      let payload = "";
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(payload.slice(0, 50));
+        setImmediate(() => res.end(payload.slice(50)));
+      });
+      await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+      const flags = { topics: "*", sessions: "*" };
+      const resume = { ...flags, lastEventId: `${boot}:10` };
+      try {
+        for (const [filter, frame] of [
+          [flags, change(`${boot}:11`)],
+          [resume, change(`${oldBoot}:15`)],
+          [resume, checkpoint(`${boot}:9`)],
+          [resume, change(`${boot}:10`)],
+          [flags, ""],
+        ] as const) {
+          payload = frame;
+          const stream = await openKernelEventStream(
+            endpoint,
+            filter,
+            AbortSignal.timeout(2_000),
+          );
+          await expect
+            .soft(stream.bytes[Symbol.asyncIterator]().next())
+            .rejects.toThrow();
+          stream.cancel();
+        }
+        payload = checkpoint(`${boot}:10`) + change(`${boot}:15`);
+        const stream = await openKernelEventStream(
+          endpoint,
+          resume,
+          AbortSignal.timeout(2_000),
+        );
+        const frames: string[] = [];
+        for await (const bytes of stream.bytes) {
+          frames.push(Buffer.from(bytes).toString());
+        }
+        expect(frames).toEqual([
+          checkpoint(`${boot}:10`),
+          `id: ${boot}:15\nevent: content.headChanged\ndata: ${JSON.stringify({ previousHead, headCid: head })}\n\n`,
+        ]);
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve();
+          });
+        });
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     it("closes the L0 stream instead of exposing mismatched and malformed head events", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-event-roots-"));
       const endpoint = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS).endpoint;
@@ -40,10 +105,9 @@ describe(
       const head =
         "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
       const server = http.createServer((req, res) => {
-        const root =
-          req.headers["last-event-id"] === "unexpected-root"
-            ? { rootId: "22222222-2222-4222-8222-000000000001" }
-            : {};
+        const root = req.url?.includes("sessions=%2A")
+          ? { rootId: "22222222-2222-4222-8222-000000000001" }
+          : {};
         const data = JSON.stringify({
           ...root,
           previousHead: cid,
@@ -57,10 +121,14 @@ describe(
       });
       await new Promise<void>((resolve) => server.listen(endpoint, resolve));
       try {
-        for (const lastEventId of ["unexpected-root", "missing-root"]) {
+        for (const sessions of ["*", "22222222-2222-4222-8222-222222222222"]) {
           const stream = await openKernelEventStream(
             endpoint,
-            { topics: "*", sessions: "*", lastEventId },
+            {
+              topics: "*",
+              sessions,
+              lastEventId: "11111111-1111-4111-8111-111111111111:9",
+            },
             AbortSignal.timeout(2_000),
           );
           await expect(

@@ -17,6 +17,7 @@ import {
   parseContentListBody,
   parseContentProbeBody,
   parseContentTargetQuery,
+  assertNoContentQuery,
   parseNotesSetBody,
   parseRawEventFilter,
   parseServicesRegisterBody,
@@ -540,13 +541,6 @@ async function handleGatewayRequest(
         403,
       );
     }
-    if (rawPath.startsWith("/v1/content/")) {
-      wrapInputParse(() => {
-        rejectContentSelectors(
-          Object.fromEntries(new URLSearchParams(rawSearch)),
-        );
-      });
-    }
     if (LOCAL_ONLY_ROUTES.has(routeKey)) {
       throw new GatewayHttpError(
         "LOCAL_ONLY_OPERATION",
@@ -562,6 +556,11 @@ async function handleGatewayRequest(
         `Unknown Gateway route: ${routeKey}`,
         404,
       );
+    }
+    if (method === "POST" && rawPath.startsWith("/v1/content/")) {
+      wrapInputParse(() => {
+        assertNoContentQuery(rawSearch);
+      });
     }
 
     const ctx = makeRemoteContext(principal, tracked.controller.signal);

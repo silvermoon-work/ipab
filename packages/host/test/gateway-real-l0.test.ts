@@ -439,8 +439,14 @@ function gatewayWire(
   server: TestLeafIdentity,
   member: TestLeafIdentity,
 ) {
-  return (path: string, body?: unknown, range?: string) => {
-    const data = body === undefined ? undefined : JSON.stringify(body);
+  return (
+    path: string,
+    body?: unknown,
+    range?: string,
+    mediaType = "application/json",
+  ) => {
+    const data =
+      body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body);
     return new Promise<{
       status: number | undefined;
       text: string;
@@ -459,7 +465,7 @@ function gatewayWire(
                 ? { range }
                 : {}
               : {
-                  "content-type": "application/json",
+                  "content-type": mediaType,
                   "content-length": Buffer.byteLength(data),
                 },
           ca: server.certPem,
@@ -527,8 +533,53 @@ async function assertPrivateRoutesAreLocal(
 async function assertMainOnlyRoutes(
   remote: WorkbenchClient,
   wire: ReturnType<typeof gatewayWire>,
+  host: L1Host,
+  local: L1IpcClient,
+  existingPath: string,
 ) {
   const before = await remote.content.snapshot();
+  const kernel = host.getKernelClient();
+  const commit = vi.spyOn(kernel.content, "commit");
+  const uploadFile = vi.spyOn(kernel, "uploadFile");
+  const uploadCar = vi.spyOn(kernel, "uploadCar");
+  try {
+    const body = {
+      expectedHead: before.headCid,
+      changes: [
+        { kind: "remove", path: existingPath, expect: { kind: "any" } },
+      ],
+    };
+    for (const query of [
+      "rootId=main",
+      "rootId=other",
+      "roots=main&roots=other",
+      "path=a&%70ath=b",
+    ]) {
+      const route = `/v1/content/commit?${query}`;
+      await expect
+        .soft(local.requestJson("POST", route, body))
+        .rejects.toMatchObject({ statusCode: 400 });
+      expect.soft((await wire(route, body)).status).toBe(400);
+    }
+    for (const [operation, mediaType] of [
+      ["file", "application/octet-stream"],
+      ["car", "application/vnd.ipld.car; version=1"],
+    ]) {
+      const route = `/v1/content/${operation}?rootId=main`;
+      expect
+        .soft(
+          (await wire(route, Buffer.from("test"), undefined, mediaType)).status,
+        )
+        .toBe(400);
+    }
+    expect.soft(commit).not.toHaveBeenCalled();
+    expect.soft(uploadFile).not.toHaveBeenCalled();
+    expect.soft(uploadCar).not.toHaveBeenCalled();
+  } finally {
+    commit.mockRestore();
+    uploadFile.mockRestore();
+    uploadCar.mockRestore();
+  }
   for (const [route, body] of [
     ["/v1/events?topics=*&sessions=*&roots=main", undefined],
     ["/v1/content/file?root=head&rootId=main&path=%2F", undefined],
@@ -887,7 +938,13 @@ describe(
               peerIpc,
             );
             await assertPrivateRoutesAreLocal(wire);
-            await assertMainOnlyRoutes(clientB, wire);
+            await assertMainOnlyRoutes(
+              clientB,
+              wire,
+              host,
+              local,
+              "/project-private-test",
+            );
             await expect(
               clientB.content.inspect({
                 target: { root: sharedCid, path: "/" },

@@ -177,7 +177,10 @@ export function parseTargetField(raw: unknown): Target {
   return { root, path: pathVal };
 }
 
-export function parseContentTargetQuery(rawSearch: string): Target {
+function parseContentQuery(
+  rawSearch: string,
+  allowed: readonly string[],
+): ReadonlyMap<string, string> {
   if (rawSearch.includes("#")) {
     throw new L1IpcError(
       "INVALID_INPUT",
@@ -186,7 +189,7 @@ export function parseContentTargetQuery(rawSearch: string): Target {
     );
   }
   const query = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
-  const params = new Map<string, string>();
+  const entries: [string, string][] = [];
   for (const part of query.split("&")) {
     if (!part) continue;
     const eq = part.indexOf("=");
@@ -203,14 +206,13 @@ export function parseContentTargetQuery(rawSearch: string): Target {
         400,
       );
     }
-    if (spaceSelectors.has(key)) {
-      throw new L1IpcError(
-        "PRIVATE_SCOPE_OVERRIDE",
-        "Content space cannot be selected in a content query.",
-        400,
-      );
-    }
-    if (key !== "root" && key !== "path") {
+    entries.push([key, value]);
+  }
+  // Preserve private-scope errors before rejecting any unsupported query keys.
+  rejectContentSelectors(entries.map(([key, value]) => ({ [key]: value })));
+  const params = new Map<string, string>();
+  for (const [key, value] of entries) {
+    if (!allowed.includes(key)) {
       throw new L1IpcError(
         "INVALID_INPUT",
         "Unexpected content query parameter.",
@@ -226,6 +228,15 @@ export function parseContentTargetQuery(rawSearch: string): Target {
     }
     params.set(key, value);
   }
+  return params;
+}
+
+export function assertNoContentQuery(rawSearch: string): void {
+  parseContentQuery(rawSearch, []);
+}
+
+export function parseContentTargetQuery(rawSearch: string): Target {
+  const params = parseContentQuery(rawSearch, ["root", "path"]);
   const root = params.get("root");
   const path = params.get("path");
   if (!root || !path) {

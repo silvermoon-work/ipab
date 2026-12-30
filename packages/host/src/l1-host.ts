@@ -13,7 +13,11 @@ import type {
   KernelClient,
   KernelInfo as L0KernelInfo,
 } from "@ipab/kernel-client";
-import { inspectKernel, inspectMainRoot } from "./kernel-abi.js";
+import {
+  inspectKernel,
+  inspectMainRoot,
+  KernelIncompatibleError,
+} from "./kernel-abi.js";
 import {
   createEmbeddedGatewayController,
   GatewayLifecycle,
@@ -219,10 +223,6 @@ export class L1Host {
   private maintenanceTimer: NodeJS.Timeout | null = null;
   private maintenanceInFlight: Promise<void> | null = null;
   private lastRecoveredBoot: string | null = null;
-  private bootRecoveryInFlight: {
-    readonly boot: string;
-    readonly promise: Promise<void>;
-  } | null = null;
   private stopPromise: Promise<void> | null = null;
   private stopWaiters: Array<() => void> = [];
 
@@ -372,9 +372,12 @@ export class L1Host {
 
       await this.options.managedStart?.beforeKernel();
       const info = await watchdog.start(signal);
-      this.kernelInfo = await this.readKernelStatus(info, signal);
+      const startupSignal = signal
+        ? AbortSignal.any([signal, this.kernelEpoch.signal])
+        : this.kernelEpoch.signal;
+      this.kernelInfo = await this.readKernelStatus(info, startupSignal);
 
-      const boot = parseCursor(info.cursor).boot;
+      const boot = parseCursor(this.kernelInfo.cursor).boot;
       const bootMode: "full_boot" | "recovery" =
         prevWorkspace !== null && !prevWorkspace.shutdownFence
           ? "recovery"
@@ -392,7 +395,7 @@ export class L1Host {
 
       const serviceManager = new L1ServiceManager({
         store,
-        client,
+        client: () => watchdog.getClient(),
         deviceId: info.deviceId,
       });
 
@@ -404,7 +407,8 @@ export class L1Host {
       const activityManager = new L1ActivityManager({
         ...this.options.activityOptions,
         store,
-        client,
+        client: () => watchdog.getClient(),
+        getKernelSignal: () => this.getKernelWorkSignal(),
         workspaceHash: endpointInfo.stateHash,
         deviceId: info.deviceId,
         hasBrowserAttachment: (activityId) =>
@@ -429,7 +433,7 @@ export class L1Host {
       // Seal orphaned interactive activities from any previous Host boot BEFORE
       // L1Reconciler starts so they are sealed as `host_restarted` rather than `exited`,
       // and never re-adopted if stopping fails.
-      await this.reconcileActivityBoot(activityManager, signal);
+      await this.reconcileActivityBoot(activityManager, startupSignal);
 
       this.serviceManager = serviceManager;
       this.activityManager = activityManager;
@@ -440,14 +444,9 @@ export class L1Host {
         onRunExited: (run) => {
           this.handleReconciledRunExited(run);
         },
-        onReconciled: (summary) => {
-          if (summary.bootChanged && this.started && !this.isStopping()) {
-            void this.scheduleBootRecovery(summary.boot);
-          }
-        },
       });
       this.reconciler = reconciler;
-      await reconciler.start();
+      await reconciler.start({ expectedBoot: boot, signal: startupSignal });
 
       const membershipSource = new GatewayMembershipSource({
         getKernelClient: () => this.getKernelClient(),
@@ -487,16 +486,17 @@ export class L1Host {
         );
       }, initialProbeTimeoutMs);
       probeTimer.unref();
-      const probeSignal = signal
-        ? AbortSignal.any([signal, timeoutController.signal])
-        : timeoutController.signal;
+      const probeSignal = AbortSignal.any([
+        startupSignal,
+        timeoutController.signal,
+      ]);
       try {
         await awaitWithAbortSignal(
           trustMonitor.scanOnce(probeSignal),
           probeSignal,
         );
       } catch (err) {
-        if (signal?.aborted) {
+        if (startupSignal.aborted) {
           throw err;
         }
         // Non-fatal initial probe timeout/failure; background SSE/sweep loops will continue.
@@ -519,7 +519,7 @@ export class L1Host {
 
       await serviceManager.reconcileBoot(lock.workbenchRunId, {
         modeOverride: bootMode,
-        ...(signal ? { signal } : {}),
+        signal: startupSignal,
       });
       this.lastRecoveredBoot = store.getWorkspace()?.kernelBoot ?? boot;
 
@@ -546,7 +546,7 @@ export class L1Host {
         },
         isStopping: () => this.isStopping(),
         getKernelClient: () => this.getKernelClient(),
-        getKernelSignal: () => this.kernelEpoch.signal,
+        getKernelSignal: () => this.getKernelWorkSignal(),
         getDeviceId: () => this.kernelInfo!.deviceId,
         serviceManager,
         activityManager,
@@ -592,7 +592,7 @@ export class L1Host {
       gatewayLifecycleRef = gatewayLifecycle;
       this.gatewayLifecycle = gatewayLifecycle;
 
-      signal?.throwIfAborted();
+      startupSignal.throwIfAborted();
       const ipcServer = new L1IpcServer({
         endpoint: endpointInfo.endpoint,
         verifyDirectory,
@@ -605,17 +605,15 @@ export class L1Host {
       });
       await ipcServer.start();
       this.ipcServer = ipcServer;
-      signal?.throwIfAborted();
+      startupSignal.throwIfAborted();
 
       // Isolated gateway initialization runs strictly AFTER local IPC is ready.
       const gatewayInit = gatewayLifecycle.startAsync(this.stateDir);
       this.gatewayInitPromise = gatewayInit;
       if (!this.options.gatewayOptions?.controller) {
-        await (signal
-          ? awaitWithAbortSignal(gatewayInit, signal)
-          : gatewayInit);
+        await awaitWithAbortSignal(gatewayInit, startupSignal);
       }
-      signal?.throwIfAborted();
+      startupSignal.throwIfAborted();
       this.started = true;
 
       const maintenanceIntervalMs =
@@ -735,24 +733,28 @@ export class L1Host {
       return;
     }
     const run = (async () => {
-      const kernel = this.watchdog?.getStatus();
-      if (
-        this.kernelEpoch.signal.aborted &&
-        kernel?.state === "healthy" &&
-        kernel.info
-      ) {
-        this.recoverKernel(kernel.info);
-      }
-      try {
-        await this.serviceManager?.tick();
-      } catch {
-        // Isolate service tick failures so background LRU eviction still runs.
-      }
-      if (this.stopPromise || this.store?.getWorkspace()?.shutdownFence) {
+      const signal = this.kernelEpoch.signal;
+      if (signal.aborted) {
+        const kernel = this.watchdog?.getStatus();
+        if (kernel?.state === "healthy" && kernel.info) {
+          this.recoverKernel(kernel.info);
+        }
         return;
       }
       try {
-        await this.activityManager?.evictBackgroundLru();
+        await this.serviceManager?.tick({ signal });
+      } catch {
+        // Isolate service tick failures so background LRU eviction still runs.
+      }
+      if (
+        this.kernelEpoch.signal.aborted ||
+        this.kernelEpoch.signal !== signal ||
+        this.isStopping()
+      ) {
+        return;
+      }
+      try {
+        await this.activityManager?.evictBackgroundLru({ signal });
       } catch {
         // Isolate activity eviction failures.
       }
@@ -796,48 +798,10 @@ export class L1Host {
     );
   }
 
-  private async scheduleBootRecovery(boot: string): Promise<void> {
-    if (
-      !this.started ||
-      this.isStopping() ||
-      !this.serviceManager ||
-      !this.lock
-    ) {
-      return;
-    }
-    if (this.lastRecoveredBoot === boot) {
-      return;
-    }
-    if (this.bootRecoveryInFlight?.boot === boot) {
-      return this.bootRecoveryInFlight.promise;
-    }
-    const previous = this.bootRecoveryInFlight?.promise ?? Promise.resolve();
-    const workbenchRunId = this.lock.workbenchRunId;
-    const svc = this.serviceManager;
-    const run = previous
-      .catch(() => {})
-      .then(async () => {
-        if (
-          !this.started ||
-          this.isStopping() ||
-          this.lastRecoveredBoot === boot
-        ) {
-          return;
-        }
-        await svc.reconcileBoot(workbenchRunId, {
-          modeOverride: "recovery",
-        });
-        this.lastRecoveredBoot = boot;
-      });
-    const entry = { boot, promise: run };
-    this.bootRecoveryInFlight = entry;
-    try {
-      await run;
-    } finally {
-      if (this.bootRecoveryInFlight === entry) {
-        this.bootRecoveryInFlight = null;
-      }
-    }
+  private getKernelWorkSignal(): AbortSignal {
+    const signal = this.kernelEpoch.signal;
+    if (signal.aborted) this.getKernelClient();
+    return signal;
   }
 
   private async readKernelStatus(
@@ -859,8 +823,15 @@ export class L1Host {
   }
 
   private invalidateKernel(error: Error): void {
-    this.kernelEpoch.abort(error);
-    this.kernelRecoveryAbort?.abort(error);
+    const reason = new HostApiError(
+      error instanceof KernelIncompatibleError
+        ? error.code
+        : "KERNEL_UNAVAILABLE",
+      error.message,
+      503,
+    );
+    this.kernelEpoch.abort(reason);
+    this.kernelRecoveryAbort?.abort(reason);
     this.membershipSource?.invalidate();
     this.kernelMonitorStop ??= Promise.allSettled([
       this.reconciler?.stop(),
@@ -869,30 +840,39 @@ export class L1Host {
   }
 
   private recoverKernel(info: L0KernelInfo): void {
-    if (this.kernelRecovery || this.isStopping()) return;
+    if (this.kernelRecovery || this.isStopping() || !this.started) return;
     const recovery = new AbortController();
     this.kernelRecoveryAbort = recovery;
     this.kernelRecovery = (async () => {
-      await this.kernelMonitorStop;
+      const monitorStop = this.kernelMonitorStop;
       this.kernelMonitorStop = null;
+      await monitorStop;
+      await this.maintenanceInFlight;
+      recovery.signal.throwIfAborted();
       if (this.isStopping()) return;
       const status = await this.readKernelStatus(info, recovery.signal);
+      const boot = parseCursor(status.cursor).boot;
+      await this.reconciler!.start({
+        expectedBoot: boot,
+        signal: recovery.signal,
+      });
       recovery.signal.throwIfAborted();
-      const summary = await this.reconciler!.start();
-      recovery.signal.throwIfAborted();
-      if (parseCursor(status.cursor).boot !== summary.boot) {
-        await this.reconciler!.stop();
-        throw new Error("Kernel boot changed during recovery.");
+      if (this.lastRecoveredBoot !== boot) {
+        await this.serviceManager!.reconcileBoot(this.lock!.workbenchRunId, {
+          modeOverride: "recovery",
+          signal: recovery.signal,
+        });
+        recovery.signal.throwIfAborted();
+        this.lastRecoveredBoot = boot;
       }
-      if (this.isStopping() || this.watchdog?.getStatus().state !== "healthy")
-        return;
+      if (this.isStopping()) return;
       this.kernelInfo = status;
       this.kernelEpoch = new AbortController();
       this.trustMonitor!.start();
-      await this.scheduleBootRecovery(summary.boot);
     })()
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         if (recovery.signal.aborted) return;
+        await this.reconciler?.stop();
         process.emitWarning(
           error instanceof Error ? error.message : String(error),
           { code: "KERNEL_RECOVERY" },
@@ -990,13 +970,9 @@ export class L1Host {
         this.gatewayInitPromise = null;
         await safeRun(() => target.stop());
       }
-      if (this.bootRecoveryInFlight) {
-        try {
-          await this.bootRecoveryInFlight.promise;
-        } catch {
-          // Ignore teardown recovery errors.
-        }
-      }
+      await safeRun(async () => {
+        await this.kernelRecovery;
+      });
       this.lastRecoveredBoot = null;
       if (this.maintenanceInFlight) {
         try {

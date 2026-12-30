@@ -105,16 +105,19 @@ function isCarMediaType(contentType: string | string[] | undefined): boolean {
 async function* projectKernelEvents(
   res: IncomingMessage,
   cancel: () => void,
+  lastEventId: string | undefined,
 ): AsyncGenerator<Uint8Array> {
   const parser = new SseFrameParser();
   let previous: ReturnType<typeof parseCursor> | undefined;
   const project = ({ id, event, data }: KernelSseEvent): Uint8Array => {
     const cursor = parseCursor(id);
+    const checkpoint = event === "events.checkpoint";
     if (
-      previous !== undefined &&
-      (previous.boot !== cursor.boot ||
-        cursor.seq < previous.seq ||
-        (cursor.seq === previous.seq && event !== "events.checkpoint"))
+      previous === undefined
+        ? !checkpoint
+        : previous.boot !== cursor.boot ||
+          cursor.seq < previous.seq ||
+          (cursor.seq === previous.seq && !checkpoint)
     ) {
       throw new KernelProtocolError("Kernel SSE cursor is out of order.");
     }
@@ -133,10 +136,14 @@ async function* projectKernelEvents(
     );
   };
   try {
+    if (lastEventId !== undefined) previous = parseCursor(lastEventId);
     for await (const chunk of res) {
       for (const event of parser.push(chunk as Buffer)) yield project(event);
     }
     for (const event of parser.finish()) yield project(event);
+    if (previous === undefined) {
+      throw new KernelProtocolError("Missing initial Kernel SSE checkpoint.");
+    }
   } finally {
     cancel();
   }
@@ -280,7 +287,7 @@ export async function openKernelEventStream(
       signal.addEventListener("abort", cancel, { once: true });
 
       settler.resolve({
-        bytes: projectKernelEvents(res, cancel),
+        bytes: projectKernelEvents(res, cancel, filter.lastEventId),
         cancel,
       });
     });

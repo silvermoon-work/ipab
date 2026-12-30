@@ -70,7 +70,9 @@ export interface ServiceView {
 
 export interface L1ServiceManagerOptions {
   readonly store: L1Store;
-  readonly client: Pick<KernelClient, "session" | "trust">;
+  readonly client:
+    | Pick<KernelClient, "session" | "trust">
+    | (() => Pick<KernelClient, "session" | "trust">);
   readonly deviceId: string;
   readonly now?: () => number;
   readonly random?: () => number;
@@ -118,7 +120,7 @@ function isActiveRunStatus(status: RunRecord["status"]): boolean {
  */
 export class L1ServiceManager {
   private readonly store: L1Store;
-  private readonly client: Pick<KernelClient, "session" | "trust">;
+  private readonly clientSource: L1ServiceManagerOptions["client"];
   private readonly deviceId: string;
   private readonly now: () => number;
   private readonly random: () => number;
@@ -129,10 +131,16 @@ export class L1ServiceManager {
 
   constructor(options: L1ServiceManagerOptions) {
     this.store = options.store;
-    this.client = options.client;
+    this.clientSource = options.client;
     this.deviceId = options.deviceId;
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
+  }
+
+  private get client(): Pick<KernelClient, "session" | "trust"> {
+    return typeof this.clientSource === "function"
+      ? this.clientSource()
+      : this.clientSource;
   }
 
   private async withServiceLock<T>(
@@ -262,6 +270,7 @@ export class L1ServiceManager {
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
     return this.withServiceLock(serviceId, async () => {
+      options.signal?.throwIfAborted();
       const { service, runtime } = this.requireService(serviceId);
       const gate = await verifyLaunchGates(
         this.store,
@@ -276,6 +285,7 @@ export class L1ServiceManager {
         },
         options,
       );
+      options.signal?.throwIfAborted();
       if (!gate.allowed) {
         if (gate.reason === "trust_unavailable") {
           throw new ServiceManagerError("TRUST_UNAVAILABLE", gate.message, {
@@ -318,11 +328,13 @@ export class L1ServiceManager {
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
     return this.withServiceLock(serviceId, async () => {
+      options.signal?.throwIfAborted();
       const { service, runtime } = this.requireService(serviceId);
       const verdict = await this.evaluateTrustForGrant(
         service.appCid,
         options.signal,
       );
+      options.signal?.throwIfAborted();
       this.store.transaction(() => {
         this.store.createLaunchGrant({
           ownerKind: "service",
@@ -350,6 +362,7 @@ export class L1ServiceManager {
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
     return this.withServiceLock(serviceId, async () => {
+      options.signal?.throwIfAborted();
       const { service } = this.requireService(serviceId);
       this.store.upsertService({
         serviceId: service.serviceId,
@@ -441,6 +454,7 @@ export class L1ServiceManager {
     serviceId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
+    options.signal?.throwIfAborted();
     const { service, runtime } = this.requireService(serviceId);
     if (runtime.status === "failed") {
       throw new ServiceManagerError(
@@ -485,6 +499,7 @@ export class L1ServiceManager {
       },
       options,
     );
+    options.signal?.throwIfAborted();
 
     if (!gate.allowed) {
       if (gate.reason === "trust_unavailable") {
@@ -568,6 +583,7 @@ export class L1ServiceManager {
     options: { stopIntent?: StopIntent; signal?: AbortSignal } = {},
   ): Promise<ServiceView> {
     return this.withServiceLock(serviceId, async () => {
+      options.signal?.throwIfAborted();
       const { service } = this.requireService(serviceId);
       const intent = options.stopIntent ?? "user_stop";
 
@@ -640,6 +656,7 @@ export class L1ServiceManager {
     options: { signal?: AbortSignal } = {},
   ): Promise<{ serviceId: string; removed: boolean }> {
     return this.withServiceLock(serviceId, async () => {
+      options.signal?.throwIfAborted();
       this.requireService(serviceId);
       await this.stopActiveRun(serviceId, "user_stop", options.signal);
       this.store.transaction(() => {
@@ -932,6 +949,7 @@ export class L1ServiceManager {
     stopIntent: StopIntent,
     signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     const activeRun = this.findLatestActiveRun(serviceId);
     if (!activeRun) {
       const runtime = this.store.getServiceRuntime(serviceId);

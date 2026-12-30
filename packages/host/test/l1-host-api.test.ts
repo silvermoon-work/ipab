@@ -37,6 +37,7 @@ function makeCtx(signal?: AbortSignal): HostCallContext {
 function createDeps(overrides?: {
   isStopping?: () => boolean;
   getKernelClient?: () => KernelClient;
+  getKernelSignal?: () => AbortSignal;
   getDeviceId?: () => string;
 }) {
   const kernelClient = {
@@ -226,6 +227,9 @@ function createDeps(overrides?: {
     requestShutdown,
     isStopping: overrides?.isStopping ?? (() => false),
     getKernelClient: overrides?.getKernelClient ?? (() => kernelClient),
+    ...(overrides?.getKernelSignal
+      ? { getKernelSignal: overrides.getKernelSignal }
+      : {}),
     getDeviceId: overrides?.getDeviceId ?? (() => "dev-1"),
     serviceManager,
     activityManager,
@@ -247,6 +251,48 @@ function createDeps(overrides?: {
 }
 
 describe("L1HostApi semantic layer (PC-01)", { tags: ["unit"] }, () => {
+  it("cancels old-epoch work and rejects new L0 calls without blocking status or shutdown", async () => {
+    let epoch = new AbortController();
+    const { api, actSpies } = createDeps({
+      getKernelSignal: () => epoch.signal,
+    });
+    const input = { activityId: "a1", payload: { data: "AQ==" } };
+    const ctx = makeCtx();
+    let enter!: (signal: AbortSignal) => void;
+    const entered = new Promise<AbortSignal>((resolve) => {
+      enter = resolve;
+    });
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    actSpies.notify.mockImplementationOnce(
+      (
+        _activityId: string,
+        _payload: unknown,
+        opts: { signal: AbortSignal },
+      ) => {
+        enter(opts.signal);
+        return finished;
+      },
+    );
+    const pending = api.activities.notify(input, ctx);
+    const signal = await entered;
+    epoch.abort();
+    expect.soft(signal.aborted).toBe(true);
+    finish();
+    await expect.soft(pending).rejects.toMatchObject({ statusCode: 503 });
+    await expect
+      .soft(api.activities.notify(input, ctx))
+      .rejects.toMatchObject({ statusCode: 503 });
+    expect.soft(actSpies.notify).toHaveBeenCalledTimes(1);
+    await expect(api.host.status(ctx)).resolves.toBeDefined();
+    await expect(api.host.shutdown(ctx)).resolves.toEqual({ stopping: true });
+    epoch = new AbortController();
+    await expect(api.activities.notify(input, ctx)).resolves.toEqual({});
+    expect.soft(actSpies.notify).toHaveBeenCalledTimes(2);
+  });
+
   it("delegates host, services, activities, notes, trust, content, and events once per call", async () => {
     const {
       api,

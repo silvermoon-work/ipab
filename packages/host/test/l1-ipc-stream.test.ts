@@ -100,7 +100,7 @@ describe(
       expect(() => parseContentTargetQuery("?root=head&path=%ZZ")).toThrow();
     });
 
-    it("rejects malformed raw File/CAR GET targets on the local IPC socket before content reads", async () => {
+    it("rejects malformed raw File/CAR queries on the local IPC socket before content calls", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-ipc-content-query-"));
       const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
       const api = createL1HostApi({
@@ -115,6 +115,8 @@ describe(
       });
       const file = vi.spyOn(api.content, "getFile");
       const car = vi.spyOn(api.content, "getCar");
+      const uploadFile = vi.spyOn(api.content, "putFile");
+      const uploadCar = vi.spyOn(api.content, "putCar");
       const server = new L1IpcServer({
         endpoint,
         verifyDirectory: false,
@@ -143,6 +145,41 @@ describe(
         }
         expect(file).not.toHaveBeenCalled();
         expect(car).not.toHaveBeenCalled();
+        for (const [route, mediaType] of [
+          ["file", "application/octet-stream"],
+          ["car", "application/vnd.ipld.car; version=1"],
+        ]) {
+          for (const [query, status, code] of [
+            ["rootId=main", 400, "INVALID_INPUT"],
+            ["roots=main&roots=other", 400, "INVALID_INPUT"],
+            ["space=private", 400, "PRIVATE_SCOPE_OVERRIDE"],
+            ["fromSpace=private", 403, "PRIVATE_BIND_FORBIDDEN"],
+          ]) {
+            const response = await new Promise<http.IncomingMessage>(
+              (resolve, reject) => {
+                const req = http.request(
+                  {
+                    socketPath: endpoint,
+                    method: "POST",
+                    path: `/v1/content/${route}?${query}`,
+                    headers: { "content-type": mediaType, "content-length": 1 },
+                    signal: AbortSignal.timeout(5_000),
+                    agent: false,
+                  },
+                  resolve,
+                );
+                req.on("error", reject);
+                req.end("x");
+              },
+            );
+            expect(response.statusCode, `${route}?${query}`).toBe(status);
+            expect((await drainReadable(response)).toString()).toContain(
+              `"code":"${code}"`,
+            );
+          }
+        }
+        expect(uploadFile).not.toHaveBeenCalled();
+        expect(uploadCar).not.toHaveBeenCalled();
       } finally {
         await server.stop();
         await rm(dir, { recursive: true, force: true });

@@ -225,6 +225,21 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
       return fn();
     });
 
+  const guardKernelWork = <T>(
+    ctx: HostCallContext,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> =>
+    guardWork(async () => {
+      const epoch = deps.getKernelSignal?.();
+      const signal = epoch ? AbortSignal.any([ctx.signal, epoch]) : ctx.signal;
+      try {
+        signal.throwIfAborted();
+        return await fn(signal);
+      } finally {
+        assertKernelEpoch(epoch);
+      }
+    });
+
   const assertLocalOnly = (ctx: HostCallContext, operation: string): void => {
     if (ctx.source !== "local") {
       throw new HostApiError(
@@ -251,35 +266,51 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
       list: () => guardWork(() => ({ services: deps.serviceManager.list() })),
       inspect: (serviceId) =>
         guardWork(() => deps.serviceManager.inspect(serviceId)),
-      enable: (serviceId) =>
-        guardWork(() => deps.serviceManager.enable(serviceId)),
-      authorize: (serviceId) =>
-        guardWork(() => deps.serviceManager.authorize(serviceId)),
-      disable: (serviceId) =>
-        guardWork(() => deps.serviceManager.disable(serviceId)),
-      start: (serviceId) =>
-        guardWork(() => deps.serviceManager.start(serviceId)),
-      stop: (serviceId) => guardWork(() => deps.serviceManager.stop(serviceId)),
-      restart: (serviceId) =>
-        guardWork(() => deps.serviceManager.restart(serviceId)),
+      enable: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.enable(serviceId, { signal }),
+        ),
+      authorize: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.authorize(serviceId, { signal }),
+        ),
+      disable: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.disable(serviceId, { signal }),
+        ),
+      start: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.start(serviceId, { signal }),
+        ),
+      stop: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.stop(serviceId, { signal }),
+        ),
+      restart: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.restart(serviceId, { signal }),
+        ),
       update: (serviceId, patch) =>
         guardWork(() => deps.serviceManager.update(serviceId, patch)),
-      remove: (serviceId) =>
-        guardWork(() => deps.serviceManager.remove(serviceId)),
+      remove: (serviceId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.serviceManager.remove(serviceId, { signal }),
+        ),
       resetFailed: (serviceId) =>
         guardWork(() => deps.serviceManager.resetFailed(serviceId)),
     },
 
     activities: {
       open: (input, ctx) =>
-        guardWork(async () => {
+        guardKernelWork(ctx, async (signal) => {
           const webHost = ctx.source === "local" ? deps.webHost : undefined;
           if (webHost !== undefined) {
             await webHost.ensureStarted();
           }
+          signal.throwIfAborted();
           const opened = await deps.activityManager.open({
             ...input,
-            signal: ctx.signal,
+            signal,
           });
           if (webHost !== undefined) {
             const view = deps.activityManager.inspect(opened.activityId);
@@ -323,18 +354,22 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
             400,
           );
         }),
-      suspend: (activityId) =>
-        guardWork(() => deps.activityManager.suspend(activityId)),
-      kill: (activityId) =>
-        guardWork(() => deps.activityManager.kill(activityId)),
+      suspend: (activityId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.activityManager.suspend(activityId, { signal }),
+        ),
+      kill: (activityId, ctx) =>
+        guardKernelWork(ctx, (signal) =>
+          deps.activityManager.kill(activityId, { signal }),
+        ),
       request: (input, ctx) =>
-        guardWork(() =>
+        guardKernelWork(ctx, (signal) =>
           deps.activityManager.request(
             input.activityId,
             input.payload,
             input.timeoutMilliseconds,
             {
-              signal: ctx.signal,
+              signal,
               ...(input.expectedSessionId !== undefined
                 ? { expectedSessionId: input.expectedSessionId }
                 : {}),
@@ -342,18 +377,19 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
           ),
         ),
       notify: (input, ctx) =>
-        guardWork(async () => {
+        guardKernelWork(ctx, async (signal) => {
           await deps.activityManager.notify(input.activityId, input.payload, {
-            signal: ctx.signal,
+            signal,
             ...(input.expectedSessionId !== undefined
               ? { expectedSessionId: input.expectedSessionId }
               : {}),
           });
           return {};
         }),
-      logs: (input) =>
-        guardWork(() =>
+      logs: (input, ctx) =>
+        guardKernelWork(ctx, (signal) =>
           deps.activityManager.readLogs(input.activityId, {
+            signal,
             ...(input.offset !== undefined ? { offset: input.offset } : {}),
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
           }),
@@ -390,39 +426,40 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
 
     trust: {
       inspect: (ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().trust.inspect({ signal: ctx.signal }),
+        guardKernelWork(ctx, (signal) =>
+          deps.getKernelClient().trust.inspect({ signal }),
         ),
       evaluate: (input, ctx) =>
-        guardWork(() =>
+        guardKernelWork(ctx, (signal) =>
           deps.getKernelClient().trust.evaluate(
             {
               appCid: input.appCid,
               deviceId: input.deviceId ?? deps.getDeviceId(),
             },
-            { signal: ctx.signal },
+            { signal },
           ),
         ),
       list: (input, ctx) =>
-        guardWork(() =>
-          deps.getKernelClient().trust.list(input, { signal: ctx.signal }),
+        guardKernelWork(ctx, (signal) =>
+          deps.getKernelClient().trust.list(input, { signal }),
         ),
       install: (input, ctx) =>
-        guardWork(() =>
+        guardKernelWork(ctx, (signal) =>
           enqueueTrustMutation(async () => {
             assertLocalOnly(ctx, "trust.install");
+            signal.throwIfAborted();
             deps.onTrustMutationStart?.();
             try {
               return await deps
                 .getKernelClient()
-                .trust.install(input, { signal: ctx.signal });
+                .trust.install(input, { signal });
             } finally {
               await deps.onTrustMutated?.();
             }
           }),
         ),
       apply: (input, ctx) =>
-        guardWork(async () => {
+        guardKernelWork(ctx, async (signal) => {
           const hasRoster =
             "roster" in input &&
             (input as { roster?: unknown }).roster !== undefined;
@@ -461,9 +498,10 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
               );
             }
             return enqueueTrustMutation(async () => {
+              signal.throwIfAborted();
               const kernelClient = deps.getKernelClient();
               const authority = await kernelClient.trust.inspect({
-                signal: ctx.signal,
+                signal,
               });
               if (!authority.root || !authority.roster) {
                 throw new HostApiError(
@@ -534,7 +572,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
               try {
                 await kernelClient.trust.install(
                   { roster: rawRoster },
-                  { signal: ctx.signal },
+                  { signal },
                 );
               } finally {
                 await deps.onTrustMutated?.();
@@ -554,7 +592,7 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
           try {
             return await deps
               .getKernelClient()
-              .trust.apply({ decision: rawDecision }, { signal: ctx.signal });
+              .trust.apply({ decision: rawDecision }, { signal });
           } finally {
             await deps.onTrustMutated?.();
           }
@@ -583,6 +621,16 @@ export function createL1HostApi(deps: L1HostApiDeps): HostApi {
   };
 }
 
+function assertKernelEpoch(epoch: AbortSignal | undefined): void {
+  if (!epoch?.aborted) return;
+  if (epoch.reason instanceof HostApiError) throw epoch.reason;
+  throw new HostApiError(
+    "KERNEL_UNAVAILABLE",
+    "Kernel recovery has not completed.",
+    503,
+  );
+}
+
 export function createL1ContentApi(
   getClient: (ctx: HostCallContext) => KernelClient | Promise<KernelClient>,
   isStopping: () => boolean,
@@ -593,6 +641,7 @@ export function createL1ContentApi(
     ctx: HostCallContext,
     operation: (client: KernelClient, signal: AbortSignal) => Promise<T>,
   ): Promise<T> => {
+    let kernelSignal: AbortSignal | undefined;
     try {
       ctx.signal.throwIfAborted();
       if (isStopping()) {
@@ -602,14 +651,15 @@ export function createL1ContentApi(
           503,
         );
       }
+      kernelSignal = getKernelSignal?.();
       const client = await getClient(ctx);
-      const kernelSignal = getKernelSignal?.();
       const signal = kernelSignal
         ? AbortSignal.any([ctx.signal, kernelSignal])
         : ctx.signal;
       signal.throwIfAborted();
       return await operation(client, signal);
     } catch (error) {
+      assertKernelEpoch(kernelSignal);
       mapDomainError(error);
     }
   };

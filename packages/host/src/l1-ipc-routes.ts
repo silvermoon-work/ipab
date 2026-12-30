@@ -11,6 +11,7 @@ import {
   parseActivitiesWaitBody,
   assertContentPath,
   assertAllowedContentFields,
+  assertNoContentQuery,
   parseContentCommitBody,
   parseContentInspectBody,
   parseContentListBody,
@@ -127,14 +128,10 @@ function jsonPostRoute(
 ): RouteEntry {
   return {
     run: async (req, res, rawSearch, hostApi, ctx) => {
+      if (content) assertNoContentQuery(rawSearch);
       assertMediaType(req, "json");
       const body = await readBoundedJsonBody(req, strict);
-      if (content) {
-        rejectContentSelectors(body);
-        rejectContentSelectors(
-          Object.fromEntries(new URLSearchParams(rawSearch)),
-        );
-      }
+      if (content) rejectContentSelectors(body);
       const result = await fn(body, hostApi, ctx);
       sendJson(res, 200, result);
     },
@@ -639,9 +636,7 @@ const ROUTE_TABLE: Readonly<
     POST: {
       isStreamingBody: true,
       run: async (req, res, rawSearch, hostApi, ctx) => {
-        rejectContentSelectors(
-          Object.fromEntries(new URLSearchParams(rawSearch)),
-        );
+        assertNoContentQuery(rawSearch);
         assertMediaType(req, "octet-stream");
         const receipt = await hostApi.content.putFile(req, ctx);
         sendJson(res, 200, receipt);
@@ -678,9 +673,7 @@ const ROUTE_TABLE: Readonly<
     POST: {
       isStreamingBody: true,
       run: async (req, res, rawSearch, hostApi, ctx) => {
-        rejectContentSelectors(
-          Object.fromEntries(new URLSearchParams(rawSearch)),
-        );
+        assertNoContentQuery(rawSearch);
         assertMediaType(req, "car");
         const receipt = await hostApi.content.putCar(req, ctx);
         sendJson(res, 200, receipt);

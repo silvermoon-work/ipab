@@ -9,8 +9,9 @@ export class MigrationError extends Error {
   constructor(
     readonly code: string,
     readonly field: string,
+    options?: ErrorOptions,
   ) {
-    super(`${code}: ${field}`);
+    super(`${code}: ${field}`, options);
   }
 }
 

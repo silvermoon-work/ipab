@@ -177,6 +177,21 @@ export async function saveStream(
 
 type Release = () => void | Promise<void>;
 
+async function occupancyPath<T>(field: string, probe: () => Promise<T>) {
+  try {
+    return await probe();
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "syscall" in error &&
+      typeof error.syscall === "string"
+    )
+      throw new MigrationError("BUSY_OR_UNKNOWN", field, { cause: error });
+    throw error;
+  }
+}
+
 async function acquireNative(file: string): Promise<Release> {
   if (windows) {
     const dll = load("kernel32.dll");
@@ -244,7 +259,9 @@ async function probeDatabases(dir: string) {
   for (const basename of files) {
     for (const suffix of ["", "-wal", "-shm"]) {
       const file = path.join(dir, basename + suffix);
-      const stat = await checkPath(file, "SQLite occupancy");
+      const stat = await occupancyPath("SQLite occupancy", () =>
+        checkPath(file, "SQLite occupancy"),
+      );
       if (!stat) continue;
       demand(stat.isFile(), "BUSY_OR_UNKNOWN", "SQLite occupancy");
       if (windows) {
@@ -301,14 +318,16 @@ export async function holdKernels<T>(
         "l1-host.lock",
       );
       const file = path.join(dir, "kernel.lock");
-      const stat = await checkPath(file, "kernel.lock");
+      const stat = await occupancyPath("kernel.lock", () =>
+        checkPath(file, "kernel.lock"),
+      );
       demand(
         stat && stat.isFile() && stat.size === 0,
         "BUSY_OR_UNKNOWN",
         "kernel.lock",
       );
       held.push(await acquireNative(file));
-      const after = await lstat(file);
+      const after = await occupancyPath("kernel.lock", () => lstat(file));
       demand(
         stat.dev === after.dev && stat.ino === after.ino,
         "BUSY_OR_UNKNOWN",

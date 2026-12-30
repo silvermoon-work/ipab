@@ -238,6 +238,9 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           first.public,
           signal,
           async () => {
+            await expect(
+              execute({ operation: "export", planFile, out: evidence }, signal),
+            ).rejects.toMatchObject({ code: "BUSY_OR_UNKNOWN" });
             await rejectsWith(h5("export", ...exportArgs), "BUSY_OR_UNKNOWN");
           },
         );

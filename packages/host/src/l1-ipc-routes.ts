@@ -19,7 +19,9 @@ import {
   parseRawEventFilter,
   parseTargetField,
   rejectContentSelectors,
+  rejectRootSelectorEnvelope,
   rejectRootSelectorHeaders,
+  rejectRootSelectorQuery,
   type Condition,
   type ContentAddress,
   type ContentTransfer,
@@ -133,6 +135,7 @@ function jsonPostRoute(
       assertMediaType(req, "json");
       const body = await readBoundedJsonBody(req, strict);
       if (content) rejectContentSelectors(body);
+      else rejectRootSelectorEnvelope(body);
       const result = await fn(body, hostApi, ctx);
       sendJson(res, 200, result);
     },
@@ -838,6 +841,7 @@ export async function dispatchHostApiRequest(
 
   try {
     rejectRootSelectorHeaders(req.headers);
+    rejectRootSelectorQuery(rawSearch);
     if (scoped) {
       if (!roots)
         fail("protocol.unknownRoute", "Temporary roots are unavailable.", 404);

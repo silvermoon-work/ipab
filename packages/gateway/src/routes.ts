@@ -27,7 +27,9 @@ import {
   parseTrustListBody,
   reqStr,
   rejectContentSelectors,
+  rejectRootSelectorEnvelope,
   rejectRootSelectorHeaders,
+  rejectRootSelectorQuery,
   assertAllowedContentFields,
   type HostApi,
   type HostCallContext,
@@ -126,11 +128,10 @@ function jsonPost(
         403,
       );
     }
-    if (req.url?.startsWith("/v1/content/")) {
-      wrapInputParse(() => {
-        rejectContentSelectors(body);
-      });
-    }
+    wrapInputParse(() => {
+      if (req.url?.startsWith("/v1/content/")) rejectContentSelectors(body);
+      else rejectRootSelectorEnvelope(body);
+    });
     const result = await fn(body, hostApi, ctx);
     sendGatewayJson(res, 200, result);
   };
@@ -564,11 +565,12 @@ async function handleGatewayRequest(
     if (!handler) {
       throw new GatewayHttpError("NOT_FOUND", "Unknown Gateway route.", 404);
     }
-    if (method === "POST" && rawPath.startsWith("/v1/content/")) {
-      wrapInputParse(() => {
+    wrapInputParse(() => {
+      rejectRootSelectorQuery(rawSearch);
+      if (method === "POST" && rawPath.startsWith("/v1/content/")) {
         assertNoContentQuery(rawSearch);
-      });
-    }
+      }
+    });
 
     const ctx = makeRemoteContext(principal, tracked.controller.signal);
     await handler(req, res, rawSearch, options.hostApi, ctx, tracked);

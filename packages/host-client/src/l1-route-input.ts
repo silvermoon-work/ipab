@@ -125,13 +125,32 @@ function isRootSelector(key: string): boolean {
   return rootSelectors.has(key.toLowerCase().replaceAll("-", ""));
 }
 
+function assertNotRootSelector(key: string): void {
+  if (isRootSelector(key)) {
+    throw new L1IpcError("INVALID_INPUT", "Unexpected root selector.", 400);
+  }
+}
+
 export function rejectRootSelectorHeaders(
   headers: Readonly<Record<string, unknown>>,
 ): void {
   for (const name of Object.keys(headers)) {
-    if (isRootSelector(name.toLowerCase().replace(/^ipab-/, ""))) {
-      throw new L1IpcError("INVALID_INPUT", "Unexpected root selector.", 400);
-    }
+    assertNotRootSelector(name.toLowerCase().replace(/^ipab-/, ""));
+  }
+}
+
+export function rejectRootSelectorQuery(rawSearch: string): void {
+  for (const key of new URLSearchParams(rawSearch).keys()) {
+    assertNotRootSelector(key);
+  }
+}
+
+export function rejectRootSelectorEnvelope(
+  body: Readonly<Record<string, unknown>>,
+): void {
+  // Only protocol fields belong here, not opaque application payloads.
+  for (const key of Object.keys(body)) {
+    assertNotRootSelector(key);
   }
 }
 
@@ -144,9 +163,7 @@ export function rejectContentSelectors(input: unknown): void {
       continue;
     visited.add(node);
     for (const [key, value] of Object.entries(node)) {
-      if (isRootSelector(key)) {
-        throw new L1IpcError("INVALID_INPUT", "Unexpected root selector.", 400);
-      }
+      assertNotRootSelector(key);
       if (spaceSelectors.has(key)) {
         if (
           value === "private" &&

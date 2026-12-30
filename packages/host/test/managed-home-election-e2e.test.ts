@@ -1,6 +1,6 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { L1IpcClient, managedLocations } from "@ipab/host-client";
@@ -9,6 +9,7 @@ import {
   defaultIsProcessAlive,
   inspectWorkbenchLock,
 } from "../src/l1-endpoint.js";
+import { resolveKernelStateDir } from "../src/kernel-host.js";
 import { fields } from "../src/managed-home-protocol.js";
 import { parseCursor } from "../src/l1-reconciler.js";
 
@@ -54,21 +55,23 @@ describe(
   "cross-process managed Home election",
   { tags: ["release-e2e"] },
   () => {
-    it.each(["close", "kill", "takeover"])(
-      "preserves the shared L0 through Home exit or Host takeover (%s)",
+    it.each(["close", "kill", "takeover", "before", "after"])(
+      "runs one shared L0 through election, interruption and exit (%s)",
       {
         timeout: 90_000,
       },
       async (mode) => {
-        const account = await mkdtemp(path.join(tmpdir(), "ipab-election-"));
+        const account = await mkdtemp(
+          path.join(await realpath(tmpdir()), "ipab-election-"),
+        );
         const { defaultStateDir: stateDir, controlDir } =
           managedLocations(account);
         const children: ChildProcess[] = [];
         let orphanKernel: number | undefined;
-        function launch(name: string) {
+        function launch(name: string, interruption?: string) {
           const child = fork(
             new URL("./fixtures/managed-home-process.mjs", import.meta.url),
-            [account, name],
+            interruption ? [account, name, interruption] : [account, name],
             {
               execArgv: [],
               env: {
@@ -82,24 +85,94 @@ describe(
           children.push(child);
           return child;
         }
+        async function expectSingleKernel(hostPid: number, pid: number | null) {
+          expect(pid).toBeGreaterThan(0);
+          const events = await readFile(
+            path.join(account, "kernel-spawns.ndjson"),
+            "utf8",
+          );
+          expect(
+            events
+              .trim()
+              .split("\n")
+              .map((line) => JSON.parse(line) as unknown),
+          ).toEqual([
+            {
+              hostPid,
+              pid,
+              stateDir: resolveKernelStateDir(await realpath(stateDir)),
+            },
+          ]);
+        }
+        async function expectSingleStore(cid: string) {
+          const store = path.join(
+            resolveKernelStateDir(await realpath(stateDir)),
+            "content",
+          );
+          const layout = await readdir(account, { recursive: true });
+          expect(
+            layout.filter((entry) =>
+              entry.endsWith(path.join("content", "metadata.db")),
+            ),
+          ).toEqual([path.relative(account, path.join(store, "metadata.db"))]);
+          const copies = layout.filter(
+            (entry) =>
+              path.basename(entry).startsWith(`${cid}_`) &&
+              entry.endsWith(".blk"),
+          );
+          expect(copies).toHaveLength(1);
+          expect(
+            copies.map((entry) =>
+              path.dirname(path.dirname(path.resolve(account, entry))),
+            ),
+          ).toEqual([path.join(store, "blocks")]);
+        }
+        const intentPath = path.join(controlDir, "startup.json");
+        async function startupIntent() {
+          return fields(
+            JSON.parse(await readFile(intentPath, "utf8")) as unknown,
+            "pid",
+            "launcherPid",
+            "workbenchRunId",
+            "stateHash",
+          );
+        }
         try {
+          let interruptedHost: number | undefined;
+          if (mode === "before" || mode === "after") {
+            const interrupted = launch("interrupted", mode);
+            const barrier = fields(
+              await message(interrupted),
+              "interruption",
+              "hostPid",
+            );
+            expect(barrier).toMatchObject({ interruption: mode });
+            if (typeof barrier.hostPid !== "number")
+              throw new Error("Missing isolated Host PID at startup barrier.");
+            const hostPid = barrier.hostPid;
+            interruptedHost = hostPid;
+            expect(await startupIntent()).toMatchObject({
+              pid: hostPid,
+              launcherPid: interrupted.pid,
+            });
+            if (mode === "before")
+              expect((await inspectWorkbenchLock(stateDir)).status).toBe(
+                "missing",
+              );
+            const exited = once(interrupted, "exit", {
+              signal: AbortSignal.timeout(5_000),
+            });
+            interrupted.kill("SIGKILL");
+            await exited;
+          }
           const a = launch("a");
           const b = launch("b");
           const [first, second] = await Promise.all([message(a), message(b)]);
           expect(first).toHaveProperty("identity.homeId", "a");
           expect(second).toHaveProperty("identity.homeId", "b");
           const main = new L1IpcClient({ stateDir });
-          const startupRecord = await readFile(
-            path.join(controlDir, "startup.json"),
-            "utf8",
-          );
-          const intent = fields(
-            JSON.parse(startupRecord) as unknown,
-            "pid",
-            "launcherPid",
-            "workbenchRunId",
-            "stateHash",
-          );
+          const startupRecord = await readFile(intentPath, "utf8");
+          const intent = await startupIntent();
           const lock = await inspectWorkbenchLock(stateDir);
           expect(lock).toMatchObject({
             status: "live",
@@ -112,6 +185,12 @@ describe(
           expect(before.watchdog).toMatchObject({ state: "healthy" });
           expect(before.watchdog.pid).toBeGreaterThan(0);
           expect(before.stateDir).toBe(await realpath(stateDir));
+          if (lock.status !== "live")
+            throw new Error("Missing live Host lock.");
+          const hostPid = lock.metadata.pid;
+          await expectSingleKernel(hostPid, before.watchdog.pid);
+          if (mode === "before") expect(hostPid).not.toBe(interruptedHost);
+          if (mode === "after") expect(hostPid).toBe(interruptedHost);
 
           const block = await main.uploadFile(
             Buffer.from("one physical upload"),
@@ -124,9 +203,14 @@ describe(
             });
           }
           await Promise.all([write(a, "/shared"), write(b, "/shared")]);
+          await expectSingleStore(block.cid);
+          if (mode === "before" || mode === "after") {
+            await expectSingleKernel(hostPid, before.watchdog.pid);
+            return;
+          }
           if (mode === "takeover") {
-            if (lock.status !== "live" || !before.watchdog.pid)
-              throw new Error("Missing isolated Host or kernel PID.");
+            if (!before.watchdog.pid)
+              throw new Error("Missing isolated kernel PID.");
             orphanKernel = before.watchdog.pid;
             process.kill(lock.metadata.pid, "SIGKILL");
             await expect
@@ -144,6 +228,8 @@ describe(
               before.kernel && parseCursor(before.kernel.cursor).boot,
             );
             await Promise.all([write(c, "/shared"), write(d, "/shared")]);
+            await expectSingleKernel(hostPid, orphanKernel);
+            await expectSingleStore(block.cid);
             return;
           }
           expect([a.pid, b.pid]).toContain(intent.launcherPid);
@@ -160,9 +246,20 @@ describe(
           expect(after.kernel && parseCursor(after.kernel.cursor).boot).toBe(
             before.kernel && parseCursor(before.kernel.cursor).boot,
           );
-          await expect(
-            readFile(path.join(controlDir, "startup.json"), "utf8"),
-          ).resolves.toBe(startupRecord);
+          await expect(readFile(intentPath, "utf8")).resolves.toBe(
+            startupRecord,
+          );
+          const survivorExited = once(survivor, "exit", {
+            signal: AbortSignal.timeout(5_000),
+          });
+          survivor.send({ operation: "close" });
+          await survivorExited;
+          await expect(main.hostStatus()).resolves.toMatchObject({
+            workbenchRunId: before.workbenchRunId,
+            watchdog: { pid: before.watchdog.pid },
+          });
+          await expectSingleKernel(hostPid, before.watchdog.pid);
+          await expectSingleStore(block.cid);
         } finally {
           for (const child of children) {
             if (child.exitCode !== null || child.signalCode !== null) continue;

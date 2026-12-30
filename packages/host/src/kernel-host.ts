@@ -18,6 +18,7 @@ import {
   type CallOptions,
   type KernelInfo,
 } from "@ipab/kernel-client";
+import { attachStderrCollector } from "./internal/kernel-stderr.js";
 import {
   inspectKernel,
   isKernelIdleError,
@@ -77,7 +78,6 @@ export interface KernelHandle {
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 50;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
-const MAX_STDERR_BYTES = 8 * 1024;
 
 function toError(cause: unknown, fallbackMessage: string): Error {
   if (cause instanceof Error) return cause;
@@ -243,33 +243,6 @@ async function defaultEnsureDir(dir: string): Promise<void> {
 async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return;
   await delay(ms, undefined, signal ? { signal } : undefined);
-}
-
-function attachStderrCollector(child: ChildProcess): () => string {
-  const chunks: Buffer[] = [];
-  let collected = 0;
-  let truncated = false;
-  child.stderr?.on("data", (chunk: Buffer | string) => {
-    if (collected >= MAX_STDERR_BYTES) {
-      truncated = true;
-      return;
-    }
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
-    const remaining = MAX_STDERR_BYTES - collected;
-    if (buf.length > remaining) {
-      chunks.push(buf.subarray(0, remaining));
-      collected = MAX_STDERR_BYTES;
-      truncated = true;
-    } else {
-      chunks.push(buf);
-      collected += buf.length;
-    }
-  });
-  return () => {
-    const text = Buffer.concat(chunks, collected).toString("utf8").trim();
-    if (!text) return "";
-    return truncated ? `${text} (truncated)` : text;
-  };
 }
 
 export async function ensureKernel(

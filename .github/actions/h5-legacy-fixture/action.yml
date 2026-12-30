@@ -1,0 +1,13 @@
+name: Build the H5 legacy fixture
+description: Prepare the pinned legacy IPAB Host outside the candidate checkout
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sha=37af6a1e547de5c38a966add03294d9be1b48553
+        legacy="$RUNNER_TEMP/ipab-h5-legacy"
+        git fetch --no-tags origin "$sha"
+        git worktree add --detach "$legacy" "$sha"
+        (cd "$legacy" && pnpm install --frozen-lockfile && pnpm exec turbo run build --filter=@ipab/cli)
+        printf 'IPAB_H5_LEGACY_REPO=%s\n' "$legacy" >> "$GITHUB_ENV"

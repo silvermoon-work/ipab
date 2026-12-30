@@ -107,6 +107,8 @@ jobs:
       - name: Format, package, and type checks
         if: matrix.suite == 'workspace'
         run: pnpm exec run-p format-check check-static
+      - uses: ./.github/actions/h5-legacy-fixture
+        if: matrix.suite == 'workspace'
       - name: Full coverage and real E2E for the selected suite
         if: matrix.suite != 'static'
         env:

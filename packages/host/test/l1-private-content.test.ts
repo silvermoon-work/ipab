@@ -86,13 +86,13 @@ describe("local content transfers", { tags: ["mock"] }, () => {
     const source = content();
     const target = content();
     const epoch = new AbortController();
-    source.inspect.mockImplementation(async () => {
+    source.inspect.mockImplementation(() => {
       epoch.abort(new Error("Fixture kernel generation changed"));
-      return {
+      return Promise.resolve({
         rootCid: cid,
         cid,
         node: { kind: "directory", entries: "0", invalidManifest: false },
-      };
+      });
     });
     const api = createLocalContentApi(source, target, () => epoch.signal);
     await expect(

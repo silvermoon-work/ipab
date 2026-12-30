@@ -71,7 +71,7 @@ function lease({ expiresAt }: RootSnapshot): TemporaryRootLease {
       "Expected a finite kernel lease.",
       503,
     );
-  if (leaseTime(expiresAt) <= Date.now()) gone();
+  leaseTime(expiresAt);
   return { expiresAt, protectedUntil: expiresAt };
 }
 
@@ -247,7 +247,13 @@ export class TemporaryRoots {
         );
         this.live(space, parent, ctx);
       }
-      const snapshot = await port.create(cid, period, call);
+      let snapshot: RootSnapshot;
+      try {
+        snapshot = await port.create(cid, period, call);
+      } catch (error) {
+        if (parent !== undefined) this.live(space, parent, ctx);
+        throw error;
+      }
       checkRoot(
         rootIdPattern.test(snapshot.rootId) &&
           ![...this.entries.values()].some(
@@ -259,6 +265,9 @@ export class TemporaryRoots {
       checkRoot(cid === null || cid === snapshot.headCid);
       if (parent !== undefined) this.live(space, parent, ctx);
       call.signal.throwIfAborted();
+      const remaining = leaseTime(initial.expiresAt) - Date.now();
+      if (remaining <= 0) gone();
+      const deadline = performance.now() + remaining;
       const prefix = space === "private" ? "private." : "";
       let handle: string;
       do {
@@ -272,8 +281,7 @@ export class TemporaryRoots {
         abort: new AbortController(),
         grants: new Set([snapshot.headCid]),
         lease: initial,
-        deadline:
-          performance.now() + (leaseTime(initial.expiresAt) - Date.now()),
+        deadline,
         reserved: 0,
       };
       this.entries.set(handle, entry);
@@ -281,7 +289,6 @@ export class TemporaryRoots {
       unclaimed = undefined;
       return { handle, ...initial };
     } finally {
-      this.starting[space]--;
       if (unclaimed !== undefined) {
         try {
           await port.delete(unclaimed, cleanupContext());
@@ -289,6 +296,7 @@ export class TemporaryRoots {
           warnCleanup();
         }
       }
+      this.starting[space]--;
     }
   }
 
@@ -308,10 +316,12 @@ export class TemporaryRoots {
     checkRoot(snapshot.rootId === entry.rootId);
     const next = lease(snapshot);
     if (leaseTime(next.expiresAt) > leaseTime(entry.lease.expiresAt)) {
-      entry.deadline = Math.max(
-        entry.deadline,
-        performance.now() + (leaseTime(next.expiresAt) - Date.now()),
-      );
+      const remaining = leaseTime(next.expiresAt) - Date.now();
+      if (remaining <= 0) {
+        this.drop(handle, entry);
+        gone();
+      }
+      entry.deadline = Math.max(entry.deadline, performance.now() + remaining);
       entry.lease = next;
       this.arm(handle, entry);
     }
@@ -356,6 +366,10 @@ export class TemporaryRoots {
       this.live(space, handle, ctx);
       call.signal.throwIfAborted();
     };
+    const addGrants = (cids: string[]) => {
+      check();
+      grant(entry, cids);
+    };
     const run = async <T>(operation: () => Promise<T>): Promise<T> => {
       check();
       const value = await this.run(handle, entry, ctx, operation);
@@ -388,27 +402,27 @@ export class TemporaryRoots {
       } finally {
         entry.reserved--;
       }
-      grant(entry, [cid(value)]);
+      addGrants([cid(value)]);
       return value;
     };
     return {
       snapshot: async () => {
         const snapshot = await run(() => io.snapshot(call));
-        grant(entry, [snapshot.headCid]);
+        addGrants([snapshot.headCid]);
         return snapshot;
       },
       inspect: async (req) => {
         const result = await run(() =>
           io.inspect({ target: target(req.target) }, call),
         );
-        grant(entry, [result.rootCid, result.cid]);
+        addGrants([result.rootCid, result.cid]);
         return result;
       },
       list: async ({ target: selected, after, limit }) => {
         const result = await run(() =>
           io.list({ target: target(selected), after, limit }, call),
         );
-        grant(entry, [
+        addGrants([
           result.rootCid,
           result.cid,
           ...result.entries.map(({ cid }) => cid),

@@ -729,7 +729,10 @@ export function createL1ContentApi(
       withClient(
         ctx,
         async (client, signal) => {
-          if (temporary && inspect) await inspectLease(client, signal, rootId);
+          if (temporary && inspect) {
+            await inspectLease(client, signal, rootId);
+            signal.throwIfAborted();
+          }
           return operation(client, signal);
         },
         temporary ? "lease" : undefined,

@@ -230,7 +230,7 @@ it(
       .mockResolvedValueOnce(extended);
     const pending = roots.renew("shared", handle, 20_000, local);
     const longer = await roots.renew("shared", handle, 30_000, local);
-    short.resolve(snapshot(initial.rootId, 20_000));
+    short.resolve(snapshot(initial.rootId, -1));
     expect(await pending).toEqual(longer);
     expect(longer.expiresAt).toBe(extended.expiresAt);
     await roots.close();

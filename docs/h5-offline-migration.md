@@ -178,10 +178,20 @@ node packages/host/dist/internal/h5/cli.js restore --plan plan.json --evidence /
 ```
 
 `restore` 不需要最终迁移清单；用原备份和独立基线核验，在全新目录按公共
-`sourceId` 保存完整旧工作台。不要直接启动字节级恢复集。在另一个运行副本按
-原绝对路径复原布局，或只在那里重定位 `private-v1/ipab-private-store` 的父
-工作台路径并记录这一差异，再使用固定旧 Host 核对公共和私有 `fs stat /`、
-实际文件及各 Home。保留字节级恢复集和原备份，按另行批准的流程恢复生产服务。
+`sourceId` 保存完整旧工作台。不要直接启动字节级恢复集。旧 Host 的 L1
+数据库绑定原布局的 `stateHash`；只改私库标记不能使不同绝对路径的副本可启动。
+不要修改旧标记或数据库来绕过此检查。
+
+对本手册创建的**可丢弃夹具**，保持旧 Host 停机，把夹具工作台改名到同一受保护
+父目录下未占用的保留位置；从 `restored/<sourceId>` 复制一份运行副本到空出的原
+绝对路径（Windows 可用
+`Copy-Item -LiteralPath $restoredWorkbench -Destination $originalWorkbench -Recurse`，
+Linux/macOS 可用
+`cp -pR "$restoredWorkbench" "$originalWorkbench"`；原位置必须不存在）。
+以固定旧 Host 和同一原绝对路径启动，等 `fs ls /` 就绪后核对公共和私有
+`fs stat /`、实际文件及各 Home。核完停机，把运行副本改名保存，再把原夹具恢复到
+原位置。不要对生产源执行改名；需要验证生产备份时应在隔离环境复刻原绝对布局，
+保留原源、原备份和字节级恢复集，按另行批准的流程恢复生产服务。
 
 开放前由运维先在候选外持久记录 `state:"writes-opened"`；此后即便 HEAD 没变，
 或窗口记录丢失，也不能直接降级。先停写并保全新状态，逐根导出增量或完整

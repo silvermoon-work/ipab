@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -196,9 +195,7 @@ export async function withNativeHost(
     const { abiVersion, cursor, implementation } =
       await kernel.kernel.inspect();
     expect(abiVersion).toBe("2.0.0");
-    const hash = createHash("sha256");
     const binary = resolveKernelBinaryPath({ env });
-    for await (const chunk of createReadStream(binary)) hash.update(chunk);
     const platformPackage = resolvePlatformPackageName();
     const version = (file: string): string => {
       const json: unknown = createRequire(import.meta.url)(file);
@@ -235,7 +232,7 @@ export async function withNativeHost(
         arch: process.arch,
         node: process.version,
         binary,
-        sha256: hash.digest("hex"),
+        sha256: sha256(await readFile(binary)),
         launcher,
         client,
         native,

@@ -872,9 +872,10 @@ async function assertH6LiveRootSelectors(
     }
     const page = await wire("/v1/content/list", {
       target: { root: null, path: "/" },
+      after: null,
       limit: 1,
     });
-    expect(page.status).toBe(200);
+    expect(page.status, page.text).toBe(200);
     expect(
       forbidden.every((value) => !JSON.stringify(page).includes(value)),
     ).toBe(true);

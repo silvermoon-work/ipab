@@ -147,8 +147,9 @@ pnpm exec turbo run typecheck --filter=@ipab/host
    以及目标为 `main` / `release/*` 的 PR 运行默认 Node（Linux + Windows）及
    Node `22.20.0` / `24.11.1` 矩阵的冻结安装与 `pnpm check-ci`，全部通过产生
    `CI verification (v2)`。原生内容往返矩阵另在 Windows、Linux、macOS
-   构建并执行 `kernel-content-e2e.test.ts` 与 `temporary-root-e2e.test.ts`
-   （日常汇总不是完整发布证据）。
+   构建并执行 Host、Core 和 Bundle 原生快测。Ubuntu 的 H6 自动/受控 GC
+   独立矩阵走真实保护窗口，两项结果均纳入汇总。见
+   [H6 基线与复现](docs/h6-phase3-baseline.md)（日常汇总不是完整发布证据）。
 2. **发布分支完整验证（`.github/workflows/release-validation.yaml`）**：发版从
    基线拉出独立 `release/<x.y.z>` 分支锁定发布线，在该分支上完成版本准备与 gate
    failure 修复。准备就绪后，仅允许从目标 `release/*` 分支手动触发完整验证（从

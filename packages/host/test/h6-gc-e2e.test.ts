@@ -194,8 +194,11 @@ async function exercise(mode: "auto" | "manual") {
       const l1Digest = createHash("sha256");
       for await (const chunk of (
         await flight.client.downloadFile({ target: target("/stream") })
-      ).stream)
+      ).stream) {
+        if (!Buffer.isBuffer(chunk))
+          throw new Error("Non-buffer L1 stream chunk");
         l1Digest.update(chunk);
+      }
       const expected = createHash("sha256");
       for (const chunk of fixtureBytes(70, streamChunks))
         expected.update(chunk);
@@ -310,7 +313,7 @@ async function exercise(mode: "auto" | "manual") {
         eligibleMs: eligible - boot,
       });
       const pump = async () => {
-        await sleep(10_000, undefined, { signal });
+        await sleep(30_000, undefined, { signal });
         expect(await consume()).toBe(true);
         // The producer has a single 256 KiB queued chunk; keep tens of MiB beyond IPC buffers.
         expect(received + reader!.readableLength).toBeLessThan(

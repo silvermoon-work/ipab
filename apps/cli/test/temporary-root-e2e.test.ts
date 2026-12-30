@@ -1199,6 +1199,8 @@ it(
       const peerCar = await exportCar(sibling.client, "/", peerUpload.cid);
       const peerBlock = await peerCar.get(CID.parse(peerUpload.cid));
       if (!peerBlock) throw new Error("Missing file root");
+      let peerSize = 0;
+      for await (const { bytes } of peerCar.blocks()) peerSize += bytes.length;
       const outer = await block(
         dagPb.code,
         dagPb.encode({
@@ -1207,7 +1209,7 @@ it(
             {
               Hash: peerBlock.cid,
               Name: "nested-private",
-              Tsize: peerBlock.bytes.length,
+              Tsize: peerSize,
             },
           ],
         }),
@@ -1408,7 +1410,7 @@ it(
           t.client.content.commit(
             changeSet([bind("/failed", missing.cid.toString())]),
           ),
-        ).rejects.toMatchObject({ code: "content.incomplete" });
+        ).rejects.toMatchObject({ httpStatus: 404, code: "content.notFound" });
         expect(await t.client.content.snapshot()).toMatchObject({
           headCid: candidate,
         });
@@ -1755,9 +1757,13 @@ it.each(["caller abort", "release", "host stop"] as const)(
       }
       if (termination === "caller abort") {
         expect(await t.client.content.snapshot()).toEqual(initial);
-        await expect(
-          t.client.content.probe({ cids: [candidate.cid.toString()] }),
-        ).resolves.toMatchObject({ states: ["missing"] });
+        const probe = { cids: [candidate.cid.toString()] };
+        const availability = await wb.content.probe(probe);
+        // The rejected upload may have staged the complete raw block at L0.
+        expect(["complete", "missing"]).toContain(availability.states[0]);
+        await expect(t.client.content.probe(probe)).resolves.toMatchObject({
+          states: availability.states,
+        });
         await t.release();
       } else {
         if (termination === "host stop") await host.start();
@@ -1975,7 +1981,9 @@ it.each(["shared", "private"] as const)(
         expect((await archive.getRoots()).map(String)).toEqual([
           String(shardCid),
         ]);
-        expect((await archive.get(shardCid))?.bytes).toEqual(
+        const record = await archive.get(shardCid);
+        if (!record) throw new Error("Missing directly exported shard");
+        expect(new Uint8Array(record.bytes)).toEqual(
           received.get(String(shardCid)),
         );
       }

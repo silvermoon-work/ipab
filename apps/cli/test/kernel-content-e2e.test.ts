@@ -244,8 +244,24 @@ describe(
           const draft = await ipc.createTemporaryRoot({ cid: null });
           let published: Awaited<ReturnType<typeof verify>>;
           try {
+            const empty = await draft.client.content.snapshot();
+            await expect(
+              draft.client.uploadCar(before.bytes.subarray(0, -1)),
+            ).rejects.toMatchObject({
+              httpStatus: 422,
+              code: "content.invalidGraph",
+            });
+            await expect(
+              draft.client.uploadCar(Uint8Array.of(0xff, 0xff, 0xff, 0x7f)),
+            ).rejects.toMatchObject({
+              httpStatus: 413,
+              code: "protocol.tooLarge",
+            });
+            expect((await draft.client.content.snapshot()).headCid).toBe(
+              empty.headCid,
+            );
             await draft.client.content.commit({
-              expectedHead: (await draft.client.content.snapshot()).headCid,
+              expectedHead: empty.headCid,
               changes: [
                 {
                   kind: "bind",
@@ -266,6 +282,13 @@ describe(
               expectedHead: main.headCid,
               expose: true,
             } as const;
+            await expect(
+              ipc.localContent.copy({ ...transfer, expectedHead: privateHead }),
+            ).rejects.toMatchObject({ code: "content.headConflict" });
+            expect((await ipc.content.snapshot()).headCid).toBe(main.headCid);
+            expect((await privateRoot.content.snapshot()).headCid).toBe(
+              privateHead,
+            );
             await ipc.localContent.copy(transfer);
             published = await verify(ipc, "/published");
             expect(published.nodes).toEqual(before.nodes);

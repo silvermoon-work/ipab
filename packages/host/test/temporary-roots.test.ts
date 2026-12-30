@@ -6,7 +6,6 @@ import type { HostCallContext } from "@ipab/host-client";
 import {
   KernelApiError,
   KernelClient,
-  type ContentCommitResponse,
   type Receipt,
   type RootSnapshot,
 } from "@ipab/kernel-client";
@@ -85,101 +84,6 @@ function testCid(index: number) {
   digest.writeUInt32BE(index);
   return CID.createV1(0x55, createDigest(0x12, digest)).toString();
 }
-
-it(
-  "reserves the last CID grant before concurrent mutations, independently in both spaces",
-  { tags: ["mock"] },
-  async () => {
-    const { roots, shared, private: privateSpace } = twoSpaces();
-    let rejectCommit!: (error: KernelApiError) => void;
-    const held = new Promise<ContentCommitResponse>((_resolve, reject) => {
-      rejectCommit = reject;
-    });
-    const entered = deferred<void>();
-    const request = { expectedHead: headCid, changes: [] };
-    const limit = { code: "temporaryRoot.limit", httpStatus: 429 };
-    try {
-      const clients = await Promise.all(
-        (["shared", "private"] as const).map(async (space) => {
-          const port = space === "shared" ? shared : privateSpace;
-          const { handle } = await roots.create(space, null, 30_000, local);
-          const io = roots.content(space, handle, local);
-          const list = vi.spyOn(port.kernel.content, "list");
-          let after: string | null = null;
-          for (let start = 0; start < 65_534; start += 1024) {
-            const entries = Array.from(
-              { length: Math.min(1024, 65_534 - start) },
-              (_, offset) => ({
-                name: (start + offset).toString().padStart(5, "0"),
-                cid: testCid(start + offset),
-                kind: "file" as const,
-              }),
-            );
-            const end = entries.at(-1)!.name;
-            list.mockResolvedValueOnce({
-              rootCid: headCid,
-              cid: headCid,
-              entries,
-              next: end,
-            });
-            ({ next: after } = await io.list(
-              { target: { root: null, path: "/" }, after, limit: 1024 },
-              local,
-            ));
-          }
-          const upload = vi.spyOn(port.kernel, "uploadFile").mockResolvedValue({
-            cid: testCid(65_534),
-            protectedUntil: new Date(Date.now() + 30_000).toISOString(),
-          });
-          return { io, upload };
-        }),
-      );
-      const [left, right] = clients;
-      if (!left || !right) throw new Error("Missing quota fixtures");
-      const commits = vi
-        .spyOn(shared.kernel.content, "commit")
-        .mockImplementationOnce(() => {
-          entered.resolve();
-          return held;
-        });
-      const pending = left.io.commit(request, local);
-      const failed = expect(pending).rejects.toMatchObject({
-        code: "content.headConflict",
-      });
-      await entered.promise;
-      await expect(
-        left.io.putFile(Readable.from(["over quota"]), local),
-      ).rejects.toMatchObject(limit);
-      await expect(left.io.commit(request, local)).rejects.toMatchObject(limit);
-      expect(left.upload).not.toHaveBeenCalled();
-      expect(commits).toHaveBeenCalledOnce();
-      await expect(
-        right.io.putFile(Readable.from(["private slot"]), local),
-      ).resolves.toHaveProperty("cid", testCid(65_534));
-      await expect(
-        right.io.putFile(Readable.from(["private full"]), local),
-      ).rejects.toMatchObject(limit);
-      expect(right.upload).toHaveBeenCalledOnce();
-      rejectCommit(
-        new KernelApiError({
-          code: "content.headConflict",
-          httpStatus: 409,
-          message: "test stale head",
-          detail: { kind: "head", actual: headCid },
-        }),
-      );
-      await failed;
-      await expect(
-        left.io.putFile(Readable.from(["reclaimed slot"]), local),
-      ).resolves.toHaveProperty("cid", testCid(65_534));
-      await expect(left.io.commit(request, local)).rejects.toMatchObject(limit);
-      expect(left.upload).toHaveBeenCalledOnce();
-      expect(commits).toHaveBeenCalledOnce();
-    } finally {
-      await roots.close();
-    }
-  },
-);
 
 it(
   "limits in-flight CAR uploads to four per space before consuming excess input",

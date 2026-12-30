@@ -11,7 +11,6 @@ import {
 } from "@ipab/host-client";
 import type { RootSnapshot } from "@ipab/kernel-client";
 import { getLeasePort, type LeasePort } from "./l1-host-api.js";
-import { authorizeCar } from "./temporary-car-authorization.js";
 import { fail, leaseTime, temporaryCid } from "./temporary-root-errors.js";
 
 type Entry = {
@@ -20,15 +19,12 @@ type Entry = {
   readonly rootId: string;
   readonly io: ContentApi;
   readonly abort: AbortController;
-  readonly grants: Set<string>;
   lease: TemporaryRootLease;
   deadline: number;
-  reserved: number;
   timer?: NodeJS.Timeout;
   deleting?: Promise<void>;
 };
 
-const GRANT_LIMIT = 65_536;
 const rootIdPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -73,20 +69,6 @@ function lease({ expiresAt }: RootSnapshot): TemporaryRootLease {
     );
   leaseTime(expiresAt);
   return { expiresAt, protectedUntil: expiresAt };
-}
-
-function requireCid(entry: Entry, value: unknown): string {
-  const cid = temporaryCid(value);
-  if (!entry.grants.has(cid))
-    fail("temporaryRoot.forbidden", "CID is outside this temporary root.", 403);
-  return cid;
-}
-
-function grant(entry: Entry, cids: string[]): void {
-  const fresh = new Set(cids.filter((cid) => !entry.grants.has(cid)));
-  if (entry.grants.size + entry.reserved + fresh.size > GRANT_LIMIT)
-    fail("temporaryRoot.limit", "Temporary root grant quota reached.", 429);
-  for (const cid of fresh) entry.grants.add(cid);
 }
 
 function cleanupContext(): HostCallContext {
@@ -223,11 +205,8 @@ export class TemporaryRoots {
     this.lifetime.signal.throwIfAborted();
     const source =
       parent === undefined ? undefined : this.live(space, parent, ctx);
-    const cid = source
-      ? requireCid(source, value)
-      : value === null
-        ? null
-        : temporaryCid(value);
+    const cid =
+      parent === undefined && value === null ? null : temporaryCid(value);
     const period = ttl(duration);
     const port = source?.port ?? this.ports[space];
     if (!port)
@@ -279,10 +258,8 @@ export class TemporaryRoots {
         rootId: snapshot.rootId,
         io: port.bind(snapshot.rootId),
         abort: new AbortController(),
-        grants: new Set([snapshot.headCid]),
         lease: initial,
         deadline,
-        reserved: 0,
       };
       this.entries.set(handle, entry);
       this.arm(handle, entry);
@@ -359,16 +336,12 @@ export class TemporaryRoots {
     const call = this.context(ctx, entry);
     const io = entry.io;
     const target = ({ root, path }: Target) => ({
-      root: root === null ? null : requireCid(entry, root),
+      root: root === null ? null : temporaryCid(root),
       path,
     });
     const check = () => {
       this.live(space, handle, ctx);
       call.signal.throwIfAborted();
-    };
-    const addGrants = (cids: string[]) => {
-      check();
-      grant(entry, cids);
     };
     const run = async <T>(operation: () => Promise<T>): Promise<T> => {
       check();
@@ -389,51 +362,17 @@ export class TemporaryRoots {
         throw error;
       }
     };
-    const admit = async <T>(
-      operation: () => Promise<T>,
-      cid: (value: T) => string,
-    ): Promise<T> => {
-      if (entry.grants.size + entry.reserved >= GRANT_LIMIT)
-        fail("temporaryRoot.limit", "Temporary root grant quota reached.", 429);
-      entry.reserved++;
-      let value: T;
-      try {
-        value = await run(operation);
-      } finally {
-        entry.reserved--;
-      }
-      addGrants([cid(value)]);
-      return value;
-    };
     return {
-      snapshot: async () => {
-        const snapshot = await run(() => io.snapshot(call));
-        addGrants([snapshot.headCid]);
-        return snapshot;
-      },
-      inspect: async (req) => {
-        const result = await run(() =>
-          io.inspect({ target: target(req.target) }, call),
-        );
-        addGrants([result.rootCid, result.cid]);
-        return result;
-      },
-      list: async ({ target: selected, after, limit }) => {
-        const result = await run(() =>
-          io.list({ target: target(selected), after, limit }, call),
-        );
-        addGrants([
-          result.rootCid,
-          result.cid,
-          ...result.entries.map(({ cid }) => cid),
-        ]);
-        return result;
-      },
+      snapshot: () => run(() => io.snapshot(call)),
+      inspect: (req) =>
+        run(() => io.inspect({ target: target(req.target) }, call)),
+      list: ({ target: selected, after, limit }) =>
+        run(() => io.list({ target: target(selected), after, limit }, call)),
       probe: async ({ cids }) => {
         if (!cids.length || cids.length > 4096)
           fail("protocol.invalidRequest", "Invalid probe batch size.", 400);
         const result = await run(() =>
-          io.probe({ cids: cids.map((cid) => requireCid(entry, cid)) }, call),
+          io.probe({ cids: cids.map(temporaryCid) }, call),
         );
         if (
           result.states.length !== cids.length ||
@@ -455,46 +394,22 @@ export class TemporaryRoots {
       commit: ({ expectedHead, changes }) => {
         if (expectedHead !== null) temporaryCid(expectedHead);
         for (const change of changes) {
-          if (change.kind === "bind") requireCid(entry, change.cid);
+          if (change.kind === "bind") temporaryCid(change.cid);
           if (change.expect.kind === "equal") temporaryCid(change.expect.cid);
         }
-        return admit(
-          () => io.commit({ expectedHead, changes }, call),
-          (value) => value.headCid,
-        );
+        return run(() => io.commit({ expectedHead, changes }, call));
       },
       getFile: (selected, range) =>
         read(() => io.getFile(target(selected), range, call)),
       getCar: (selected, _ctx, range) =>
         read(() => io.getCar(target(selected), call, range)),
-      putFile: (source) =>
-        admit(
-          () => io.putFile(source, call),
-          (value) => value.cid,
-        ),
+      putFile: (source) => run(() => io.putFile(source, call)),
       putCar: async (source) => {
         if (this.uploads[space] >= 4)
           fail("temporaryRoot.limit", "Too many temporary CAR uploads.", 429);
         this.uploads[space]++;
         try {
-          return await admit(
-            async () => {
-              const checked = authorizeCar(source, entry.grants, call.signal);
-              try {
-                const receipt = await io.putCar(checked.bytes, call);
-                if (receipt.cid !== checked.root())
-                  throw new HostApiError(
-                    "BAD_GATEWAY",
-                    "CAR receipt did not match root.",
-                    502,
-                  );
-                return receipt;
-              } catch (error) {
-                throw checked.error() ?? error;
-              }
-            },
-            (value) => value.cid,
-          );
+          return await run(() => io.putCar(source, call));
         } finally {
           this.uploads[space]--;
         }

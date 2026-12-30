@@ -1698,10 +1698,16 @@ it.each(["caller abort", "release", "host stop"] as const)(
           const signal = opts.signal;
           const paused = Readable.from(
             (async function* () {
+              let remaining = car.length - 1;
               for await (const chunk of source as AsyncIterable<unknown>) {
-                yield chunk;
+                if (!Buffer.isBuffer(chunk))
+                  throw new Error("Non-buffer CAR input");
+                const length = Math.min(remaining, chunk.length);
+                if (length > 0) yield chunk.subarray(0, length);
+                remaining -= length;
               }
-              // Withhold EOF from the real kernel while canceling the Host request.
+              expect(remaining).toBe(0);
+              // Withhold the final block byte and EOF so staging cannot race the abort probe.
               markEntered();
               if (!signal.aborted)
                 await once(signal, "abort", {
@@ -1758,11 +1764,11 @@ it.each(["caller abort", "release", "host stop"] as const)(
       if (termination === "caller abort") {
         expect(await t.client.content.snapshot()).toEqual(initial);
         const probe = { cids: [candidate.cid.toString()] };
-        const availability = await wb.content.probe(probe);
-        // The rejected upload may have staged the complete raw block at L0.
-        expect(["complete", "missing"]).toContain(availability.states[0]);
+        await expect(wb.content.probe(probe)).resolves.toMatchObject({
+          states: ["missing"],
+        });
         await expect(t.client.content.probe(probe)).resolves.toMatchObject({
-          states: availability.states,
+          states: ["missing"],
         });
         await t.release();
       } else {

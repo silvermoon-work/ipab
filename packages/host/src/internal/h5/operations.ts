@@ -1,5 +1,6 @@
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import {
@@ -75,7 +76,8 @@ async function usingTemp<T>(
   directory: string,
   run: (temp: string) => Promise<T>,
 ): Promise<T> {
-  const temp = await mkdtemp(path.join(directory, "h5-work-"));
+  const temp = path.join(directory, `h5-work-${randomUUID()}`);
+  await newDir(temp, "scratch");
   try {
     return await run(temp);
   } finally {

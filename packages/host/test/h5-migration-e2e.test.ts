@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -20,6 +21,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buffer } from "node:stream/consumers";
 import {
+  canonicalizeStateDir,
+  computeStateHash,
   ensureSecureDirectory,
   L1IpcClient,
   PRIVATE_ROOT_RECEIPT,
@@ -64,6 +67,22 @@ function readLegacy(state: string) {
       "utf8",
     ).trim();
     return { sourceCid, sourceDeviceId, car: null };
+  } finally {
+    db.close();
+  }
+}
+
+function bindFixturePath(state: string, boundPath: string | null) {
+  const db = new DatabaseSync(path.join(state, "l1-host.sqlite"));
+  try {
+    const result = db
+      .prepare("UPDATE workspace SET state_hash = ? WHERE id = 1")
+      .run(
+        boundPath === null
+          ? ""
+          : computeStateHash(canonicalizeStateDir(boundPath)),
+      );
+    expect(result.changes).toBe(1);
   } finally {
     db.close();
   }
@@ -731,6 +750,37 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           h5("export", "--out", path.join(home, "rejected-new-tools")),
           "KERNEL_VERSION",
         );
+        try {
+          for (const [kind, boundPath] of [
+            ["wrong", workbenches[1]!.source],
+            ["missing", null],
+          ] as const) {
+            const rejectedWorkspace = path.join(
+              home,
+              `rejected-workspace-${kind}`,
+            );
+            await writeJson(planFile, {
+              ...plan,
+              workbenches: [
+                {
+                  ...first,
+                  backup: path.join(home, `backup-workspace-${kind}`),
+                },
+                ...workbenches.slice(1),
+              ],
+            });
+            bindFixturePath(first.source, boundPath);
+            await rejectsWith(
+              h5("export", "--out", rejectedWorkspace),
+              "WORKSPACE_MISMATCH: public-0",
+            );
+            await expect(
+              readFile(path.join(rejectedWorkspace, "baseline.json")),
+            ).rejects.toMatchObject({ code: "ENOENT" });
+          }
+        } finally {
+          bindFixturePath(first.source, first.source);
+        }
         for (const kind of ["missing-metadata", "new-schema", "missing-leaf"]) {
           const invalidSource = path.join(home, kind);
           await mkdir(invalidSource, { mode: 0o700 });
@@ -747,6 +797,7 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
               db.close();
             }
           } else {
+            bindFixturePath(invalidSource, invalidSource);
             await writeFile(
               path.join(invalidPrivate, "ipab-private-store"),
               `${invalidSource}\n`,
@@ -960,6 +1011,24 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
             readFile(path.join(target, "local-private-v2.json")),
           ).rejects.toMatchObject({ code: "ENOENT" });
           const interrupted = path.join(home, "restored-interrupted");
+          await realWithNew(target, signal, async (client) => {
+            const roots = await client.root.list({ signal });
+            await rejectsWith(
+              h5(
+                "restore",
+                "--evidence",
+                evidence,
+                "--out",
+                interrupted,
+                "--confirm-before-writes",
+              ),
+              "BUSY_OR_UNKNOWN",
+            );
+            await expect(readdir(interrupted)).rejects.toMatchObject({
+              code: "ENOENT",
+            });
+            await expect(client.root.list({ signal })).resolves.toEqual(roots);
+          });
           await execute(
             { operation: "restore", planFile, evidence, out: interrupted },
             signal,
@@ -1169,6 +1238,10 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
         await rename(`${anchors}.frozen`, anchors);
         await realWithNew(target, signal, async () => {
           await rejectsWith(h5("verify", ...verifyArgs), "BUSY_OR_UNKNOWN");
+          await rejectsWith(h5("restore", ...restoreArgs), "BUSY_OR_UNKNOWN");
+          await expect(readdir(restored)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
         });
         const receipt = path.join(target, PRIVATE_ROOT_RECEIPT);
         const receiptBytes = await readFile(receipt);
@@ -1297,6 +1370,15 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           await rejectsWith(h5("restore", ...restoreArgs), "ROLLBACK_WINDOW");
         }
         await writeJson(window, { ...before, state: "before-writes" });
+        await usingOldHost(oldCli, home, first.source, async (cli) => {
+          await rejectsWith(h5("restore", ...restoreArgs), "BUSY_OR_UNKNOWN");
+          await expect(readdir(restored)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+          expect((await cli("fs", "stat", "/", "--json")).stdout).toContain(
+            first.public.sourceCid,
+          );
+        });
         const unavailable = path.join(home, "unavailable-backup");
         await rename(first.backup, unavailable);
         await rejectsWith(h5("restore", ...restoreArgs), "BACKUP_MISSING");
@@ -1317,6 +1399,86 @@ describe("H5 native migration rehearsal", { tags: ["release-e2e"] }, () => {
           path.join(home, "unavailable-original"),
         );
         await rm(manifestFile);
+        const baselineFile = path.join(evidence, "baseline.json");
+        const backupIndex = path.join(evidence, "public-0.backup-index.json");
+        const validBackup = path.join(home, "backup-valid-original");
+        const frozenFiles = await Promise.all(
+          [baselineFile, backupIndex, anchors, window].map(async (file) => ({
+            file,
+            bytes: await readFile(file),
+          })),
+        );
+        await rename(first.backup, validBackup);
+        try {
+          // Reproduce a seal made by the previous tool, with matching physical digests.
+          await ensureSecureDirectory(first.backup);
+          await inventory(validBackup, signal, first.backup);
+          bindFixturePath(first.backup, workbenches[1]!.source);
+          const wrongBackup = await inventory(first.backup, signal);
+          await writeJson(backupIndex, wrongBackup.entries);
+          const saved = record(await readJson(baselineFile));
+          expect(Array.isArray(saved.sources)).toBe(true);
+          const savedSources: unknown[] = Array.isArray(saved.sources)
+            ? saved.sources
+            : [];
+          await writeJson(baselineFile, {
+            ...saved,
+            sources: savedSources.map((value) => {
+              const item = record(value);
+              return item.backupRef === "backup:public-0"
+                ? { ...item, backupDigest: wrongBackup.digest }
+                : item;
+            }),
+          });
+          const alteredDigest = hash(await readFile(baselineFile));
+          await writeJson(anchors, {
+            ...record(await readJson(anchors)),
+            baselineDigest: alteredDigest,
+          });
+          await writeJson(window, {
+            ...before,
+            state: "before-writes",
+            baselineDigest: alteredDigest,
+          });
+          await rejectsWith(
+            h5("restore", ...restoreArgs),
+            "WORKSPACE_MISMATCH: public-0",
+          );
+          await expect(readdir(restored)).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+        } finally {
+          await rename(first.backup, path.join(home, "backup-wrong-restored"));
+          await rename(validBackup, first.backup);
+          for (const { file, bytes } of frozenFiles)
+            await writeFile(file, bytes);
+        }
+
+        const lateOutput = path.join(home, "restore-late-lock");
+        const lateLock = path.join(workbenches[2]!.source, "l1-host.lock");
+        const lateOccupancy = vi
+          .spyOn(io, "inventory")
+          .mockImplementation(async (dir, signal, destination) => {
+            const result = await inventory(dir, signal, destination);
+            if (destination === path.join(lateOutput, "public-2"))
+              await writeFile(lateLock, "", { flag: "wx" });
+            return result;
+          });
+        try {
+          await expect(
+            execute(
+              { operation: "restore", planFile, evidence, out: lateOutput },
+              signal,
+            ),
+          ).rejects.toMatchObject({
+            code: "BUSY_OR_UNKNOWN",
+            field: "l1-host.lock",
+          });
+          expect(await readFile(lateLock, "utf8")).toBe("");
+        } finally {
+          lateOccupancy.mockRestore();
+          await rm(lateLock, { force: true });
+        }
         await execute(
           { operation: "restore", planFile, evidence, out: restored },
           signal,

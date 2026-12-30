@@ -4,6 +4,8 @@ import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import {
+  canonicalizeStateDir,
+  computeStateHash,
   PRIVATE_STATE_DIRECTORY,
   PRIVATE_STATE_PAIR_MARKER,
   PRIVATE_STATE_STORE_MARKER,
@@ -157,6 +159,24 @@ async function frozenOwnership(plan: Plan, file: string) {
   return bytes;
 }
 
+async function originalStateHash(source: string, id: string): Promise<string> {
+  let existing = source;
+  for (;;) {
+    const stat = await checkPath(existing, id);
+    if (stat) {
+      demand(stat.isDirectory(), "WORKSPACE_MISMATCH", id);
+      // When the source is gone, retain its original path on the canonical volume.
+      const canonical = canonicalizeStateDir(existing);
+      return computeStateHash(
+        existing === source
+          ? canonical
+          : path.join(canonical, path.relative(existing, source)),
+      );
+    }
+    existing = path.dirname(existing);
+  }
+}
+
 async function sourceRole(root: string, row: Workbench, signal: AbortSignal) {
   const id = row.public.sourceId;
   demand(
@@ -166,7 +186,7 @@ async function sourceRole(root: string, row: Workbench, signal: AbortSignal) {
   );
   await checkLegacyLayout(root, row.public);
   const workspace = path.join(root, "l1-host.sqlite");
-  demand((await checkPath(workspace, id))?.isFile(), "PUBLIC_ROLE_UNKNOWN", id);
+  demand((await checkPath(workspace, id))?.isFile(), "WORKSPACE_MISMATCH", id);
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(workspace, {
     readOnly: true,
@@ -174,8 +194,23 @@ async function sourceRole(root: string, row: Workbench, signal: AbortSignal) {
   });
   try {
     demand(
-      db.prepare("SELECT device_id FROM workspace WHERE id=1").get()
-        ?.device_id === row.public.sourceDeviceId,
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace'",
+        )
+        .get(),
+      "WORKSPACE_MISMATCH",
+      id,
+    );
+    const binding = db.prepare("SELECT * FROM workspace WHERE id=1").get();
+    demand(
+      binding &&
+        binding.state_hash === (await originalStateHash(row.source, id)),
+      "WORKSPACE_MISMATCH",
+      id,
+    );
+    demand(
+      binding.device_id === row.public.sourceDeviceId,
       "PUBLIC_ROLE_UNKNOWN",
       id,
     );
@@ -221,6 +256,52 @@ async function sourceRole(root: string, row: Workbench, signal: AbortSignal) {
     `${sourceId}.private device`,
   );
   await checkLegacyLayout(privateRoot, row.private);
+}
+
+async function restoreOccupants(plan: Plan) {
+  const dirs: string[] = [];
+  demand(
+    !(await statMaybe(`${plan.target}.h5.lock`)),
+    "BUSY_OR_UNKNOWN",
+    "target operation",
+  );
+  const target = await checkPath(plan.target, "target occupancy");
+  if (target) {
+    demand(target.isDirectory(), "BUSY_OR_UNKNOWN", "target");
+    const entries = await readdir(plan.target);
+    // withNew prepares runtime before a kernel lock can exist.
+    const runtime = path.join(plan.target, "runtime");
+    const uninitialized =
+      entries.length === 0 ||
+      (entries.length === 1 &&
+        entries[0] === "runtime" &&
+        (await checkPath(runtime, "target runtime"))?.isDirectory() &&
+        (await readdir(runtime)).length === 0);
+    if (uninitialized) await protectedDir(plan.target, "target occupancy");
+    else dirs.push(plan.target);
+  }
+  for (const row of plan.workbenches) {
+    const id = row.public.sourceId;
+    if (!(await checkPath(row.source, id))) continue;
+    dirs.push(row.source);
+    if (await checkPath(privateDir(row.source), id))
+      dirs.push(privateDir(row.source));
+  }
+  return dirs;
+}
+
+async function holdRestoreOccupants<T>(plan: Plan, run: () => Promise<T>) {
+  const dirs = await restoreOccupants(plan);
+  return await holdKernels(dirs, async () => {
+    const result = await run();
+    const after = await restoreOccupants(plan);
+    demand(
+      after.length === dirs.length && after.every((dir, i) => dir === dirs[i]),
+      "BUSY_OR_UNKNOWN",
+      "restore occupancy changed",
+    );
+    return result;
+  });
 }
 
 type Baseline = Awaited<ReturnType<typeof baseline>>;
@@ -311,9 +392,7 @@ async function baseline(
           });
     const backupDigest = frozen.digest;
     const indexFile = path.join(evidence, `${id}.backup-index.json`);
-    if (operation === "export") {
-      await publish(indexFile, frozen.entries);
-    } else {
+    if (operation !== "export") {
       equal(
         sha256(await readSmall(indexFile, `${id}.backup index`)),
         backupDigest,
@@ -321,6 +400,7 @@ async function baseline(
       );
     }
     await sourceRole(copy, row, signal);
+    if (operation === "export") await publish(indexFile, frozen.entries);
     const entries: {
       source: Source;
       role: "public" | "private";
@@ -605,7 +685,7 @@ export async function execute(request: Request, signal: AbortSignal) {
       };
       await checkWindow();
       await protectedDir(path.dirname(request.out), "restore parent");
-      return await holdOperation(request.out, async () =>
+      const restore = async () =>
         usingTemp(evidence, async (work) => {
           const observed = await baseline(
             plan,
@@ -651,7 +731,9 @@ export async function execute(request: Request, signal: AbortSignal) {
             baselineDigest: saved.digest,
             workbenches: plan.workbenches.length,
           };
-        }),
+        });
+      return await holdOperation(request.out, async () =>
+        holdRestoreOccupants(plan, restore),
       );
     }
     return await usingTemp(evidence, async (work) => {

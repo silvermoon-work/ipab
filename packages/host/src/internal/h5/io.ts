@@ -322,6 +322,25 @@ export async function holdKernels<T>(
   callback: () => Promise<T>,
 ): Promise<T> {
   const held: Release[] = [];
+  const kernelLocks: {
+    file: string;
+    identity: { dev: number; ino: number };
+  }[] = [];
+  const checkLock = async ({
+    file,
+    identity,
+  }: (typeof kernelLocks)[number]) => {
+    const stat = await occupancyPath("kernel.lock", () => lstat(file));
+    demand(
+      stat.isFile() &&
+        stat.size === 0 &&
+        stat.nlink === 1 &&
+        identity.dev === stat.dev &&
+        identity.ino === stat.ino,
+      "BUSY_OR_UNKNOWN",
+      "kernel.lock",
+    );
+  };
   try {
     for (const dir of directories) {
       await protectedDir(dir, "kernel state");
@@ -340,12 +359,9 @@ export async function holdKernels<T>(
         "kernel.lock",
       );
       held.push(await acquireNative(file));
-      const after = await occupancyPath("kernel.lock", () => lstat(file));
-      demand(
-        stat.dev === after.dev && stat.ino === after.ino,
-        "BUSY_OR_UNKNOWN",
-        "kernel.lock",
-      );
+      const lock = { file, identity: stat };
+      await checkLock(lock);
+      kernelLocks.push(lock);
       await probeDatabases(dir);
     }
     const result = await callback();
@@ -357,6 +373,7 @@ export async function holdKernels<T>(
       );
       await probeDatabases(dir);
     }
+    for (const lock of kernelLocks) await checkLock(lock);
     return result;
   } finally {
     const results = await Promise.allSettled(

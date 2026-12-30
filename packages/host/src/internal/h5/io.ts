@@ -14,7 +14,7 @@ import {
 import path from "node:path";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { ensureSecureDirectory } from "@ipab/host-client";
+import { ensureSecureDirectory, L1EndpointError } from "@ipab/host-client";
 import { load } from "koffi";
 import { applyPermissions, permissions } from "./permissions.js";
 import { demand, json, MigrationError, sha256 } from "./protocol.js";
@@ -75,7 +75,17 @@ export async function protectedDir(dir: string, field: string) {
     "MISSING_DIRECTORY",
     field,
   );
-  await ensureSecureDirectory(dir);
+  await secureDir(dir, field);
+}
+
+async function secureDir(dir: string, field: string) {
+  try {
+    await ensureSecureDirectory(dir);
+  } catch (error) {
+    if (error instanceof L1EndpointError)
+      throw new MigrationError(error.code, field, { cause: error });
+    throw error;
+  }
 }
 
 export async function newDir(dir: string, field: string, allowEmpty = false) {
@@ -87,6 +97,9 @@ export async function newDir(dir: string, field: string, allowEmpty = false) {
       "OUTPUT_EXISTS",
       field,
     );
+  } else if (windows) {
+    await secureDir(dir, field);
+    demand((await readdir(dir)).length === 0, "OUTPUT_EXISTS", field);
   } else {
     await mkdir(dir, { mode: 0o700 });
   }

@@ -135,6 +135,36 @@ async function edit(client: RootClient, text: string, path: string) {
   return { result, data };
 }
 
+it.each(["shared", "private"] as const)(
+  "starts an empty %s draft without importing a baseline",
+  { tags: ["release-e2e"], timeout: 30_000 },
+  (space) =>
+    fixture(async (host, connect) => {
+      const wb = connect();
+      const official = space === "shared" ? wb : wb.localContent!.private;
+      const prefix = space === "shared" ? "/v1" : "/v1/local/private";
+      const ipc = new L1IpcClient({ endpoint: host.getEndpoint() });
+      const draft = await ipc.requestJson<{ handle: string }>(
+        "POST",
+        `${prefix}/temporary-roots/create`,
+        { cid: null },
+      );
+      expect(draft).not.toHaveProperty("rootId");
+      const typedDraft = await official.createTemporaryRoot!({ cid: null });
+      try {
+        const { headCid } = await typedDraft.client.content.snapshot();
+        await expect(entry(typedDraft.client, "/")).resolves.toBe(headCid);
+        const { result, data } = await edit(typedDraft.client, space, "/file");
+        await official.content.commit(
+          changeSet([bind("/published", result.headCid, null)]),
+        );
+        await expect(entry(official, "/published/file")).resolves.toBe(data.cid);
+      } finally {
+        await typedDraft.release();
+      }
+    }),
+);
+
 it(
   "keeps temporary roots on shared storage when private content is available",
   { tags: ["release-e2e"], timeout: 30_000 },

@@ -160,6 +160,8 @@ describe(
     it("enforces route-before-body (404/405/415/400), 4-point 2 MiB limits, and content read/commit semantics", async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "ipab-host-content-"));
       const { endpoint } = deriveL1Endpoint(dir, FAST_WIN_ENDPOINT_DEPS);
+      const historicalHead =
+        "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y";
 
       let headCounter = 1;
       const kernelClient = {
@@ -169,7 +171,7 @@ describe(
             const n = headCounter++;
             return Promise.resolve({
               rootId,
-              headCid: `bafyhead${String(n)}`,
+              headCid: n === 1 ? historicalHead : `bafyhead${String(n)}`,
               cursor: `boot1:${String(n)}`,
               expiresAt: null,
             });
@@ -177,12 +179,12 @@ describe(
         },
         content: {
           inspect: vi.fn().mockResolvedValue({
-            rootCid: "bafyhead1",
+            rootCid: historicalHead,
             cid: "bafynode1",
             node: { kind: "file", size: "12" },
           }),
           list: vi.fn().mockResolvedValue({
-            rootCid: "bafyhead1",
+            rootCid: historicalHead,
             cid: "bafydir1",
             entries: [
               { name: "a", cid: "bafya", kind: "file" },
@@ -196,7 +198,7 @@ describe(
           }),
           commit: vi.fn().mockResolvedValue({
             rootId: "main",
-            previousHead: "bafyhead1",
+            previousHead: historicalHead,
             headCid: "bafyhead2",
             cursor: "boot1:2",
           }),
@@ -338,7 +340,7 @@ describe(
 
         // 3. Content snapshot (fresh every call, not startup cache), inspect, list (verbatim next & hidden), probe
         expect(await wb.content.snapshot()).toEqual({
-          headCid: "bafyhead1",
+          headCid: historicalHead,
           cursor: "boot1:1",
         });
         expect(await wb.content.snapshot()).toEqual({
@@ -350,7 +352,7 @@ describe(
         ).toEqual([{ rootId: "main" }, { rootId: "main" }]);
 
         const page = await wb.content.list({
-          target: { root: "bafyhead1", path: "/d" },
+          target: { root: historicalHead, path: "/d" },
           after: null,
           limit: 2,
         });
@@ -380,7 +382,7 @@ describe(
         };
         const committed = await wb.content.commit(batchReq);
         expect(committed).toEqual({
-          previousHead: "bafyhead1",
+          previousHead: historicalHead,
           headCid: "bafyhead2",
           cursor: "boot1:2",
         });

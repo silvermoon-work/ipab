@@ -20,7 +20,7 @@ import {
 } from "../../kernel-host.js";
 import { inspectKernel, isKernelIdleError } from "../../kernel-abi.js";
 import { parseCursor } from "../../l1-reconciler.js";
-import { checkPath, readSmall } from "./io.js";
+import { checkPath, readSmall, secureDir } from "./io.js";
 import { demand, MigrationError, strictJson } from "./protocol.js";
 
 const LEGACY_VERSION = "0.3.1-rc.1";
@@ -302,6 +302,8 @@ export async function withNew<T>(
 ): Promise<T> {
   const binary = resolveKernelBinaryPath({ env: {} });
   verifyBinary(binary, NEW_VERSION);
+  // Match L1Host: elevated Windows accounts may default new directories to the Administrators owner.
+  await secureDir(path.join(directory, "runtime"), "kernel runtime");
   const client = createKernelClient(directory);
   return await withNative(
     directory,

@@ -78,7 +78,7 @@ export async function protectedDir(dir: string, field: string) {
   await secureDir(dir, field);
 }
 
-async function secureDir(dir: string, field: string) {
+export async function secureDir(dir: string, field: string) {
   try {
     await ensureSecureDirectory(dir);
   } catch (error) {

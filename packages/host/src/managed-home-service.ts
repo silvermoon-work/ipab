@@ -1,29 +1,20 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  lstat,
-  open,
-  readFile,
-  realpath,
-  rename,
-  unlink,
-} from "node:fs/promises";
+import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { userInfo } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  canonicalizeStateDir,
-  deriveL1Endpoint,
   ensureSecureDirectory,
   managedLocations,
-  readManagedLocation,
+  type L1EndpointInfo,
 } from "@ipab/host-client";
 import { defaultIsProcessAlive, inspectWorkbenchLock } from "./l1-endpoint.js";
 import {
   applyManaged,
   inspectManaged,
-  managedHomeRegistrations,
   managedHomeRegistrationPaused,
+  resolveManagedHomeScope,
 } from "./l1-os-service-manager.js";
 import { withLocalStartGate } from "./local-start-gate.js";
 import {
@@ -33,9 +24,8 @@ import {
 } from "./managed-home-client.js";
 import { fields, ManagedHomeError, text } from "./managed-home-protocol.js";
 
-type Locations = ReturnType<typeof managedLocations>;
 interface Scope {
-  locations: Locations;
+  account: string;
   env: NodeJS.ProcessEnv;
 }
 interface StartupIntent {
@@ -81,10 +71,9 @@ function accountEnvironment(account: string): NodeJS.ProcessEnv {
 }
 
 function productionScope(): Scope {
-  const account = userInfo().homedir;
   return {
-    locations: managedLocations(account),
-    env: accountEnvironment(account),
+    account: userInfo().homedir,
+    env: process.env,
   };
 }
 
@@ -104,53 +93,6 @@ async function writeRecord(file: string, value: unknown): Promise<void> {
       if (!isCode(error, "ENOENT")) throw error;
     });
   }
-}
-
-async function resolveManagedScope(scope: Scope, choose: boolean) {
-  const { controlDir, selection, defaultStateDir } = scope.locations;
-  await ensureSecureDirectory(controlDir);
-  const selected = readManagedLocation(selection);
-  let stateDir = selected ?? defaultStateDir;
-  let registered = false;
-  if (choose || selected !== undefined) {
-    const registrations = await managedHomeRegistrations(scope.env);
-    if (registrations.length > 1) throw scopeConflict();
-    if (registrations[0] !== undefined) {
-      registered = true;
-      if (
-        selected !== undefined &&
-        canonicalizeStateDir(registrations[0]) !==
-          canonicalizeStateDir(selected)
-      )
-        throw scopeConflict();
-      stateDir = registrations[0];
-    }
-    if (
-      (selected !== undefined || registered) &&
-      !(await lstat(stateDir).catch((error: unknown) => {
-        if (isCode(error, "ENOENT")) return undefined;
-        throw error;
-      }))
-    ) {
-      throw scopeConflict();
-    }
-  }
-  await ensureSecureDirectory(stateDir);
-  const real = await realpath(stateDir);
-  const stat = await lstat(real, { bigint: true });
-  const directoryId = `${String(stat.dev)}:${String(stat.ino)}:${String(stat.birthtimeNs)}`;
-  if (selected !== undefined) {
-    const stored = fields(
-      JSON.parse(await readFile(selection, "utf8")) as unknown,
-      "stateDir",
-      "directoryId",
-    );
-    if (stored.stateDir !== real || stored.directoryId !== directoryId)
-      throw scopeConflict();
-  } else if (choose) {
-    await writeRecord(selection, { stateDir: real, directoryId });
-  }
-  return deriveL1Endpoint(real);
 }
 
 async function readIntent(file: string): Promise<StartupIntent | undefined> {
@@ -237,14 +179,13 @@ async function launch(
   }
 }
 
-type Endpoint = ReturnType<typeof deriveL1Endpoint>;
 type Probe = { client: ManagedHomeClient } | { starting: boolean };
 
 async function probe({
   stateDir,
   stateHash,
   endpoint,
-}: Endpoint): Promise<Probe> {
+}: L1EndpointInfo): Promise<Probe> {
   const lock = await inspectWorkbenchLock(stateDir);
   if (lock.status === "malformed" || lock.status === "unreadable")
     throw scopeConflict();
@@ -280,17 +221,31 @@ async function ensureManagedHost(
   scope: Scope,
   signal: AbortSignal,
 ): Promise<ManagedHomeClient> {
-  const { controlDir } = scope.locations;
+  const { controlDir, selection } = managedLocations(scope.account);
   await ensureSecureDirectory(controlDir);
-  if (readManagedLocation(scope.locations.selection) !== undefined) {
-    const quick = await probe(await resolveManagedScope(scope, false));
+  if (
+    await lstat(selection).catch((error: unknown) => {
+      if (isCode(error, "ENOENT")) return undefined;
+      throw error;
+    })
+  ) {
+    const { endpoint } = await resolveManagedHomeScope(
+      scope.account,
+      scope.env,
+      false,
+    );
+    const quick = await probe(endpoint);
     if ("client" in quick) return quick.client;
   }
   return withLocalStartGate(
     path.join(controlDir, "startup.sqlite"),
     async () => {
-      const endpoint = await resolveManagedScope(scope, true);
-      const serviceScope = { stateDir: endpoint.stateDir, env: scope.env };
+      const { endpoint, serviceEnv } = await resolveManagedHomeScope(
+        scope.account,
+        scope.env,
+        true,
+      );
+      const serviceScope = { stateDir: endpoint.stateDir, env: serviceEnv };
       const intentPath = path.join(controlDir, "startup.json");
       let launchedPid: number | undefined;
       let launched = false;
@@ -320,7 +275,7 @@ async function ensureManagedHost(
           if (!idle) throw scopeConflict();
           if (report.registration === "absent") {
             await launch(
-              scope.env,
+              accountEnvironment(scope.account),
               endpoint.stateDir,
               endpoint.stateHash,
               intentPath,
@@ -393,12 +348,7 @@ export async function connectManagedHome(): Promise<ManagedHomeClient> {
 // Internal test assembly, deliberately not exported from the package entry point.
 export function connectIsolatedManagedHome(
   account: string,
+  env: NodeJS.ProcessEnv = {},
 ): Promise<ManagedHomeClient> {
-  return ensureManagedHost(
-    {
-      locations: managedLocations(account),
-      env: accountEnvironment(account),
-    },
-    AbortSignal.timeout(30_000),
-  );
+  return ensureManagedHost({ account, env }, AbortSignal.timeout(30_000));
 }

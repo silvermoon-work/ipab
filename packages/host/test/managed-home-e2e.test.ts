@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +8,15 @@ import { describe, expect, it, vi } from "vitest";
 import { L1Host } from "../src/l1-host.js";
 import type { ManagedHomeClient } from "../src/managed-home-client.js";
 import { ManagedHomeLeases } from "../src/managed-home-leases.js";
-import { deferred } from "../src/managed-home-protocol.js";
+import * as protocol from "../src/managed-home-protocol.js";
+
+const { deferred } = protocol;
+
+async function createFixture(label: string): Promise<string> {
+  const base = path.resolve(".test-work");
+  await mkdir(base, { recursive: true });
+  return mkdtemp(path.join(base, `managed-home-${label}-`));
+}
 
 function probeUpgrade(endpoint: string): Promise<number | string> {
   return new Promise((resolve) => {
@@ -39,6 +47,233 @@ describe(
     tags: ["release-e2e"],
   },
   () => {
+    it(
+      "recovers a ready initialization after losing its reply without creating another root",
+      { timeout: 45_000 },
+      async () => {
+        const fixture = await createFixture("ready");
+        const stateDir = path.join(fixture, "state");
+        const host = new L1Host({ stateDir });
+        const clients: ManagedHomeClient[] = [];
+        try {
+          await ensureSecureDirectory(stateDir);
+          await host.start();
+          const { connectHomeEndpoint } =
+            await import("../src/managed-home-client.js");
+          const open = async () => {
+            const client = await connectHomeEndpoint(
+              host.getEndpoint(),
+              host.getStatus(),
+            );
+            clients.push(client);
+            return client;
+          };
+          const main = new L1IpcClient({ stateDir });
+          const mainHead = await main.content.snapshot();
+          const kernel = host.getKernelClient();
+          const create = vi.spyOn(kernel.root, "create");
+          const commit = vi.spyOn(kernel.content, "commit");
+          const originalSend = protocol.sendFrame;
+          const discarded = deferred<unknown>();
+          const send = vi
+            .spyOn(protocol, "sendFrame")
+            .mockImplementation((socket, frame) => {
+              if (
+                typeof frame === "object" &&
+                frame !== null &&
+                "result" in frame &&
+                typeof frame.result === "object" &&
+                frame.result !== null &&
+                "identity" in frame.result
+              ) {
+                discarded.resolve(frame.result.identity);
+                return Promise.reject(new Error("Drop the ready Home reply"));
+              }
+              return originalSend(socket, frame);
+            });
+          const initId = randomUUID();
+          const first = await open();
+          await expect(first.initialize("ready", initId)).rejects.toMatchObject(
+            {
+              code: "LEASE_REVOKED",
+            },
+          );
+          send.mockRestore();
+          const identity = await discarded.promise;
+          const readyRow = host.getStore().homes.get("runtime", "ready");
+          expect(readyRow).toMatchObject({
+            initId,
+          });
+
+          const retry = await open();
+          await expect(
+            retry.initialize("ready", randomUUID()),
+          ).rejects.toMatchObject({ code: "HOME_EXISTS" });
+          const recovered = await retry.initialize("ready", initId);
+          expect(recovered.identity).toEqual(identity);
+          expect(readyRow).toEqual({ ...recovered.identity, initId });
+          expect(recovered.identity.rootId).not.toBe("main");
+          await expect(recovered.snapshot()).resolves.toMatchObject({
+            rootId: recovered.identity.rootId,
+            expiresAt: null,
+          });
+          const duplicate = await open();
+          await expect(
+            duplicate.initialize("ready", initId),
+          ).rejects.toMatchObject({ code: "HOME_BUSY" });
+          await recovered.release();
+          const repeated = await duplicate.initialize("ready", initId);
+          expect(repeated.identity).toEqual(recovered.identity);
+          expect(create).toHaveBeenCalledExactlyOnceWith({
+            initialCid: null,
+            ttlMs: null,
+          });
+          expect(commit).not.toHaveBeenCalled();
+          await expect(main.content.snapshot()).resolves.toMatchObject({
+            headCid: mainHead.headCid,
+          });
+        } finally {
+          vi.restoreAllMocks();
+          for (const client of clients) client.close();
+          await host.stop();
+          await rm(fixture, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
+    it(
+      "rejects missing and mismatched Home identities and revokes an active lease on kernel drift",
+      { timeout: 45_000 },
+      async () => {
+        const fixture = await createFixture("identity");
+        const stateDir = path.join(fixture, "state");
+        const host = new L1Host({ stateDir });
+        const clients: ManagedHomeClient[] = [];
+        try {
+          await ensureSecureDirectory(stateDir);
+          await host.start();
+          const { connectHomeEndpoint } =
+            await import("../src/managed-home-client.js");
+          const open = async () => {
+            const client = await connectHomeEndpoint(
+              host.getEndpoint(),
+              host.getStatus(),
+            );
+            clients.push(client);
+            return client;
+          };
+          const main = new L1IpcClient({ stateDir });
+          const mainHead = await main.content.snapshot();
+          const { cid } = await main.uploadFile(Buffer.from("must not bind"));
+          const kernel = host.getKernelClient();
+          const otherRoot = await kernel.root.create({
+            initialCid: null,
+            ttlMs: null,
+          });
+          const temporaryRoot = await kernel.root.create({
+            initialCid: null,
+            ttlMs: 60_000,
+          });
+          const actualMain = await kernel.root.inspect({ rootId: "main" });
+          const firstClient = await open();
+          const first = await firstClient.initialize("identity", randomUUID());
+          const identity = first.identity;
+          const initial = await first.snapshot();
+          await first.release();
+
+          const create = vi.spyOn(kernel.root, "create");
+          const commit = vi.spyOn(kernel.content, "commit");
+          const reader = await open();
+          await expect(
+            reader.resume({ ...identity, owner: "local" }),
+          ).rejects.toMatchObject({ code: "HOME_OWNER_MISMATCH" });
+          await expect(
+            reader.resume({ ...identity, homeId: "unmapped" }),
+          ).rejects.toMatchObject({ code: "HOME_NOT_FOUND" });
+          for (const mismatch of [
+            { deviceId: randomUUID() },
+            { rootId: otherRoot.rootId },
+            { rootId: "main" },
+          ]) {
+            await expect(
+              reader.resume({ ...identity, ...mismatch }),
+            ).rejects.toMatchObject({ code: "HOME_IDENTITY_MISMATCH" });
+          }
+          expect(
+            host.getStore().homes.get("runtime", "unmapped"),
+          ).toBeUndefined();
+          expect(
+            host.getStore().homes.get("local", identity.homeId),
+          ).toBeUndefined();
+
+          const liveKernel = await kernel.kernel.inspect();
+          const actualRoot = vi.spyOn(kernel.root, "inspect");
+          const actualDevice = vi.spyOn(kernel.kernel, "inspect");
+          const drift = {
+            "different device": () =>
+              actualDevice.mockResolvedValueOnce({
+                ...liveKernel,
+                deviceId: randomUUID(),
+              }),
+            "different permanent root": () =>
+              actualRoot.mockResolvedValueOnce(otherRoot),
+            "temporary root": () =>
+              actualRoot.mockResolvedValueOnce({
+                ...temporaryRoot,
+                rootId: identity.rootId,
+              }),
+            "main root": () => actualRoot.mockResolvedValueOnce(actualMain),
+          };
+          for (const [label, reportDrift] of Object.entries(drift)) {
+            const lease = await reader.resume(identity);
+            reportDrift();
+            await expect(
+              lease.commit({
+                expectedHead: initial.headCid,
+                changes: [
+                  {
+                    kind: "bind",
+                    path: "/miswrite",
+                    cid,
+                    expect: { kind: "absent" },
+                  },
+                ],
+              }),
+              label,
+            ).rejects.toMatchObject({ code: "HOME_IDENTITY_MISMATCH" });
+            await expect(lease.snapshot()).rejects.toMatchObject({
+              code: "LEASE_REVOKED",
+            });
+            expect(host.getStore().homes.pending(identity)).toBeUndefined();
+          }
+          const valid = await reader.resume(identity);
+          await expect(valid.snapshot()).resolves.toMatchObject({
+            headCid: initial.headCid,
+          });
+          expect(create).not.toHaveBeenCalled();
+          expect(commit).not.toHaveBeenCalled();
+          await expect(main.content.snapshot()).resolves.toMatchObject({
+            headCid: mainHead.headCid,
+          });
+        } finally {
+          vi.restoreAllMocks();
+          for (const client of clients) client.close();
+          await host.stop();
+          await rm(fixture, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
+
     it(
       "keeps ambiguous creation and commit fenced, recovering a commit only on a new kernel boot",
       {
@@ -143,20 +378,21 @@ describe(
       },
     );
     it(
-      "cancels the queued writer and drains a lost acknowledgement before regranting",
+      "drains a read and a dispatched commit before granting exactly one successor",
       {
         timeout: 45_000,
       },
       async () => {
-        const fixture = await mkdtemp(
-          path.join(tmpdir(), "ipab-managed-drain-"),
-        );
+        const fixture = await createFixture("drain");
         const stateDir = path.join(fixture, "state");
         const host = new L1Host({ stateDir });
+        const allowRead = deferred<void>();
         const allowAck = deferred<void>();
+        const readDispatched = deferred<void>();
+        const readReleaseSeen = deferred<void>();
         const releaseSeen = deferred<void>();
         const queueSeen = deferred<void>();
-        const secondBind = deferred<void>();
+        const candidatesSeen = deferred<void>();
         const committed = deferred<void>();
         const clients: ManagedHomeClient[] = [];
         try {
@@ -176,32 +412,73 @@ describe(
           const { cid } = await main.uploadFile(Buffer.from("drain barrier"));
           const a = await open();
           const b = await open();
-          const old = await a.initialize("drain", randomUUID());
-          const initial = await old.snapshot();
+          const c = await open();
+          const other = await open();
+          const unrelated = await other.initialize("unrelated", randomUUID());
+          const readLease = await a.initialize("drain", randomUUID());
+          const readHead = await readLease.snapshot();
           const content = host.getKernelClient().content;
-          const original = content.commit.bind(content);
-          const kernelCommit = vi
-            .spyOn(content, "commit")
-            .mockImplementationOnce(async (...args) => {
-              const outcome = await original(...args);
-              committed.resolve();
-              await allowAck.promise;
-              return outcome;
-            });
           const request = Object.getOwnPropertyDescriptor(
             ManagedHomeLeases.prototype,
             "request",
           )?.value as ManagedHomeLeases["request"];
           let writes = 0;
+          let releases = 0;
+          let observeCandidates = false;
+          const candidateRequests: Promise<unknown>[] = [];
+          const candidateResults = vi.fn<(result: unknown) => void>();
           vi.spyOn(ManagedHomeLeases.prototype, "request").mockImplementation(
             function (this: ManagedHomeLeases, ...args) {
               const result = request.apply(this, args);
               if (args[1] === "commit" && ++writes === 2) queueSeen.resolve();
-              if (args[1] === "release") releaseSeen.resolve();
-              if (args[1] === "resume") secondBind.resolve();
+              if (args[1] === "release") {
+                if (++releases === 1) readReleaseSeen.resolve();
+                if (releases === 2) releaseSeen.resolve();
+              }
+              if (args[1] === "resume" && observeCandidates) {
+                candidateRequests.push(result);
+                void result.then(candidateResults, () => undefined);
+                if (candidateRequests.length === 2) candidatesSeen.resolve();
+              }
               return result;
             },
           );
+
+          const originalInspect = content.inspect.bind(content);
+          vi.spyOn(content, "inspect").mockImplementationOnce(
+            async (...args) => {
+              const outcome = await originalInspect(...args);
+              readDispatched.resolve();
+              await allowRead.promise;
+              return outcome;
+            },
+          );
+          const reading = readLease.inspect("/");
+          await readDispatched.promise;
+          const releasingRead = readLease.release();
+          await readReleaseSeen.promise;
+          await expect(b.resume(readLease.identity)).rejects.toMatchObject({
+            code: "HOME_DRAINING",
+            retryable: true,
+          });
+          allowRead.resolve();
+          await expect(reading).resolves.toMatchObject({
+            rootCid: readHead.headCid,
+            cid: readHead.headCid,
+          });
+          await releasingRead;
+          const old = await a.resume(readLease.identity);
+          const initial = await old.snapshot();
+
+          const originalCommit = content.commit.bind(content);
+          const kernelCommit = vi
+            .spyOn(content, "commit")
+            .mockImplementationOnce(async (...args) => {
+              const outcome = await originalCommit(...args);
+              committed.resolve();
+              await allowAck.promise;
+              return outcome;
+            });
           const writing = old.commit({
             expectedHead: initial.headCid,
             changes: [
@@ -230,21 +507,72 @@ describe(
           await queueSeen.promise;
           const releasing = old.release();
           await releaseSeen.promise;
-          let granted = false;
-          const rebinding = b.resume(old.identity).then((result) => {
-            granted = true;
-            return result;
+          const unrelatedHead = await unrelated.snapshot();
+          await unrelated.commit({
+            expectedHead: unrelatedHead.headCid,
+            changes: [
+              { kind: "bind", path: "/kept", cid, expect: { kind: "absent" } },
+            ],
           });
-          await secondBind.promise;
-          expect(granted).toBe(false);
-          expect(kernelCommit).toHaveBeenCalledTimes(1);
+          await expect(unrelated.inspect("/kept")).resolves.toMatchObject({
+            cid,
+          });
+          await expect(b.resume(old.identity)).rejects.toMatchObject({
+            code: "HOME_DRAINING",
+            retryable: true,
+          });
+          observeCandidates = true;
+          const rebinding = Promise.allSettled([
+            b.resume(old.identity),
+            c.resume(old.identity),
+          ]);
+          await candidatesSeen.promise;
+          observeCandidates = false;
+          expect(candidateResults).not.toHaveBeenCalled();
+          expect(
+            kernelCommit.mock.calls.map(([input]) => input.rootId),
+          ).toEqual([old.identity.rootId, unrelated.identity.rootId]);
           allowAck.resolve();
-          const [result, successor] = await Promise.all([
+          const [result, candidates] = await Promise.all([
             writing,
             rebinding,
             releasing,
             queued,
           ]);
+          const settledOnServer = await Promise.allSettled(candidateRequests);
+          expect(settledOnServer.map(({ status }) => status).sort()).toEqual([
+            "fulfilled",
+            "rejected",
+          ]);
+          expect(candidateResults).toHaveBeenCalledTimes(1);
+          const winner = candidates.find(
+            (candidate) => candidate.status === "fulfilled",
+          );
+          const loser = candidates.find(
+            (candidate) => candidate.status === "rejected",
+          );
+          expect(loser?.reason).toMatchObject({
+            code: "HOME_BUSY",
+          });
+          if (!winner)
+            throw new Error("No successor acquired the drained Home");
+          const successor = winner.value;
+          await expect(old.snapshot()).rejects.toMatchObject({
+            code: "LEASE_REVOKED",
+          });
+          await expect(old.inspect("/written")).rejects.toMatchObject({
+            code: "LEASE_REVOKED",
+          });
+          await expect(
+            old.commit({
+              expectedHead: result.headCid,
+              changes: [
+                { kind: "remove", path: "/written", expect: { kind: "any" } },
+              ],
+            }),
+          ).rejects.toMatchObject({ code: "LEASE_REVOKED" });
+          await old.release();
+          expect(kernelCommit).toHaveBeenCalledTimes(2);
           await expect(successor.snapshot()).resolves.toMatchObject({
             headCid: result.headCid,
           });
@@ -262,8 +590,9 @@ describe(
               },
             ],
           });
-          expect(kernelCommit).toHaveBeenCalledTimes(2);
+          expect(kernelCommit).toHaveBeenCalledTimes(3);
         } finally {
+          allowRead.resolve();
           allowAck.resolve();
           vi.restoreAllMocks();
           for (const client of clients) client.close();

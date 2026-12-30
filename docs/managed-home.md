@@ -5,6 +5,12 @@
 直接复用。Home 不接管 Watchdog，也没有停止共享 Host 的权限。CLI、MCP 和
 Tray 的默认工作台使用同一账户位置；显式独立工作台不是此 Home 入口。
 
+账户级选择记录固定工作台和 OS 登录注册的位置，Home 各自的 `HOME`、XDG
+或 `LOCALAPPDATA` 不会选出另一个库。Linux 旧版 `XDG_STATE_HOME` 注册可从
+用户服务单元定位并复用；无法验证的注册、多个注册或与已选工作台不一致时
+返回 `MANAGED_SCOPE_CONFLICT`，不会启动替代 Host。暂停的注册须用
+`ipab host service-start` 显式恢复。
+
 ```ts
 import { randomUUID } from "node:crypto";
 import { connectManagedHome } from "@ipab/host/managed-service";

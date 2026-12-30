@@ -10,7 +10,8 @@ import {
   inspectWorkbenchLock,
 } from "../src/l1-endpoint.js";
 import { resolveKernelStateDir } from "../src/kernel-host.js";
-import { fields } from "../src/managed-home-protocol.js";
+import { connectHomeEndpoint } from "../src/managed-home-client.js";
+import { fields, identity } from "../src/managed-home-protocol.js";
 import { parseCursor } from "../src/l1-reconciler.js";
 
 async function message(child: ChildProcess): Promise<unknown> {
@@ -68,10 +69,15 @@ describe(
           managedLocations(account);
         const children: ChildProcess[] = [];
         let orphanKernel: number | undefined;
-        function launch(name: string, interruption?: string) {
+        function launch(name: string, interruption = "", expected?: unknown) {
           const child = fork(
             new URL("./fixtures/managed-home-process.mjs", import.meta.url),
-            interruption ? [account, name, interruption] : [account, name],
+            [
+              account,
+              name,
+              interruption,
+              ...(expected ? [JSON.stringify(expected)] : []),
+            ],
             {
               execArgv: [],
               env: {
@@ -165,8 +171,9 @@ describe(
             interrupted.kill("SIGKILL");
             await exited;
           }
-          const a = launch("a");
-          const b = launch("b");
+          const fault = mode === "takeover" ? "commit" : "";
+          const a = launch("a", fault);
+          const b = launch("b", fault);
           const [first, second] = await Promise.all([message(a), message(b)]);
           expect(first).toHaveProperty("identity.homeId", "a");
           expect(second).toHaveProperty("identity.homeId", "b");
@@ -212,6 +219,12 @@ describe(
             if (!before.watchdog.pid)
               throw new Error("Missing isolated kernel PID.");
             orphanKernel = before.watchdog.pid;
+            const aIdentity = identity(fields(first, "identity").identity);
+            const lost = message(a);
+            a.send({ operation: "write", cid: block.cid, path: "/lost-ack" });
+            await expect(lost).resolves.toMatchObject({
+              code: "HOME_COMMIT_UNCERTAIN",
+            });
             process.kill(lock.metadata.pid, "SIGKILL");
             await expect
               .poll(async () => (await inspectWorkbenchLock(stateDir)).status)
@@ -228,7 +241,42 @@ describe(
               before.kernel && parseCursor(before.kernel.cursor).boot,
             );
             await Promise.all([write(c, "/shared"), write(d, "/shared")]);
+            const adopted = await connectHomeEndpoint(after.endpoint, after);
+            try {
+              await expect(adopted.resume(aIdentity)).rejects.toMatchObject({
+                code: "HOME_COMMIT_UNCERTAIN",
+              });
+            } finally {
+              adopted.close();
+            }
             await expectSingleKernel(hostPid, orphanKernel);
+            await expectSingleStore(block.cid);
+            await main.hostShutdown({
+              expectedWorkbenchRunId: after.workbenchRunId,
+            });
+            await expect
+              .poll(async () => (await inspectWorkbenchLock(stateDir)).status, {
+                timeout: 15_000,
+              })
+              .toBe("missing");
+            await expect
+              .poll(() => defaultIsProcessAlive(orphanKernel!))
+              .toBe(false);
+            orphanKernel = undefined;
+            const restored = launch("a", "", aIdentity);
+            await expect(message(restored)).resolves.toEqual({
+              identity: aIdentity,
+            });
+            const rebooted = await main.hostStatus();
+            expect(
+              rebooted.kernel && parseCursor(rebooted.kernel.cursor).boot,
+            ).not.toBe(after.kernel && parseCursor(after.kernel.cursor).boot);
+            const inspection = message(restored);
+            restored.send({ operation: "inspect", path: "/lost-ack" });
+            await expect(inspection).resolves.toMatchObject({
+              inspection: { cid: block.cid },
+            });
+            await write(restored, "/new-boot");
             await expectSingleStore(block.cid);
             return;
           }
@@ -239,6 +287,21 @@ describe(
           if (mode === "close") launcher.send({ operation: "close" });
           else launcher.kill("SIGKILL");
           await exited;
+          if (mode === "kill") {
+            const previous = identity(
+              fields(launcher === a ? first : second, "identity").identity,
+            );
+            const successor = launch(previous.homeId, "", previous);
+            await expect(message(successor)).resolves.toEqual({
+              identity: previous,
+            });
+            await write(successor, "/same-key-after-eof");
+            const successorExited = once(successor, "exit", {
+              signal: AbortSignal.timeout(5_000),
+            });
+            successor.send({ operation: "close" });
+            await successorExited;
+          }
           await write(survivor, "/still-live");
           const after = await main.hostStatus();
           expect(after.workbenchRunId).toBe(before.workbenchRunId);

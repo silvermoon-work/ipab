@@ -4,6 +4,7 @@ import type * as Fs from "node:fs/promises";
 import {
   mkdir,
   link,
+  lstat,
   readFile,
   realpath,
   rename,
@@ -19,6 +20,7 @@ import type * as Timers from "node:timers/promises";
 import type * as HostClient from "@ipab/host-client";
 import {
   HostError,
+  managedLocations,
   L1EndpointError,
   L1IpcError,
   type L1IpcClient,
@@ -40,6 +42,7 @@ import {
 } from "../src/l1-os-service-manager.js";
 import { SUPERVISOR_EXE } from "../src/l1-os-service-native.js";
 import { legacyOsServiceKey } from "../src/l1-os-service.js";
+import { connectIsolatedManagedHome } from "../src/managed-home-service.js";
 
 type Status = Awaited<ReturnType<L1IpcClient["hostStatus"]>>;
 
@@ -52,6 +55,7 @@ const system = vi.hoisted(() => ({
     ) => Promise<{ stdout: string }>
   >(),
   spawn: vi.fn(),
+  fork: vi.fn(),
   acl: vi.fn<(directory: string) => Promise<void>>(),
   status: vi.fn<() => Promise<Partial<Status>>>(),
   shutdown:
@@ -72,6 +76,7 @@ vi.mock("node:child_process", async () => {
   return {
     execFile: Object.assign(() => {}, { [promisify.custom]: system.exec }),
     spawn: system.spawn,
+    fork: system.fork,
   };
 });
 
@@ -128,7 +133,12 @@ vi.mock("@ipab/kernel", () => ({
 vi.mock("@ipab/host-client", async (importOriginal) => ({
   ...(await importOriginal<typeof HostClient>()),
   defaultVerifyWindowsDirectoryAcl: system.acl,
-  deriveL1Endpoint: (dir: string) => ({ stateHash: key, canonicalDir: dir }),
+  deriveL1Endpoint: (dir: string) => ({
+    stateHash: key,
+    canonicalDir: dir,
+    stateDir: dir,
+    endpoint: "isolated",
+  }),
   async ensureSecureDirectory(dir: string) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     return dir;
@@ -152,6 +162,11 @@ vi.mock("../src/l1-host.js", () => ({
     stop = system.stop;
     waitForStop = system.waitForStop;
   },
+}));
+
+vi.mock("../src/managed-home-client.js", () => ({
+  connectVerifiedEndpoint: () =>
+    Promise.reject(Object.assign(new Error("No listener"), { code: "ENOENT" })),
 }));
 
 const key = "a".repeat(32);
@@ -345,6 +360,7 @@ describe(
           },
         };
       });
+
       system.status.mockResolvedValue({
         stateHash: key,
         workbenchRunId: exampleRunId,
@@ -660,6 +676,99 @@ describe(
         }
       },
     );
+
+    it("finds a paused legacy XDG-state registration from the account unit, never starting a replacement", async () => {
+      const config = path.join(home, ".config");
+      artifact = path.join(
+        config,
+        "systemd",
+        "user",
+        `ipab-host-${key}.service`,
+      );
+      const legacyInput = {
+        ...input,
+        env: { ...input.env, XDG_CONFIG_HOME: config },
+      };
+      await installHostService(legacyInput);
+      await stopHostService(legacyInput);
+      const priorStarts = linuxStartAttempts;
+      const homes = ["one", "two"].map((name) => ({
+        HOME: path.join(home, name),
+        XDG_CONFIG_HOME: path.join(home, name, "config"),
+        XDG_STATE_HOME: path.join(home, name, "state"),
+      }));
+      const locations = managedLocations(home);
+      for (const env of homes) {
+        await expect(
+          connectIsolatedManagedHome(home, env),
+        ).rejects.toMatchObject({
+          code: "HOST_PAUSED",
+        });
+      }
+      await expect(readFile(locations.selection, "utf8")).resolves.toContain(
+        JSON.stringify(input.stateDir),
+      );
+      await expect(
+        inspectManaged({
+          stateDir: input.stateDir,
+          env: homes[0]!,
+          managedAccount: home,
+        }),
+      ).resolves.toMatchObject({
+        report: { registration: "enabled", phase: "stopped" },
+      });
+      const unknownUnit = path.join(
+        path.dirname(artifact),
+        `ipab-host-${"b".repeat(32)}.service`,
+      );
+      await writeFile(unknownUnit, "[Service]\nExecStart=/unresolved\n");
+      await expect(
+        connectIsolatedManagedHome(home, homes[1]),
+      ).rejects.toMatchObject({
+        code: "MANAGED_SCOPE_CONFLICT",
+      });
+      await expect(
+        readFile(path.join(locations.controlDir, "startup.json")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(lstat(locations.defaultStateDir)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(system.fork).not.toHaveBeenCalled();
+      expect(linuxStartAttempts).toBe(priorStarts);
+    });
+
+    it("publishes an account selection before the first login registration and rejects a different workspace", async () => {
+      const stateHome = path.join(home, ".local", "state");
+      directory = path.join(stateHome, "ipab", "host-services", key);
+      artifact = path.join(
+        home,
+        ".config",
+        "systemd",
+        "user",
+        `ipab-host-${key}.service`,
+      );
+      const selected = { ...input, managedAccount: home };
+      const { selection } = managedLocations(home);
+      await expect(installHostService(selected)).resolves.toMatchObject({
+        ready: true,
+      });
+      expect(JSON.parse(await readFile(selection, "utf8"))).toMatchObject({
+        stateDir: input.stateDir,
+        XDG_STATE_HOME: stateHome,
+      });
+      await expect(
+        readFile(file("manifest.json"), "utf8"),
+      ).resolves.toBeTruthy();
+      const other = path.join(home, "other");
+      await mkdir(other, { mode: 0o700 });
+      const previous = linuxStartAttempts;
+      await expect(
+        installHostService({ ...selected, stateDir: other }),
+      ).rejects.toMatchObject({
+        code: "MANAGED_SCOPE_CONFLICT",
+      });
+      expect(linuxStartAttempts).toBe(previous);
+    });
 
     it("passes the discovered root to L1 at managed startup", async () => {
       absentEndpoint();

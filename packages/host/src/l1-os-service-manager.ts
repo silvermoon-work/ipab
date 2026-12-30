@@ -12,7 +12,7 @@ import {
   rename,
   unlink,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -24,6 +24,7 @@ import {
   L1EndpointError,
   L1IpcClient,
   L1IpcError,
+  managedLocations,
 } from "@ipab/host-client";
 import {
   acquireWorkbenchLock,
@@ -33,6 +34,7 @@ import {
 import type { L1Host } from "./l1-host.js";
 import {
   activateWindows,
+  accountWindowsHostShortcuts,
   assertWindowsUser,
   compileWindowsSupervisor,
   executePosixCommands,
@@ -42,6 +44,7 @@ import {
   loginSession,
   mac,
   nativeArtifactPath,
+  nativeCommand,
   posixServiceCommands,
   serviceFailure,
   SUPERVISOR_EXE,
@@ -50,9 +53,11 @@ import {
 } from "./l1-os-service-native.js";
 import {
   legacyOsServiceKey,
+  escapeSystemdArg,
   renderOsServiceSpec,
   type OsServiceSpec,
 } from "./l1-os-service.js";
+import { withLocalStartGate } from "./local-start-gate.js";
 import { validateTrustRootFile } from "./trust-root.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -94,6 +99,7 @@ interface Plan {
 export interface ServiceScope {
   readonly stateDir: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly managedAccount?: string;
 }
 
 export interface ServiceInputs extends ServiceScope {
@@ -410,6 +416,7 @@ async function locate(
   input: ServiceScope,
   allowDisconnected = false,
 ): Promise<Plan | undefined> {
+  input = await registeredScope(input);
   const base = root(input.env);
   if (!(await existingPrivateDirectory(base))) return undefined;
   const requested = path.resolve(input.stateDir);
@@ -911,18 +918,283 @@ export async function inspectManaged(input: ServiceScope) {
   };
 }
 
-export async function managedHomeRegistrations(
+function registrationConflict(): HostError {
+  return serviceFailure(
+    "MANAGED_SCOPE_CONFLICT",
+    "Resolve managed Host",
+    "The account has conflicting or unverifiable Host registrations. Check the user login registration and scope selection.",
+  );
+}
+
+function accountServiceEnv(
+  account: string,
   env: NodeJS.ProcessEnv,
-): Promise<string[]> {
+): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    HOME: account,
+    XDG_CONFIG_HOME: path.join(account, ".config"),
+    XDG_STATE_HOME: path.join(account, ".local", "state"),
+    LOCALAPPDATA: path.join(account, "AppData", "Local"),
+    APPDATA: path.join(account, "AppData", "Roaming"),
+  };
+}
+
+function storedServiceEnv(
+  env: NodeJS.ProcessEnv,
+  stored: JsonRecord | undefined,
+): NodeJS.ProcessEnv {
+  const resolved = { ...env };
+  for (const name of [
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "LOCALAPPDATA",
+  ] as const) {
+    const value = stored?.[name];
+    if (value !== undefined) {
+      if (
+        typeof value !== "string" ||
+        !path.isAbsolute(value) ||
+        value.includes("\0")
+      )
+        throw registrationConflict();
+      resolved[name] = value;
+    }
+  }
+  return resolved;
+}
+
+async function readScopeSelection(
+  selection: string,
+): Promise<JsonRecord | undefined> {
+  const stat = await lstat(selection).catch((error: unknown) => {
+    if (missing(error)) return undefined;
+    throw error;
+  });
+  if (!stat) return undefined;
+  if (
+    !stat.isFile() ||
+    stat.nlink !== 1 ||
+    (process.platform !== "win32" &&
+      (stat.uid !== process.geteuid?.() || (stat.mode & 0o077) !== 0))
+  )
+    throw registrationConflict();
+  return readJson(selection);
+}
+
+async function registeredScope<T extends ServiceScope>(input: T): Promise<T> {
+  if (!input.managedAccount) return input;
+  const { controlDir, selection } = managedLocations(input.managedAccount);
+  if (!(await existingPrivateDirectory(controlDir))) return input;
+  const stored = await readScopeSelection(selection);
+  if (!stored || stored.stateDir !== path.resolve(input.stateDir)) return input;
+  return {
+    ...input,
+    env: storedServiceEnv(
+      accountServiceEnv(input.managedAccount, input.env),
+      stored,
+    ),
+  };
+}
+
+async function directoryEntries(directory: string): Promise<string[]> {
+  return readdir(directory).catch((error: unknown) => {
+    if (missing(error)) return [];
+    throw error;
+  });
+}
+
+async function registrations(env: NodeJS.ProcessEnv): Promise<Plan[]> {
   const base = root(env);
   if (!(await existingPrivateDirectory(base))) return [];
-  const directories: string[] = [];
+  const plans: Plan[] = [];
   for (const key of await readdir(base)) {
     if (!KEY.test(key)) continue;
     const plan = await readPlan(path.join(base, key), env);
-    if (plan) directories.push(plan.manifest.stateDir);
+    if (plan) plans.push(plan);
   }
-  return directories;
+  return plans;
+}
+
+async function accountRegistration(
+  stable: NodeJS.ProcessEnv,
+  hints: NodeJS.ProcessEnv,
+  pinned: NodeJS.ProcessEnv,
+  inspectLogin: boolean,
+): Promise<Plan | undefined> {
+  const legacy = { ...stable };
+  for (const name of [
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "LOCALAPPDATA",
+  ] as const) {
+    const hint = hints[name];
+    if (hint && path.isAbsolute(hint)) legacy[name] = hint;
+  }
+  const plans = new Map<string, Plan>();
+  const seen = new Set<string>();
+  for (const env of [pinned, stable, legacy]) {
+    const base = root(env);
+    if (seen.has(base)) continue;
+    seen.add(base);
+    for (const plan of await registrations(env))
+      plans.set(plan.directory, plan);
+  }
+  if (process.platform === "linux") {
+    // The enabled user unit is discoverable even when its private manifest lives
+    // under a legacy XDG_STATE_HOME that the attaching Home has never seen.
+    const configs = new Set([
+      stable.XDG_CONFIG_HOME!,
+      pinned.XDG_CONFIG_HOME!,
+      legacy.XDG_CONFIG_HOME!,
+    ]);
+    const units = new Set<string>();
+    for (const config of configs) {
+      const directory = path.join(config, "systemd", "user");
+      for (const name of await directoryEntries(directory)) {
+        const key = /^ipab-host-([0-9a-f]{12}|[0-9a-f]{32})\.service$/.exec(
+          name,
+        )?.[1];
+        if (!key) continue;
+        const bytes = await file(path.join(directory, name));
+        if (!bytes) continue;
+        const encoded = /^WorkingDirectory="((?:[^\r\n"\\]|\\[\\"])*)"$/m.exec(
+          bytes.toString("utf8"),
+        )?.[1];
+        const workdir = encoded?.replace(
+          /\\\\|\\"|%%|\$\$/g,
+          (pair) => pair[1]!,
+        );
+        if (
+          key.length !== 32 ||
+          !workdir ||
+          !path.isAbsolute(workdir) ||
+          escapeSystemdArg(workdir) !== `"${encoded}"` ||
+          path.basename(workdir) !== key
+        )
+          throw registrationConflict();
+        const base = path.dirname(workdir);
+        const candidate = {
+          ...stable,
+          XDG_STATE_HOME: path.dirname(path.dirname(base)),
+          XDG_CONFIG_HOME: config,
+        };
+        if (root(candidate) !== base) throw registrationConflict();
+        const plan = await readPlan(workdir, candidate);
+        if (!plan || plan.manifest.digest !== digest(bytes))
+          throw registrationConflict();
+        plans.set(workdir, plan);
+        units.add(name);
+      }
+    }
+    const bus = `/run/user/${process.geteuid?.() ?? -1}/bus`;
+    if (
+      inspectLogin &&
+      (
+        await lstat(bus).catch((error: unknown) => {
+          if (missing(error)) return undefined;
+          throw error;
+        })
+      )?.isSocket()
+    ) {
+      const output = await nativeCommand(
+        "/usr/bin/systemctl",
+        ["--user", "list-unit-files", "--no-legend", "--no-pager"],
+        "Discover current-user IPAB Host units",
+        { ...stable, DBUS_SESSION_BUS_ADDRESS: `unix:path=${bus}` },
+      );
+      for (const line of output.split(/\r?\n/)) {
+        const unit = line.trim().split(/\s+/)[0]!;
+        if (
+          /^ipab-host-[0-9a-f]{12,32}\.service$/.test(unit) &&
+          !units.has(unit)
+        )
+          throw registrationConflict();
+      }
+    }
+  }
+  if (process.platform === "win32" && inspectLogin) {
+    for (const name of await accountWindowsHostShortcuts()) {
+      if (
+        ![...plans.values()].some(
+          (plan) => plan.artifact.toLowerCase() === name.toLowerCase(),
+        )
+      )
+        throw registrationConflict();
+    }
+  }
+  if (plans.size > 1) throw registrationConflict();
+  return plans.values().next().value;
+}
+
+export async function resolveManagedHomeScope(
+  account: string,
+  env: NodeJS.ProcessEnv,
+  choose: boolean,
+  requested?: string,
+) {
+  const { controlDir, selection, defaultStateDir } = managedLocations(account);
+  await ensureSecureDirectory(controlDir);
+  const stored = await readScopeSelection(selection);
+  const selected = stored?.stateDir;
+  if (
+    stored &&
+    (typeof selected !== "string" ||
+      !path.isAbsolute(selected) ||
+      typeof stored.directoryId !== "string")
+  )
+    throw registrationConflict();
+  const stable = accountServiceEnv(account, env);
+  const pinned = storedServiceEnv(stable, stored);
+  const plan = await accountRegistration(
+    stable,
+    env,
+    pinned,
+    choose && account === userInfo().homedir,
+  );
+  const registered = plan?.manifest.stateDir;
+  const stateDir =
+    typeof selected === "string"
+      ? selected
+      : (registered ?? requested ?? defaultStateDir);
+  if (
+    (selected !== undefined || registered !== undefined) &&
+    !(await lstat(stateDir).catch((error: unknown) => {
+      if (missing(error)) return undefined;
+      throw error;
+    }))
+  )
+    throw registrationConflict();
+  await ensureSecureDirectory(stateDir);
+  const real = await realpath(stateDir);
+  const directoryId = await directoryIdentity(real);
+  if (
+    (stored && (selected !== real || directoryId !== stored.directoryId)) ||
+    (registered && (await realpath(registered)) !== real) ||
+    (requested && (await realpath(requested)) !== real)
+  )
+    throw registrationConflict();
+  const serviceEnv = plan?.env ?? pinned;
+  if (
+    choose &&
+    (!stored ||
+      (plan &&
+        ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA"].some(
+          (key) => serviceEnv[key] !== stored[key],
+        )))
+  ) {
+    await atomic(
+      selection,
+      `${JSON.stringify({
+        stateDir: real,
+        directoryId,
+        XDG_STATE_HOME: serviceEnv.XDG_STATE_HOME,
+        XDG_CONFIG_HOME: serviceEnv.XDG_CONFIG_HOME,
+        LOCALAPPDATA: serviceEnv.LOCALAPPDATA,
+      })}\n`,
+    );
+  }
+  return { endpoint: deriveL1Endpoint(real), serviceEnv };
 }
 
 export async function managedHomeRegistrationPaused(
@@ -1512,6 +1784,7 @@ export async function preflightManagedInstall(
   input: ServiceInputs,
   expectedKey: string,
 ): Promise<void> {
+  input = await registeredScope(input);
   const { scope, identity } = await guardedInstallScope(input, expectedKey);
   const base = root(input.env);
   const resolvedBase = (await existingPrivateDirectory(base))
@@ -1529,7 +1802,52 @@ export async function preflightManagedInstall(
     throw managedConflict();
 }
 
-export async function installManagedIfAbsent(
+async function withRegistrationScope<T>(
+  input: ServiceInputs,
+  operation: (bound: ServiceInputs) => Promise<T>,
+  signal?: AbortSignal,
+  authorize?: ScopeCheck,
+): Promise<T> {
+  const account = input.managedAccount;
+  if (!account) return operation(input);
+  const { controlDir } = managedLocations(account);
+  await installScope(input);
+  await ensureSecureDirectory(controlDir);
+  return withLocalStartGate(
+    path.join(controlDir, "startup.sqlite"),
+    async () => {
+      await authorize?.();
+      signal?.throwIfAborted();
+      const { serviceEnv } = await resolveManagedHomeScope(
+        account,
+        input.env,
+        true,
+        input.stateDir,
+      );
+      return operation({ ...input, env: serviceEnv });
+    },
+    signal ?? AbortSignal.timeout(START_MS),
+  );
+}
+
+export function installManagedIfAbsent(
+  input: ServiceInputs,
+  expectedKey: string,
+  signal: AbortSignal,
+  checkScope?: ScopeCheck,
+): Promise<ManagedActionResult> {
+  return withRegistrationScope(
+    input,
+    (bound) => installSelectedIfAbsent(bound, expectedKey, signal, checkScope),
+    signal,
+    async () => {
+      await guardedInstallScope(input, expectedKey);
+      await checkScope?.();
+    },
+  );
+}
+
+async function installSelectedIfAbsent(
   input: ServiceInputs,
   expectedKey: string,
   signal: AbortSignal,
@@ -1577,7 +1895,13 @@ export async function installManagedIfAbsent(
   return finishManagedStart(plan, started, signal, check);
 }
 
-export async function installHostService(
+export function installHostService(
+  input: ServiceInputs,
+): Promise<ServiceReport> {
+  return withRegistrationScope(input, installSelectedHostService);
+}
+
+async function installSelectedHostService(
   input: ServiceInputs,
 ): Promise<ServiceReport> {
   const scope = await installScope(input);
@@ -1865,6 +2189,7 @@ export async function runManagedHost(
   input: ServiceInputs,
   generation: string,
 ): Promise<number> {
+  input = await registeredScope(input);
   const plan = await readPlan(process.cwd(), input.env);
   if (
     !plan ||

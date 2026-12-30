@@ -22,3 +22,23 @@ childProcess.spawn = function (command, args, options) {
   return child;
 };
 syncBuiltinESMExports();
+
+if (process.env.IPAB_TEST_LOSE_HOME_ACK) {
+  const { L1Host } = await import("../../dist/l1-host.js");
+  const getClient = L1Host.prototype.getKernelClient;
+  const observed = new WeakSet();
+  L1Host.prototype.getKernelClient = function () {
+    const kernel = getClient.call(this);
+    if (!observed.has(kernel)) {
+      observed.add(kernel);
+      const commit = kernel.content.commit.bind(kernel.content);
+      kernel.content.commit = async (input) => {
+        const result = await commit(input);
+        if (input.changes.some((change) => change.path === "/lost-ack"))
+          throw new Error("Injected loss of L0 commit acknowledgement.");
+        return result;
+      };
+    }
+    return kernel;
+  };
+}

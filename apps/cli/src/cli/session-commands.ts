@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   createOpenActivityRequest,
@@ -313,6 +314,7 @@ export async function runSessionCommand(
   const serviceInputs = () => ({
     stateDir: resolveLocalStateDir(),
     env,
+    managedAccount: userInfo().homedir,
     entry: fileURLToPath(new URL("../main.js", import.meta.url)),
     ...(typeof parsed.options["trust-root"] === "string"
       ? { trustRoot: parsed.options["trust-root"] }

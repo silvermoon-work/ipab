@@ -128,7 +128,7 @@ export function nativeArtifactPath(
   switch (spec.platform) {
     case "darwin":
       return path.join(
-        homedir(),
+        env.HOME || homedir(),
         "Library",
         "LaunchAgents",
         `${spec.label}.plist`,
@@ -215,6 +215,17 @@ export async function windowsShortcut(
     "Windows Startup",
     "Unexpected Shell Link readback.",
   );
+}
+
+export async function accountWindowsHostShortcuts(): Promise<string[]> {
+  const output = await powershell(`
+    $folder=[Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
+    if ($folder -and [IO.Directory]::Exists($folder)) {
+      Get-ChildItem -LiteralPath $folder -Name -Force |
+        Where-Object { $_ -match '^IPAB Host [0-9a-f]{32}\\.lnk$' }
+    }
+  `);
+  return output ? output.split(/\r?\n/) : [];
 }
 
 export async function findLegacyWindowsService(

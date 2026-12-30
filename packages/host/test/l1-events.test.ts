@@ -69,7 +69,9 @@ describe(
         }
       } finally {
         await new Promise<void>((resolve) => {
-          server.close(() => resolve());
+          server.close(() => {
+            resolve();
+          });
         });
         await rm(dir, { recursive: true, force: true });
       }

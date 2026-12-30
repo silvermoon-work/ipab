@@ -188,7 +188,8 @@ describe(
       );
 
       const sessionStop = vi.fn(
-        (input: { sessionId: string }, _options?: { signal: AbortSignal }) => {
+        (input: { sessionId: string }, options?: { signal: AbortSignal }) => {
+          options?.signal.throwIfAborted();
           seq += 1;
           const existing = activeProcesses.get(input.sessionId);
           const proc: Process = {

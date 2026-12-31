@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 function configuredMaxWorkers(): number {
   const raw = process.env.VITEST_MAX_WORKERS?.trim();
@@ -49,5 +49,11 @@ export default defineConfig({
       },
     },
     include: ["test/**/*.test.{ts,tsx}"],
+    // The H6 matrix opts into real protection windows instead of running them
+    // again inside the short unit/coverage and release-validation jobs.
+    exclude: [
+      ...configDefaults.exclude,
+      ...(process.env.IPAB_H6_GC === "1" ? [] : ["test/h6-gc-e2e.test.ts"]),
+    ],
   },
 });

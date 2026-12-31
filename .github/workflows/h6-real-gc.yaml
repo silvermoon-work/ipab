@@ -1,0 +1,37 @@
+name: H6 real GC
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  h6-gc-native:
+    name: H6 real GC (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 125
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [auto, manual]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - run: git rev-parse HEAD
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec turbo run build --filter=@ipab/host
+      - name: Observe real protection windows and physical blocks
+        env:
+          IPAB_H6_GC: "1"
+          H6_MODE: ${{ matrix.mode }}
+        run: |
+          set -o pipefail
+          pnpm --filter @ipab/host exec vitest run --root . --config \
+            ../../vitest.config.ts --reporter=verbose --no-color \
+            test/h6-gc-e2e.test.ts -t "^H6 real GC ${H6_MODE}$" | tee "$RUNNER_TEMP/h6-gc.log"
+          grep -Eq 'Tests +1 passed \| 1 skipped \(2\)' "$RUNNER_TEMP/h6-gc.log"

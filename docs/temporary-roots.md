@@ -1,6 +1,6 @@
 # 临时根：隔离修改、预览与显式发布
 
-本机 Host 持有不透明句柄，内核持有租约与 HEAD。初始 HEAD 是本空间中已完整
+本机 Host 持有不透明句柄，内核持有租约与 HEAD。初始 HEAD 是同一块库中已完整
 存储的目录或 Bundle，或由内核创建的空目录。
 `RootClient`、`TemporaryRoot` 和 `TemporaryRootLease` 均从
 `@ipab/host-client` 导出，不需要安装或升级 App。旧 Host 不认识专用路由；
@@ -69,15 +69,15 @@ try {
 `RootClient` 同时接受工作台主根和 `draft.client`。控制面为 `snapshot`、
 `inspect`、`list`、`probe`、`commit`；数据面为文件及 CAR 的上传和下载。
 `root: null` 每次捕获当前实例 HEAD；跨提交分页请固定为首次读取的 `rootCid`。
-所有路径使用 `/` 开头的逻辑路径，相对于选中的根解析。显式根、探测、绑定、派生
-以及省块 CAR 的外部引用都受实例 CID 权限约束；不同实例不继承彼此的授权。已知
-某个 CID 并不赋予在临时根中访问它的权限。本机工厂遵循当前用户 IPC 的主内容面
-权限，不区分同用户进程；不要把另持全权工作台客户端的代码当作已被沙箱隔离。
+所有路径使用 `/` 开头的逻辑路径，相对于选中的根解析。已知 CID 可从共享块库
+显式读取、探活、绑定或作为派生基线；不再维护每个租约的 CID／分片授权表。
+句柄仍区分主面与私有空间，写入只能更新句柄绑定的根。本机工厂遵循当前用户
+IPC 权限，不区分同用户进程，不提供内容保密或沙箱隔离。
 只读预览应只调用读方法，不把完整的可写客户端交给不可信代码。
 
 下载 HAMT 目录与下载普通目录一样：不指定 Range 时，内核流式返回完整的单根
-CAR；下载不会授予内部子分片的显式读取权限。需要分析分片时，读取收到的 CAR。
-显式上传省块 CAR 时，Host 流式检查未提供的引用是否已获本句柄授权。
+CAR。上传省块 CAR 时，由内核验证完整闭包；已存在的块可以复用，缺块时失败，
+不能假设跨根或跨空间的引用必然返回 403 或缺失。
 
 临时提交只向绑定的内核根提交一次，不读取或取消 CAR 首块，不拼装或上传编辑
 结果。内核使用与普通根相同的目录编码，临时修改不会换正式 HEAD，也不发布主根
@@ -110,8 +110,9 @@ const privateDraft = await wb.localContent.private.createTemporaryRoot({
 
 默认租期 5 分钟，可在 `1_000` 到 `900_000` 毫秒间指定整数
 `ttlMs`。长任务在剩余约一半时主动续期（流进行中也可并行 `renew`）。
-续期仅维护当前 HEAD；`lease.protectedUntil` 等于 `expiresAt`，表示当前头的
-保守保护下界。失败不会延长可见租期，上传和显式 `probe` 的保护回执另计。
+续期仅维护当前 HEAD；`lease.protectedUntil` 等于 `expiresAt`，表示不提前
+释放时当前头的保守保护下界。失败不会延长可见租期，上传和显式 `probe` 的
+保护回执另计。
 历史 HEAD 的闭包自真正被换出或根被删除、到期摘除起至少保护 15 分钟；续期
 不会刷新已被换出的历史 HEAD。同一 CID 的其他保护可以延长实际可用期，15 分钟
 后仅可能具备回收条件，不保证立即 `missing`。
@@ -121,7 +122,7 @@ const privateDraft = await wb.localContent.private.createTemporaryRoot({
 `release()` 幂等；释放、到期或 Host 重启后句柄不可复用。已发布内容仍从正式树
 可达，释放不撤销已生效的其他保护。
 
-非法请求返回 `protocol.invalidRequest`；授权、终态、额度和保护不足分别为
+非法请求返回 `protocol.invalidRequest`；访问范围、终态、额度和保护不足分别为
 `temporaryRoot.forbidden`、`temporaryRoot.gone`、`temporaryRoot.limit`、
 `temporaryRoot.protectionUnavailable`。`content.headConflict` 和
 `content.pathConflict` 区分 HEAD 与路径条件，后者含首个冲突的原始索引；

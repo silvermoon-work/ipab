@@ -158,6 +158,7 @@ jobs:
           ../../vitest.config.ts --reporter=verbose test/l1-endpoint.test.ts
           test/managed-home-e2e.test.ts test/managed-home-election-e2e.test.ts
           test/l1-control-plane-e2e.test.ts test/gateway-real-l0.test.ts
+          test/h6-gc-native.test.ts
       - uses: ./.github/actions/h5-legacy-fixture
       - name: H5 native offline migration and restore
         run: >-

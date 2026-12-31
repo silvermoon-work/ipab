@@ -223,7 +223,7 @@ jobs:
         run: |
           set -o pipefail
           pnpm --filter @ipab/host exec vitest run --root . --config \
-            ../../vitest.config.ts --reporter=verbose \
+            ../../vitest.config.ts --reporter=verbose --no-color \
             test/h6-gc-e2e.test.ts -t "^H6 real GC ${H6_MODE}$" | tee "$RUNNER_TEMP/h6-gc.log"
           grep -Eq 'Tests +1 passed \| 1 skipped \(2\)' "$RUNNER_TEMP/h6-gc.log"
   ci-verification:

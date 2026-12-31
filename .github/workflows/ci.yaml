@@ -195,37 +195,6 @@ jobs:
         run: |
           swiftc -swift-version 5 -D TRAY_REPLAY -framework AppKit -o "$RUNNER_TEMP/tray-replay" apps/tray/native/macos/main.swift apps/tray/native/macos/LoginAgent.swift apps/tray/native/macos/TrayReplay.swift
           "$RUNNER_TEMP/tray-replay"
-  h6-gc-native:
-    name: H6 real GC (${{ matrix.mode }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 125
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [auto, manual]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - run: git rev-parse HEAD
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .node-version
-      - uses: pnpm/action-setup@v6
-        with:
-          cache: true
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm exec turbo run build --filter=@ipab/host
-      - name: Observe real protection windows and physical blocks
-        env:
-          IPAB_H6_GC: "1"
-          H6_MODE: ${{ matrix.mode }}
-        run: |
-          set -o pipefail
-          pnpm --filter @ipab/host exec vitest run --root . --config \
-            ../../vitest.config.ts --reporter=verbose --no-color \
-            test/h6-gc-e2e.test.ts -t "^H6 real GC ${H6_MODE}$" | tee "$RUNNER_TEMP/h6-gc.log"
-          grep -Eq 'Tests +1 passed \| 1 skipped \(2\)' "$RUNNER_TEMP/h6-gc.log"
   ci-verification:
     name: CI verification (v2)
     needs:
@@ -235,7 +204,6 @@ jobs:
         compatibility,
         e2e-core,
         content-native,
-        h6-gc-native,
         tray-linux,
         tray-macos,
       ]
@@ -250,11 +218,10 @@ jobs:
           COMPATIBILITY_RESULT: ${{ needs.compatibility.result }}
           E2E_CORE_RESULT: ${{ needs.e2e-core.result }}
           CONTENT_NATIVE_RESULT: ${{ needs.content-native.result }}
-          H6_GC_NATIVE_RESULT: ${{ needs.h6-gc-native.result }}
           TRAY_LINUX_RESULT: ${{ needs.tray-linux.result }}
           TRAY_MACOS_RESULT: ${{ needs.tray-macos.result }}
         run: |
-          if [ "$CHECK_RESULT" != success ] || [ "$CHECK_WINDOWS_RESULT" != success ] || [ "$COMPATIBILITY_RESULT" != success ] || [ "$E2E_CORE_RESULT" != success ] || [ "$CONTENT_NATIVE_RESULT" != success ] || [ "$H6_GC_NATIVE_RESULT" != success ] || [ "$TRAY_LINUX_RESULT" != success ] || [ "$TRAY_MACOS_RESULT" != success ]; then
+          if [ "$CHECK_RESULT" != success ] || [ "$CHECK_WINDOWS_RESULT" != success ] || [ "$COMPATIBILITY_RESULT" != success ] || [ "$E2E_CORE_RESULT" != success ] || [ "$CONTENT_NATIVE_RESULT" != success ] || [ "$TRAY_LINUX_RESULT" != success ] || [ "$TRAY_MACOS_RESULT" != success ]; then
             echo "::error::Every required daily validation job and matrix must succeed."
             exit 1
           fi

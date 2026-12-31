@@ -65,8 +65,14 @@ IPAB_H6_GC=1 pnpm --filter @ipab/host exec vitest run --root . --config ../../vi
 IPAB_H6_GC=1 pnpm --filter @ipab/host exec vitest run --root . --config ../../vitest.config.ts --reporter=verbose test/h6-gc-e2e.test.ts -t '^H6 real GC manual$'
 ```
 
-CI 长测各恰好跑一条路径，保留真实时间与真实块库，每条约 67–90 分钟；
-不改时钟，不用 mock、重启或逻辑计数代替物理回收。按精确 SHA 查阅作业日志：
+日常 PR 和 push CI 只运行三平台原生快测；真实窗口长测从
+`.github/workflows/h6-real-gc.yaml` 按需触发。工作流进入默认分支后，
+可执行 `gh workflow run h6-real-gc.yaml --ref <branch>`，并核对运行的
+`headSha` 与作业的 `git rev-parse HEAD` 均等于要验证的提交。
+Ubuntu 矩阵每项恰好跑一条路径，保留真实时间与真实块库，每条约 67–90 分钟；
+不改时钟，不用 mock、重启或逻辑计数代替物理回收。若 H6 使用拆分前的已通过
+实跑，交付记录须区分实跑 SHA 与候选／合入 SHA，并核对期间 GC 用例、夹具、
+运行时代码及锁文件未变。按实跑 SHA 查阅作业日志：
 
 | 证据                                        | 日志定位                                                                                                                                                                                 |
 | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -75,5 +81,5 @@ CI 长测各恰好跑一条路径，保留真实时间与真实块库，每条�
 | 跨根共享（S）、阳性对照（C）及在途文件（F） | `T-released`、`controls-intact`、`F-in-flight`、`target-round-stream-progress`、`F-complete` 和 `F-after-drain-and-next-round`：保留共享闭包、当前 HEAD/字节、尾块跨轮及读完后回收证据。 |
 | 权限、Gateway、Bundle                       | `H6 permission`（403/409、短轮保护）、`H6 Gateway SSE`（实时/回放）、`H6 Bundle`（同根、多块及空库导入）。Core 还复用原生分页、派生、CAS 和受控发布场景。                                |
 
-以独立 CI 日志的实际结果为准；本文件不是通过证明。#38 由 Master／用户依据
+以日常 CI 与真实窗口作业各自的实际日志为准；本文件不是通过证明。#38 由 Master／用户依据
 不可变交付记录处理。本次不做 Runtime 实现、Windows 三分钟验收或 1024 根压测。
